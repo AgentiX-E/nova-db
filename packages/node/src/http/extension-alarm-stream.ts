@@ -105,6 +105,7 @@ export const EXTENSION_APPROVAL_ALARM_STREAM_QUERY_KEYS: ReadonlySet<string> = n
   'heartbeatMs',
   'tenant',
   'subscriber',
+  'epoch',
 ]);
 
 /** File inside `dataDir` holding the durable alarm stream journal. */

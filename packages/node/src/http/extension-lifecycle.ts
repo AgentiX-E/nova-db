@@ -105,6 +105,7 @@ import {
 } from './extension-alarm-archive.ts';
 import {
   ExtensionApprovalAlarmSubscriberRegistry,
+  type ExtensionApprovalAlarmSubscriberLeaseResult,
   type ExtensionApprovalAlarmSubscriberPage,
   type ExtensionApprovalAlarmSubscriberQuotaInput,
   type ExtensionApprovalAlarmSubscriberQuotaStatus,
@@ -1697,6 +1698,28 @@ export class ExtensionLifecycleSurface {
       body,
       this.#approvalAlarmStream.latestSeq,
     );
+  }
+
+  /**
+   * Claim or renew the consumption lease of a named alarm subscriber against
+   * the live registry; an acknowledgment without its epoch is refused while
+   * another owner holds the lease.
+   */
+  claimApprovalAlarmSubscriberLease(
+    tenant: string,
+    name: string,
+    body: unknown,
+  ): ExtensionApprovalAlarmSubscriberLeaseResult {
+    return this.#approvalAlarmSubscribers.claim(tenant, name, body);
+  }
+
+  /** Release the consumption lease of a named alarm subscriber held by `owner`. */
+  releaseApprovalAlarmSubscriberLease(
+    tenant: string,
+    name: string,
+    owner: string,
+  ): ExtensionApprovalAlarmSubscriberRecord {
+    return this.#approvalAlarmSubscribers.release(tenant, name, owner);
   }
 
   /** Remove one named alarm subscriber; answer whether one existed. */

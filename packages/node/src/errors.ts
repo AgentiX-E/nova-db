@@ -261,6 +261,7 @@ export type NovaErrorCode =
   | 'E_EXTENSION_ALARM_ARCHIVE_FAILED'
   | 'E_EXTENSION_ALARM_SUBSCRIBER_CORRUPT'
   | 'E_EXTENSION_ALARM_SUBSCRIBER_FAILED'
+  | 'E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -772,6 +773,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_EXTENSION_ALARM_SUBSCRIBER_FAILED: {
     status: 500,
     title: 'Extension alarm subscriber registry could not be read or written',
+    retryable: true,
+  },
+  E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD: {
+    status: 409,
+    title: 'Extension alarm subscriber is leased to another consumer',
     retryable: true,
   },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },

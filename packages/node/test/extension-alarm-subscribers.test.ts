@@ -26,17 +26,24 @@ import {
 } from '../src/http/extension-alarm-stream.ts';
 import {
   DEFAULT_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE,
+  DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS,
   DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT,
   EXTENSION_ALARM_SUBSCRIBERS_FILE,
   EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS,
   EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA,
   ExtensionApprovalAlarmSubscriberRegistry,
   MAX_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE,
+  MAX_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS,
   MAX_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT,
+  MAX_EXTENSION_ALARM_SUBSCRIBER_USAGE_BATCHES,
   MIN_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE,
+  MIN_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS,
   MIN_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT,
   parseExtensionAlarmSubscriberAckBody,
   parseExtensionAlarmSubscriberDeclareBody,
+  parseExtensionAlarmSubscriberEpoch,
+  parseExtensionAlarmSubscriberLeaseBody,
+  parseExtensionAlarmSubscriberLeaseOwner,
   parseExtensionAlarmSubscriberLimit,
   parseExtensionAlarmSubscriberQuotaBody,
   type ExtensionApprovalAlarmSubscriberRecord,
@@ -312,6 +319,16 @@ test('subscriber registry validates options, quotas and request shapes', () => {
       isCode('E_VALIDATION_FAILED'),
       String(tenant),
     );
+    assert.throws(
+      () => defaults.claim(tenant as never, 'dash', { owner: 'worker-1' }),
+      isCode('E_VALIDATION_FAILED'),
+      String(tenant),
+    );
+    assert.throws(
+      () => defaults.release(tenant as never, 'dash', 'worker-1'),
+      isCode('E_VALIDATION_FAILED'),
+      String(tenant),
+    );
   }
   for (const name of ['', ' bad', 'a/b', 42, null]) {
     assert.throws(
@@ -328,6 +345,28 @@ test('subscriber registry validates options, quotas and request shapes', () => {
       () => defaults.remove('tenant-a', name as never),
       isCode('E_VALIDATION_FAILED'),
       String(name),
+    );
+    assert.throws(
+      () => defaults.claim('tenant-a', name as never, { owner: 'worker-1' }),
+      isCode('E_VALIDATION_FAILED'),
+      String(name),
+    );
+    assert.throws(
+      () => defaults.release('tenant-a', name as never, 'worker-1'),
+      isCode('E_VALIDATION_FAILED'),
+      String(name),
+    );
+  }
+  for (const owner of ['', ' bad', 'a/b', 42, null]) {
+    assert.throws(
+      () => defaults.claim('tenant-a', 'dash', { owner: owner as never }),
+      isCode('E_VALIDATION_FAILED'),
+      String(owner),
+    );
+    assert.throws(
+      () => defaults.release('tenant-a', 'dash', owner as never),
+      isCode('E_VALIDATION_FAILED'),
+      String(owner),
     );
   }
   assert.equal(defaults.get('tenant-a', 'dash'), null);
@@ -379,6 +418,91 @@ test('subscriber registry validates options, quotas and request shapes', () => {
     );
   }
   assert.deepEqual(parseExtensionAlarmSubscriberAckBody({ cursor: 0 }), { cursor: 0 });
+  assert.deepEqual(parseExtensionAlarmSubscriberAckBody({ cursor: 2, epoch: 0 }), {
+    cursor: 2,
+    epoch: 0,
+  });
+  for (const invalid of [{ epoch: -1 }, { epoch: 1.5 }, { epoch: '0' }, { epoch: null }]) {
+    assert.throws(
+      () => parseExtensionAlarmSubscriberAckBody({ cursor: 0, ...invalid }),
+      isCode('E_VALIDATION_FAILED'),
+      JSON.stringify(invalid),
+    );
+  }
+
+  assert.deepEqual(parseExtensionAlarmSubscriberLeaseBody({ owner: 'worker-1' }), {
+    owner: 'worker-1',
+  });
+  assert.deepEqual(
+    parseExtensionAlarmSubscriberLeaseBody({
+      owner: 'worker-1',
+      ttlMs: MIN_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS,
+    }),
+    { owner: 'worker-1', ttlMs: MIN_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS },
+  );
+  assert.deepEqual(
+    parseExtensionAlarmSubscriberLeaseBody({
+      owner: 'worker-1',
+      ttlMs: MAX_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS,
+    }),
+    { owner: 'worker-1', ttlMs: MAX_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS },
+  );
+  for (const invalid of [
+    undefined,
+    null,
+    'worker-1',
+    [],
+    {},
+    { owner: '' },
+    { owner: ' bad' },
+    { owner: 1 },
+    { owner: 'worker-1', extra: 1 },
+    { owner: 'worker-1', ttlMs: MIN_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS - 1 },
+    { owner: 'worker-1', ttlMs: MAX_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS + 1 },
+    { owner: 'worker-1', ttlMs: 1.5 },
+    { owner: 'worker-1', ttlMs: '1000' },
+  ]) {
+    assert.throws(
+      () => parseExtensionAlarmSubscriberLeaseBody(invalid),
+      isCode('E_VALIDATION_FAILED'),
+      JSON.stringify(invalid),
+    );
+  }
+  assert.equal(parseExtensionAlarmSubscriberEpoch(new URL('http://localhost/stream')), undefined);
+  assert.equal(parseExtensionAlarmSubscriberEpoch(new URL('http://localhost/stream?epoch=0')), 0);
+  assert.equal(parseExtensionAlarmSubscriberEpoch(new URL('http://localhost/stream?epoch=12')), 12);
+  for (const query of [
+    'epoch=',
+    'epoch=-1',
+    'epoch=1.5',
+    'epoch=abc',
+    'epoch=99999999999999999999',
+  ]) {
+    assert.throws(
+      () => parseExtensionAlarmSubscriberEpoch(new URL(`http://localhost/stream?${query}`)),
+      isCode('E_VALIDATION_FAILED'),
+      query,
+    );
+  }
+  assert.equal(
+    parseExtensionAlarmSubscriberLeaseOwner(new URL('http://localhost/lease?owner=worker-1')),
+    'worker-1',
+  );
+  for (const query of ['', 'owner=', 'owner=%20bad']) {
+    assert.throws(
+      () => parseExtensionAlarmSubscriberLeaseOwner(new URL(`http://localhost/lease?${query}`)),
+      isCode('E_VALIDATION_FAILED'),
+      query,
+    );
+  }
+  assert.throws(
+    () => defaults.claim('tenant-a', 'dash', { owner: 'worker-1' }),
+    isCode('E_NOT_FOUND'),
+  );
+  assert.throws(
+    () => defaults.release('tenant-a', 'dash', 'worker-1'),
+    isCode('E_NOT_FOUND'),
+  );
 
   for (const invalid of [
     undefined,
@@ -448,6 +572,8 @@ test('subscriber cursors page filtered events, acknowledge monotonically and enf
     types: null,
     createdAt: 1_000,
     updatedAt: 1_000,
+    lease: null,
+    leaseEpoch: 0,
   });
   const head = registry.declare('tenant-a', 'head', {}, 4);
   assert.equal(head.cursor, 4);
@@ -680,7 +806,7 @@ test('subscriber registry persists cursors, quotas and windows under corrupt and
       schema: number;
       subscribers: ExtensionApprovalAlarmSubscriberRecord[];
       quotas: Record<string, Record<string, number>>;
-      usage: Record<string, Record<string, number>>;
+      usage: Record<string, { entries: { at: number; count: number }[] }>;
     };
     assert.equal(stored.schema, EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA);
     assert.deepEqual(
@@ -692,7 +818,7 @@ test('subscriber registry persists cursors, quotas and windows under corrupt and
       'tenant-b': { subscribers: 6, eventsPerMinute: 600 },
     });
     assert.deepEqual(stored.usage, {
-      'tenant-a': { windowStart: 5_000, events: 2 },
+      'tenant-a': { entries: [{ at: 5_000, count: 2 }] },
     });
 
     const second = new ExtensionApprovalAlarmSubscriberRegistry({ file, now: () => clock });
@@ -742,7 +868,7 @@ test('subscriber registry persists cursors, quotas and windows under corrupt and
       subscribers: unknown,
       quotas: unknown = {},
       usage: unknown = {},
-      schema: unknown = 1,
+      schema: unknown = EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA,
     ): string => JSON.stringify({ schema, subscribers, quotas, usage });
     const validRecord = {
       tenant: 'tenant-a',
@@ -751,13 +877,24 @@ test('subscriber registry persists cursors, quotas and windows under corrupt and
       types: null,
       createdAt: 10,
       updatedAt: 10,
+      lease: null,
+      leaseEpoch: 0,
     };
     expectCorrupt('not json');
     expectCorrupt('[]');
-    expectCorrupt(doc([], {}, {}, 2));
+    expectCorrupt(doc([], {}, {}, 3));
+    expectCorrupt(doc([], {}, {}, 0));
     expectCorrupt(JSON.stringify({ schema: 1, subscribers: {}, quotas: {}, usage: {} }));
     expectCorrupt(JSON.stringify({ schema: 1, subscribers: [], quotas: [], usage: {} }));
     expectCorrupt(JSON.stringify({ schema: 1, subscribers: [], quotas: {}, usage: [] }));
+    for (const usage of [
+      { 'tenant-a': { windowStart: -1, events: 0 } },
+      { 'tenant-a': { windowStart: 0, events: '0' } },
+      { 'tenant-a': { windowStart: 0, events: 1.5 } },
+      { 'tenant-a': { events: 0 } },
+    ]) {
+      expectCorrupt(JSON.stringify({ schema: 1, subscribers: [], quotas: {}, usage }));
+    }
     for (const invalid of [
       'text',
       { ...validRecord, tenant: 1 },
@@ -773,28 +910,84 @@ test('subscriber registry persists cursors, quotas and windows under corrupt and
       { ...validRecord, cursor: 1.5 },
       { ...validRecord, createdAt: -1 },
       { ...validRecord, updatedAt: '10' },
+      { ...validRecord, lease: 'worker-a' },
+      { ...validRecord, lease: { owner: 'worker-a', expiresAt: -1 } },
+      { ...validRecord, lease: { owner: ' worker', expiresAt: 10 } },
+      { ...validRecord, lease: { owner: 1, expiresAt: 10 } },
+      { ...validRecord, leaseEpoch: -1 },
+      { ...validRecord, leaseEpoch: 1.5 },
+      { ...validRecord, leaseEpoch: '0' },
     ]) {
       expectCorrupt(doc([invalid]));
     }
     expectCorrupt(doc([validRecord, { ...validRecord }]));
+    expectCorrupt(
+      doc([
+        {
+          tenant: 'tenant-a',
+          name: 'sub',
+          cursor: 1,
+          types: null,
+          createdAt: 10,
+          updatedAt: 10,
+          leaseEpoch: 0,
+        },
+      ]),
+    );
+    expectCorrupt(
+      doc([
+        {
+          tenant: 'tenant-a',
+          name: 'sub',
+          cursor: 1,
+          types: null,
+          createdAt: 10,
+          updatedAt: 10,
+          lease: null,
+        },
+      ]),
+    );
     expectCorrupt(doc([], { 'tenant-a': 'x' }));
     expectCorrupt(doc([], { BAD: { subscribers: 1, eventsPerMinute: 1 } }));
     expectCorrupt(doc([], { 'tenant-a': { subscribers: 0, eventsPerMinute: 1 } }));
     expectCorrupt(doc([], { 'tenant-a': { subscribers: 1, eventsPerMinute: 0 } }));
     expectCorrupt(doc([], { 'tenant-a': { subscribers: '1', eventsPerMinute: 1 } }));
     expectCorrupt(doc([], {}, { 'tenant-a': 'x' }));
-    expectCorrupt(doc([], {}, { BAD: { windowStart: 0, events: 0 } }));
-    expectCorrupt(doc([], {}, { 'tenant-a': { windowStart: -1, events: 0 } }));
-    expectCorrupt(doc([], {}, { 'tenant-a': { windowStart: 0, events: '0' } }));
+    expectCorrupt(doc([], {}, { BAD: { entries: [] } }));
+    expectCorrupt(doc([], {}, { 'tenant-a': { entries: 'x' } }));
+    expectCorrupt(doc([], {}, { 'tenant-a': { entries: ['x'] } }));
+    expectCorrupt(doc([], {}, { 'tenant-a': { entries: [{ at: -1, count: 1 }] } }));
+    expectCorrupt(doc([], {}, { 'tenant-a': { entries: [{ at: 0, count: 0 }] } }));
+    expectCorrupt(doc([], {}, { 'tenant-a': { entries: [{ at: 0, count: '1' }] } }));
+    expectCorrupt(
+      doc(
+        [],
+        {},
+        {
+          'tenant-a': {
+            entries: Array.from(
+              { length: MAX_EXTENSION_ALARM_SUBSCRIBER_USAGE_BATCHES + 1 },
+              (_, index) => ({ at: index, count: 1 }),
+            ),
+          },
+        },
+      ),
+    );
 
-    // A hand-authored valid document loads its quota override and window.
+    // A hand-authored valid document loads its quota override, lease and batches.
     writeFileSync(
       corruptPath,
       doc(
-        [{ ...validRecord, types: ['alarm.enqueued', 'alarm.failed'] }],
+        [
+          {
+            ...validRecord,
+            types: ['alarm.enqueued', 'alarm.failed'],
+            lease: { owner: 'worker-a', expiresAt: 2_000 },
+            leaseEpoch: 3,
+          },
+        ],
         { 'tenant-a': { subscribers: 4, eventsPerMinute: 20 } },
-        { 'tenant-a': { windowStart: 900, events: 3 } },
-        EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA,
+        { 'tenant-a': { entries: [{ at: 900, count: 3 }] } },
       ),
       'utf8',
     );
@@ -806,10 +999,73 @@ test('subscriber registry persists cursors, quotas and windows under corrupt and
       'alarm.enqueued',
       'alarm.failed',
     ]);
+    assert.deepEqual(loaded.get('tenant-a', 'sub')?.lease, {
+      owner: 'worker-a',
+      expiresAt: 2_000,
+    });
+    assert.equal(loaded.get('tenant-a', 'sub')?.leaseEpoch, 3);
     const loadedStatus = loaded.quotaStatus('tenant-a');
     assert.deepEqual(loadedStatus.quota, { subscribers: 4, eventsPerMinute: 20 });
     assert.equal(loadedStatus.usage.eventsUsed, 3);
     assert.equal(loadedStatus.usage.windowResetAt, 900 + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS);
+
+    // A schema 1 document migrates in memory and rewrites as schema 2.
+    const legacyPath = join(root, 'legacy.json');
+    writeFileSync(
+      legacyPath,
+      JSON.stringify({
+        schema: 1,
+        subscribers: [
+          {
+            tenant: 'tenant-a',
+            name: 'sub',
+            cursor: 2,
+            types: ['alarm.failed'],
+            createdAt: 10,
+            updatedAt: 20,
+          },
+        ],
+        quotas: { 'tenant-a': { subscribers: 4, eventsPerMinute: 20 } },
+        usage: {
+          'tenant-a': { windowStart: 900, events: 3 },
+          'tenant-b': { windowStart: 100, events: 0 },
+        },
+      }),
+      'utf8',
+    );
+    const legacy = new ExtensionApprovalAlarmSubscriberRegistry({
+      file: legacyPath,
+      now: () => 1_000,
+    });
+    assert.deepEqual(legacy.get('tenant-a', 'sub'), {
+      tenant: 'tenant-a',
+      name: 'sub',
+      cursor: 2,
+      types: ['alarm.failed'],
+      createdAt: 10,
+      updatedAt: 20,
+      lease: null,
+      leaseEpoch: 0,
+    });
+    assert.equal(legacy.quotaStatus('tenant-a').usage.eventsUsed, 3);
+    assert.equal(
+      legacy.quotaStatus('tenant-a').usage.windowResetAt,
+      900 + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS,
+    );
+    assert.equal(legacy.quotaStatus('tenant-b').usage.eventsUsed, 0);
+    assert.equal(legacy.quotaStatus('tenant-b').usage.windowResetAt, null);
+    legacy.ack('tenant-a', 'sub', { cursor: 3 }, 4);
+    const rewritten = JSON.parse(readFileSync(legacyPath, 'utf8')) as {
+      schema: number;
+      subscribers: ExtensionApprovalAlarmSubscriberRecord[];
+      usage: Record<string, { entries: { at: number; count: number }[] }>;
+    };
+    assert.equal(rewritten.schema, EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA);
+    assert.deepEqual(rewritten.usage, {
+      'tenant-a': { entries: [{ at: 900, count: 3 }] },
+    });
+    assert.deepEqual(rewritten.subscribers[0]?.lease, null);
+    assert.equal(rewritten.subscribers[0]?.leaseEpoch, 0);
 
     // Write failures raise the retryable failure code and clean temporary files.
     const writePath = join(root, 'write.json');
@@ -1527,6 +1783,22 @@ test('server subscriber persistence toggles, lifecycle wiring and unavailable su
     assert.equal(page.latestSeq, 1);
     const acked = surface.ackApprovalAlarmSubscriber('tenant-a', 'dash', { cursor: 1 });
     assert.equal(acked.cursor, 1);
+    const leased = surface.claimApprovalAlarmSubscriberLease('tenant-a', 'dash', {
+      owner: 'worker-a',
+    });
+    assert.equal(leased.lease.epoch, 1);
+    assert.equal(leased.subscriber.leaseEpoch, 1);
+    assert.throws(
+      () => surface.ackApprovalAlarmSubscriber('tenant-a', 'dash', { cursor: 1 }),
+      isCode('E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD'),
+    );
+    assert.equal(
+      surface.ackApprovalAlarmSubscriber('tenant-a', 'dash', { cursor: 1, epoch: 1 }).cursor,
+      1,
+    );
+    const released = surface.releaseApprovalAlarmSubscriberLease('tenant-a', 'dash', 'worker-a');
+    assert.equal(released.lease, null);
+    assert.equal(released.leaseEpoch, 2);
     assert.deepEqual(
       {
         tenant: surface.approvalAlarmSubscriberQuota('tenant-a').tenant,
@@ -1656,5 +1928,550 @@ test('server subscriber persistence toggles, lifecycle wiring and unavailable su
     }
   } finally {
     rmSync(bareRoot, { recursive: true, force: true });
+  }
+});
+
+test('subscriber leases fence stale consumers and rolling windows release capacity batch by batch', () => {
+  let clock = 1_000;
+  const stream = seededStream(() => clock);
+  const registry = new ExtensionApprovalAlarmSubscriberRegistry({
+    now: () => clock,
+    quota: { subscribers: 4, eventsPerMinute: 3 },
+  });
+  const declared = registry.declare('tenant-a', 'work', { cursor: 0 }, 4);
+  assert.equal(declared.lease, null);
+  assert.equal(declared.leaseEpoch, 0);
+
+  // First claimant receives epoch 1 and renews without advancing it.
+  const first = registry.claim('tenant-a', 'work', { owner: 'worker-a' });
+  assert.deepEqual(first.lease, {
+    owner: 'worker-a',
+    expiresAt: 1_000 + DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS,
+    epoch: 1,
+  });
+  assert.deepEqual(first.subscriber.lease, {
+    owner: 'worker-a',
+    expiresAt: 1_000 + DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS,
+  });
+  assert.equal(first.subscriber.leaseEpoch, 1);
+  assert.equal(first.subscriber.updatedAt, declared.updatedAt);
+
+  // Shorter renewal never shrinks the lease and the holder extends it explicitly.
+  clock = 2_000;
+  const shorter = registry.claim('tenant-a', 'work', { owner: 'worker-a', ttlMs: 10_000 });
+  assert.equal(shorter.subscriber, first.subscriber);
+  assert.deepEqual(shorter.lease, {
+    owner: 'worker-a',
+    expiresAt: 1_000 + DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS,
+    epoch: 1,
+  });
+  clock = 20_000;
+  const extended = registry.claim('tenant-a', 'work', { owner: 'worker-a', ttlMs: 60_000 });
+  assert.deepEqual(extended.lease, { owner: 'worker-a', expiresAt: 80_000, epoch: 1 });
+  assert.equal(extended.subscriber.leaseEpoch, 1);
+  assert.notEqual(extended.subscriber, first.subscriber);
+  assert.equal(extended.subscriber.updatedAt, declared.updatedAt);
+
+  // A competing owner is refused while the lease is live.
+  clock = 22_000;
+  assert.throws(
+    () => registry.claim('tenant-a', 'work', { owner: 'worker-b' }),
+    (error: unknown): boolean =>
+      error instanceof NovaError &&
+      error.code === 'E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD' &&
+      error.context?.['owner'] === 'worker-a' &&
+      error.context?.['epoch'] === 1 &&
+      error.context?.['expiresAt'] === 80_000,
+  );
+
+  // The holder must present its epoch to acknowledge.
+  assert.throws(
+    () => registry.ack('tenant-a', 'work', { cursor: 1 }, 4),
+    isCode('E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD'),
+  );
+  assert.throws(
+    () => registry.ack('tenant-a', 'work', { cursor: 1, epoch: 0 }, 4),
+    (error: unknown): boolean =>
+      error instanceof NovaError &&
+      error.code === 'E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD' &&
+      error.context?.['epoch'] === 0 &&
+      error.context?.['current'] === 1,
+  );
+  const acked = registry.ack('tenant-a', 'work', { cursor: 1, epoch: 1 }, 4);
+  assert.equal(acked.cursor, 1);
+  assert.equal(acked.leaseEpoch, 1);
+
+  // Only the holder may release; release fences the previous epoch.
+  assert.throws(
+    () => registry.release('tenant-a', 'work', 'worker-b'),
+    isCode('E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD'),
+  );
+  const released = registry.release('tenant-a', 'work', 'worker-a');
+  assert.equal(released.lease, null);
+  assert.equal(released.leaseEpoch, 2);
+  assert.equal(registry.release('tenant-a', 'work', 'worker-a'), released);
+  assert.throws(
+    () => registry.ack('tenant-a', 'work', { cursor: 2, epoch: 1 }, 4),
+    isCode('E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD'),
+  );
+  assert.equal(registry.ack('tenant-a', 'work', { cursor: 2 }, 4).cursor, 2);
+
+  // An expired lease does not keep the subscriber locked; takeover advances the epoch.
+  clock = 30_000;
+  const third = registry.claim('tenant-a', 'work', { owner: 'worker-c', ttlMs: 1_000 });
+  assert.deepEqual(third.lease, { owner: 'worker-c', expiresAt: 31_000, epoch: 3 });
+  clock = 31_000;
+  const fourth = registry.claim('tenant-a', 'work', { owner: 'worker-b', ttlMs: 5_000 });
+  assert.deepEqual(fourth.lease, { owner: 'worker-b', expiresAt: 36_000, epoch: 4 });
+  assert.throws(
+    () => registry.ack('tenant-a', 'work', { cursor: 3, epoch: 3 }, 4),
+    isCode('E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD'),
+  );
+
+  // A lapsed lease is only released by its owner; another owner sees it untouched.
+  clock = 36_000;
+  const untouched = registry.release('tenant-a', 'work', 'worker-c');
+  assert.deepEqual(untouched.lease, { owner: 'worker-b', expiresAt: 36_000 });
+  assert.equal(untouched.leaseEpoch, 4);
+  const reclaimed = registry.release('tenant-a', 'work', 'worker-b');
+  assert.equal(reclaimed.lease, null);
+  assert.equal(reclaimed.leaseEpoch, 5);
+  const fifth = registry.claim('tenant-a', 'work', { owner: 'worker-c' });
+  assert.equal(fifth.lease.epoch, 6);
+
+  // Rolling event quota: batches expire individually instead of on a fixed boundary.
+  let roll = 10_000;
+  const rollingStream = seededStream(() => roll);
+  const rolling = new ExtensionApprovalAlarmSubscriberRegistry({ now: () => roll });
+  rolling.setQuota('tenant-a', { eventsPerMinute: 3 });
+  rolling.declare('tenant-a', 'roll', { cursor: 0 }, 4);
+
+  const firstPage = rolling.read('tenant-a', 'roll', 2, rollingStream);
+  assert.deepEqual(
+    firstPage.events.map((event) => event.seq),
+    [1, 2],
+  );
+  rolling.ack('tenant-a', 'roll', { cursor: 2 }, 4);
+  assert.equal(rolling.quotaStatus('tenant-a').usage.eventsUsed, 2);
+  assert.equal(
+    rolling.quotaStatus('tenant-a').usage.windowResetAt,
+    10_000 + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS,
+  );
+
+  roll = 40_000;
+  const secondPage = rolling.read('tenant-a', 'roll', 1, rollingStream);
+  assert.deepEqual(
+    secondPage.events.map((event) => event.seq),
+    [3],
+  );
+  rolling.ack('tenant-a', 'roll', { cursor: 3 }, 4);
+  assert.equal(rolling.quotaStatus('tenant-a').usage.eventsUsed, 3);
+  assert.equal(
+    rolling.quotaStatus('tenant-a').usage.windowResetAt,
+    10_000 + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS,
+  );
+
+  // Exhausted: the oldest batch lapses in thirty seconds, so that is the wait.
+  roll = 40_500;
+  assert.throws(
+    () => rolling.read('tenant-a', 'roll', 1, rollingStream),
+    (error: unknown): boolean =>
+      error instanceof NovaError &&
+      error.code === 'E_QUOTA_EXCEEDED' &&
+      error.context?.['scope'] === 'extensionAlarmSubscriberEvents' &&
+      error.context?.['limit'] === 3 &&
+      error.context?.['used'] === 3 &&
+      error.context?.['retryAfterSeconds'] === 30,
+  );
+  assert.equal(rolling.quotaStatus('tenant-a').usage.eventsUsed, 3);
+  roll = 69_999;
+  assert.throws(
+    () => rolling.read('tenant-a', 'roll', 1, rollingStream),
+    (error: unknown): boolean =>
+      error instanceof NovaError &&
+      error.code === 'E_QUOTA_EXCEEDED' &&
+      error.context?.['retryAfterSeconds'] === 1,
+  );
+
+  // The first batch expired while the second is still charged.
+  roll = 70_000;
+  assert.equal(rolling.quotaStatus('tenant-a').usage.eventsUsed, 1);
+  assert.equal(
+    rolling.quotaStatus('tenant-a').usage.windowResetAt,
+    40_000 + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS,
+  );
+  const thirdPage = rolling.read('tenant-a', 'roll', 1, rollingStream);
+  assert.deepEqual(
+    thirdPage.events.map((event) => event.seq),
+    [4],
+  );
+  assert.equal(rolling.quotaStatus('tenant-a').usage.eventsUsed, 2);
+  // A repeated read at the same instant merges into the same batch.
+  const repeated = rolling.read('tenant-a', 'roll', 1, rollingStream);
+  assert.deepEqual(
+    repeated.events.map((event) => event.seq),
+    [4],
+  );
+  assert.equal(rolling.quotaStatus('tenant-a').usage.eventsUsed, 3);
+  assert.throws(
+    () => rolling.read('tenant-a', 'roll', 1, rollingStream),
+    (error: unknown): boolean =>
+      error instanceof NovaError &&
+      error.code === 'E_QUOTA_EXCEEDED' &&
+      error.context?.['retryAfterSeconds'] === 30,
+  );
+
+  roll = 99_999;
+  assert.throws(
+    () => rolling.read('tenant-a', 'roll', 1, rollingStream),
+    (error: unknown): boolean =>
+      error instanceof NovaError &&
+      error.code === 'E_QUOTA_EXCEEDED' &&
+      error.context?.['retryAfterSeconds'] === 1,
+  );
+  roll = 100_000;
+  assert.equal(rolling.quotaStatus('tenant-a').usage.eventsUsed, 2);
+  assert.equal(
+    rolling.quotaStatus('tenant-a').usage.windowResetAt,
+    70_000 + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS,
+  );
+  const fourthPage = rolling.read('tenant-a', 'roll', 1, rollingStream);
+  assert.deepEqual(
+    fourthPage.events.map((event) => event.seq),
+    [4],
+  );
+  assert.equal(rolling.quotaStatus('tenant-a').usage.eventsUsed, 3);
+
+  // Pruning keeps batches that are still inside the window.
+  roll = 135_000;
+  const trimmed = rolling.setQuota('tenant-a', { eventsPerMinute: 5 });
+  assert.equal(trimmed.usage.eventsUsed, 1);
+  assert.equal(
+    trimmed.usage.windowResetAt,
+    100_000 + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS,
+  );
+
+  // Setting a quota prunes stale batches; a page larger than the quota can never pass.
+  roll = 200_000;
+  const pruned = rolling.setQuota('tenant-a', { subscribers: 8, eventsPerMinute: 2 });
+  assert.equal(pruned.usage.eventsUsed, 0);
+  assert.equal(pruned.usage.windowResetAt, null);
+  rolling.declare('tenant-a', 'big', { cursor: 0 }, 4);
+  assert.throws(
+    () => rolling.read('tenant-a', 'big', 5, rollingStream),
+    (error: unknown): boolean =>
+      error instanceof NovaError &&
+      error.code === 'E_QUOTA_EXCEEDED' &&
+      error.context?.['used'] === 0 &&
+      error.context?.['retryAfterSeconds'] === 60,
+  );
+  assert.equal(rolling.quotaStatus('tenant-a').usage.eventsUsed, 0);
+  const cleared = rolling.clearQuota('tenant-a');
+  assert.equal(cleared.usage.eventsUsed, 0);
+  assert.equal(cleared.usage.windowResetAt, null);
+});
+
+test('competing processes race for one subscriber lease and only one wins', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-subscribers-lease-processes-'));
+  const modulePath = fileURLToPath(
+    new URL('../src/http/extension-alarm-subscribers.ts', import.meta.url),
+  );
+  const runClaim = (
+    file: string,
+    owner: string,
+  ): Promise<{ code: number; stdout: string; stderr: string }> => {
+    const script = [
+      `const { ExtensionApprovalAlarmSubscriberRegistry } = await import(${JSON.stringify(modulePath)});`,
+      `const registry = new ExtensionApprovalAlarmSubscriberRegistry({ file: ${JSON.stringify(file)} });`,
+      'try {',
+      `  const claimed = registry.claim('tenant-a', 'shared', { owner: ${JSON.stringify(owner)} });`,
+      '  process.stdout.write(JSON.stringify({ ok: true, epoch: claimed.lease.epoch, owner: claimed.lease.owner }));',
+      '} catch (error) {',
+      '  process.stdout.write(JSON.stringify({ ok: false, code: error?.code ?? "E_UNKNOWN" }));',
+      '}',
+    ].join('\n');
+    return new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        ['--conditions=development', '--input-type=module', '-e', script],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        resolve({ code: code ?? 1, stdout, stderr });
+      });
+    });
+  };
+  try {
+    const shared = join(root, 'lease.json');
+    const seeded = new ExtensionApprovalAlarmSubscriberRegistry({ file: shared });
+    seeded.declare('tenant-a', 'shared', { cursor: 0 }, 1);
+
+    const outcomes = await Promise.all([
+      runClaim(shared, 'worker-1'),
+      runClaim(shared, 'worker-2'),
+      runClaim(shared, 'worker-3'),
+    ]);
+    const parsed = outcomes.map((outcome) => {
+      assert.equal(outcome.code, 0, outcome.stderr);
+      return JSON.parse(outcome.stdout) as {
+        ok: boolean;
+        code?: string;
+        epoch?: number;
+        owner?: string;
+      };
+    });
+    const winners = parsed.filter((entry) => entry.ok);
+    assert.equal(winners.length, 1);
+    assert.equal(winners[0]?.epoch, 1);
+    const losers = parsed.filter((entry) => !entry.ok);
+    assert.equal(losers.length, 2);
+    for (const loser of losers) {
+      assert.equal(loser.code, 'E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD');
+    }
+
+    const registry = new ExtensionApprovalAlarmSubscriberRegistry({ file: shared });
+    const record = registry.get('tenant-a', 'shared');
+    assert.equal(record?.leaseEpoch, 1);
+    assert.equal(record?.lease?.owner, winners[0]?.owner);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HTTP lease routes fence competing consumers and named SSE accepts a bound epoch', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-subscribers-lease-http-'));
+  const journalPath = join(root, EXTENSION_APPROVAL_ALARM_JOURNAL_FILE);
+  const seed = new ExtensionApprovalAlarmStream({ journalFile: journalPath });
+  seed.publish(input('alarm.enqueued', { approvalId: 'a1' }));
+  seed.publish(input('alarm.failed', { approvalId: 'a1' }));
+  seed.publish(input('alarm.delivered', { approvalId: 'a2' }));
+  seed.dispose();
+  const server = createNovaServer(
+    parseUserConfig({
+      dataDir: root,
+      listen: { host: '127.0.0.1', port: 0 },
+      storage: { fsync: false },
+    }),
+    { extensionLifecycle: surfaceSettings(root) },
+  );
+  const listening = await server.listen();
+  const base = `http://${listening.host}:${listening.port}`;
+  const prefix = '/control/extensions/lifecycle/approvals/alarms';
+  try {
+    const declared = await callJson(base, 'PUT', `${prefix}/subscribers/tenant-a/lease-dash`, {
+      cursor: 0,
+    });
+    assert.equal(declared.status, 200, declared.text);
+
+    const claim = await callJson(
+      base,
+      'POST',
+      `${prefix}/subscribers/tenant-a/lease-dash/lease`,
+      { owner: 'worker-a' },
+    );
+    assert.equal(claim.status, 200, claim.text);
+    const claimed = claim.body['results'] as {
+      subscriber: ExtensionApprovalAlarmSubscriberRecord;
+      lease: { owner: string; expiresAt: number; epoch: number };
+    };
+    assert.equal(claimed.lease.owner, 'worker-a');
+    assert.equal(claimed.lease.epoch, 1);
+    assert.equal(claimed.subscriber.leaseEpoch, 1);
+    assert.equal(typeof claimed.lease.expiresAt, 'number');
+
+    for (const body of [
+      {},
+      { owner: '' },
+      { owner: 'worker-a', ttlMs: 10 },
+      { owner: 'worker-a', extra: 1 },
+    ]) {
+      const bad = await callJson(
+        base,
+        'POST',
+        `${prefix}/subscribers/tenant-a/lease-dash/lease`,
+        body,
+      );
+      assert.equal(bad.status, 400, JSON.stringify(body));
+      assert.equal(bad.body['code'], 'E_VALIDATION_FAILED');
+    }
+    const missing = await callJson(
+      base,
+      'POST',
+      `${prefix}/subscribers/tenant-a/missing/lease`,
+      { owner: 'worker-a' },
+    );
+    assert.equal(missing.status, 404);
+    const withQuery = await callJson(
+      base,
+      'POST',
+      `${prefix}/subscribers/tenant-a/lease-dash/lease?extra=1`,
+      { owner: 'worker-a' },
+    );
+    assert.equal(withQuery.status, 400);
+
+    const competing = await callJson(
+      base,
+      'POST',
+      `${prefix}/subscribers/tenant-a/lease-dash/lease`,
+      { owner: 'worker-b' },
+    );
+    assert.equal(competing.status, 409, competing.text);
+    assert.equal(competing.body['code'], 'E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD');
+
+    const noEpoch = await callJson(
+      base,
+      'POST',
+      `${prefix}/subscribers/tenant-a/lease-dash/ack`,
+      { cursor: 1 },
+    );
+    assert.equal(noEpoch.status, 409);
+    assert.equal(noEpoch.body['code'], 'E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD');
+    const wrongEpoch = await callJson(
+      base,
+      'POST',
+      `${prefix}/subscribers/tenant-a/lease-dash/ack`,
+      { cursor: 1, epoch: 0 },
+    );
+    assert.equal(wrongEpoch.status, 409);
+    const acked = await callJson(
+      base,
+      'POST',
+      `${prefix}/subscribers/tenant-a/lease-dash/ack`,
+      { cursor: 1, epoch: 1 },
+    );
+    assert.equal(acked.status, 200, acked.text);
+    assert.equal(
+      (acked.body['results'] as { subscriber: ExtensionApprovalAlarmSubscriberRecord }).subscriber
+        .cursor,
+      1,
+    );
+
+    const renewed = await callJson(
+      base,
+      'POST',
+      `${prefix}/subscribers/tenant-a/lease-dash/lease`,
+      { owner: 'worker-a', ttlMs: 600_000 },
+    );
+    assert.equal(renewed.status, 200, renewed.text);
+    assert.equal((renewed.body['results'] as { lease: { epoch: number } }).lease.epoch, 1);
+
+    // A named SSE without the lease epoch writes a frame, fails to commit and closes.
+    const deniedResponse = await fetch(
+      `${base}${prefix}/stream?tenant=tenant-a&subscriber=lease-dash&maxEvents=5&timeoutMs=5000&heartbeatMs=1000`,
+    );
+    const deniedFrames = await readSse(deniedResponse);
+    assert.deepEqual(
+      deniedFrames.map((frame) => frame.event),
+      ['alarm', 'closed'],
+    );
+    assert.deepEqual(JSON.parse(deniedFrames[1]!.data!), { reason: 'commit_failed' });
+
+    // Binding the lease epoch lets the named SSE resume and advance the cursor.
+    const boundResponse = await fetch(
+      `${base}${prefix}/stream?tenant=tenant-a&subscriber=lease-dash&epoch=1&maxEvents=2&timeoutMs=5000&heartbeatMs=1000`,
+    );
+    const boundFrames = await readSse(boundResponse);
+    assert.deepEqual(
+      boundFrames.map((frame) => ({ id: frame.id, event: frame.event })),
+      [
+        { id: '2', event: 'alarm' },
+        { id: '3', event: 'alarm' },
+        { id: null, event: 'closed' },
+      ],
+    );
+    assert.deepEqual(JSON.parse(boundFrames[2]!.data!), { reason: 'max_events' });
+    const afterStream = await callJson(
+      base,
+      'GET',
+      `${prefix}/subscribers/tenant-a/lease-dash/events`,
+    );
+    assert.equal(
+      (afterStream.body['results'] as { subscriber: ExtensionApprovalAlarmSubscriberRecord })
+        .subscriber.cursor,
+      3,
+    );
+
+    const strayEpoch = await callJson(base, 'GET', `${prefix}/stream?epoch=1`);
+    assert.equal(strayEpoch.status, 400);
+    const badEpoch = await callJson(
+      base,
+      'GET',
+      `${prefix}/stream?tenant=tenant-a&subscriber=lease-dash&epoch=abc`,
+    );
+    assert.equal(badEpoch.status, 400);
+
+    // Lease release requires the holder and fences the old epoch.
+    const missingOwner = await callJson(
+      base,
+      'DELETE',
+      `${prefix}/subscribers/tenant-a/lease-dash/lease`,
+    );
+    assert.equal(missingOwner.status, 400);
+    const badOwner = await callJson(
+      base,
+      'DELETE',
+      `${prefix}/subscribers/tenant-a/lease-dash/lease?owner=%20x`,
+    );
+    assert.equal(badOwner.status, 400);
+    const wrongOwner = await callJson(
+      base,
+      'DELETE',
+      `${prefix}/subscribers/tenant-a/lease-dash/lease?owner=worker-b`,
+    );
+    assert.equal(wrongOwner.status, 409);
+    const extraQuery = await callJson(
+      base,
+      'DELETE',
+      `${prefix}/subscribers/tenant-a/lease-dash/lease?owner=worker-a&extra=1`,
+    );
+    assert.equal(extraQuery.status, 400);
+    const released = await callJson(
+      base,
+      'DELETE',
+      `${prefix}/subscribers/tenant-a/lease-dash/lease?owner=worker-a`,
+    );
+    assert.equal(released.status, 200, released.text);
+    const releasedSubscriber = (
+      released.body['results'] as { subscriber: ExtensionApprovalAlarmSubscriberRecord }
+    ).subscriber;
+    assert.equal(releasedSubscriber.lease, null);
+    assert.equal(releasedSubscriber.leaseEpoch, 2);
+    const releasedAgain = await callJson(
+      base,
+      'DELETE',
+      `${prefix}/subscribers/tenant-a/lease-dash/lease?owner=worker-a`,
+    );
+    assert.equal(releasedAgain.status, 200);
+    assert.equal(
+      (releasedAgain.body['results'] as { subscriber: ExtensionApprovalAlarmSubscriberRecord })
+        .subscriber.leaseEpoch,
+      2,
+    );
+    const staleEpoch = await callJson(
+      base,
+      'POST',
+      `${prefix}/subscribers/tenant-a/lease-dash/ack`,
+      { cursor: 3, epoch: 1 },
+    );
+    assert.equal(staleEpoch.status, 409);
+    const unleasedAck = await callJson(
+      base,
+      'POST',
+      `${prefix}/subscribers/tenant-a/lease-dash/ack`,
+      { cursor: 3 },
+    );
+    assert.equal(unleasedAck.status, 200, unleasedAck.text);
+  } finally {
+    await server.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

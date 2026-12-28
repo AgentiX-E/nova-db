@@ -9,13 +9,25 @@
  * restarts and processes. Server-Sent Events connections that name a
  * subscriber resume from its stored cursor and advance it after every frame.
  *
+ * Consumers compete for a subscriber through a time-bounded lease: claiming
+ * hands the winner a fencing epoch, every takeover or release advances it, and
+ * an acknowledgment that presents a stale epoch (or none while another owner
+ * holds a live lease) refuses with `E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD`,
+ * so a stalled consumer can never overwrite a newer owner's progress.
+ *
  * A tenant quota bounds how many named subscribers one tenant may declare and
- * how many events that tenant may read per fixed sixty-second window. Quota
- * overrides are persisted beside the cursors, so every process enforces the
- * same limits. Registry mutations hold the shared ledger lock around a fresh
- * reload and atomic write-back (a `0600` temporary file renamed into place),
- * mirroring the outbox, sequence and archive ledgers; a missing file starts
- * empty, while unreadable, malformed or foreign documents refuse with
+ * how many events that tenant may read per rolling sixty-second window. Each
+ * charged read records a timestamped batch; batches older than the window
+ * expire individually, so bursty consumers regain capacity as soon as their
+ * oldest batch ages out instead of waiting for a fixed boundary. A refused
+ * page charges nothing and reports how long until enough capacity returns.
+ * Quota overrides are persisted beside the cursors, so every process enforces
+ * the same limits. Registry mutations hold the shared ledger lock around a
+ * fresh reload and atomic write-back (a `0600` temporary file renamed into
+ * place), mirroring the outbox, sequence and archive ledgers; a missing file
+ * starts empty, a schema 1 document migrates in memory (cursors, filters,
+ * quota overrides and its single fixed-window usage batch), while unreadable,
+ * malformed or foreign documents refuse with
  * `E_EXTENSION_ALARM_SUBSCRIBER_CORRUPT` and I/O or lock failures with the
  * retryable `E_EXTENSION_ALARM_SUBSCRIBER_FAILED` instead of forgetting
  * acknowledged cursors or quota overrides.
@@ -43,7 +55,7 @@ import {
 } from './extension-ledger-lock.ts';
 
 /** Schema version written into every alarm subscriber registry document. */
-export const EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA = 1;
+export const EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA = 2;
 
 /** File inside `dataDir` holding durable alarm subscriber cursors and quotas. */
 export const EXTENSION_ALARM_SUBSCRIBERS_FILE = 'extension-alarm-subscribers.json';
@@ -70,8 +82,24 @@ export const MIN_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE = 1;
 /** Largest event quota a tenant may configure per minute. */
 export const MAX_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE = 1_000_000;
 
-/** Length of the fixed rate window for subscriber event quotas, in milliseconds. */
+/** Length of the rolling window for subscriber event quotas, in milliseconds. */
 export const EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS = 60_000;
+
+/** Shape a lease owner must match so it survives JSON, logs and URLs. */
+export const EXTENSION_APPROVAL_ALARM_SUBSCRIBER_LEASE_OWNER_PATTERN =
+  /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
+
+/** Default lifetime of a claimed subscriber consumption lease, in milliseconds. */
+export const DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS = 30_000;
+
+/** Shortest lifetime of a claimed subscriber consumption lease, in milliseconds. */
+export const MIN_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS = 1_000;
+
+/** Longest lifetime of a claimed subscriber consumption lease, in milliseconds. */
+export const MAX_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS = 600_000;
+
+/** Largest number of rolling usage batches a stored tenant may hold. */
+export const MAX_EXTENSION_ALARM_SUBSCRIBER_USAGE_BATCHES = 65_536;
 
 /** Query keys accepted by the subscriber list control route. */
 export const EXTENSION_ALARM_SUBSCRIBER_LIST_QUERY_KEYS: ReadonlySet<string> = new Set(['tenant']);
@@ -79,6 +107,11 @@ export const EXTENSION_ALARM_SUBSCRIBER_LIST_QUERY_KEYS: ReadonlySet<string> = n
 /** Query keys accepted by the subscriber event-page control route. */
 export const EXTENSION_ALARM_SUBSCRIBER_EVENTS_QUERY_KEYS: ReadonlySet<string> = new Set([
   'limit',
+]);
+
+/** Query keys accepted by the subscriber lease release control route. */
+export const EXTENSION_ALARM_SUBSCRIBER_LEASE_QUERY_KEYS: ReadonlySet<string> = new Set([
+  'owner',
 ]);
 
 /** Resolved per-tenant subscriber limits. */
@@ -97,6 +130,24 @@ export interface ExtensionApprovalAlarmSubscriberQuotaInput {
   readonly eventsPerMinute?: number;
 }
 
+/** Live consumption lease held by one consumer of a named subscriber. */
+export interface ExtensionApprovalAlarmSubscriberLease {
+  /** Name of the consumer currently holding the lease. */
+  readonly owner: string;
+  /** Epoch ms when the lease lapses unless renewed or released first. */
+  readonly expiresAt: number;
+  /** Fencing epoch advanced on every takeover or release. */
+  readonly epoch: number;
+}
+
+/** Outcome of claiming or renewing a subscriber consumption lease. */
+export interface ExtensionApprovalAlarmSubscriberLeaseResult {
+  /** Subscriber record after the claim, including its new lease fields. */
+  readonly subscriber: ExtensionApprovalAlarmSubscriberRecord;
+  /** Lease now held by the caller. */
+  readonly lease: ExtensionApprovalAlarmSubscriberLease;
+}
+
 /** Durable state of one named alarm subscriber. */
 export interface ExtensionApprovalAlarmSubscriberRecord {
   /** Tenant that owns the subscription and its quota. */
@@ -111,6 +162,15 @@ export interface ExtensionApprovalAlarmSubscriberRecord {
   readonly createdAt: number;
   /** Epoch ms of the latest cursor or filter change. */
   readonly updatedAt: number;
+  /** Lease currently stored for this subscriber, or `null` when unclaimed. */
+  readonly lease: {
+    /** Name of the consumer the lease was granted to. */
+    readonly owner: string;
+    /** Epoch ms when the stored lease lapses. */
+    readonly expiresAt: number;
+  } | null;
+  /** Fencing epoch, advanced on every takeover or release and never reused. */
+  readonly leaseEpoch: number;
 }
 
 /** Body of one subscriber declaration or filter update. */
@@ -149,13 +209,13 @@ export interface ExtensionApprovalAlarmSubscriberQuotaStatus {
   readonly tenant: string;
   /** Effective limits after default and override resolution. */
   readonly quota: ExtensionApprovalAlarmSubscriberQuota;
-  /** Current usage inside the active window. */
+  /** Current usage inside the rolling window. */
   readonly usage: {
     /** Number of named subscribers the tenant currently holds. */
     readonly subscribers: number;
-    /** Events charged to the active fixed minute window. */
+    /** Events charged inside the rolling minute window. */
     readonly eventsUsed: number;
-    /** Epoch ms when the active window resets, or `null` when idle. */
+    /** Epoch ms when the oldest active batch lapses, or `null` when idle. */
     readonly windowResetAt: number | null;
   };
 }
@@ -180,9 +240,16 @@ export interface ExtensionApprovalAlarmSubscriberRegistryOptions {
   readonly lockStaleMs?: number;
 }
 
+/** One charged read batch inside a tenant's rolling quota window. */
+interface SubscriberUsageBatch {
+  /** Epoch ms when the batch was charged. */
+  readonly at: number;
+  /** Number of events the batch charged. */
+  readonly count: number;
+}
+
 interface SubscriberUsage {
-  readonly windowStart: number;
-  readonly events: number;
+  readonly entries: readonly SubscriberUsageBatch[];
 }
 
 interface SubscriberDocument {
@@ -351,15 +418,20 @@ export function parseExtensionAlarmSubscriberDeclareBody(
   return Object.freeze(result);
 }
 
-/** Parse the body of a subscriber acknowledgment: exactly `{ cursor }`. */
+/**
+ * Parse the body of a subscriber acknowledgment: `{ cursor, epoch? }`.
+ * `epoch` binds the acknowledgment to one consumption lease; when present it
+ * must be a non-negative safe integer.
+ */
 export function parseExtensionAlarmSubscriberAckBody(body: unknown): {
   readonly cursor: number;
+  readonly epoch?: number;
 } {
   if (!isPlainObject(body)) {
     throw new NovaError('E_VALIDATION_FAILED', 'acknowledgment body must be an object');
   }
   for (const key of Object.keys(body)) {
-    if (key !== 'cursor') {
+    if (key !== 'cursor' && key !== 'epoch') {
       throw new NovaError('E_VALIDATION_FAILED', `body.${key} is not a supported field`, {
         [key]: body[key],
       });
@@ -371,7 +443,95 @@ export function parseExtensionAlarmSubscriberAckBody(body: unknown): {
       cursor,
     });
   }
-  return Object.freeze({ cursor });
+  const result: { cursor: number; epoch?: number } = { cursor };
+  if (Object.hasOwn(body, 'epoch')) {
+    result.epoch = requireEpoch(body['epoch']);
+  }
+  return Object.freeze(result);
+}
+
+function requireEpoch(value: unknown): number {
+  if (!isNonNegativeSafeInteger(value)) {
+    throw new NovaError('E_VALIDATION_FAILED', 'epoch must be a non-negative safe integer', {
+      epoch: value,
+    });
+  }
+  return value;
+}
+
+function requireLeaseOwner(value: unknown): string {
+  if (
+    typeof value !== 'string' ||
+    !EXTENSION_APPROVAL_ALARM_SUBSCRIBER_LEASE_OWNER_PATTERN.test(value)
+  ) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      'lease owner must match [A-Za-z0-9][A-Za-z0-9._:@-]{0,127}',
+      { owner: value },
+    );
+  }
+  return value;
+}
+
+/**
+ * Parse the body of a lease claim: `{ owner, ttlMs? }`. `ttlMs` defaults to
+ * `DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS` and must fall inside
+ * `[MIN_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS, MAX_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS]`.
+ */
+export function parseExtensionAlarmSubscriberLeaseBody(body: unknown): {
+  readonly owner: string;
+  readonly ttlMs?: number;
+} {
+  if (!isPlainObject(body)) {
+    throw new NovaError('E_VALIDATION_FAILED', 'lease body must be an object');
+  }
+  for (const key of Object.keys(body)) {
+    if (key !== 'owner' && key !== 'ttlMs') {
+      throw new NovaError('E_VALIDATION_FAILED', `body.${key} is not a supported field`, {
+        [key]: body[key],
+      });
+    }
+  }
+  const owner = requireLeaseOwner(body['owner']);
+  const result: { owner: string; ttlMs?: number } = { owner };
+  if (Object.hasOwn(body, 'ttlMs')) {
+    const ttlMs = body['ttlMs'];
+    if (
+      !isBoundedInteger(
+        ttlMs,
+        MIN_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS,
+        MAX_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS,
+      )
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `ttlMs must be an integer in [${MIN_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS}, ${MAX_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS}]`,
+        { ttlMs },
+      );
+    }
+    result.ttlMs = ttlMs;
+  }
+  return Object.freeze(result);
+}
+
+/** Parse the `owner` query of a lease release control route. */
+export function parseExtensionAlarmSubscriberLeaseOwner(url: URL): string {
+  return requireLeaseOwner(url.searchParams.get('owner') ?? undefined);
+}
+
+/**
+ * Parse the optional `epoch` query of a named SSE connection. When present it
+ * binds automatic acknowledgments to the caller's consumption lease.
+ */
+export function parseExtensionAlarmSubscriberEpoch(url: URL): number | undefined {
+  if (!url.searchParams.has('epoch')) return undefined;
+  const raw = url.searchParams.get('epoch');
+  if (raw === null || !/^\d+$/.test(raw)) {
+    throw new NovaError('E_VALIDATION_FAILED', 'epoch must be a non-negative safe integer', {
+      epoch: raw,
+    });
+  }
+  return requireEpoch(Number(raw));
 }
 
 /** Parse the body of a tenant quota override: `{ subscribers?, eventsPerMinute? }`. */
@@ -496,6 +656,7 @@ function requireConfigBound(value: unknown, path: string, min: number, max: numb
 
 function parseStoredSubscriber(
   value: unknown,
+  legacy: boolean,
 ): ExtensionApprovalAlarmSubscriberRecord | null {
   if (!isPlainObject(value)) return null;
   const tenant = value['tenant'];
@@ -516,7 +677,37 @@ function parseStoredSubscriber(
   ) {
     return null;
   }
-  return Object.freeze({ tenant, name, cursor, types, createdAt, updatedAt });
+  let lease: ExtensionApprovalAlarmSubscriberRecord['lease'] = null;
+  let leaseEpoch = 0;
+  if (!legacy) {
+    const rawLease = value['lease'];
+    const rawEpoch = value['leaseEpoch'];
+    if (!isNonNegativeSafeInteger(rawEpoch)) return null;
+    leaseEpoch = rawEpoch;
+    if (rawLease !== null) {
+      if (!isPlainObject(rawLease)) return null;
+      const owner = rawLease['owner'];
+      const expiresAt = rawLease['expiresAt'];
+      if (
+        typeof owner !== 'string' ||
+        !EXTENSION_APPROVAL_ALARM_SUBSCRIBER_LEASE_OWNER_PATTERN.test(owner) ||
+        !isNonNegativeSafeInteger(expiresAt)
+      ) {
+        return null;
+      }
+      lease = Object.freeze({ owner, expiresAt });
+    }
+  }
+  return Object.freeze({
+    tenant,
+    name,
+    cursor,
+    types,
+    createdAt,
+    updatedAt,
+    lease,
+    leaseEpoch,
+  });
 }
 
 function parseStoredQuota(value: unknown): ExtensionApprovalAlarmSubscriberQuota | null {
@@ -540,14 +731,39 @@ function parseStoredQuota(value: unknown): ExtensionApprovalAlarmSubscriberQuota
   return Object.freeze({ subscribers, eventsPerMinute });
 }
 
-function parseStoredUsage(value: unknown): SubscriberUsage | null {
+function parseStoredUsage(value: unknown, legacy: boolean): SubscriberUsage | null {
   if (!isPlainObject(value)) return null;
-  const windowStart = value['windowStart'];
-  const events = value['events'];
-  if (!isNonNegativeSafeInteger(windowStart) || !isNonNegativeSafeInteger(events)) {
+  if (legacy) {
+    const windowStart = value['windowStart'];
+    const events = value['events'];
+    if (!isNonNegativeSafeInteger(windowStart) || !isNonNegativeSafeInteger(events)) {
+      return null;
+    }
+    return Object.freeze({
+      entries:
+        events === 0
+          ? Object.freeze([])
+          : Object.freeze([Object.freeze({ at: windowStart, count: events })]),
+    });
+  }
+  const entries = value['entries'];
+  if (
+    !Array.isArray(entries) ||
+    entries.length > MAX_EXTENSION_ALARM_SUBSCRIBER_USAGE_BATCHES
+  ) {
     return null;
   }
-  return Object.freeze({ windowStart, events });
+  const batches: SubscriberUsageBatch[] = [];
+  for (const entry of entries) {
+    if (!isPlainObject(entry)) return null;
+    const at = entry['at'];
+    const count = entry['count'];
+    if (!isNonNegativeSafeInteger(at) || !isNonNegativeSafeInteger(count) || count === 0) {
+      return null;
+    }
+    batches.push(Object.freeze({ at, count }));
+  }
+  return Object.freeze({ entries: Object.freeze(batches) });
 }
 
 function readSubscriberFile(file: string): SubscriberDocument {
@@ -574,20 +790,28 @@ function readSubscriberFile(file: string): SubscriberDocument {
   }
   if (
     !isPlainObject(parsed) ||
-    parsed['schema'] !== EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA ||
     !Array.isArray(parsed['subscribers']) ||
     !isPlainObject(parsed['quotas']) ||
     !isPlainObject(parsed['usage'])
   ) {
     throw new NovaError(
       'E_EXTENSION_ALARM_SUBSCRIBER_CORRUPT',
-      `extension alarm subscriber registry ${file} does not match schema ${EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA}`,
+      `extension alarm subscriber registry ${file} is not a registry document`,
       { file },
     );
   }
+  const schema = parsed['schema'];
+  if (schema !== 1 && schema !== EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA) {
+    throw new NovaError(
+      'E_EXTENSION_ALARM_SUBSCRIBER_CORRUPT',
+      `extension alarm subscriber registry ${file} does not match a supported schema`,
+      { file },
+    );
+  }
+  const legacy = schema !== EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA;
   const document = emptyDocument();
   for (const entry of parsed['subscribers']) {
-    const record = parseStoredSubscriber(entry);
+    const record = parseStoredSubscriber(entry, legacy);
     if (record === null) {
       throw new NovaError(
         'E_EXTENSION_ALARM_SUBSCRIBER_CORRUPT',
@@ -617,7 +841,7 @@ function readSubscriberFile(file: string): SubscriberDocument {
     document.quotas.set(tenant, quota);
   }
   for (const [tenant, value] of Object.entries(parsed['usage'])) {
-    const usage = parseStoredUsage(value);
+    const usage = parseStoredUsage(value, legacy);
     if (!TENANT_ID_PATTERN.test(tenant) || usage === null) {
       throw new NovaError(
         'E_EXTENSION_ALARM_SUBSCRIBER_CORRUPT',
@@ -625,16 +849,33 @@ function readSubscriberFile(file: string): SubscriberDocument {
         { file, tenant },
       );
     }
+    if (legacy && usage.entries.length === 0) continue;
     document.usage.set(tenant, usage);
   }
   return document;
+}
+
+function serializeSubscriber(record: ExtensionApprovalAlarmSubscriberRecord): object {
+  return {
+    tenant: record.tenant,
+    name: record.name,
+    cursor: record.cursor,
+    types: record.types === null ? null : [...record.types],
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    lease:
+      record.lease === null
+        ? null
+        : { owner: record.lease.owner, expiresAt: record.lease.expiresAt },
+    leaseEpoch: record.leaseEpoch,
+  };
 }
 
 function writeSubscriberFile(file: string, document: SubscriberDocument): void {
   const temporary = `${file}.tmp-${process.pid}`;
   const subscribers = [...document.subscribers.keys()]
     .sort()
-    .map((key) => document.subscribers.get(key));
+    .map((key) => serializeSubscriber(document.subscribers.get(key)!));
   const quotas: Record<string, ExtensionApprovalAlarmSubscriberQuota> = {};
   for (const tenant of [...document.quotas.keys()].sort()) {
     quotas[tenant] = document.quotas.get(tenant)!;
@@ -808,6 +1049,8 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
           types: input.types === undefined ? null : input.types,
           createdAt: at,
           updatedAt: at,
+          lease: null,
+          leaseEpoch: 0,
         });
         this.#document.subscribers.set(key, record);
         this.#write();
@@ -866,23 +1109,20 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
       if (events.length > 0) {
         const quota = this.#quotaFor(tenantId);
         const now = this.#now();
-        const existing = this.#document.usage.get(tenantId);
-        let windowStart = now;
-        let used = 0;
-        if (
-          existing !== undefined &&
-          now < existing.windowStart + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS
-        ) {
-          windowStart = existing.windowStart;
-          used = existing.events;
-        }
+        const active = this.#activeUsage(tenantId, now);
+        const used = active.reduce((sum, entry) => sum + entry.count, 0);
         if (used + events.length > quota.eventsPerMinute) {
-          const retryAfterSeconds = Math.max(
-            1,
-            Math.ceil(
-              (windowStart + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS - now) / 1000,
-            ),
-          );
+          const excess = used + events.length - quota.eventsPerMinute;
+          let accumulated = 0;
+          let retryAt = now + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS;
+          for (const entry of active) {
+            accumulated += entry.count;
+            if (accumulated >= excess) {
+              retryAt = entry.at + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS;
+              break;
+            }
+          }
+          const retryAfterSeconds = Math.max(1, Math.ceil((retryAt - now) / 1000));
           throw new NovaError(
             'E_QUOTA_EXCEEDED',
             `tenant ${tenantId} alarm subscriber event quota exceeded`,
@@ -895,10 +1135,20 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
             },
           );
         }
-        this.#document.usage.set(tenantId, {
-          windowStart,
-          events: used + events.length,
-        });
+        const entries = [...active];
+        const last = entries[entries.length - 1];
+        if (last !== undefined && last.at === now) {
+          entries[entries.length - 1] = Object.freeze({
+            at: now,
+            count: last.count + events.length,
+          });
+        } else {
+          entries.push(Object.freeze({ at: now, count: events.length }));
+        }
+        this.#document.usage.set(
+          tenantId,
+          Object.freeze({ entries: Object.freeze(entries) }),
+        );
         this.#write();
       }
       const last = events.length === 0 ? record.cursor : events[events.length - 1]!.seq;
@@ -917,9 +1167,11 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
   }
 
   /**
-   * Advance a subscriber cursor from an acknowledgment body `{ cursor }`.
+   * Advance a subscriber cursor from an acknowledgment body `{ cursor, epoch? }`.
    * Cursors are non-negative, never move backwards and never pass
-   * `latestSeq`; acknowledging the current cursor is idempotent.
+   * `latestSeq`; acknowledging the current cursor is idempotent. While another
+   * consumer holds a live lease the acknowledgment must present its epoch, and
+   * an epoch that no longer matches the record is fenced.
    */
   ack(
     tenant: string,
@@ -929,7 +1181,7 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
   ): ExtensionApprovalAlarmSubscriberRecord {
     const tenantId = requireTenant(tenant);
     const nameId = requireSubscriberName(name);
-    const { cursor } = parseExtensionAlarmSubscriberAckBody(body);
+    const { cursor, epoch } = parseExtensionAlarmSubscriberAckBody(body);
     if (cursor > latestSeq) {
       throw new NovaError(
         'E_VALIDATION_FAILED',
@@ -945,6 +1197,28 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
           'E_NOT_FOUND',
           `extension alarm subscriber ${tenantId}/${nameId} is not known`,
           { tenant: tenantId, name: nameId },
+        );
+      }
+      const lease = record.lease;
+      if (epoch === undefined) {
+        if (lease !== null && this.#now() < lease.expiresAt) {
+          throw new NovaError(
+            'E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD',
+            `extension alarm subscriber ${tenantId}/${nameId} is leased by ${lease.owner}`,
+            {
+              tenant: tenantId,
+              name: nameId,
+              owner: lease.owner,
+              expiresAt: lease.expiresAt,
+              epoch: record.leaseEpoch,
+            },
+          );
+        }
+      } else if (epoch !== record.leaseEpoch) {
+        throw new NovaError(
+          'E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD',
+          `extension alarm subscriber ${tenantId}/${nameId} lease epoch is ${record.leaseEpoch}`,
+          { tenant: tenantId, name: nameId, epoch, current: record.leaseEpoch },
         );
       }
       if (cursor < record.cursor) {
@@ -963,6 +1237,136 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
       this.#document.subscribers.set(key, updated);
       this.#write();
       return updated;
+    });
+  }
+
+  /**
+   * Claim or renew the consumption lease of one named subscriber from a body
+   * `{ owner, ttlMs? }`. An unclaimed subscriber, or one whose stored lease
+   * lapsed, grants a fresh lease and advances the fencing epoch; the current
+   * holder renews without changing the epoch; any other owner refuses with
+   * `E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD` until the lease lapses or is
+   * released. Renewal never shortens a longer remaining lease.
+   */
+  claim(
+    tenant: string,
+    name: string,
+    body: unknown,
+  ): ExtensionApprovalAlarmSubscriberLeaseResult {
+    const tenantId = requireTenant(tenant);
+    const nameId = requireSubscriberName(name);
+    const input = parseExtensionAlarmSubscriberLeaseBody(body);
+    const ttlMs = input.ttlMs ?? DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS;
+    return this.#mutate(() => {
+      const key = subscriberKey(tenantId, nameId);
+      const record = this.#document.subscribers.get(key);
+      if (record === undefined) {
+        throw new NovaError(
+          'E_NOT_FOUND',
+          `extension alarm subscriber ${tenantId}/${nameId} is not known`,
+          { tenant: tenantId, name: nameId },
+        );
+      }
+      const now = this.#now();
+      const lease = record.lease;
+      if (lease !== null && now < lease.expiresAt) {
+        if (lease.owner !== input.owner) {
+          throw new NovaError(
+            'E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD',
+            `extension alarm subscriber ${tenantId}/${nameId} is leased by ${lease.owner}`,
+            {
+              tenant: tenantId,
+              name: nameId,
+              owner: lease.owner,
+              expiresAt: lease.expiresAt,
+              epoch: record.leaseEpoch,
+            },
+          );
+        }
+        const expiresAt = Math.max(lease.expiresAt, now + ttlMs);
+        if (expiresAt === lease.expiresAt) {
+          return Object.freeze({
+            subscriber: record,
+            lease: Object.freeze({
+              owner: lease.owner,
+              expiresAt: lease.expiresAt,
+              epoch: record.leaseEpoch,
+            }),
+          });
+        }
+        const renewed: ExtensionApprovalAlarmSubscriberRecord = Object.freeze({
+          ...record,
+          lease: Object.freeze({ owner: lease.owner, expiresAt }),
+        });
+        this.#document.subscribers.set(key, renewed);
+        this.#write();
+        return Object.freeze({
+          subscriber: renewed,
+          lease: Object.freeze({ owner: lease.owner, expiresAt, epoch: record.leaseEpoch }),
+        });
+      }
+      const leaseEpoch = record.leaseEpoch + 1;
+      const expiresAt = now + ttlMs;
+      const claimed: ExtensionApprovalAlarmSubscriberRecord = Object.freeze({
+        ...record,
+        lease: Object.freeze({ owner: input.owner, expiresAt }),
+        leaseEpoch,
+      });
+      this.#document.subscribers.set(key, claimed);
+      this.#write();
+      return Object.freeze({
+        subscriber: claimed,
+        lease: Object.freeze({ owner: input.owner, expiresAt, epoch: leaseEpoch }),
+      });
+    });
+  }
+
+  /**
+   * Release the consumption lease of one named subscriber when `owner` holds
+   * it. Releasing a live lease clears it and advances the fencing epoch so
+   * acknowledgments carrying the old epoch are refused. Releasing an expired
+   * lease held by `owner` clears it too; an unclaimed subscriber or a lapsed
+   * lease held by someone else is left untouched and answered as-is.
+   */
+  release(tenant: string, name: string, owner: string): ExtensionApprovalAlarmSubscriberRecord {
+    const tenantId = requireTenant(tenant);
+    const nameId = requireSubscriberName(name);
+    const ownerId = requireLeaseOwner(owner);
+    return this.#mutate(() => {
+      const key = subscriberKey(tenantId, nameId);
+      const record = this.#document.subscribers.get(key);
+      if (record === undefined) {
+        throw new NovaError(
+          'E_NOT_FOUND',
+          `extension alarm subscriber ${tenantId}/${nameId} is not known`,
+          { tenant: tenantId, name: nameId },
+        );
+      }
+      const lease = record.lease;
+      if (lease === null) return record;
+      const live = this.#now() < lease.expiresAt;
+      if (live && lease.owner !== ownerId) {
+        throw new NovaError(
+          'E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD',
+          `extension alarm subscriber ${tenantId}/${nameId} is leased by ${lease.owner}`,
+          {
+            tenant: tenantId,
+            name: nameId,
+            owner: lease.owner,
+            expiresAt: lease.expiresAt,
+            epoch: record.leaseEpoch,
+          },
+        );
+      }
+      if (lease.owner !== ownerId) return record;
+      const released: ExtensionApprovalAlarmSubscriberRecord = Object.freeze({
+        ...record,
+        lease: null,
+        leaseEpoch: record.leaseEpoch + 1,
+      });
+      this.#document.subscribers.set(key, released);
+      this.#write();
+      return released;
     });
   }
 
@@ -1001,6 +1405,7 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
           eventsPerMinute: input.eventsPerMinute ?? current.eventsPerMinute,
         }),
       );
+      this.#pruneUsage(tenantId, this.#now());
       this.#write();
       return this.#quotaStatusOf(tenantId);
     });
@@ -1010,9 +1415,36 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
   clearQuota(tenant: string): ExtensionApprovalAlarmSubscriberQuotaStatus {
     const tenantId = requireTenant(tenant);
     return this.#mutate(() => {
-      if (this.#document.quotas.delete(tenantId)) this.#write();
+      const dropped = this.#document.quotas.delete(tenantId);
+      const pruned = this.#pruneUsage(tenantId, this.#now());
+      if (dropped || pruned) this.#write();
       return this.#quotaStatusOf(tenantId);
     });
+  }
+
+  /** Usage batches still inside the rolling window, oldest first. */
+  #activeUsage(tenant: string, now: number): readonly SubscriberUsageBatch[] {
+    const usage = this.#document.usage.get(tenant);
+    if (usage === undefined) return [];
+    return usage.entries
+      .filter((entry) => now - entry.at < EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS)
+      .sort((left, right) => left.at - right.at);
+  }
+
+  /** Drop batches that left the rolling window; answer whether anything changed. */
+  #pruneUsage(tenant: string, now: number): boolean {
+    const usage = this.#document.usage.get(tenant);
+    if (usage === undefined) return false;
+    const entries = usage.entries.filter(
+      (entry) => now - entry.at < EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS,
+    );
+    if (entries.length === usage.entries.length) return false;
+    if (entries.length === 0) {
+      this.#document.usage.delete(tenant);
+    } else {
+      this.#document.usage.set(tenant, Object.freeze({ entries: Object.freeze(entries) }));
+    }
+    return true;
   }
 
   #countForTenant(tenant: string): number {
@@ -1028,15 +1460,13 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
   }
 
   #quotaStatusOf(tenant: string): ExtensionApprovalAlarmSubscriberQuotaStatus {
-    const now = this.#now();
-    const usage = this.#document.usage.get(tenant);
+    const active = this.#activeUsage(tenant, this.#now());
     let eventsUsed = 0;
     let windowResetAt: number | null = null;
-    if (usage !== undefined) {
-      const resetAt = usage.windowStart + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS;
-      if (now < resetAt) {
-        eventsUsed = usage.events;
-        windowResetAt = resetAt;
+    for (const entry of active) {
+      eventsUsed += entry.count;
+      if (windowResetAt === null) {
+        windowResetAt = entry.at + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS;
       }
     }
     return Object.freeze({

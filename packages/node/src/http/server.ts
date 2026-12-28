@@ -148,7 +148,10 @@ import type { ExtensionApprovalAlarmReplicationConfig } from './extension-alarm-
 import {
   EXTENSION_ALARM_SUBSCRIBERS_FILE,
   EXTENSION_ALARM_SUBSCRIBER_EVENTS_QUERY_KEYS,
+  EXTENSION_ALARM_SUBSCRIBER_LEASE_QUERY_KEYS,
   EXTENSION_ALARM_SUBSCRIBER_LIST_QUERY_KEYS,
+  parseExtensionAlarmSubscriberEpoch,
+  parseExtensionAlarmSubscriberLeaseOwner,
   parseExtensionAlarmSubscriberLimit,
   type ExtensionApprovalAlarmSubscriberQuotaInput,
 } from './extension-alarm-subscribers.ts';
@@ -3268,10 +3271,17 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const lastEventId = headerValue(ctx.headers['last-event-id']);
     const subscriberName = ctx.url.searchParams.get('subscriber');
     const tenant = ctx.url.searchParams.get('tenant');
+    const epoch = parseExtensionAlarmSubscriberEpoch(ctx.url);
     if ((tenant === null) !== (subscriberName === null)) {
       throw new NovaError(
         'E_VALIDATION_FAILED',
         'tenant and subscriber must be provided together',
+      );
+    }
+    if (epoch !== undefined && tenant === null) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'epoch binds a consumption lease and requires tenant and subscriber',
       );
     }
     let streamOptions = parseExtensionApprovalAlarmStreamOptions(
@@ -3303,7 +3313,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         ...(subscriber.types === null ? {} : { types: subscriber.types }),
         onDeliver: (event: ExtensionApprovalAlarmEvent) => {
           if (event.seq <= committed) return;
-          surface.ackApprovalAlarmSubscriber(tenant, subscriberName, { cursor: event.seq });
+          surface.ackApprovalAlarmSubscriber(
+            tenant,
+            subscriberName,
+            epoch === undefined ? { cursor: event.seq } : { cursor: event.seq, epoch },
+          );
           committed = event.seq;
         },
       });
@@ -3376,6 +3390,39 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         params.tenant!,
         params.name!,
         ctx.body,
+      );
+      return { status: 200, results: { subscriber }, applied: engine.lsn };
+    },
+  );
+
+  router.add(
+    'POST',
+    '/control/extensions/lifecycle/approvals/alarms/subscribers/:tenant/:name/lease',
+    (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const claim = lifecycleOrThrow().claimApprovalAlarmSubscriberLease(
+        params.tenant!,
+        params.name!,
+        ctx.body,
+      );
+      return {
+        status: 200,
+        results: { subscriber: claim.subscriber, lease: claim.lease },
+        applied: engine.lsn,
+      };
+    },
+  );
+
+  router.add(
+    'DELETE',
+    '/control/extensions/lifecycle/approvals/alarms/subscribers/:tenant/:name/lease',
+    (params, ctx) => {
+      checkQueryKeys(ctx.url, EXTENSION_ALARM_SUBSCRIBER_LEASE_QUERY_KEYS);
+      const owner = parseExtensionAlarmSubscriberLeaseOwner(ctx.url);
+      const subscriber = lifecycleOrThrow().releaseApprovalAlarmSubscriberLease(
+        params.tenant!,
+        params.name!,
+        owner,
       );
       return { status: 200, results: { subscriber }, applied: engine.lsn };
     },
