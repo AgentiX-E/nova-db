@@ -131,9 +131,13 @@ import {
 import { EXTENSION_APPROVAL_ALARM_OUTBOX_FILE } from './extension-alarm-outbox.ts';
 import {
   DEFAULT_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS,
+  DEFAULT_EXTENSION_APPROVAL_ALARM_RETENTION_MS,
+  EXTENSION_APPROVAL_ALARM_EXPORT_QUERY_KEYS,
   EXTENSION_APPROVAL_ALARM_JOURNAL_FILE,
   EXTENSION_APPROVAL_ALARM_REPLAY_QUERY_KEYS,
   EXTENSION_APPROVAL_ALARM_STREAM_QUERY_KEYS,
+  exportExtensionApprovalAlarmEvents,
+  parseExtensionApprovalAlarmExportQuery,
   parseExtensionApprovalAlarmReplayQuery,
   parseExtensionApprovalAlarmStreamOptions,
   pipeExtensionApprovalAlarmStream,
@@ -937,6 +941,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
               config.dataDir,
               EXTENSION_APPROVAL_ALARM_JOURNAL_FILE,
             ),
+            approvalAlarmRetentionMs: DEFAULT_EXTENSION_APPROVAL_ALARM_RETENTION_MS,
             approvalAlarmFollowIntervalMs: DEFAULT_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS,
             rolloutFile: join(config.dataDir, EXTENSION_ROLLOUT_FILE),
             lifecycleFile: join(config.dataDir, EXTENSION_LIFECYCLE_CHECKPOINT_FILE),
@@ -3153,6 +3158,31 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     stream.syncFromJournal();
     const page = replayExtensionApprovalAlarmPage(stream, query);
     return { status: 200, results: page, applied: engine.lsn };
+  });
+
+  router.add('GET', '/control/extensions/lifecycle/approvals/alarms/export', (_params, ctx) => {
+    checkQueryKeys(ctx.url, EXTENSION_APPROVAL_ALARM_EXPORT_QUERY_KEYS);
+    const surface = lifecycleOrThrow();
+    const query = parseExtensionApprovalAlarmExportQuery(ctx.url);
+    const stream = surface.approvalAlarmStream();
+    stream.syncFromJournal();
+    const body = exportExtensionApprovalAlarmEvents(stream, query);
+    return {
+      status: 200,
+      applied: engine.lsn,
+      raw: {
+        status: 200,
+        contentType:
+          query.format === 'csv'
+            ? 'text/csv; charset=utf-8'
+            : 'application/x-ndjson; charset=utf-8',
+        headers: {
+          'content-disposition': `attachment; filename="extension-approval-alarms.${query.format}"`,
+          'x-nova-applied': String(engine.lsn),
+        },
+        body,
+      },
+    };
   });
 
   router.add('GET', '/control/extensions/lifecycle/approvals/:approvalId', (params, ctx) => {

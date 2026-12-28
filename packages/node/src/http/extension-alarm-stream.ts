@@ -19,7 +19,9 @@
  * a bounded JSON Lines journal and reloaded on construction, so the sequence
  * counter and `Last-Event-ID` replay survive restarts and another process can
  * catch up through the cursor replay route. Journal writes and compaction are
- * best effort: losing durability never blocks alarm delivery.
+ * best effort: losing durability never blocks alarm delivery. Journals and
+ * streams can bound retained events by age with `retentionMs`, prune expired
+ * events explicitly and export the retained window as CSV or NDJSON.
  */
 import {
   appendFileSync,
@@ -112,6 +114,22 @@ export const MIN_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS = 20;
 /** Longest journal follow interval a stream may configure, in milliseconds. */
 export const MAX_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS = 60_000;
 
+/** Default maximum age of retained alarm events, in milliseconds (24 hours). */
+export const DEFAULT_EXTENSION_APPROVAL_ALARM_RETENTION_MS = 86_400_000;
+
+/** Shortest alarm event retention a stream or journal may configure, in milliseconds. */
+export const MIN_EXTENSION_APPROVAL_ALARM_RETENTION_MS = 1_000;
+
+/** Longest alarm event retention a stream or journal may configure, in milliseconds. */
+export const MAX_EXTENSION_APPROVAL_ALARM_RETENTION_MS = 2_592_000_000;
+
+/** Query keys accepted by the alarm journal export control route. */
+export const EXTENSION_APPROVAL_ALARM_EXPORT_QUERY_KEYS: ReadonlySet<string> = new Set([
+  'format',
+  'since',
+  'until',
+]);
+
 /** One sequenced alarm lifecycle event. */
 export interface ExtensionApprovalAlarmEvent {
   /** Monotonic sequence number assigned by the stream, starting at one. */
@@ -157,6 +175,11 @@ export interface ExtensionApprovalAlarmStreamOptions {
    */
   readonly journalFile?: string;
   /**
+   * Oldest age, in milliseconds, an event stays retained in the window and its
+   * journal; omitted keeps events until `maxEvents` evicts the oldest.
+   */
+  readonly retentionMs?: number;
+  /**
    * Poll interval, in milliseconds, for following events that other processes
    * appended to the journal; omitted disables background following. Requires
    * `journalFile`.
@@ -176,12 +199,20 @@ export interface ExtensionApprovalAlarmJournalOptions {
   readonly file: string;
   /** Number of newest valid events retained on load and after compaction. */
   readonly maxEvents?: number;
+  /**
+   * Oldest age, in milliseconds, an event stays retained; omitted keeps events
+   * until `maxEvents` evicts the oldest.
+   */
+  readonly retentionMs?: number;
+  /** Clock used for retention decisions; defaults to `Date.now`. */
+  readonly now?: () => number;
 }
 
 const STREAM_OPTION_KEYS: ReadonlySet<string> = new Set([
   'maxEvents',
   'now',
   'journalFile',
+  'retentionMs',
   'followIntervalMs',
 ]);
 
@@ -310,15 +341,20 @@ export function parseExtensionApprovalAlarmEvent(
  * `load` reads the journal tolerantly: a missing, unreadable or directory path
  * answers no events, a malformed or truncated line is skipped, duplicate
  * sequences keep the last line and only the newest `maxEvents` valid events
- * survive. `append` adds one line and, once the file holds twice `maxEvents`
- * lines, compacts it to the newest `maxEvents` lines through a sibling
- * temporary file and rename. Every failure path is swallowed so durability
- * never blocks alarm delivery.
+ * survive. When `retentionMs` is set, events older than that many milliseconds
+ * answer hidden from every read and `prune` rewrites the file without them.
+ * `append` adds one line and, once the file holds twice `maxEvents` lines,
+ * compacts it to the retained events through a sibling temporary file and
+ * rename. Every failure path is swallowed so durability never blocks alarm
+ * delivery.
  */
 export class ExtensionApprovalAlarmJournal {
   readonly #file: string;
   readonly #maxEvents: number;
+  readonly #retentionMs: number | null;
+  readonly #now: () => number;
   #lines = 0;
+  #latestSeq = 0;
 
   constructor(options: ExtensionApprovalAlarmJournalOptions) {
     if (!isPlainObject(options)) {
@@ -341,12 +377,37 @@ export class ExtensionApprovalAlarmJournal {
             MIN_EXTENSION_APPROVAL_ALARM_STREAM_EVENTS,
             MAX_EXTENSION_APPROVAL_ALARM_STREAM_EVENTS,
           );
+    const nowValue = options.now;
+    if (nowValue !== undefined && typeof nowValue !== 'function') {
+      throw new ConfigError('extensionApprovalAlarmJournal.now', 'must be a function');
+    }
+    this.#now = (nowValue as (() => number) | undefined) ?? Date.now;
+    const retentionValue = options.retentionMs;
+    this.#retentionMs =
+      retentionValue === undefined
+        ? null
+        : positiveBoundedInteger(
+            retentionValue,
+            'extensionApprovalAlarmJournal.retentionMs',
+            MIN_EXTENSION_APPROVAL_ALARM_RETENTION_MS,
+            MAX_EXTENSION_APPROVAL_ALARM_RETENTION_MS,
+          );
     this.#file = file;
   }
 
   /** Absolute or relative path of the journal file. */
   get file(): string {
     return this.#file;
+  }
+
+  /** Configured retention window in milliseconds, or `null` when age is not bounded. */
+  get retentionMs(): number | null {
+    return this.#retentionMs;
+  }
+
+  /** Highest valid sequence observed in the journal, including expired events. */
+  get latestSeq(): number {
+    return this.#latestSeq;
   }
 
   /** Newest valid retained events, oldest first; a read-only journal snapshot. */
@@ -371,6 +432,14 @@ export class ExtensionApprovalAlarmJournal {
     } catch {
       return { events: Object.freeze([]), lines: 0 };
     }
+    const snapshot = this.#parseText(text);
+    return { events: snapshot.events, lines: snapshot.lines };
+  }
+
+  #parseText(text: string): {
+    readonly events: readonly ExtensionApprovalAlarmEvent[];
+    readonly lines: number;
+  } {
     const lines = text.split('\n').filter((line) => line.trim().length > 0);
     const bySeq = new Map<number, ExtensionApprovalAlarmEvent>();
     for (const line of lines) {
@@ -382,10 +451,33 @@ export class ExtensionApprovalAlarmJournal {
         // Malformed lines from a partial write are skipped while reading.
       }
     }
-    const events = [...bySeq.values()]
+    for (const event of bySeq.values()) {
+      if (event.seq > this.#latestSeq) this.#latestSeq = event.seq;
+    }
+    const now = this.#now();
+    const retained = [...bySeq.values()]
+      .filter((event) => this.#retentionMs === null || now - event.at <= this.#retentionMs)
       .sort((left, right) => left.seq - right.seq)
       .slice(-this.#maxEvents);
-    return { events: Object.freeze(events), lines: lines.length };
+    return { events: Object.freeze(retained), lines: lines.length };
+  }
+
+  /**
+   * Rewrite the journal with only the retained valid events, dropping expired
+   * events, duplicate sequences and malformed lines. Answers the frozen kept
+   * events; a missing or unwritable journal leaves the file untouched.
+   */
+  prune(): readonly ExtensionApprovalAlarmEvent[] {
+    let text: string;
+    try {
+      text = readFileSync(this.#file, 'utf8');
+    } catch {
+      this.#lines = 0;
+      return Object.freeze([]);
+    }
+    const snapshot = this.#parseText(text);
+    this.#rewrite(snapshot.events);
+    return snapshot.events;
   }
 
   /** Append one event and compact when the journal grew past twice the window. */
@@ -397,6 +489,7 @@ export class ExtensionApprovalAlarmJournal {
         mode: 0o600,
       });
       this.#lines += 1;
+      if (event.seq > this.#latestSeq) this.#latestSeq = event.seq;
       if (this.#lines >= this.#maxEvents * 2) this.#compact();
     } catch {
       // Losing journal durability never blocks alarm delivery.
@@ -404,21 +497,22 @@ export class ExtensionApprovalAlarmJournal {
   }
 
   #compact(): void {
+    // Called from `append`, whose surrounding try swallows any read failure.
+    this.#rewrite(this.#parseText(readFileSync(this.#file, 'utf8')).events);
+  }
+
+  #rewrite(events: readonly ExtensionApprovalAlarmEvent[]): void {
     try {
-      const text = readFileSync(this.#file, 'utf8');
-      const kept = text
-        .split('\n')
-        .filter((line) => line.trim().length > 0)
-        .slice(-this.#maxEvents);
       const temp = `${this.#file}.tmp-${process.pid}`;
-      writeFileSync(temp, `${kept.join('\n')}\n`, {
+      const body = events.length === 0 ? '' : `${events.map((event) => JSON.stringify(event)).join('\n')}\n`;
+      writeFileSync(temp, body, {
         encoding: 'utf8',
         mode: 0o600,
       });
       renameSync(temp, this.#file);
-      this.#lines = kept.length;
+      this.#lines = events.length;
     } catch {
-      // A failed compaction leaves the append-only journal in place.
+      // A failed rewrite leaves the append-only journal in place.
     }
   }
 }
@@ -436,6 +530,7 @@ export class ExtensionApprovalAlarmStream {
   readonly #maxEvents: number;
   readonly #now: () => number;
   readonly #journal: ExtensionApprovalAlarmJournal | null;
+  readonly #retentionMs: number | null;
   readonly #events: ExtensionApprovalAlarmEvent[] = [];
   readonly #subscribers = new Set<(event: ExtensionApprovalAlarmEvent) => void>();
   #seq = 0;
@@ -478,14 +573,30 @@ export class ExtensionApprovalAlarmStream {
         'must be a non-empty string',
       );
     }
+    const retentionValue = options.retentionMs;
+    this.#retentionMs =
+      retentionValue === undefined
+        ? null
+        : positiveBoundedInteger(
+            retentionValue,
+            'extensionApprovalAlarmStream.retentionMs',
+            MIN_EXTENSION_APPROVAL_ALARM_RETENTION_MS,
+            MAX_EXTENSION_APPROVAL_ALARM_RETENTION_MS,
+          );
     this.#journal =
       journalFile === undefined
         ? null
-        : new ExtensionApprovalAlarmJournal({ file: journalFile, maxEvents: this.#maxEvents });
+        : new ExtensionApprovalAlarmJournal({
+            file: journalFile,
+            maxEvents: this.#maxEvents,
+            now: this.#now,
+            ...(this.#retentionMs === null ? {} : { retentionMs: this.#retentionMs }),
+          });
     if (this.#journal !== null) {
       const restored = this.#journal.load();
       for (const event of restored) this.#events.push(event);
       if (restored.length > 0) this.#seq = restored[restored.length - 1]!.seq;
+      if (this.#journal.latestSeq > this.#seq) this.#seq = this.#journal.latestSeq;
     }
     const followInterval = options.followIntervalMs;
     if (followInterval !== undefined) {
@@ -513,6 +624,11 @@ export class ExtensionApprovalAlarmStream {
     return this.#journal === null ? null : this.#journal.file;
   }
 
+  /** Configured retention window in milliseconds, or `null` when age is not bounded. */
+  get retentionMs(): number | null {
+    return this.#retentionMs;
+  }
+
   /** Sequence number of the most recent event, or zero before the first one. */
   get latestSeq(): number {
     return this.#seq;
@@ -520,12 +636,26 @@ export class ExtensionApprovalAlarmStream {
 
   /** Sequence number of the oldest retained event, or `null` when the window is empty. */
   get oldestSeq(): number | null {
+    this.#evictExpired();
     return this.#events.length === 0 ? null : this.#events[0]!.seq;
   }
 
   /** Number of events currently retained for replay. */
   get size(): number {
+    this.#evictExpired();
     return this.#events.length;
+  }
+
+  /** Drop retained events older than the configured `retentionMs`, if any. */
+  #evictExpired(): void {
+    if (this.#retentionMs === null) return;
+    const now = this.#now();
+    while (
+      this.#events.length > 0 &&
+      now - this.#events[0]!.at > this.#retentionMs
+    ) {
+      this.#events.shift();
+    }
   }
 
   /** Number of live subscribers currently attached. */
@@ -540,6 +670,7 @@ export class ExtensionApprovalAlarmStream {
   publish(input: ExtensionApprovalAlarmEventInput): ExtensionApprovalAlarmEvent {
     const valid = validateExtensionApprovalAlarmEventInput(input);
     if (this.#journal !== null) this.syncFromJournal();
+    this.#evictExpired();
     this.#seq += 1;
     const event: ExtensionApprovalAlarmEvent = Object.freeze({
       seq: this.#seq,
@@ -572,8 +703,14 @@ export class ExtensionApprovalAlarmStream {
    */
   syncFromJournal(): readonly ExtensionApprovalAlarmEvent[] {
     if (this.#journal === null) return Object.freeze([]);
-    const fresh = this.#journal.read().filter((event) => event.seq > this.#seq);
-    if (fresh.length === 0) return Object.freeze([]);
+    const journal = this.#journal;
+    const fresh = journal.read().filter((event) => event.seq > this.#seq);
+    if (fresh.length === 0) {
+      // Expired or compacted events can advance the highest sequence without
+      // leaving anything to ingest; keep the local counter monotonic anyway.
+      this.#seq = Math.max(this.#seq, journal.latestSeq);
+      return Object.freeze([]);
+    }
     const ingested: ExtensionApprovalAlarmEvent[] = [];
     for (const event of fresh) {
       this.#seq = event.seq;
@@ -581,6 +718,8 @@ export class ExtensionApprovalAlarmStream {
       if (this.#events.length > this.#maxEvents) this.#events.shift();
       ingested.push(event);
     }
+    this.#seq = Math.max(this.#seq, journal.latestSeq);
+    this.#evictExpired();
     const frozen = Object.freeze(ingested);
     this.#notify(frozen);
     return frozen;
@@ -614,6 +753,7 @@ export class ExtensionApprovalAlarmStream {
     if (!Number.isInteger(afterSeq) || afterSeq < 0) {
       throw new NovaError('E_VALIDATION_FAILED', 'afterSeq must be a non-negative integer');
     }
+    this.#evictExpired();
     return Object.freeze(this.#events.filter((event) => event.seq > afterSeq));
   }
 
@@ -839,6 +979,139 @@ export function replayExtensionApprovalAlarmPage(
     latestSeq: stream.latestSeq,
     more: retained.length > events.length,
   });
+}
+
+/** Serialisation format of one alarm journal export. */
+export type ExtensionApprovalAlarmExportFormat = 'csv' | 'ndjson';
+
+/** Time filter and serialisation format of one alarm journal export. */
+export interface ExtensionApprovalAlarmExportQuery {
+  /** Serialisation format; defaults to `csv`. */
+  readonly format: ExtensionApprovalAlarmExportFormat;
+  /** Oldest event timestamp included, inclusive; omitted includes every age. */
+  readonly since?: number;
+  /** Newest event timestamp included, inclusive; omitted includes every age. */
+  readonly until?: number;
+}
+
+function parseAlarmExportBound(url: URL, name: 'since' | 'until'): number | undefined {
+  const raw = url.searchParams.get(name);
+  if (raw === null) return undefined;
+  if (!/^\d+$/.test(raw)) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `${name} must be a non-negative integer timestamp`,
+      { [name]: raw },
+    );
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `${name} must be a non-negative integer timestamp`,
+      { [name]: raw },
+    );
+  }
+  return value;
+}
+
+/**
+ * Parse `format` (default `csv`) and optional inclusive `since`/`until` epoch
+ * millisecond bounds for one journal export. Unknown keys are rejected by the
+ * HTTP router before this parser runs; any other invalid value refuses with
+ * `E_VALIDATION_FAILED`.
+ */
+export function parseExtensionApprovalAlarmExportQuery(
+  url: URL,
+): ExtensionApprovalAlarmExportQuery {
+  const formatRaw = url.searchParams.get('format') ?? 'csv';
+  if (formatRaw !== 'csv' && formatRaw !== 'ndjson') {
+    throw new NovaError('E_VALIDATION_FAILED', 'format must be csv or ndjson', {
+      format: formatRaw,
+    });
+  }
+  const since = parseAlarmExportBound(url, 'since');
+  const until = parseAlarmExportBound(url, 'until');
+  if (since !== undefined && until !== undefined && since > until) {
+    throw new NovaError('E_VALIDATION_FAILED', 'since must not be after until', {
+      since,
+      until,
+    });
+  }
+  return Object.freeze({
+    format: formatRaw,
+    ...(since === undefined ? {} : { since }),
+    ...(until === undefined ? {} : { until }),
+  });
+}
+
+/** Render one RFC 4180 CSV cell, quoting commas, quotes and line breaks. */
+function alarmExportCsvCell(value: string | number | undefined): string {
+  if (value === undefined) return '';
+  const text = String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+/**
+ * Render retained alarm events as RFC 4180 CSV with a stable header row and
+ * the given order; absent optional fields leave their columns empty.
+ */
+export function renderExtensionApprovalAlarmExportCsv(
+  events: readonly ExtensionApprovalAlarmEvent[],
+): string {
+  const lines = [
+    'seq,at,type,approvalId,kind,deadlineAt,attempts,retryAt,snoozedUntil,actor',
+  ];
+  for (const event of events) {
+    lines.push(
+      [
+        alarmExportCsvCell(event.seq),
+        alarmExportCsvCell(event.at),
+        alarmExportCsvCell(event.type),
+        alarmExportCsvCell(event.approvalId),
+        alarmExportCsvCell(event.kind),
+        alarmExportCsvCell(event.deadlineAt),
+        alarmExportCsvCell(event.attempts),
+        alarmExportCsvCell(event.retryAt),
+        alarmExportCsvCell(event.snoozedUntil),
+        alarmExportCsvCell(event.actor),
+      ].join(','),
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/** Render retained alarm events as newline-delimited JSON, oldest first. */
+export function renderExtensionApprovalAlarmExportNdjson(
+  events: readonly ExtensionApprovalAlarmEvent[],
+): string {
+  return events.length === 0 ? '' : `${events.map((event) => JSON.stringify(event)).join('\n')}\n`;
+}
+
+/** Render one alarm journal export in the requested serialisation format. */
+export function renderExtensionApprovalAlarmExport(
+  events: readonly ExtensionApprovalAlarmEvent[],
+  format: ExtensionApprovalAlarmExportFormat,
+): string {
+  return format === 'csv'
+    ? renderExtensionApprovalAlarmExportCsv(events)
+    : renderExtensionApprovalAlarmExportNdjson(events);
+}
+
+/**
+ * Export the retained window of a stream whose event timestamp falls inside
+ * the inclusive `since`/`until` bounds, rendered in the requested format.
+ */
+export function exportExtensionApprovalAlarmEvents(
+  stream: ExtensionApprovalAlarmStream,
+  query: ExtensionApprovalAlarmExportQuery,
+): string {
+  const events = stream.replay(0).filter(
+    (event) =>
+      (query.since === undefined || event.at >= query.since) &&
+      (query.until === undefined || event.at <= query.until),
+  );
+  return renderExtensionApprovalAlarmExport(Object.freeze(events), query.format);
 }
 
 /** Minimal response shape the alarm SSE pipe writes to; `ServerResponse` satisfies it. */

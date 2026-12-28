@@ -746,6 +746,11 @@ export interface ExtensionLifecycleSurfaceOptions {
    */
   readonly approvalAlarmJournalFile?: string;
   /**
+   * Oldest age, in milliseconds, an alarm event stays retained in the stream
+   * window and its journal; omitted keeps events until the window evicts them.
+   */
+  readonly approvalAlarmRetentionMs?: number;
+  /**
    * Poll interval, in milliseconds, for following alarm events other
    * processes appended to the journal; omitted disables background following
    * and requires `approvalAlarmJournalFile` when set.
@@ -849,6 +854,9 @@ export class ExtensionLifecycleSurface {
       ...(options.approvalAlarmJournalFile === undefined
         ? {}
         : { journalFile: options.approvalAlarmJournalFile }),
+      ...(options.approvalAlarmRetentionMs === undefined
+        ? {}
+        : { retentionMs: options.approvalAlarmRetentionMs }),
       ...(options.approvalAlarmFollowIntervalMs === undefined
         ? {}
         : { followIntervalMs: options.approvalAlarmFollowIntervalMs }),
