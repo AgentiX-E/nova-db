@@ -15,8 +15,28 @@ export interface AuthConfig {
   readonly tokens: readonly string[];
 }
 
+/** Declarative storage tiers accepted under `storage.tiers[]`. */
+export type StorageTierName = 'hot' | 'warm' | 'cold' | 'archive';
+
+/** Per-package arbitration inputs for one storage tier. */
+export interface StorageTierBackendPriorityConfig {
+  readonly package: string;
+  readonly priority: number;
+  readonly configEpoch: number;
+  readonly globalEpoch: number;
+}
+
+/** One validated storage tier declaration. */
+export interface StorageTierConfig {
+  readonly tier: StorageTierName;
+  readonly location: string;
+  readonly backendPriority: readonly StorageTierBackendPriorityConfig[];
+  readonly objectStoreRequestBudget: number;
+}
+
 export interface StorageConfig {
   readonly fsync: boolean;
+  readonly tiers?: readonly StorageTierConfig[];
 }
 
 /** A derived SCRAM-SHA-256 verifier. The plaintext password is never retained. */

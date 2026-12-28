@@ -817,10 +817,13 @@ export {
   MAX_OBJECT_STORE_LOCATION_LENGTH,
   MAX_OBJECT_STORE_PREFIX_LENGTH,
   MAX_OBJECT_STORE_LOCATION_QUERY_KEYS,
+  MAX_STORAGE_TIER_BACKEND_PRIORITIES,
   ObjectStoreRegistry,
   isObjectStoreScheme,
   parseObjectStoreLocation,
+  validateStorageTierBackendPriority,
   type StorageTierId,
+  type StorageTierBackendPriority,
   type ObjectStoreBuiltinScheme,
   type ObjectStoreLocation,
   type ObjectStoreBackendRegistration,
@@ -829,6 +832,17 @@ export {
   type ObjectStoreResolution,
   type ObjectStoreResolveRequest,
 } from './http/storage-registry.ts';
+export {
+  MIN_OBJECT_STORE_REQUEST_BUDGET,
+  MAX_OBJECT_STORE_REQUEST_BUDGET,
+  MAX_DERIVED_OBJECT_STORE_REQUEST_BUDGET,
+  DEFAULT_STORAGE_TIER_LOCATIONS,
+  StorageTierCatalog,
+  deriveObjectStoreRequestBudget,
+  type StorageTierDeclaration,
+  type StorageTierDescriptor,
+  type StorageTierStatus,
+} from './http/storage-tiers.ts';
 export { Router, type RouteMatch, type RouteMiss } from './http/router.ts';
 export { chainDigest, nodeDurableFileSystem } from '@agentix-e/db-node/audit';
 export { createMonotonicClock } from '@agentix-e/db-node/core';

@@ -42,6 +42,7 @@ import {
 } from './monitor-index-snapshots.ts';
 import { Router } from './router.ts';
 import { ObjectStoreRegistry, type ObjectStoreResolveRequest } from './storage-registry.ts';
+import { StorageTierCatalog } from './storage-tiers.ts';
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
   createWorkbenchGateway,
@@ -796,6 +797,12 @@ export interface NovaServerOptions {
    * answers `E_NO_BACKEND`.
    */
   readonly objectStoreRegistry?: ObjectStoreRegistry;
+  /**
+   * Declared storage tiers backing `GET /admin/storage/tiers`. Omitting this
+   * option builds the catalog from `config.storage.tiers`; when that is absent
+   * the four built-in local tiers apply.
+   */
+  readonly storageTiers?: StorageTierCatalog;
   /** Optional tuning for the monitor metrics-index snapshot store. */
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
@@ -965,6 +972,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     throw new ConfigError('objectStoreRegistry', 'must be an ObjectStoreRegistry');
   }
   const objectStoreRegistry = options.objectStoreRegistry ?? new ObjectStoreRegistry();
+  if (options.storageTiers !== undefined && !(options.storageTiers instanceof StorageTierCatalog)) {
+    throw new ConfigError('storageTiers', 'must be a StorageTierCatalog');
+  }
+  const storageTiers = options.storageTiers ?? new StorageTierCatalog(config.storage.tiers);
   const extensionReleases = parseExtensionReleaseOptions(options.extensionReleases);
   if (extensionReleases !== null && options.extensionUpgrades === undefined) {
     throw new ConfigError('extensionReleases', 'requires extensionUpgrades ports on this server');
@@ -1480,6 +1491,15 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     results: { profile: config.profile, capabilities },
     applied: engine.lsn,
   }));
+
+  router.add('GET', '/admin/storage/tiers', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      results: { tiers: storageTiers.resolveAll(objectStoreRegistry) },
+      applied: engine.lsn,
+    };
+  });
 
   router.add('GET', '/admin/storage/backends', (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);

@@ -30,6 +30,9 @@ import type {
   ServiceFederationInvalidationConfig,
   ServiceFederationPushdownConfig,
   StorageConfig,
+  StorageTierBackendPriorityConfig,
+  StorageTierConfig,
+  StorageTierName,
   UserConfig,
   WorkbenchConfig,
   WorkbenchCopyConfig,
@@ -37,6 +40,16 @@ import type {
   ExtensionsConfig,
 } from '@agentix-e/novadb-specs';
 import { ConfigError } from './errors.ts';
+import {
+  MAX_STORAGE_TIER_BACKEND_PRIORITIES,
+  STORAGE_TIER_IDS,
+  parseObjectStoreLocation,
+} from './http/storage-registry.ts';
+import {
+  MAX_OBJECT_STORE_REQUEST_BUDGET,
+  MIN_OBJECT_STORE_REQUEST_BUDGET,
+  deriveObjectStoreRequestBudget,
+} from './http/storage-tiers.ts';
 import { parseHbaLine } from './pg/hba.ts';
 import { deriveScramVerifier } from './pg/scram.ts';
 import { isCopyKey, isLocaleTag } from '@agentix-e/novadb-extension-workbench';
@@ -163,7 +176,20 @@ const DEFAULT_WORKBENCH_OFFERED: readonly string[] = ['sse', 'long-poll'];
 const DEFAULT_WORKBENCH_REQUIRE: readonly string[] = ['transport.resume'];
 const LISTEN_KEYS = new Set(['host', 'port']);
 const AUTH_KEYS = new Set(['mode', 'tokens']);
-const STORAGE_KEYS = new Set(['fsync']);
+const STORAGE_KEYS = new Set(['fsync', 'tiers']);
+const STORAGE_TIER_KEYS = new Set([
+  'tier',
+  'location',
+  'backendPriority',
+  'objectStoreRequestBudget',
+]);
+const STORAGE_TIER_BACKEND_PRIORITY_KEYS = new Set([
+  'package',
+  'priority',
+  'configEpoch',
+  'globalEpoch',
+]);
+const PACKAGE_NAME_PATTERN = /^\S{1,256}$/;
 const PG_KEYS = new Set(['enabled', 'host', 'port', 'users', 'hba', 'tls', 'requireTls']);
 const FEDERATION_KEYS = new Set([
   'allow',
@@ -275,6 +301,113 @@ function parseAuth(value: unknown): AuthConfig {
   return { mode, tokens: Object.freeze([...(tokensRaw as string[])]) };
 }
 
+function parseTierLocation(value: unknown, path: string): string {
+  if (typeof value !== 'string') {
+    throw new ConfigError(path, 'must be a string');
+  }
+  try {
+    parseObjectStoreLocation(value, path);
+  } catch (error) {
+    throw new ConfigError(path, (error as Error).message);
+  }
+  return value;
+}
+
+function parseTierBackendPriority(
+  value: unknown,
+  path: string,
+): readonly StorageTierBackendPriorityConfig[] {
+  if (!Array.isArray(value)) {
+    throw new ConfigError(path, 'must be an array');
+  }
+  if (value.length > MAX_STORAGE_TIER_BACKEND_PRIORITIES) {
+    throw new ConfigError(path, 'declares too many entries');
+  }
+  const seen = new Set<string>();
+  const entries: StorageTierBackendPriorityConfig[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const entryPath = `${path}[${index}]`;
+    const raw = expectObject(value[index], entryPath, STORAGE_TIER_BACKEND_PRIORITY_KEYS);
+    const packageName = raw.package;
+    if (typeof packageName !== 'string' || !PACKAGE_NAME_PATTERN.test(packageName)) {
+      throw new ConfigError(`${entryPath}.package`, 'must be a non-empty package name');
+    }
+    if (seen.has(packageName)) {
+      throw new ConfigError(`${entryPath}.package`, 'package is listed more than once');
+    }
+    seen.add(packageName);
+    entries.push(
+      Object.freeze({
+        package: packageName,
+        priority: expectInteger(raw.priority, `${entryPath}.priority`, 0, Number.MAX_SAFE_INTEGER),
+        configEpoch: expectInteger(
+          raw.configEpoch,
+          `${entryPath}.configEpoch`,
+          0,
+          Number.MAX_SAFE_INTEGER,
+        ),
+        globalEpoch: expectInteger(
+          raw.globalEpoch,
+          `${entryPath}.globalEpoch`,
+          0,
+          Number.MAX_SAFE_INTEGER,
+        ),
+      }),
+    );
+  }
+  return Object.freeze(entries);
+}
+
+function parseStorageTiers(value: unknown): readonly StorageTierConfig[] {
+  if (!Array.isArray(value)) {
+    throw new ConfigError('storage.tiers', 'must be an array');
+  }
+  if (value.length === 0) {
+    throw new ConfigError('storage.tiers', 'must not be empty');
+  }
+  if (value.length > STORAGE_TIER_IDS.length) {
+    throw new ConfigError('storage.tiers', 'must not declare more tiers than the built-in set');
+  }
+  const seen = new Set<string>();
+  const tiers: StorageTierConfig[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const path = `storage.tiers[${index}]`;
+    const raw = expectObject(value[index], path, STORAGE_TIER_KEYS);
+    const tier = raw.tier;
+    if (typeof tier !== 'string' || !(STORAGE_TIER_IDS as readonly string[]).includes(tier)) {
+      throw new ConfigError(`${path}.tier`, `must be one of ${STORAGE_TIER_IDS.join(', ')}`);
+    }
+    if (seen.has(tier)) {
+      throw new ConfigError(`${path}.tier`, 'tier is declared more than once');
+    }
+    seen.add(tier);
+    const location = parseTierLocation(raw.location, `${path}.location`);
+    const backendPriority =
+      raw.backendPriority === undefined
+        ? Object.freeze([])
+        : parseTierBackendPriority(raw.backendPriority, `${path}.backendPriority`);
+    const objectStoreRequestBudget =
+      raw.objectStoreRequestBudget === undefined
+        ? deriveObjectStoreRequestBudget()
+        : expectInteger(
+            raw.objectStoreRequestBudget,
+            `${path}.objectStoreRequestBudget`,
+            MIN_OBJECT_STORE_REQUEST_BUDGET,
+            MAX_OBJECT_STORE_REQUEST_BUDGET,
+          );
+    tiers.push(
+      Object.freeze({
+        tier: tier as StorageTierName,
+        location,
+        backendPriority,
+        objectStoreRequestBudget,
+      }),
+    );
+  }
+  tiers.sort((left, right) => STORAGE_TIER_IDS.indexOf(left.tier) - STORAGE_TIER_IDS.indexOf(right.tier));
+  return Object.freeze(tiers);
+}
+
 function parseStorage(value: unknown): StorageConfig {
   if (value === undefined) {
     return { fsync: true };
@@ -284,7 +417,10 @@ function parseStorage(value: unknown): StorageConfig {
   if (typeof fsync !== 'boolean') {
     throw new ConfigError('storage.fsync', 'must be a boolean');
   }
-  return { fsync };
+  if (raw.tiers === undefined) {
+    return { fsync };
+  }
+  return { fsync, tiers: parseStorageTiers(raw.tiers) };
 }
 
 function parseLimits(value: unknown): LimitsConfig {

@@ -98,6 +98,22 @@ export interface ObjectStoreResolveRequest {
   readonly location: string;
 }
 
+/**
+ * Per-tier arbitration inputs. Entries override the registration values of
+ * every backend contributed by the matching package for one resolution.
+ */
+export interface StorageTierBackendPriority {
+  readonly package: string;
+  readonly priority: number;
+  readonly configEpoch: number;
+  readonly globalEpoch: number;
+}
+
+/** Upper bound on per-tier backend priority overrides. */
+export const MAX_STORAGE_TIER_BACKEND_PRIORITIES = MAX_OBJECT_STORE_BACKENDS;
+
+const BACKEND_PRIORITY_KEYS = new Set(['package', 'priority', 'configEpoch', 'globalEpoch']);
+
 const SCHEME_PATTERN = /^[A-Za-z][A-Za-z0-9-]*$/;
 const CUSTOM_SCHEME_PATTERN = /^x-[a-z0-9][a-z0-9-]*$/;
 const BUCKET_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
@@ -246,6 +262,62 @@ function requireNonNegativeInteger(value: unknown, path: string): number {
   return value;
 }
 
+/**
+ * Validate per-tier arbitration inputs. Each entry names one contributing
+ * package and the three ranking values applied to its backends for the tier.
+ */
+export function validateStorageTierBackendPriority(
+  value: unknown,
+  path = 'backendPriority',
+): readonly StorageTierBackendPriority[] {
+  if (!Array.isArray(value)) invalid(`${path} must be an array`);
+  if (value.length > MAX_STORAGE_TIER_BACKEND_PRIORITIES) {
+    invalid(`${path} declares too many entries`);
+  }
+  const seen = new Set<string>();
+  const entries: StorageTierBackendPriority[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const entry = value[index];
+    if (!isRecord(entry)) invalid(`${path}[${index}] must be an object`);
+    for (const key of Object.keys(entry)) {
+      if (!BACKEND_PRIORITY_KEYS.has(key)) {
+        invalid(`${path}[${index}].${key} is not a known field`);
+      }
+    }
+    const packageName = entry['package'];
+    if (typeof packageName !== 'string' || !PACKAGE_PATTERN.test(packageName)) {
+      invalid(`${path}[${index}].package is malformed`);
+    }
+    if (seen.has(packageName)) invalid(`${path}[${index}].package ${packageName} is repeated`);
+    seen.add(packageName);
+    entries.push(
+      Object.freeze({
+        package: packageName,
+        priority: requireNonNegativeInteger(entry['priority'], `${path}[${index}].priority`),
+        configEpoch: requireNonNegativeInteger(entry['configEpoch'], `${path}[${index}].configEpoch`),
+        globalEpoch: requireNonNegativeInteger(entry['globalEpoch'], `${path}[${index}].globalEpoch`),
+      }),
+    );
+  }
+  return Object.freeze(entries);
+}
+
+function applyBackendPriority(
+  summary: ObjectStoreBackendSummary,
+  override: StorageTierBackendPriority | undefined,
+): ObjectStoreBackendSummary {
+  if (override === undefined) return summary;
+  return Object.freeze({
+    name: summary.name,
+    package: summary.package,
+    schemes: summary.schemes,
+    priority: override.priority,
+    configEpoch: override.configEpoch,
+    globalEpoch: override.globalEpoch,
+    backendName: summary.backendName,
+  });
+}
+
 function validateRegistration(registration: unknown): {
   readonly summary: ObjectStoreBackendSummary;
   readonly backend: IStorageBackend;
@@ -367,9 +439,14 @@ export class ObjectStoreRegistry {
   /**
    * Resolve the backend for a tier and declarative location. The first call
    * freezes the registry before any validation so a failed resolution cannot be
-   * followed by a registration that changes its meaning.
+   * followed by a registration that changes its meaning. Optional per-tier
+   * `backendPriority` entries replace the matching package's registration
+   * values before ranking; backends from unlisted packages keep their own.
    */
-  resolve(request: ObjectStoreResolveRequest): ObjectStoreResolution {
+  resolve(
+    request: ObjectStoreResolveRequest,
+    backendPriority: readonly StorageTierBackendPriority[] = [],
+  ): ObjectStoreResolution {
     this.#frozen = true;
     if (!isRecord(request)) invalid('object store resolve request must be an object');
     const tier = request['tier'];
@@ -377,8 +454,10 @@ export class ObjectStoreRegistry {
       invalid(`tier must be one of ${STORAGE_TIER_IDS.join(', ')}`);
     }
     const location = parseObjectStoreLocation(request['location']);
+    const overrides = validateStorageTierBackendPriority(backendPriority);
+    const byPackage = new Map(overrides.map((entry) => [entry.package, entry] as const));
     const candidates = [...this.#backends.values()]
-      .map((entry) => entry.summary)
+      .map((entry) => applyBackendPriority(entry.summary, byPackage.get(entry.summary.package)))
       .filter((summary) => summary.schemes.includes(location.scheme))
       .sort((left, right) => {
         if (left.priority !== right.priority) return right.priority - left.priority;
