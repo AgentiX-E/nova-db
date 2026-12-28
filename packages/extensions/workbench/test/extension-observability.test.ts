@@ -140,6 +140,7 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
     webhooks: [],
     lease: null,
     notify: null,
+    quorumLedger: null,
     managedFreezeWindows: [],
     freezeWindows: [
       {

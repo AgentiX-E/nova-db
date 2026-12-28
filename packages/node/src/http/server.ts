@@ -907,6 +907,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                 ...(extensionReleases.notify === undefined
                   ? {}
                   : { releaseGateNotify: extensionReleases.notify }),
+                ...(extensionReleases.quorum === undefined
+                  ? {}
+                  : { releaseGateQuorum: extensionReleases.quorum }),
               }),
         });
   const engine = Engine.open({
@@ -2866,6 +2869,44 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const approvals = releases.gate === null ? [] : releases.gate.approvals;
     return { status: 200, results: { approvals }, applied: engine.lsn };
   });
+
+  router.add('GET', '/control/extensions/releases/quorum', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const quorum = releaseSurface().releaseQuorum();
+    return { status: 200, results: { quorum }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/control/extensions/releases/quorum/proposals', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const surface = releaseSurface();
+    const proposal = surface.proposeReleaseGateDecision(ctx.body);
+    return {
+      status: 200,
+      results: { proposal, quorum: surface.releaseQuorum() },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add(
+    'POST',
+    '/control/extensions/releases/quorum/proposals/:proposalId/vote',
+    async (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const surface = releaseSurface();
+      const outcome = await surface.voteReleaseGateDecision(params.proposalId!, ctx.body);
+      return {
+        status: 200,
+        results: {
+          proposal: outcome.proposal,
+          approval: outcome.approval,
+          outcome: outcome.outcome,
+          releases: surface.releases(),
+          quorum: surface.releaseQuorum(),
+        },
+        applied: engine.lsn,
+      };
+    },
+  );
 
   router.add(
     'POST',

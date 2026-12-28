@@ -258,6 +258,7 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
     webhooks: [],
     lease: null,
     notify: null,
+    quorumLedger: null,
     managedFreezeWindows: [],
     freezeWindows: [
       { days: [0, 6], startMinute: 0, endMinute: 1440, slots: ['ai'] },
@@ -374,6 +375,7 @@ function fakeReleaseGateObservation(): NonNullable<
     webhooks: [],
     lease: null,
     notify: null,
+    quorumLedger: null,
     freezeWindows: [
       {
         days: [0, 6],
@@ -1464,6 +1466,37 @@ test('observeExtensionLifecycle projects callback dead letters, redrive backoff 
       held: false,
     },
     notify: { transport: 'smtp', target: 'smtp://mail.example.test:587' },
+    quorumLedger: {
+      localWriterId: 'node-a',
+      quorum: 2,
+      writers: ['node-a', 'node-b'],
+      ttlMs: 300_000,
+      revision: 1,
+      pending: 1,
+      committed: 1,
+      rejected: 0,
+      expired: 0,
+      stale: 0,
+      proposals: [
+        {
+          id: 'q-1',
+          kind: 'release-gate-decision',
+          state: 'committed',
+          proposer: 'node-a',
+          baseRevision: 0,
+          createdAt: 1_000,
+          expiresAt: 301_000,
+          approvals: 2,
+          rejections: 0,
+          votes: [
+            { writerId: 'node-a', decision: 'approve', at: 1_000 },
+            { writerId: 'node-b', decision: 'approve', at: 1_100 },
+          ],
+          decidedAt: 1_100,
+          commitRevision: 1,
+        },
+      ],
+    },
     approvals: base.approvals.map((approval, index) =>
       index === 1
         ? {
@@ -1517,6 +1550,20 @@ test('observeExtensionLifecycle projects callback dead letters, redrive backoff 
     target: 'smtp://mail.example.test:587',
   });
   assert.notEqual(observation.releases?.gate?.notify, gate.notify);
+  assert.deepEqual(observation.releases?.gate?.quorumLedger, gate.quorumLedger);
+  assert.notEqual(observation.releases?.gate?.quorumLedger, gate.quorumLedger);
+  assert.notEqual(
+    observation.releases?.gate?.quorumLedger?.writers,
+    gate.quorumLedger?.writers,
+  );
+  assert.notEqual(
+    observation.releases?.gate?.quorumLedger?.proposals,
+    gate.quorumLedger?.proposals,
+  );
+  assert.notEqual(
+    observation.releases?.gate?.quorumLedger?.proposals[0]?.votes,
+    gate.quorumLedger?.proposals[0]?.votes,
+  );
   assert.notEqual(observation.releases?.gate?.lease, gate.lease);
   assert.notEqual(
     observation.releases?.gate?.deadLetterRedrive,

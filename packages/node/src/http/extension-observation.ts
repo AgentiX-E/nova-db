@@ -30,6 +30,7 @@ import type {
   WorkbenchExtensionReleaseGateLeaseObservation,
   WorkbenchExtensionReleaseGateNotifyObservation,
   WorkbenchExtensionReleaseGateObservation,
+  WorkbenchExtensionReleaseGateQuorumObservation,
   WorkbenchExtensionReleaseGateRuleObservation,
   WorkbenchExtensionReleaseGateSigningKeyObservation,
   WorkbenchExtensionReleaseGateWebhookRecipientObservation,
@@ -604,6 +605,40 @@ function projectReleaseGate(
             transport: gate.notify.transport,
             target: gate.notify.target,
           } satisfies WorkbenchExtensionReleaseGateNotifyObservation),
+    quorumLedger:
+      gate.quorumLedger === null
+        ? null
+        : ({
+            localWriterId: gate.quorumLedger.localWriterId,
+            quorum: gate.quorumLedger.quorum,
+            writers:
+              gate.quorumLedger.writers === null ? null : [...gate.quorumLedger.writers],
+            ttlMs: gate.quorumLedger.ttlMs,
+            revision: gate.quorumLedger.revision,
+            pending: gate.quorumLedger.pending,
+            committed: gate.quorumLedger.committed,
+            rejected: gate.quorumLedger.rejected,
+            expired: gate.quorumLedger.expired,
+            stale: gate.quorumLedger.stale,
+            proposals: gate.quorumLedger.proposals.map((proposal) => ({
+              id: proposal.id,
+              kind: proposal.kind,
+              state: proposal.state,
+              proposer: proposal.proposer,
+              baseRevision: proposal.baseRevision,
+              createdAt: proposal.createdAt,
+              expiresAt: proposal.expiresAt,
+              approvals: proposal.approvals,
+              rejections: proposal.rejections,
+              votes: proposal.votes.map((vote) => ({
+                writerId: vote.writerId,
+                decision: vote.decision,
+                at: vote.at,
+              })),
+              decidedAt: proposal.decidedAt,
+              commitRevision: proposal.commitRevision,
+            })),
+          } satisfies WorkbenchExtensionReleaseGateQuorumObservation),
     freezeWindows: gate.freezeWindows.map(projectReleaseGateFreezeWindow),
     managedFreezeWindows: gate.managedFreezeWindows.map((record) => ({
       id: record.id,

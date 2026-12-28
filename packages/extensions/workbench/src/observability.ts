@@ -801,6 +801,44 @@ export interface WorkbenchExtensionReleaseGateNotifyObservation {
   readonly target: string;
 }
 
+/** One vote in the multi-writer release quorum ledger. */
+export interface WorkbenchExtensionReleaseGateQuorumVoteObservation {
+  readonly writerId: string;
+  readonly decision: 'approve' | 'reject';
+  readonly at: number;
+}
+
+/** One proposal in the multi-writer release quorum ledger. */
+export interface WorkbenchExtensionReleaseGateQuorumProposalObservation {
+  readonly id: string;
+  readonly kind: string;
+  readonly state: 'pending' | 'committed' | 'rejected' | 'expired' | 'stale';
+  readonly proposer: string;
+  readonly baseRevision: number;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly approvals: number;
+  readonly rejections: number;
+  readonly votes: readonly WorkbenchExtensionReleaseGateQuorumVoteObservation[];
+  readonly decidedAt: number | null;
+  readonly commitRevision: number | null;
+}
+
+/** Multi-writer quorum ledger state of the release gate, or `null` when off. */
+export interface WorkbenchExtensionReleaseGateQuorumObservation {
+  readonly localWriterId: string;
+  readonly quorum: number;
+  readonly writers: readonly string[] | null;
+  readonly ttlMs: number;
+  readonly revision: number;
+  readonly pending: number;
+  readonly committed: number;
+  readonly rejected: number;
+  readonly expired: number;
+  readonly stale: number;
+  readonly proposals: readonly WorkbenchExtensionReleaseGateQuorumProposalObservation[];
+}
+
 /** Release approval policy and records, or `null` when no gate is configured. */
 export interface WorkbenchExtensionReleaseGateObservation {
   readonly actions: readonly WorkbenchExtensionReleaseApprovalAction[];
@@ -831,6 +869,8 @@ export interface WorkbenchExtensionReleaseGateObservation {
   readonly lease: WorkbenchExtensionReleaseGateLeaseObservation | null;
   /** Built-in notification transport state, or `null` when none is configured. */
   readonly notify: WorkbenchExtensionReleaseGateNotifyObservation | null;
+  /** Multi-writer quorum ledger state, or `null` when quorum commits are off. */
+  readonly quorumLedger: WorkbenchExtensionReleaseGateQuorumObservation | null;
   /** Weekly UTC or dated windows that hold back manifest-driven application. */
   readonly freezeWindows: readonly WorkbenchExtensionReleaseGateFreezeWindowObservation[];
   /** Operator-managed freeze windows stored in the shared control-plane ledger. */

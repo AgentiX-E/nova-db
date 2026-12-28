@@ -58,6 +58,7 @@ import {
   type ReleaseGateCondition,
   type ReleaseGateConditionFacts,
 } from './release-gate-condition.ts';
+import type { ExtensionLedgerQuorumSummary } from './extension-ledger-quorum.ts';
 import type { ExtensionReleaseFreezeWindowRecord } from './release-freeze-windows.ts';
 
 /** File inside `dataDir` holding release manifest approval records. */
@@ -256,6 +257,7 @@ export type ExtensionReleaseGateCallbackDecision =
 
 const MAX_DECIDED_BY_LENGTH = 64;
 const MAX_REASON_LENGTH = 512;
+const MAX_APPROVAL_ID_LENGTH = 256;
 const MAX_ERROR_LENGTH = 1024;
 const MAX_SLOT_ID_LENGTH = 64;
 const MAX_VERSION_LENGTH = 64;
@@ -295,6 +297,8 @@ const FREEZE_WINDOW_KEYS = new Set([
 ]);
 const ESCALATION_STEP_KEYS = new Set(['beforeMs']);
 const DECISION_BODY_KEYS = new Set(['decidedBy', 'reason']);
+const QUORUM_DECISION_BODY_KEYS = new Set(['approvalId', 'decision', 'decidedBy', 'reason']);
+const QUORUM_VOTE_BODY_KEYS = new Set(['decision', 'reason']);
 const CALLBACK_BODY_KEYS = new Set(['callbackId', 'decision', 'decidedBy', 'reason']);
 const RETRY_KEYS = new Set(['maxAttempts', 'backoffMs']);
 const CALLBACK_RECEIPT_KEYS = new Set([
@@ -884,6 +888,32 @@ export interface ExtensionReleaseGateLeaseSummary {
   readonly held: boolean;
 }
 
+/** Multi-writer quorum ledger state of the release gate, or `null` when off. */
+export interface ExtensionReleaseGateQuorumSummary extends ExtensionLedgerQuorumSummary {
+  /** Writer id this node votes and proposes as. */
+  readonly localWriterId: string;
+  /** Distinct approving writers required before a proposal commits. */
+  readonly quorum: number;
+  /** Configured writer roster, or `null` when any valid writer may vote. */
+  readonly writers: readonly string[] | null;
+  /** Proposal lifetime in ms. */
+  readonly ttlMs: number;
+}
+
+/** Request body proposing one release gate decision under quorum voting. */
+export interface ExtensionReleaseGateQuorumDecisionBody {
+  readonly approvalId: string;
+  readonly decision: 'approve' | 'reject';
+  readonly decidedBy?: string;
+  readonly reason?: string;
+}
+
+/** Request body casting one writer vote on a quorum proposal. */
+export interface ExtensionReleaseGateQuorumVoteBody {
+  readonly decision: 'approve' | 'reject';
+  readonly reason?: string;
+}
+
 export interface ExtensionReleaseGateSummary {
   readonly actions: readonly ExtensionReleaseGateAction[];
   readonly slots: readonly string[];
@@ -915,6 +945,8 @@ export interface ExtensionReleaseGateSummary {
   readonly lease: ExtensionReleaseGateLeaseSummary | null;
   /** Built-in notification transport state, or `null` when none is configured. */
   readonly notify: ExtensionReleaseGateNotifySummary | null;
+  /** Multi-writer quorum ledger state, or `null` when quorum commits are off. */
+  readonly quorumLedger: ExtensionReleaseGateQuorumSummary | null;
   /** Operator-managed freeze windows stored in the shared control-plane ledger. */
   readonly managedFreezeWindows: readonly ExtensionReleaseFreezeWindowRecord[];
   /** Conditional rules that can widen the gate or raise its quorum. */
@@ -2208,6 +2240,71 @@ export function parseExtensionReleaseGateDecisionBody(
     ...(decidedBy === undefined ? {} : { decidedBy }),
     ...(reason === undefined ? {} : { reason }),
   };
+}
+
+function parseQuorumDecisionValue(value: unknown): 'approve' | 'reject' {
+  if (value !== 'approve' && value !== 'reject') {
+    invalid('body.decision must be approve or reject');
+  }
+  return value;
+}
+
+/** Validate the closed `{ approvalId, decision, decidedBy?, reason? }` body of a quorum proposal. */
+export function parseExtensionReleaseGateQuorumDecisionBody(
+  body: unknown,
+): ExtensionReleaseGateQuorumDecisionBody {
+  if (!isPlainObject(body)) invalid('body must be a JSON object');
+  for (const key of Object.keys(body)) {
+    if (!QUORUM_DECISION_BODY_KEYS.has(key)) {
+      invalid(`body.${key} is not a supported field`);
+    }
+  }
+  const approvalId = body['approvalId'];
+  if (!isNonEmptyString(approvalId) || approvalId.length > MAX_APPROVAL_ID_LENGTH) {
+    invalid(
+      `body.approvalId must be a non-empty string of at most ${MAX_APPROVAL_ID_LENGTH} characters`,
+    );
+  }
+  const decision = parseQuorumDecisionValue(body['decision']);
+  const decidedBy = parseOptionalDecidedBy(body['decidedBy']);
+  const reason = parseOptionalReason(body['reason']);
+  return {
+    approvalId,
+    decision,
+    ...(decidedBy === undefined ? {} : { decidedBy }),
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+/** Validate the closed `{ decision, reason? }` body of one quorum vote. */
+export function parseExtensionReleaseGateQuorumVoteBody(
+  body: unknown,
+): ExtensionReleaseGateQuorumVoteBody {
+  if (!isPlainObject(body)) invalid('body must be a JSON object');
+  for (const key of Object.keys(body)) {
+    if (!QUORUM_VOTE_BODY_KEYS.has(key)) {
+      invalid(`body.${key} is not a supported field`);
+    }
+  }
+  const decision = parseQuorumDecisionValue(body['decision']);
+  const reason = parseOptionalReason(body['reason']);
+  return {
+    decision,
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+/** Decode and validate the JSON payload carried by a committed quorum proposal. */
+export function parseExtensionReleaseGateQuorumProposalPayload(
+  payload: string,
+): ExtensionReleaseGateQuorumDecisionBody {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    invalid('quorum proposal payload must be valid JSON');
+  }
+  return parseExtensionReleaseGateQuorumDecisionBody(parsed);
 }
 
 function isCallbackDecision(value: unknown): value is ExtensionReleaseGateCallbackDecision {

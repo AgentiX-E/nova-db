@@ -1558,6 +1558,11 @@ function renderReleaseApprovals(release) {
   const notify = gate.notify ?? null;
   const notifyText =
     notify === null ? 'off' : `${notify.transport} ${notify.target}`;
+  const quorumLedger = gate.quorumLedger ?? null;
+  const quorumLedgerText =
+    quorumLedger === null
+      ? 'off'
+      : `${quorumLedger.localWriterId} ${quorumLedger.quorum}w rev${quorumLedger.revision} pending ${quorumLedger.pending} committed ${quorumLedger.committed} rejected ${quorumLedger.rejected} expired ${quorumLedger.expired} stale ${quorumLedger.stale}`;
   const webhookSigning = gate.webhookSigning ?? null;
   const signingText =
     webhookSigning === null || webhookSigning.activeKeyId === null
@@ -1594,7 +1599,7 @@ function renderReleaseApprovals(release) {
     (gate.escalations ?? []).length === 0
       ? 'none'
       : gate.escalations.map((step) => formatDurationMs(step.beforeMs)).join(',');
-  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | remind ${remindText} | escalate ${escalationText} | freeze ${freezeText} | managed freeze ${managedText} | retry ${retryText} | signing ${signingText} | keys ${signingKeysText} | revoked ${revocationText} | tolerance ${toleranceText} | redrive ${redriveText} | broadcast ${broadcastText} | lease ${leaseText} | notify ${notifyText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
+  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | remind ${remindText} | escalate ${escalationText} | freeze ${freezeText} | managed freeze ${managedText} | retry ${retryText} | signing ${signingText} | keys ${signingKeysText} | revoked ${revocationText} | tolerance ${toleranceText} | redrive ${redriveText} | broadcast ${broadcastText} | lease ${leaseText} | notify ${notifyText} | quorum-ledger ${quorumLedgerText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
   renderExtensionTable(
     extensionsReleaseApprovalsBodyEl,
     approvals.map((approval) => {

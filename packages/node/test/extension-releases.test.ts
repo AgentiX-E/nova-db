@@ -22,10 +22,17 @@ import {
   type ExtensionUpgradePorts,
 } from '../src/http/extension-upgrades.ts';
 import {
+  EXTENSION_LEDGER_QUORUM_SUFFIX,
+  readExtensionLedgerQuorum,
+} from '../src/http/extension-ledger-quorum.ts';
+import {
   EXTENSION_RELEASE_GATE_FILE,
   EXTENSION_RELEASE_GATE_SCHEMA,
   MAX_EXTENSION_RELEASE_GATE_RECORDS,
   parseExtensionReleaseGatePolicy,
+  parseExtensionReleaseGateQuorumDecisionBody,
+  parseExtensionReleaseGateQuorumProposalPayload,
+  parseExtensionReleaseGateQuorumVoteBody,
   signExtensionReleaseGateWebhook,
   verifyExtensionReleaseGateWebhookSignature,
 } from '../src/http/release-gate.ts';
@@ -284,6 +291,36 @@ interface ReleaseGateRecord {
   readonly notify: {
     readonly transport: string;
     readonly target: string;
+  } | null;
+  readonly quorumLedger: {
+    readonly localWriterId: string;
+    readonly quorum: number;
+    readonly writers: readonly string[] | null;
+    readonly ttlMs: number;
+    readonly revision: number;
+    readonly pending: number;
+    readonly committed: number;
+    readonly rejected: number;
+    readonly expired: number;
+    readonly stale: number;
+    readonly proposals: readonly {
+      readonly id: string;
+      readonly kind: string;
+      readonly state: string;
+      readonly proposer: string;
+      readonly baseRevision: number;
+      readonly createdAt: number;
+      readonly expiresAt: number;
+      readonly approvals: number;
+      readonly rejections: number;
+      readonly votes: readonly {
+        readonly writerId: string;
+        readonly decision: string;
+        readonly at: number;
+      }[];
+      readonly decidedAt: number | null;
+      readonly commitRevision: number | null;
+    }[];
   } | null;
   readonly managedFreezeWindows: readonly ExtensionReleaseFreezeWindowRecord[];
   readonly rules: readonly ReleaseGateRuleRecord[];
@@ -752,6 +789,7 @@ test('surface release options are validated before any lease or watcher exists',
     webhooks: [],
     lease: null,
     notify: null,
+    quorumLedger: null,
     freezeWindows: [],
     managedFreezeWindows: [],
     rules: [],
@@ -777,6 +815,7 @@ test('surface release options are validated before any lease or watcher exists',
     webhooks: [],
     lease: null,
     notify: null,
+    quorumLedger: null,
     freezeWindows: [],
     managedFreezeWindows: [],
     rules: [],
@@ -1827,6 +1866,7 @@ test('release gate holds gated manifest changes until an approval applies them',
       webhooks: [],
       lease: null,
       notify: null,
+      quorumLedger: null,
       freezeWindows: [],
       managedFreezeWindows: [],
       rules: [],
@@ -9101,6 +9141,578 @@ test('release gate notify parsed from server options is exposed over HTTP', asyn
       target: 'http://127.0.0.1:9/hook',
     });
     assert.deepEqual(initial.gate?.webhooks.map((recipient) => recipient.id), ['notify']);
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate quorum ledger options validate shapes and require a durable gate', () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-quorum-opts-'));
+  const manifest = join(dir, 'releases.json');
+  const gateFile = join(dir, EXTENSION_RELEASE_GATE_FILE);
+  try {
+    assert.deepEqual(
+      parseExtensionReleaseGateQuorumDecisionBody({
+        approvalId: 'rel-1',
+        decision: 'approve',
+        decidedBy: 'sre',
+        reason: 'ok',
+      }),
+      { approvalId: 'rel-1', decision: 'approve', decidedBy: 'sre', reason: 'ok' },
+    );
+    assert.deepEqual(parseExtensionReleaseGateQuorumDecisionBody({ approvalId: 'rel-1', decision: 'reject' }), {
+      approvalId: 'rel-1',
+      decision: 'reject',
+    });
+    for (const bad of [
+      null,
+      [],
+      {},
+      { approvalId: '', decision: 'approve' },
+      { approvalId: 'x'.repeat(257), decision: 'approve' },
+      { approvalId: 'rel-1', decision: 'maybe' },
+      { approvalId: 'rel-1', decision: 'approve', extra: true },
+      { approvalId: 'rel-1', decision: 'approve', decidedBy: '' },
+      { approvalId: 'rel-1', decision: 'approve', reason: '' },
+    ]) {
+      assert.throws(
+        () => parseExtensionReleaseGateQuorumDecisionBody(bad),
+        (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+      );
+    }
+    assert.deepEqual(parseExtensionReleaseGateQuorumVoteBody({ decision: 'reject' }), {
+      decision: 'reject',
+    });
+    assert.deepEqual(
+      parseExtensionReleaseGateQuorumVoteBody({ decision: 'approve', reason: 'checked' }),
+      { decision: 'approve', reason: 'checked' },
+    );
+    for (const bad of [
+      null,
+      [],
+      {},
+      { decision: 'maybe' },
+      { decision: 'approve', extra: true },
+      { decision: 'approve', reason: '' },
+    ]) {
+      assert.throws(
+        () => parseExtensionReleaseGateQuorumVoteBody(bad),
+        (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+      );
+    }
+    assert.deepEqual(
+      parseExtensionReleaseGateQuorumProposalPayload(
+        JSON.stringify({ approvalId: 'rel-1', decision: 'approve' }),
+      ),
+      { approvalId: 'rel-1', decision: 'approve' },
+    );
+    assert.throws(
+      () => parseExtensionReleaseGateQuorumProposalPayload('not json'),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+    assert.throws(
+      () => parseExtensionReleaseGateQuorumProposalPayload('{"approvalId":"rel-1","decision":"maybe"}'),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+
+    const baseOptions = {
+      releaseManifest: manifest,
+      releaseGate: { actions: ['updated'] as const },
+      releaseGateFile: gateFile,
+    };
+    for (const bad of [
+      'x',
+      5,
+      [],
+      { writerId: 'node-a', quorum: 1 },
+      { writerId: 'node-a', writers: ['node-b'] },
+      { writerId: 'node-a', extra: true },
+      { writerId: 'node-a', file: 5 },
+    ]) {
+      assert.throws(
+        () =>
+          new ExtensionUpgradeSurface(harness.ports, {
+            ...baseOptions,
+            releaseGateQuorum: bad as never,
+          }),
+        (error: unknown) =>
+          error instanceof ConfigError &&
+          error.path.startsWith('extensionUpgrades.releaseGateQuorum'),
+      );
+    }
+    for (const options of [
+      { releaseManifest: manifest, releaseGateQuorum: { writerId: 'node-a' } },
+      { releaseManifest: manifest, releaseGate: { actions: ['updated'] as const }, releaseGateQuorum: { writerId: 'node-a' } },
+      { releaseManifest: manifest, releaseGateFile: gateFile, releaseGateQuorum: { writerId: 'node-a' } },
+    ]) {
+      assert.throws(
+        () => new ExtensionUpgradeSurface(harness.ports, options),
+        (error: unknown) =>
+          error instanceof ConfigError &&
+          error.path === 'extensionUpgrades.releaseGateQuorum' &&
+          /requires releaseGate and releaseGateFile/.test(error.message),
+      );
+    }
+
+    const surface = new ExtensionUpgradeSurface(harness.ports, {
+      ...baseOptions,
+      releaseGateQuorum: {
+        writerId: 'node-a',
+        quorum: 2,
+        writers: ['node-a', 'node-b'],
+        ttlMs: 2_000,
+      },
+    });
+    assert.deepEqual(surface.releaseQuorum(), {
+      localWriterId: 'node-a',
+      quorum: 2,
+      writers: ['node-a', 'node-b'],
+      ttlMs: 2_000,
+      revision: 0,
+      pending: 0,
+      committed: 0,
+      rejected: 0,
+      expired: 0,
+      stale: 0,
+      proposals: [],
+    });
+    assert.deepEqual(surface.releases()?.gate?.quorumLedger, surface.releaseQuorum());
+    surface.close();
+
+    const customFile = join(dir, 'custom-quorum.json');
+    const custom = new ExtensionUpgradeSurface(harness.ports, {
+      ...baseOptions,
+      releaseGateQuorum: {
+        writerId: 'node-a',
+        quorum: 2,
+        writers: ['node-a', 'node-b'],
+        file: customFile,
+      },
+    });
+    assert.equal(custom.releaseQuorum()?.quorum, 2);
+    custom.close();
+    const openRoster = new ExtensionUpgradeSurface(harness.ports, {
+      ...baseOptions,
+      releaseGateQuorum: { writerId: 'node-a' },
+    });
+    assert.equal(openRoster.releaseQuorum()?.writers, null);
+    openRoster.close();
+    const noGate = new ExtensionUpgradeSurface(harness.ports, { releaseManifest: manifest });
+    assert.equal(noGate.releaseQuorum(), null);
+    noGate.close();
+
+    const parsed = parseExtensionReleaseOptions({
+      manifest,
+      gate: { actions: ['updated'] },
+      quorum: { writerId: 'node-a', quorum: 2, writers: ['node-a', 'node-b'] },
+    });
+    assert.deepEqual(parsed?.quorum, {
+      writerId: 'node-a',
+      quorum: 2,
+      writers: ['node-a', 'node-b'],
+      ttlMs: 300_000,
+    });
+    assert.equal(parseExtensionReleaseOptions({ manifest, quorum: null })?.quorum, undefined);
+    for (const bad of [
+      'x',
+      [],
+      { writerId: 'node-a', quorum: 1 },
+      { writerId: 'node-a', file: 'x' },
+      { writerId: 'node-a', extra: true },
+    ]) {
+      assert.throws(
+        () =>
+          parseExtensionReleaseOptions({
+            manifest,
+            gate: { actions: ['updated'] },
+            quorum: bad as never,
+          }),
+        (error: unknown) =>
+          error instanceof ConfigError && error.path.startsWith('extensionReleases.quorum'),
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate quorum routes require proposals and commit decisions across writers', async () => {
+  const harnessA = createPorts({ timeoutMs: 0 });
+  const harnessB = createPorts({ timeoutMs: 0 });
+  const harnessC = createPorts({ timeoutMs: 0 });
+  for (const harness of [harnessA, harnessB, harnessC]) harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-quorum-http-'));
+  const manifest = join(dir, 'releases.json');
+  const gateFile = join(dir, EXTENSION_RELEASE_GATE_FILE);
+  const writers = ['node-a', 'node-b', 'node-c'];
+  const releases: ExtensionReleaseOptions = {
+    manifest,
+    gate: { actions: ['updated'] },
+    quorum: { writerId: 'node-a', quorum: 2, writers },
+  };
+  const ts = await start({ ports: harnessA.ports, dir, releases });
+  const makeSurface = (writerId: string, ports: ExtensionUpgradePorts): ExtensionUpgradeSurface =>
+    new ExtensionUpgradeSurface(ports, {
+      releaseManifest: manifest,
+      releaseGate: { actions: ['updated'] },
+      releaseGateFile: gateFile,
+      releaseHistoryFile: join(dir, EXTENSION_RELEASE_HISTORY_FILE),
+      releaseGateQuorum: { writerId, quorum: 2, writers },
+    });
+  const nodeB = makeSurface('node-b', harnessB.ports);
+  const nodeC = makeSurface('node-c', harnessC.ports);
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    const baseline = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(baseline.outcomes[0]?.action, 'upgraded');
+
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    const held = releaseOf(await call(ts.base, 'POST', '/control/extensions/releases/refresh'));
+    assert.equal(held.outcomes[0]?.action, 'failed');
+    const pending = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    )[0]!;
+    assert.equal(pending.state, 'pending');
+
+    const initialStatus = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.equal(initialStatus.gate?.quorumLedger?.localWriterId, 'node-a');
+    assert.equal(initialStatus.gate?.quorumLedger?.quorum, 2);
+    assert.deepEqual(initialStatus.gate?.quorumLedger?.writers, writers);
+    assert.equal(initialStatus.gate?.quorumLedger?.ttlMs, 300_000);
+    assert.equal(initialStatus.gate?.quorumLedger?.revision, 0);
+    assert.deepEqual(
+      resultsOf(await call(ts.base, 'GET', '/control/extensions/releases/quorum'))['quorum'],
+      initialStatus.gate?.quorumLedger,
+    );
+
+    const directApprove = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/approve`,
+      { decidedBy: 'sre' },
+    );
+    assertProblem(directApprove, 409, 'E_EXTENSION_RELEASE_QUORUM_REQUIRED');
+    const directReject = await call(
+      ts.base,
+      'POST',
+      `/control/extensions/releases/approvals/${pending.id}/reject`,
+      { decidedBy: 'sre' },
+    );
+    assertProblem(directReject, 409, 'E_EXTENSION_RELEASE_QUORUM_REQUIRED');
+
+    assertProblem(
+      await call(ts.base, 'POST', '/control/extensions/releases/quorum/proposals', {
+        approvalId: pending.id,
+      }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/control/extensions/releases/quorum/proposals', {
+        approvalId: 'missing',
+        decision: 'approve',
+      }),
+      404,
+      'E_NOT_FOUND',
+    );
+    const proposalBody = {
+      approvalId: pending.id,
+      decision: 'approve',
+      decidedBy: 'sre',
+      reason: 'checked',
+    };
+    const proposed = resultsOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/quorum/proposals', proposalBody),
+    );
+    const firstProposal = proposed['proposal'] as {
+      id: string;
+      state: string;
+      votes: readonly { writerId: string; decision: string; at: number }[];
+    };
+    assert.equal(firstProposal.id, 'q-1');
+    assert.equal(firstProposal.state, 'pending');
+    assert.deepEqual(
+      firstProposal.votes.map((vote) => [vote.writerId, vote.decision]),
+      [['node-a', 'approve']],
+    );
+    assert.equal((proposed['quorum'] as { pending: number }).pending, 1);
+    const duplicateProposal = resultsOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/quorum/proposals', proposalBody),
+    );
+    assert.equal((duplicateProposal['proposal'] as { id: string }).id, 'q-1');
+    assert.equal((duplicateProposal['quorum'] as { pending: number }).pending, 1);
+    assertProblem(
+      await call(ts.base, 'POST', '/control/extensions/releases/quorum/proposals/q-1/vote', {
+        decision: 'approve',
+      }),
+      409,
+      'E_EXTENSION_RELEASE_QUORUM_STATE',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/control/extensions/releases/quorum/proposals/q-99/vote', {
+        decision: 'approve',
+      }),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/control/extensions/releases/quorum/proposals/q-1/vote', {
+        decision: 'maybe',
+      }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    nodeB.releases();
+    const votedB = await nodeB.voteReleaseGateDecision('q-1', {
+      decision: 'approve',
+      reason: 'ok',
+    });
+    assert.equal(votedB.outcome, 'committed');
+    assert.equal(votedB.proposal.state, 'committed');
+    assert.equal(votedB.proposal.commitRevision, 1);
+    assert.equal(votedB.approval?.state, 'applied');
+    assert.equal(votedB.approval?.signoffs.length, 1);
+    assert.equal(harnessB.loads.at(-1)?.version, '2.0.0');
+    const appliedStatus = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.equal(appliedStatus.gate?.approvals[0]?.state, 'applied');
+    assert.equal(appliedStatus.gate?.quorumLedger?.revision, 1);
+    assert.equal(appliedStatus.gate?.quorumLedger?.committed, 1);
+    const voteSummary = resultsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/quorum'),
+    )['quorum'] as { proposals: readonly { id: string; state: string; commitRevision: number }[] };
+    assert.deepEqual(
+      voteSummary.proposals.map((proposal) => [proposal.id, proposal.state, proposal.commitRevision]),
+      [['q-1', 'committed', 1]],
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/control/extensions/releases/quorum/proposals', {
+        approvalId: pending.id,
+        decision: 'approve',
+      }),
+      409,
+      'E_EXTENSION_APPROVAL_STATE',
+    );
+
+    writeManifest(manifest, { ai: { version: '3.0.0', entry: 'ai/3.0.0/index.js' } });
+    await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    const pending2 = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    ).at(-1)!;
+    assert.equal(pending2.state, 'pending');
+    const rejectProposal = resultsOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/quorum/proposals', {
+        approvalId: pending2.id,
+        decision: 'reject',
+        decidedBy: 'ops',
+        reason: 'hold',
+      }),
+    )['proposal'] as { id: string };
+    assert.equal(rejectProposal.id, 'q-2');
+    nodeB.releases();
+    nodeC.releases();
+    const rejected = await nodeC.voteReleaseGateDecision('q-2', { decision: 'approve' });
+    assert.equal(rejected.outcome, 'committed');
+    assert.equal(rejected.approval?.state, 'rejected');
+    assert.equal(rejected.approval?.decidedBy, 'ops');
+    assert.equal(harnessC.loads.some((load) => load.version === '3.0.0'), false);
+    const rejectedStatus = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.equal(rejectedStatus.gate?.approvals.at(-1)?.state, 'rejected');
+
+    writeManifest(manifest, { ai: { version: '4.0.0', entry: 'ai/4.0.0/index.js' } });
+    await call(ts.base, 'POST', '/control/extensions/releases/refresh');
+    const pending3 = approvalsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/approvals'),
+    ).at(-1)!;
+    assert.equal(pending3.state, 'pending');
+    const approveProposal = resultsOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/quorum/proposals', {
+        approvalId: pending3.id,
+        decision: 'approve',
+      }),
+    )['proposal'] as { id: string };
+    assert.equal(approveProposal.id, 'q-3');
+    const rejectionVote = await nodeB.voteReleaseGateDecision('q-3', { decision: 'reject' });
+    assert.equal(rejectionVote.outcome, 'recorded');
+    assert.equal(rejectionVote.approval, null);
+    const vetoed = await nodeC.voteReleaseGateDecision('q-3', { decision: 'reject' });
+    assert.equal(vetoed.outcome, 'rejected');
+    assert.equal(vetoed.approval, null);
+    const afterVeto = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.equal(afterVeto.gate?.approvals.at(-1)?.state, 'pending');
+    assert.equal(afterVeto.gate?.quorumLedger?.rejected, 1);
+    assert.equal(afterVeto.gate?.quorumLedger?.pending, 0);
+  } finally {
+    nodeB.close();
+    nodeC.close();
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate quorum surfaces partial sign-offs, expiry and invalid payloads', async () => {
+  const harnessA = createPorts({ timeoutMs: 0 });
+  const harnessB = createPorts({ timeoutMs: 0 });
+  for (const harness of [harnessA, harnessB]) harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-quorum-surface-'));
+  const manifest = join(dir, 'releases.json');
+  const gateFile = join(dir, EXTENSION_RELEASE_GATE_FILE);
+  const historyFile = join(dir, EXTENSION_RELEASE_HISTORY_FILE);
+  const quorumFile = `${gateFile}${EXTENSION_LEDGER_QUORUM_SUFFIX}`;
+  let clock = 1_000;
+  const writers = ['alpha', 'beta'];
+  const make = (ports: ExtensionUpgradePorts, writerId: string): ExtensionUpgradeSurface =>
+    new ExtensionUpgradeSurface(ports, {
+      releaseManifest: manifest,
+      releaseGate: { actions: ['updated'], quorum: 2, ttlMs: 1_000 },
+      releaseGateFile: gateFile,
+      releaseHistoryFile: historyFile,
+      releaseGateQuorum: { writerId, quorum: 2, writers },
+      now: () => clock,
+    });
+  const nodeA = make(harnessA.ports, 'alpha');
+  const nodeB = make(harnessB.ports, 'beta');
+  try {
+    writeManifest(manifest, { ai: { version: '1.0.0', entry: 'ai/1.0.0/index.js' } });
+    await nodeA.refreshReleases();
+    clock = 2_000;
+    writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
+    await nodeA.refreshReleases();
+    const pending = nodeA.releases()!.gate!.approvals.at(-1)!;
+    assert.equal(pending.state, 'pending');
+    assert.equal(pending.expiresAt, 3_000);
+
+    await assert.rejects(
+      () => nodeA.approveReleaseGate(pending.id, { decidedBy: 'sre' }),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_EXTENSION_RELEASE_QUORUM_REQUIRED',
+    );
+    assert.throws(
+      () => nodeA.proposeReleaseGateDecision({ approvalId: 'missing', decision: 'approve' }),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_NOT_FOUND',
+    );
+    // A proposal for an approval past its deadline still opens, and the vote
+    // that would commit it surfaces the expiry error while marking the record
+    // expired in the shared gate ledger.
+    const expiring = nodeA.proposeReleaseGateDecision({
+      approvalId: pending.id,
+      decision: 'approve',
+      decidedBy: 'sre',
+    });
+    assert.equal(expiring.id, 'q-1');
+    clock = 3_500;
+    await assert.rejects(
+      () => nodeB.voteReleaseGateDecision('q-1', { decision: 'approve' }),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_EXTENSION_RELEASE_APPROVAL_EXPIRED',
+    );
+    const afterExpiry = readExtensionLedgerQuorum(quorumFile);
+    assert.equal(afterExpiry.revision, 0);
+    assert.equal(afterExpiry.proposals[0]?.state, 'pending');
+    assert.equal(afterExpiry.proposals[0]?.votes.length, 1);
+    const expiredView = nodeA.releases()!.gate!.approvals.at(-1)!;
+    assert.equal(expiredView.state, 'expired');
+
+    // Reopen the target at a later clock and collect two distinct gate
+    // sign-offs, each carried by its own committed quorum proposal.
+    clock = 10_000;
+    writeManifest(manifest, { ai: { version: '3.0.0', entry: 'ai/3.0.0/index.js' } });
+    await nodeA.refreshReleases();
+    const pending2 = nodeA.releases()!.gate!.approvals.at(-1)!;
+    assert.equal(pending2.state, 'pending');
+    const first = nodeA.proposeReleaseGateDecision({
+      approvalId: pending2.id,
+      decision: 'approve',
+      decidedBy: 'sre',
+    });
+    assert.equal(first.id, 'q-2');
+    nodeB.releases();
+    const partial = await nodeB.voteReleaseGateDecision('q-2', { decision: 'approve' });
+    assert.equal(partial.outcome, 'committed');
+    assert.equal(partial.approval?.state, 'pending');
+    assert.equal(partial.approval?.signoffs.length, 1);
+    assert.equal(partial.approval?.signoffs[0]?.decidedBy, 'sre');
+    assert.equal(harnessB.loads.some((load) => load.version === '3.0.0'), false);
+    const second = nodeA.proposeReleaseGateDecision({
+      approvalId: pending2.id,
+      decision: 'approve',
+      decidedBy: 'ops',
+      reason: 'checked',
+    });
+    assert.equal(second.id, 'q-3');
+    const completed = await nodeB.voteReleaseGateDecision('q-3', { decision: 'approve' });
+    assert.equal(completed.outcome, 'committed');
+    assert.equal(completed.approval?.state, 'applied');
+    assert.equal(completed.approval?.signoffs.length, 2);
+    assert.equal(harnessB.loads.at(-1)?.version, '3.0.0');
+
+    // A tampered proposal payload aborts the commit without marking the
+    // proposal committed or recording the vote.
+    clock = 20_000;
+    writeManifest(manifest, { ai: { version: '4.0.0', entry: 'ai/4.0.0/index.js' } });
+    await nodeA.refreshReleases();
+    const pending3 = nodeA.releases()!.gate!.approvals.at(-1)!;
+    const tampered = nodeA.proposeReleaseGateDecision({
+      approvalId: pending3.id,
+      decision: 'approve',
+    });
+    assert.equal(tampered.id, 'q-4');
+    const raw = JSON.parse(readFileSync(quorumFile, 'utf8')) as {
+      proposals: { payload: string }[];
+    };
+    raw.proposals.find((proposal) => proposal.payload.includes(pending3.id))!.payload = '{bad';
+    writeFileSync(quorumFile, JSON.stringify(raw), 'utf8');
+    await assert.rejects(
+      () => nodeB.voteReleaseGateDecision('q-4', { decision: 'approve' }),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+    const afterTamper = readExtensionLedgerQuorum(quorumFile);
+    assert.equal(afterTamper.revision, 2);
+    const stuck = afterTamper.proposals.find((proposal) => proposal.id === 'q-4');
+    assert.equal(stuck?.state, 'pending');
+    assert.equal(stuck?.votes.length, 1);
+    assert.equal(nodeA.releases()!.gate!.approvals.at(-1)!.state, 'pending');
+  } finally {
+    nodeA.close();
+    nodeB.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('release gate quorum routes answer 404 and status stays null without a quorum ledger', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-quorum-off-'));
+  const manifest = join(dir, 'releases.json');
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: { manifest, gate: { actions: ['updated'] } },
+  });
+  try {
+    const status = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.equal(status.gate?.quorumLedger, null);
+    assert.equal(
+      resultsOf(await call(ts.base, 'GET', '/control/extensions/releases/quorum'))['quorum'],
+      null,
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/control/extensions/releases/quorum/proposals', {
+        approvalId: 'x',
+        decision: 'approve',
+      }),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/control/extensions/releases/quorum/proposals/x/vote', {
+        decision: 'approve',
+      }),
+      404,
+      'E_NOT_FOUND',
+    );
   } finally {
     await ts.close();
     rmSync(dir, { recursive: true, force: true });

@@ -103,6 +103,9 @@ import {
   parseExtensionReleaseGateDeadLetterRedrivePolicy,
   parseExtensionReleaseGateDecisionBody,
   parseExtensionReleaseGatePolicy,
+  parseExtensionReleaseGateQuorumDecisionBody,
+  parseExtensionReleaseGateQuorumProposalPayload,
+  parseExtensionReleaseGateQuorumVoteBody,
   parseExtensionReleaseGateRetryPolicy,
   parseExtensionReleaseGateSignatureTolerancePolicy,
   parseExtensionReleaseGateWebhookSigning,
@@ -122,6 +125,7 @@ import {
   type ExtensionReleaseGateDocument,
   type ExtensionReleaseGateLeaseSummary,
   type ExtensionReleaseGateNotifySummary,
+  type ExtensionReleaseGateQuorumSummary,
   type ExtensionReleaseGatePolicy,
   type ExtensionReleaseGateRecord,
   type ExtensionReleaseGateRetryPolicy,
@@ -172,6 +176,16 @@ import {
   type ResolvedExtensionNotificationTransport,
 } from './extension-notify.ts';
 import {
+  EXTENSION_LEDGER_QUORUM_SUFFIX,
+  parseExtensionLedgerQuorumOption,
+  proposeExtensionLedgerProposal,
+  summarizeExtensionLedgerQuorum,
+  voteExtensionLedgerProposal,
+  type ExtensionLedgerQuorumProposal,
+  type ExtensionLedgerQuorumVoteOutcomeKind,
+  type ResolvedExtensionLedgerQuorum,
+} from './extension-ledger-quorum.ts';
+import {
   DEFAULT_EXTENSION_LEDGER_LEASE_MS,
   EXTENSION_LEDGER_LEASE_SUFFIX,
   acquireExtensionLedgerLease,
@@ -192,6 +206,9 @@ export const EXTENSION_SLOT_IDS: readonly string[] = Object.freeze([
   'mqs',
   'virtualization',
 ]);
+
+/** Proposal kind used by release-gate quorum decision proposals. */
+export const EXTENSION_RELEASE_GATE_QUORUM_KIND = 'release-gate-decision';
 
 const PORT_KEYS = new Set([
   'configuredVersion',
@@ -216,6 +233,7 @@ const RELEASE_OPTION_KEYS = new Set([
   'signatureTolerance',
   'lease',
   'notify',
+  'quorum',
 ]);
 const MAX_CALLBACK_TOKEN_LENGTH = 256;
 const RELEASE_REFRESH_KEYS = new Set(['force']);
@@ -322,6 +340,13 @@ export interface ExtensionUpgradeSurfaceOptions {
    * and webhooks in addition to host callbacks. Requires `releaseGate`.
    */
   readonly releaseGateNotify?: ExtensionNotificationOption | null;
+  /**
+   * Optional multi-writer quorum ledger. While configured, operator approve
+   * and reject routes answer `E_EXTENSION_RELEASE_QUORUM_REQUIRED` and
+   * decisions commit only through quorum proposals. Requires `releaseGate` and
+   * `releaseGateFile`.
+   */
+  readonly releaseGateQuorum?: ExtensionReleaseGateQuorumOptions | null;
   /**
    * Callback invoked once per pending approval when its deadline enters the
    * policy's `remindBeforeMs` lead time. Omitted or `null` disables reminders.
@@ -477,6 +502,24 @@ export interface ExtensionReleaseGateCallbackResult {
 }
 
 /** Cross-host lease options electing one release-gate sweep leader. */
+/** Multi-writer quorum settings accepted by `extensionReleases.quorum`. */
+export interface ExtensionReleaseGateQuorumSettings {
+  /** Stable id of this node, matching `[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}`. */
+  readonly writerId: string;
+  /** Distinct approving writers required before a proposal commits, `[2, 10]`; defaults to 2. */
+  readonly quorum?: number;
+  /** Optional closed writer roster; when set it must list this node's writer id. */
+  readonly writers?: readonly string[];
+  /** Proposal lifetime in ms, an integer in `[1000, 604800000]`; defaults to 300000. */
+  readonly ttlMs?: number;
+}
+
+/** Surface-level quorum option that can also override the derived ledger path. */
+export interface ExtensionReleaseGateQuorumOptions extends ExtensionReleaseGateQuorumSettings {
+  /** Proposal ledger path; defaults to `<releaseGateFile>.quorum`. */
+  readonly file?: string;
+}
+
 export interface ExtensionReleaseGateLeaseOptions {
   /** Stable id of this node, matching `[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}`. */
   readonly holderId: string;
@@ -517,6 +560,15 @@ export interface ExtensionReleaseOptions {
   readonly lease?: ExtensionReleaseGateLeaseOptions | null;
   /** Optional built-in notification transport for reminders, escalations and webhooks. */
   readonly notify?: ExtensionNotificationOption | null;
+  /** Optional multi-writer quorum ledger gating operator decisions on this release gate. */
+  readonly quorum?: ExtensionReleaseGateQuorumSettings | null;
+}
+
+/** Result of one vote on a release-gate quorum proposal. */
+export interface ExtensionReleaseGateQuorumVoteResult {
+  readonly proposal: ExtensionLedgerQuorumProposal;
+  readonly approval: ExtensionReleaseGateRecord | null;
+  readonly outcome: ExtensionLedgerQuorumVoteOutcomeKind;
 }
 
 /** Parsed `POST /control/extensions/releases/refresh` request body. */
@@ -657,6 +709,13 @@ interface ExtensionReleaseGateRuntime {
   windows: ExtensionReleaseFreezeWindowRecord[];
   revocations: ExtensionReleaseSigningKeyRevocation[];
 }
+
+/** Result of applying one operator decision to the shared release gate ledger. */
+type ReleaseGateDecisionOutcome =
+  | { readonly kind: 'error'; readonly error: NovaError }
+  | { readonly kind: 'record'; readonly record: ExtensionReleaseGateRecord }
+  | { readonly kind: 'approved'; readonly record: ExtensionReleaseGateRecord }
+  | { readonly kind: 'rejected'; readonly record: ExtensionReleaseGateRecord };
 
 /** Public audit view of configured webhook signing keys and revocations. */
 export interface ExtensionReleaseSigningKeyAudit {
@@ -1433,6 +1492,21 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
     parseExtensionNotificationTransport(rawNotify, 'extensionReleases.notify');
     notify = rawNotify as ExtensionNotificationOption;
   }
+  const rawQuorum = value['quorum'];
+  let quorum: ExtensionReleaseGateQuorumSettings | undefined;
+  if (rawQuorum !== undefined && rawQuorum !== null) {
+    const parsedQuorum = parseExtensionLedgerQuorumOption(
+      rawQuorum,
+      'extensionReleases.quorum',
+      false,
+    );
+    quorum = {
+      writerId: parsedQuorum.writerId,
+      quorum: parsedQuorum.quorum,
+      ...(parsedQuorum.writers === null ? {} : { writers: [...parsedQuorum.writers] }),
+      ttlMs: parsedQuorum.ttlMs,
+    };
+  }
   return Object.freeze({
     manifest,
     ...(parsedPollMs === undefined ? {} : { pollMs: parsedPollMs }),
@@ -1447,6 +1521,7 @@ export function parseExtensionReleaseOptions(value: unknown): ExtensionReleaseOp
     ...(signatureTolerance === undefined ? {} : { signatureTolerance }),
     ...(lease === undefined ? {} : { lease }),
     ...(notify === undefined ? {} : { notify }),
+    ...(quorum === undefined ? {} : { quorum }),
   });
 }
 
@@ -1481,6 +1556,7 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
   readonly deadLetterRedrive: ResolvedExtensionReleaseGateDeadLetterRedrivePolicy | null;
   readonly lease: ResolvedExtensionReleaseGateLease | null;
   readonly notify: ResolvedExtensionNotificationTransport | null;
+  readonly quorum: ResolvedExtensionLedgerQuorum | null;
   readonly tokens: readonly string[];
 } {
   const manifest = options.releaseManifest;
@@ -1628,6 +1704,27 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
       'extensionUpgrades.releaseGateNotify',
     );
   }
+  let quorum: ResolvedExtensionLedgerQuorum | null = null;
+  if (options.releaseGateQuorum !== undefined && options.releaseGateQuorum !== null) {
+    if (gate === null || gateFile === undefined || gateFile === null) {
+      throw new ConfigError(
+        'extensionUpgrades.releaseGateQuorum',
+        'requires releaseGate and releaseGateFile',
+      );
+    }
+    const parsedQuorum = parseExtensionLedgerQuorumOption(
+      options.releaseGateQuorum,
+      'extensionUpgrades.releaseGateQuorum',
+      true,
+    );
+    quorum = {
+      file: parsedQuorum.file ?? `${gateFile}${EXTENSION_LEDGER_QUORUM_SUFFIX}`,
+      writerId: parsedQuorum.writerId,
+      quorum: parsedQuorum.quorum,
+      writers: parsedQuorum.writers,
+      ttlMs: parsedQuorum.ttlMs,
+    };
+  }
   const notifyCallbacks: ExtensionNotificationCallbacks | null =
     notify === null ? null : createExtensionNotificationCallbacks(notify);
   if (notifyCallbacks !== null) {
@@ -1662,6 +1759,7 @@ function parseSurfaceReleaseOptions(options: ExtensionUpgradeSurfaceOptions): {
     deadLetterRedrive,
     lease,
     notify,
+    quorum,
     tokens,
   };
 }
@@ -1790,6 +1888,7 @@ export class ExtensionUpgradeSurface {
   readonly #releaseGateDeadLetterRedrive: ResolvedExtensionReleaseGateDeadLetterRedrivePolicy | null;
   readonly #releaseGateSignatureTolerance: number;
   readonly #releaseGateNotify: ResolvedExtensionNotificationTransport | null;
+  readonly #releaseGateQuorum: ResolvedExtensionLedgerQuorum | null;
   #releaseGateLeaseGrant: ExtensionLedgerLeaseGrant | null = null;
   readonly #releaseGateCallbackTokens: readonly string[];
   #reminderRun: Promise<number> | null = null;
@@ -1819,6 +1918,7 @@ export class ExtensionUpgradeSurface {
     this.#releaseGateEscalation = release.escalation;
     this.#releaseGateWebhooks = release.webhooks;
     this.#releaseGateNotify = release.notify;
+    this.#releaseGateQuorum = release.quorum;
     this.#releaseGateWebhookSigning = release.signing;
     this.#releaseGateDeadLetterRedrive = release.deadLetterRedrive;
     this.#releaseGateSignatureTolerance = release.signatureTolerance;
@@ -2249,6 +2349,29 @@ export class ExtensionUpgradeSurface {
       expired: state.expired,
       held,
     };
+  }
+
+  /** Summarize the multi-writer quorum ledger state, or `null` when off. */
+  #releaseGateQuorumSummary(): ExtensionReleaseGateQuorumSummary | null {
+    const config = this.#releaseGateQuorum;
+    if (config === null) return null;
+    const summary = summarizeExtensionLedgerQuorum(config.file, this.#now());
+    return {
+      localWriterId: config.writerId,
+      quorum: config.quorum,
+      writers: config.writers === null ? null : [...config.writers],
+      ttlMs: config.ttlMs,
+      ...summary,
+    };
+  }
+
+  /** Require a configured quorum ledger for a quorum route. */
+  #requireGateQuorum(): ResolvedExtensionLedgerQuorum {
+    const config = this.#releaseGateQuorum;
+    if (config === null) {
+      throw new NovaError('E_NOT_FOUND', 'extension release quorum ledger is not configured');
+    }
+    return config;
   }
 
   /** Reload managed freeze windows from the shared checkpoint when configured. */
@@ -2687,6 +2810,7 @@ export class ExtensionUpgradeSurface {
                       transport: this.#releaseGateNotify.id,
                       target: this.#releaseGateNotify.target,
                     },
+              quorumLedger: this.#releaseGateQuorumSummary(),
               freezeWindows: this.#releaseGate.policy.freezeWindows.map(
                 cloneExtensionReleaseGateFreezeWindow,
               ),
@@ -2902,31 +3026,21 @@ export class ExtensionUpgradeSurface {
   }
 
   /**
-   * Sign off one pending manifest change. Each distinct actor may sign once;
-   * a duplicate sign-off answers `E_EXTENSION_APPROVAL_DUPLICATE`. Until the
-   * record quorum is reached the record stays pending with the sign-off
-   * preserved. The sign-off that reaches the quorum approves the record and
-   * applies its declared target through the same per-slot guard, audit trail
-   * and lease checkpoint as a direct upgrade. An unknown id answers
-   * `E_NOT_FOUND`; a record that is not pending answers
-   * `E_EXTENSION_APPROVAL_STATE`; a pending record past its captured deadline
-   * is marked `expired` and answers `E_EXTENSION_RELEASE_APPROVAL_EXPIRED`.
-   * Inside a weekly freeze window the final sign-off still approves the record
-   * but defers its application to the next refresh after the window ends.
+   * Apply one operator decision to a fresh view of the shared gate ledger.
+   * Approval records the actor's distinct sign-off and marks the record
+   * approved once its policy quorum is reached; rejection parks the pending
+   * record immediately. Expired pending records are marked expired and return
+   * the catalogue error so the caller reports it after the write.
    */
-  async approveReleaseGate(
+  #applyReleaseGateDecisionNow(
+    gate: ExtensionReleaseGateRuntime,
     approvalId: string,
-    body: unknown,
-  ): Promise<ExtensionReleaseGateRecord> {
-    const gate = this.#requireReleaseGate();
-    const decision = parseExtensionReleaseGateDecisionBody(body);
-    const now = this.#now();
-    const actor = decision.decidedBy ?? '';
-    const outcome = this.#gateTransaction<
-      | { readonly kind: 'error'; readonly error: NovaError }
-      | { readonly kind: 'record'; readonly record: ExtensionReleaseGateRecord }
-      | { readonly kind: 'approved'; readonly record: ExtensionReleaseGateRecord }
-    >(gate, (records) => {
+    decision: 'approve' | 'reject',
+    decisionBody: ExtensionReleaseGateDecisionBody,
+    now: number,
+  ): ReleaseGateDecisionOutcome {
+    const actor = decisionBody.decidedBy ?? '';
+    return this.#gateTransaction<ReleaseGateDecisionOutcome>(gate, (records) => {
       const record = findExtensionReleaseGateRecord(records, approvalId);
       if (record === undefined) {
         throw new NovaError('E_NOT_FOUND', `extension release approval ${approvalId} is not known`, {
@@ -2946,19 +3060,32 @@ export class ExtensionUpgradeSurface {
           result: { kind: 'error', error: releaseGateExpiredError(record) },
         };
       }
+      if (decision === 'reject') {
+        const rejected: ExtensionReleaseGateRecord = {
+          ...record,
+          state: 'rejected',
+          decidedAt: now,
+          ...(decisionBody.decidedBy === undefined ? {} : { decidedBy: decisionBody.decidedBy }),
+          ...(decisionBody.reason === undefined ? {} : { reason: decisionBody.reason }),
+        };
+        return {
+          records: replaceExtensionReleaseGateRecord(records, rejected),
+          result: { kind: 'rejected', record: rejected },
+        };
+      }
       if (record.signoffs.some((signoff) => (signoff.decidedBy ?? '') === actor)) {
         throw new NovaError(
           'E_EXTENSION_APPROVAL_DUPLICATE',
-          decision.decidedBy === undefined
+          decisionBody.decidedBy === undefined
             ? `extension release approval ${approvalId} was already signed by the anonymous operator`
-            : `extension release approval ${approvalId} was already signed by ${decision.decidedBy}`,
+            : `extension release approval ${approvalId} was already signed by ${decisionBody.decidedBy}`,
           { approvalId, quorum: record.quorum },
         );
       }
       const signoff: ExtensionReleaseGateSignoff = {
-        ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
+        ...(decisionBody.decidedBy === undefined ? {} : { decidedBy: decisionBody.decidedBy }),
         decidedAt: now,
-        ...(decision.reason === undefined ? {} : { reason: decision.reason }),
+        ...(decisionBody.reason === undefined ? {} : { reason: decisionBody.reason }),
       };
       const signoffs = [...record.signoffs, signoff];
       if (signoffs.length < record.quorum) {
@@ -2973,27 +3100,73 @@ export class ExtensionUpgradeSurface {
         signoffs,
         state: 'approved',
         decidedAt: now,
-        ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
-        ...(decision.reason === undefined ? {} : { reason: decision.reason }),
+        ...(decisionBody.decidedBy === undefined ? {} : { decidedBy: decisionBody.decidedBy }),
+        ...(decisionBody.reason === undefined ? {} : { reason: decisionBody.reason }),
       };
       return {
         records: replaceExtensionReleaseGateRecord(records, approved),
         result: { kind: 'approved', record: approved },
       };
     });
-    if (outcome.kind === 'error') throw outcome.error;
-    if (outcome.kind === 'record') return cloneReleaseGateRecordView(outcome.record);
+  }
+
+  /**
+   * Apply an approved gate record unless a freeze window defers it, then
+   * reload the shared checkpoint and answer the stored record view.
+   */
+  async #finishApprovedReleaseGate(
+    gate: ExtensionReleaseGateRuntime,
+    record: ExtensionReleaseGateRecord,
+    now: number,
+  ): Promise<ExtensionReleaseGateRecord> {
     // A freeze window holds the application back, not the sign-off: the
     // approved record waits and the next refresh outside the window applies it.
-    if (extensionReleaseGateRecordFrozenUntil(this.#effectiveGatePolicy(gate), outcome.record, now) === null) {
+    if (
+      extensionReleaseGateRecordFrozenUntil(this.#effectiveGatePolicy(gate), record, now) === null
+    ) {
       await this.#applyRelease(
-        { slotId: outcome.record.slotId, version: outcome.record.toVersion },
-        { entry: outcome.record.toEntry },
+        { slotId: record.slotId, version: record.toVersion },
+        { entry: record.toEntry },
       );
     }
     this.#syncReleaseGate(gate);
-    const stored = findExtensionReleaseGateRecord(gate.records, approvalId);
-    return cloneReleaseGateRecordView(stored ?? outcome.record);
+    const stored = findExtensionReleaseGateRecord(gate.records, record.id);
+    return cloneReleaseGateRecordView(stored ?? record);
+  }
+
+  /**
+   * Sign off one pending manifest change. Each distinct actor may sign once;
+   * a duplicate sign-off answers `E_EXTENSION_APPROVAL_DUPLICATE`. Until the
+   * record quorum is reached the record stays pending with the sign-off
+   * preserved. The sign-off that reaches the quorum approves the record and
+   * applies its declared target through the same per-slot guard, audit trail
+   * and lease checkpoint as a direct upgrade. An unknown id answers
+   * `E_NOT_FOUND`; a record that is not pending answers
+   * `E_EXTENSION_APPROVAL_STATE`; a pending record past its captured deadline
+   * is marked `expired` and answers `E_EXTENSION_RELEASE_APPROVAL_EXPIRED`.
+   * Inside a weekly freeze window the final sign-off still approves the record
+   * but defers its application to the next refresh after the window ends.
+   * While the multi-writer quorum ledger is configured this direct route
+   * answers `E_EXTENSION_RELEASE_QUORUM_REQUIRED` instead.
+   */
+  async approveReleaseGate(
+    approvalId: string,
+    body: unknown,
+  ): Promise<ExtensionReleaseGateRecord> {
+    const gate = this.#requireReleaseGate();
+    if (this.#releaseGateQuorum !== null) {
+      throw new NovaError(
+        'E_EXTENSION_RELEASE_QUORUM_REQUIRED',
+        'release gate decisions require quorum proposals while the quorum ledger is enabled',
+        { approvalId },
+      );
+    }
+    const decision = parseExtensionReleaseGateDecisionBody(body);
+    const now = this.#now();
+    const outcome = this.#applyReleaseGateDecisionNow(gate, approvalId, 'approve', decision, now);
+    if (outcome.kind === 'error') throw outcome.error;
+    if (outcome.kind !== 'approved') return cloneReleaseGateRecordView(outcome.record);
+    return this.#finishApprovedReleaseGate(gate, outcome.record, now);
   }
 
   /**
@@ -3002,48 +3175,108 @@ export class ExtensionUpgradeSurface {
    * unknown id answers `E_NOT_FOUND`; a record that is not pending answers
    * `E_EXTENSION_APPROVAL_STATE`; a pending record past its captured deadline
    * is marked `expired` and answers `E_EXTENSION_RELEASE_APPROVAL_EXPIRED`.
+   * While the multi-writer quorum ledger is configured this direct route
+   * answers `E_EXTENSION_RELEASE_QUORUM_REQUIRED` instead.
    */
   rejectReleaseGate(approvalId: string, body: unknown): ExtensionReleaseGateRecord {
     const gate = this.#requireReleaseGate();
+    if (this.#releaseGateQuorum !== null) {
+      throw new NovaError(
+        'E_EXTENSION_RELEASE_QUORUM_REQUIRED',
+        'release gate decisions require quorum proposals while the quorum ledger is enabled',
+        { approvalId },
+      );
+    }
     const decision = parseExtensionReleaseGateDecisionBody(body);
     const now = this.#now();
-    const outcome = this.#gateTransaction<
-      | { readonly kind: 'error'; readonly error: NovaError }
-      | { readonly kind: 'record'; readonly record: ExtensionReleaseGateRecord }
-    >(gate, (records) => {
-      const record = findExtensionReleaseGateRecord(records, approvalId);
-      if (record === undefined) {
-        throw new NovaError('E_NOT_FOUND', `extension release approval ${approvalId} is not known`, {
-          approvalId,
-        });
-      }
-      if (record.state !== 'pending') {
-        throw new NovaError(
-          'E_EXTENSION_APPROVAL_STATE',
-          `extension release approval ${approvalId} is already ${record.state}`,
-          { approvalId, state: record.state },
-        );
-      }
-      if (record.expiresAt !== undefined && now >= record.expiresAt) {
-        return {
-          records: replaceExtensionReleaseGateRecord(records, { ...record, state: 'expired' }),
-          result: { kind: 'error', error: releaseGateExpiredError(record) },
-        };
-      }
-      const rejected: ExtensionReleaseGateRecord = {
-        ...record,
-        state: 'rejected',
-        decidedAt: now,
-        ...(decision.decidedBy === undefined ? {} : { decidedBy: decision.decidedBy }),
-        ...(decision.reason === undefined ? {} : { reason: decision.reason }),
-      };
-      return {
-        records: replaceExtensionReleaseGateRecord(records, rejected),
-        result: { kind: 'record', record: rejected },
-      };
-    });
+    const outcome = this.#applyReleaseGateDecisionNow(gate, approvalId, 'reject', decision, now);
     if (outcome.kind === 'error') throw outcome.error;
     return cloneReleaseGateRecordView(outcome.record);
+  }
+
+  /** Current multi-writer quorum ledger summary, or `null` when not configured. */
+  releaseQuorum(): ExtensionReleaseGateQuorumSummary | null {
+    if (this.#releaseGate === null) return null;
+    return this.#releaseGateQuorumSummary();
+  }
+
+  /**
+   * Open one quorum proposal carrying an approve or reject decision for a
+   * pending release approval. The proposer's approving vote is recorded with
+   * the proposal; the approval must exist and still be pending.
+   */
+  proposeReleaseGateDecision(body: unknown): ExtensionLedgerQuorumProposal {
+    const gate = this.#requireReleaseGate();
+    const quorum = this.#requireGateQuorum();
+    const decision = parseExtensionReleaseGateQuorumDecisionBody(body);
+    this.#syncReleaseGate(gate);
+    const record = findExtensionReleaseGateRecord(gate.records, decision.approvalId);
+    if (record === undefined) {
+      throw new NovaError(
+        'E_NOT_FOUND',
+        `extension release approval ${decision.approvalId} is not known`,
+        { approvalId: decision.approvalId },
+      );
+    }
+    if (record.state !== 'pending') {
+      throw new NovaError(
+        'E_EXTENSION_APPROVAL_STATE',
+        `extension release approval ${decision.approvalId} is already ${record.state}`,
+        { approvalId: decision.approvalId, state: record.state },
+      );
+    }
+    return proposeExtensionLedgerProposal({
+      file: quorum.file,
+      settings: quorum,
+      kind: EXTENSION_RELEASE_GATE_QUORUM_KIND,
+      payload: JSON.stringify(decision),
+      now: () => this.#now(),
+    });
+  }
+
+  /**
+   * Cast one writer's vote on a quorum proposal. When the approving votes reach
+   * the configured quorum the proposal commits and its gate decision is
+   * applied exactly like the corresponding direct route, including deferred
+   * application inside a freeze window.
+   */
+  async voteReleaseGateDecision(
+    proposalId: string,
+    body: unknown,
+  ): Promise<ExtensionReleaseGateQuorumVoteResult> {
+    const gate = this.#requireReleaseGate();
+    const quorum = this.#requireGateQuorum();
+    const vote = parseExtensionReleaseGateQuorumVoteBody(body);
+    const now = this.#now();
+    const outcome = voteExtensionLedgerProposal({
+      file: quorum.file,
+      settings: quorum,
+      proposalId,
+      decision: vote.decision,
+      ...(vote.reason === undefined ? {} : { reason: vote.reason }),
+      now: () => now,
+      commit: (proposal) => {
+        const decision = parseExtensionReleaseGateQuorumProposalPayload(proposal.payload);
+        const result = this.#applyReleaseGateDecisionNow(
+          gate,
+          decision.approvalId,
+          decision.decision,
+          decision,
+          now,
+        );
+        if (result.kind === 'error') throw result.error;
+        return result;
+      },
+    });
+    if (outcome.outcome !== 'committed' || outcome.commitResult === undefined) {
+      return { proposal: outcome.proposal, approval: null, outcome: outcome.outcome };
+    }
+    const committed = outcome.commitResult;
+    const approval =
+      committed.kind === 'approved'
+        ? await this.#finishApprovedReleaseGate(gate, committed.record, now)
+        : cloneReleaseGateRecordView(committed.record);
+    return { proposal: outcome.proposal, approval, outcome: outcome.outcome };
   }
 
   /**

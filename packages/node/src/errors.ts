@@ -237,6 +237,8 @@ export type NovaErrorCode =
   | 'E_EXTENSION_RELEASE_CALLBACK_UNAVAILABLE'
   | 'E_EXTENSION_RELEASE_STORE_FAILED'
   | 'E_EXTENSION_RELEASE_FREEZE_WINDOW_EXISTS'
+  | 'E_EXTENSION_RELEASE_QUORUM_REQUIRED'
+  | 'E_EXTENSION_RELEASE_QUORUM_STATE'
   | 'E_EXTENSION_LIFECYCLE_UNAVAILABLE'
   | 'E_EXTENSION_LIFECYCLE_UNKNOWN_SLOT'
   | 'E_EXTENSION_LIFECYCLE_UNKNOWN_VERSION'
@@ -641,6 +643,16 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_EXTENSION_RELEASE_FREEZE_WINDOW_EXISTS: {
     status: 409,
     title: 'Extension release freeze window already exists',
+    retryable: false,
+  },
+  E_EXTENSION_RELEASE_QUORUM_REQUIRED: {
+    status: 409,
+    title: 'Extension release quorum approval required',
+    retryable: false,
+  },
+  E_EXTENSION_RELEASE_QUORUM_STATE: {
+    status: 409,
+    title: 'Extension release quorum state conflict',
     retryable: false,
   },
   E_EXTENSION_RELEASE_CALLBACK_UNAVAILABLE: {
