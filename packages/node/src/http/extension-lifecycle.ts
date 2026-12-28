@@ -746,6 +746,12 @@ export interface ExtensionLifecycleSurfaceOptions {
    */
   readonly approvalAlarmJournalFile?: string;
   /**
+   * Poll interval, in milliseconds, for following alarm events other
+   * processes appended to the journal; omitted disables background following
+   * and requires `approvalAlarmJournalFile` when set.
+   */
+  readonly approvalAlarmFollowIntervalMs?: number;
+  /**
    * File that persists rollout confirmations across restarts and shares them
    * between processes; omitted keeps the upstream in-process coordinator.
    * A custom `coordinator` in the settings always takes precedence.
@@ -839,11 +845,14 @@ export class ExtensionLifecycleSurface {
       ...(parsed.approvals === undefined ? {} : { ttlMs: parsed.approvals.ttlMs }),
       ...(options.approvalFile === undefined ? {} : { file: options.approvalFile }),
     });
-    this.#approvalAlarmStream = new ExtensionApprovalAlarmStream(
-      options.approvalAlarmJournalFile === undefined
+    this.#approvalAlarmStream = new ExtensionApprovalAlarmStream({
+      ...(options.approvalAlarmJournalFile === undefined
         ? {}
-        : { journalFile: options.approvalAlarmJournalFile },
-    );
+        : { journalFile: options.approvalAlarmJournalFile }),
+      ...(options.approvalAlarmFollowIntervalMs === undefined
+        ? {}
+        : { followIntervalMs: options.approvalAlarmFollowIntervalMs }),
+    });
     this.#approvalAlarmOutbox =
       options.approvalAlarmOutboxFile === undefined
         ? null
@@ -1713,6 +1722,7 @@ export class ExtensionLifecycleSurface {
     if (this.#approvalSweeper !== null) this.#approvalSweeper.stop();
     if (this.#approvalReminder !== null) this.#approvalReminder.stop();
     if (this.#approvalAlarm !== null) this.#approvalAlarm.stop();
+    this.#approvalAlarmStream.dispose();
     this.#persist();
   }
 

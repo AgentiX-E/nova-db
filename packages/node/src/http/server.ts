@@ -130,6 +130,7 @@ import {
 } from './extension-approvals.ts';
 import { EXTENSION_APPROVAL_ALARM_OUTBOX_FILE } from './extension-alarm-outbox.ts';
 import {
+  DEFAULT_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS,
   EXTENSION_APPROVAL_ALARM_JOURNAL_FILE,
   EXTENSION_APPROVAL_ALARM_REPLAY_QUERY_KEYS,
   EXTENSION_APPROVAL_ALARM_STREAM_QUERY_KEYS,
@@ -936,6 +937,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
               config.dataDir,
               EXTENSION_APPROVAL_ALARM_JOURNAL_FILE,
             ),
+            approvalAlarmFollowIntervalMs: DEFAULT_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS,
             rolloutFile: join(config.dataDir, EXTENSION_ROLLOUT_FILE),
             lifecycleFile: join(config.dataDir, EXTENSION_LIFECYCLE_CHECKPOINT_FILE),
           },
@@ -3127,6 +3129,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     checkQueryKeys(ctx.url, EXTENSION_APPROVAL_ALARM_STREAM_QUERY_KEYS);
     const surface = lifecycleOrThrow();
     const stream = surface.approvalAlarmStream();
+    stream.syncFromJournal();
     const streamOptions = parseExtensionApprovalAlarmStreamOptions(
       ctx.url,
       headerValue(ctx.headers['last-event-id']),
@@ -3146,7 +3149,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     checkQueryKeys(ctx.url, EXTENSION_APPROVAL_ALARM_REPLAY_QUERY_KEYS);
     const surface = lifecycleOrThrow();
     const query = parseExtensionApprovalAlarmReplayQuery(ctx.url);
-    const page = replayExtensionApprovalAlarmPage(surface.approvalAlarmStream(), query);
+    const stream = surface.approvalAlarmStream();
+    stream.syncFromJournal();
+    const page = replayExtensionApprovalAlarmPage(stream, query);
     return { status: 200, results: page, applied: engine.lsn };
   });
 

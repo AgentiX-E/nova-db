@@ -103,6 +103,15 @@ export const DEFAULT_EXTENSION_APPROVAL_ALARM_REPLAY_LIMIT = 100;
 /** Largest page one alarm replay read may return. */
 export const MAX_EXTENSION_APPROVAL_ALARM_REPLAY_LIMIT = 1000;
 
+/** Default interval between journal follow reads, in milliseconds. */
+export const DEFAULT_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS = 1000;
+
+/** Shortest journal follow interval a stream may configure, in milliseconds. */
+export const MIN_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS = 20;
+
+/** Longest journal follow interval a stream may configure, in milliseconds. */
+export const MAX_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS = 60_000;
+
 /** One sequenced alarm lifecycle event. */
 export interface ExtensionApprovalAlarmEvent {
   /** Monotonic sequence number assigned by the stream, starting at one. */
@@ -147,6 +156,18 @@ export interface ExtensionApprovalAlarmStreamOptions {
    * omitted keeps the stream in memory only.
    */
   readonly journalFile?: string;
+  /**
+   * Poll interval, in milliseconds, for following events that other processes
+   * appended to the journal; omitted disables background following. Requires
+   * `journalFile`.
+   */
+  readonly followIntervalMs?: number;
+}
+
+/** Options for one alarm stream subscription. */
+export interface ExtensionApprovalAlarmSubscriptionOptions {
+  /** Closed set of event types this subscriber accepts; omitted accepts all. */
+  readonly types?: readonly ExtensionApprovalAlarmEventType[];
 }
 
 /** Options for one durable alarm journal. */
@@ -157,7 +178,12 @@ export interface ExtensionApprovalAlarmJournalOptions {
   readonly maxEvents?: number;
 }
 
-const STREAM_OPTION_KEYS: ReadonlySet<string> = new Set(['maxEvents', 'now', 'journalFile']);
+const STREAM_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'maxEvents',
+  'now',
+  'journalFile',
+  'followIntervalMs',
+]);
 
 /** Closed set of keys carried by one persisted alarm event. */
 const ALARM_EVENT_REQUIRED_KEYS: ReadonlySet<string> = new Set([
@@ -323,32 +349,43 @@ export class ExtensionApprovalAlarmJournal {
     return this.#file;
   }
 
-  /** Newest valid retained events, oldest first. */
+  /** Newest valid retained events, oldest first; a read-only journal snapshot. */
+  read(): readonly ExtensionApprovalAlarmEvent[] {
+    return this.#read().events;
+  }
+
+  /** Newest valid retained events and the append line count they came from. */
   load(): readonly ExtensionApprovalAlarmEvent[] {
+    const snapshot = this.#read();
+    this.#lines = snapshot.lines;
+    return snapshot.events;
+  }
+
+  #read(): {
+    readonly events: readonly ExtensionApprovalAlarmEvent[];
+    readonly lines: number;
+  } {
     let text: string;
     try {
       text = readFileSync(this.#file, 'utf8');
     } catch {
-      this.#lines = 0;
-      return Object.freeze([]);
+      return { events: Object.freeze([]), lines: 0 };
     }
     const lines = text.split('\n').filter((line) => line.trim().length > 0);
-    this.#lines = lines.length;
     const bySeq = new Map<number, ExtensionApprovalAlarmEvent>();
     for (const line of lines) {
-      let parsed: unknown;
       try {
-        parsed = JSON.parse(line);
+        const parsed: unknown = JSON.parse(line);
+        const event = parseExtensionApprovalAlarmEvent(parsed);
+        if (event !== null) bySeq.set(event.seq, event);
       } catch {
-        continue;
+        // Malformed lines from a partial write are skipped while reading.
       }
-      const event = parseExtensionApprovalAlarmEvent(parsed);
-      if (event !== null) bySeq.set(event.seq, event);
     }
     const events = [...bySeq.values()]
       .sort((left, right) => left.seq - right.seq)
       .slice(-this.#maxEvents);
-    return Object.freeze(events);
+    return { events: Object.freeze(events), lines: lines.length };
   }
 
   /** Append one event and compact when the journal grew past twice the window. */
@@ -402,6 +439,7 @@ export class ExtensionApprovalAlarmStream {
   readonly #events: ExtensionApprovalAlarmEvent[] = [];
   readonly #subscribers = new Set<(event: ExtensionApprovalAlarmEvent) => void>();
   #seq = 0;
+  #followTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: ExtensionApprovalAlarmStreamOptions = {}) {
     if (!isPlainObject(options)) {
@@ -449,6 +487,25 @@ export class ExtensionApprovalAlarmStream {
       for (const event of restored) this.#events.push(event);
       if (restored.length > 0) this.#seq = restored[restored.length - 1]!.seq;
     }
+    const followInterval = options.followIntervalMs;
+    if (followInterval !== undefined) {
+      if (journalFile === undefined) {
+        throw new ConfigError(
+          'extensionApprovalAlarmStream.followIntervalMs',
+          'requires journalFile',
+        );
+      }
+      const interval = positiveBoundedInteger(
+        followInterval,
+        'extensionApprovalAlarmStream.followIntervalMs',
+        MIN_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS,
+        MAX_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS,
+      );
+      this.#followTimer = setInterval(() => {
+        this.syncFromJournal();
+      }, interval);
+      this.#followTimer.unref();
+    }
   }
 
   /** Journal file backing the stream, or `null` when the stream is memory only. */
@@ -482,6 +539,7 @@ export class ExtensionApprovalAlarmStream {
    */
   publish(input: ExtensionApprovalAlarmEventInput): ExtensionApprovalAlarmEvent {
     const valid = validateExtensionApprovalAlarmEventInput(input);
+    if (this.#journal !== null) this.syncFromJournal();
     this.#seq += 1;
     const event: ExtensionApprovalAlarmEvent = Object.freeze({
       seq: this.#seq,
@@ -498,14 +556,54 @@ export class ExtensionApprovalAlarmStream {
     this.#events.push(event);
     if (this.#events.length > this.#maxEvents) this.#events.shift();
     this.#journal?.append(event);
+    this.#notify([event]);
+    return event;
+  }
+
+  /**
+   * Ingest events appended to the journal by another process and notify local
+   * subscribers for each new event, in sequence order.
+   *
+   * Only events strictly above the highest sequence already known are
+   * ingested, so a follower never duplicates events it published itself or
+   * already synced; the newest `maxEvents` events stay retained. Answers the
+   * frozen list of newly ingested events, or an empty list when the stream has
+   * no journal or nothing changed.
+   */
+  syncFromJournal(): readonly ExtensionApprovalAlarmEvent[] {
+    if (this.#journal === null) return Object.freeze([]);
+    const fresh = this.#journal.read().filter((event) => event.seq > this.#seq);
+    if (fresh.length === 0) return Object.freeze([]);
+    const ingested: ExtensionApprovalAlarmEvent[] = [];
+    for (const event of fresh) {
+      this.#seq = event.seq;
+      this.#events.push(event);
+      if (this.#events.length > this.#maxEvents) this.#events.shift();
+      ingested.push(event);
+    }
+    const frozen = Object.freeze(ingested);
+    this.#notify(frozen);
+    return frozen;
+  }
+
+  /** Stop following the journal; the stream stays usable for manual syncs. */
+  dispose(): void {
+    if (this.#followTimer !== null) {
+      clearInterval(this.#followTimer);
+      this.#followTimer = null;
+    }
+  }
+
+  #notify(events: readonly ExtensionApprovalAlarmEvent[]): void {
     for (const subscriber of [...this.#subscribers]) {
-      try {
-        subscriber(event);
-      } catch {
-        // A broken subscriber must never disturb alarm delivery or other subscribers.
+      for (const event of events) {
+        try {
+          subscriber(event);
+        } catch {
+          // A broken subscriber must never disturb alarm delivery or other subscribers.
+        }
       }
     }
-    return event;
   }
 
   /**
@@ -519,14 +617,63 @@ export class ExtensionApprovalAlarmStream {
     return Object.freeze(this.#events.filter((event) => event.seq > afterSeq));
   }
 
-  /** Attach a listener for future events and answer an idempotent detach function. */
-  subscribe(listener: (event: ExtensionApprovalAlarmEvent) => void): () => void {
+  /**
+   * Attach a listener for future events and answer an idempotent detach
+   * function. An optional `types` filter narrows delivery to the listed event
+   * types without affecting other subscribers.
+   */
+  subscribe(
+    listener: (event: ExtensionApprovalAlarmEvent) => void,
+    options: ExtensionApprovalAlarmSubscriptionOptions = {},
+  ): () => void {
     if (typeof listener !== 'function') {
       throw new ConfigError('extensionApprovalAlarmStream.listener', 'must be a function');
     }
-    this.#subscribers.add(listener);
+    if (!isPlainObject(options)) {
+      throw new ConfigError(
+        'extensionApprovalAlarmStream.subscription',
+        'must be an object',
+      );
+    }
+    for (const key of Object.keys(options)) {
+      if (key !== 'types') {
+        throw new ConfigError(
+          `extensionApprovalAlarmStream.subscription.${key}`,
+          'is not a supported field',
+        );
+      }
+    }
+    const requested = options.types;
+    let types: ReadonlySet<ExtensionApprovalAlarmEventType> | null = null;
+    if (requested !== undefined) {
+      if (!Array.isArray(requested) || requested.length === 0) {
+        throw new ConfigError(
+          'extensionApprovalAlarmStream.subscription.types',
+          'must be a non-empty array of alarm event types',
+        );
+      }
+      for (const type of requested) {
+        if (
+          typeof type !== 'string' ||
+          !(EXTENSION_APPROVAL_ALARM_EVENT_TYPES as readonly string[]).includes(type)
+        ) {
+          throw new ConfigError(
+            'extensionApprovalAlarmStream.subscription.types',
+            `unsupported alarm event type ${JSON.stringify(type)}`,
+          );
+        }
+      }
+      types = new Set(requested);
+    }
+    const subscriber: (event: ExtensionApprovalAlarmEvent) => void =
+      types === null
+        ? listener
+        : (event) => {
+            if (types.has(event.type)) listener(event);
+          };
+    this.#subscribers.add(subscriber);
     return () => {
-      this.#subscribers.delete(listener);
+      this.#subscribers.delete(subscriber);
     };
   }
 }
