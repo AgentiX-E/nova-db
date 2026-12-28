@@ -11816,6 +11816,57 @@ document faces over committed ontology records, with an `ontology` startup block
   real-endpoint ablations and protocol E2E CI gates, RIF entailment and the G8 leaderboard,
   automatic default back-feeding and the npm release remain open.
 
+## D-N6ek corrections (snapshot listing, immutability locks and integrity verification)
+
+- **Scope.** `packages/node/src/http/storage-snapshot-lock.ts` (new) adds
+  `SNAPSHOT_LOCK_MAX_SECONDS` (315360000), `SNAPSHOT_LOCK_BODY_KEYS` (`seconds`),
+  the `SnapshotLockRequest` and `SnapshotLockOutcome` types, `parseSnapshotLockBody`,
+  `nextSnapshotLockUntil` and `isSnapshotLocked`. `storage-snapshots.ts` raises
+  `STORAGE_SNAPSHOTS_SCHEMA` to 4 (readable schemas 1, 2, 3 and 4), adds
+  `lockedUntil` (`ISO timestamp | null`, legacy default `null`) to descriptors, and adds
+  `list(tenant)` and `lock(tenant, snapshotId, lockedUntil)` to `SnapshotCatalog`.
+  `server.ts` adds `GET /snapshots`, `POST /snapshots/{id}/lock` and
+  `POST /snapshots/{id}/verify`, checks active locks in `DELETE /snapshots/{id}`, and
+  extracts one `loadSnapshotDocument` helper shared by restore and verify. `errors.ts`
+  adds `E_SNAPSHOT_LOCKED` (409, not retryable). `index.ts` re-exports the new module.
+- **Semantics and boundaries.** `POST /snapshots/{id}/lock` accepts only `seconds`, an
+  integer in 1..315360000. The effective deadline is the later of the existing
+  `lockedUntil` and `now + seconds`; `extended` is true only when the deadline moved, so
+  a shorter or equal request is a persisted no-op that returns the current deadline.
+  Locks only apply to active snapshots: unknown, foreign-tenant and tombstoned
+  snapshots answer `404 E_NOT_FOUND`. `DELETE /snapshots/{id}` answers
+  `409 E_SNAPSHOT_LOCKED` while `lockedUntil` is in the future and otherwise falls
+  through to the existing tombstone path; recycle is unaffected because locked
+  snapshots cannot be tombstoned. `GET /snapshots` lists only active snapshots of the
+  caller tenant ordered by snapshot sequence. `POST /snapshots/{id}/verify` requires an
+  empty object body, reuses the restore download path (size, SHA-256, codec decode,
+  document parse, identity and definition checks) and returns chunk, byte and entry
+  counts without writing to the engine. Restore keeps its previous responses and error
+  codes because both routes share the same loader.
+- **Tests and evidence.** `storage-snapshot-lock.test.ts` adds 3 real unit tests;
+  `storage-snapshots.test.ts` adds schema 4 assertions, `lockedUntil` corrupt-state and
+  legacy-default cases, and a listing/lock persistence and rollback test;
+  `storage-snapshots-http.test.ts` adds 2 real HTTP tests (listing, lock matrix,
+  extension/no-op, refusal, expiry, recycle with shared objects, verify success and
+  errors; tampered and missing chunk verification); the codec HTTP test verifies
+  encrypted snapshots on the right, missing and wrong key paths. `npm run verify`
+  reports **1816** tests (1815 pass, 1 `psql` skip, 0 fail), 185/185 files at or above
+  95 percent on all four dimensions (144 at 100 percent; `storage-snapshot-lock.ts`
+  100/100/100/100, `storage-snapshots.ts` 100/100/100/99.74, `server.ts`
+  99.42/99.42/100/98.44), total lines 99.83 / statements 99.83 / functions 99.95 /
+  branches 99.35 percent, lint 442 modules clean and layout gate 11 packages with zero
+  deviations.
+- **Honest remaining.** Multipart and resumable upload with checksum/ETag conditional
+  writes, scheduled snapshot capture and retention-policy scheduling, point-in-time
+  recovery, KMS envelope encryption and key rotation, zstd compression and CDC tuning
+  benchmarks, GCS XML API and service-account token exchange, Azure SAS/Entra ID,
+  remote archive segment indexing, tier migration execution and lifecycle timers,
+  storage leases and rollback recovery, snapshot operation HITL approval gates and a
+  Workbench storage panel, policy templates and SuperAdmin controls, network-level
+  consensus, the remaining D-O3 gates, real-endpoint ablations and protocol E2E CI
+  gates, RIF entailment and the G8 leaderboard, automatic default back-feeding and the
+  npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
