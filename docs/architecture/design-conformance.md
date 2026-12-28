@@ -11113,6 +11113,76 @@ document faces over committed ontology records, with an `ontology` startup block
   RIF entailment and the G8 public leaderboard, automatic product default back-feeding and
   the npm release remain open.
 
+## D-N6dz corrections (Encrypted alarm archive, cursor rehydration and jittered maintenance)
+
+- **Problem observed.** Alarm archive segments were compressed and locked against
+  concurrent writers (D-N6ds), but they were stored in plaintext on disk with no
+  integrity digest, archived events could only be read back through the archive query
+  and never re-entered the active stream after journal loss, and the maintenance loop
+  ran on a fixed `setInterval` with no jitter against synchronized runs and no backoff
+  after repeated archive failures.
+- **Implementation.** `extension-alarm-archive.ts` adds
+  `ExtensionAlarmArchiveEncryption` (`'none'`/`'aes-256-gcm'`),
+  `DEFAULT_EXTENSION_ALARM_ARCHIVE_ENCRYPTION`, `EXTENSION_ALARM_ARCHIVE_ENCRYPTION_KEY_BYTES`
+  (32), `DEFAULT/MIN/MAX_EXTENSION_ALARM_MAINTENANCE_JITTER_RATIO` (0.2/0/1),
+  `DEFAULT/MIN/MAX_EXTENSION_ALARM_MAINTENANCE_BACKOFF_MAX_MS` (300000/20/86400000) and
+  `computeExtensionAlarmMaintenanceDelayMs`. `ExtensionApprovalAlarmArchive` accepts an
+  optional `encryptionKey` (32-byte `Uint8Array` or 64 hexadecimal characters), validates
+  it through `ConfigError('extensionApprovalAlarmArchive.encryptionKey')`, exposes an
+  `encryption` getter, appends encrypted segments as
+  `alarm-archive-<firstSeq>-<lastSeq>.jsonl.enc` or `.jsonl.gz.enc` using AES-256-GCM with
+  a random 12-byte nonce and the segment file name as additional authenticated data, and
+  reports `encrypted` and a SHA-256 `digest` of the stored bytes on every readable segment.
+  The scanner detects encryption and compression by suffix, decrypts only when a key is
+  configured, skips missing keys, wrong keys, tampered payloads, renamed copies and
+  malformed headers, and still accepts plain and gzip segments beside encrypted ones.
+  `ExtensionApprovalAlarmMaintainer` accepts `jitterRatio`, `backoffMaxMs`, `now` and
+  `random`, schedules chained timeouts instead of `setInterval`, jitters every delay
+  symmetrically, doubles the delay for each consecutive failed run up to
+  `max(intervalMs, backoffMaxMs)` without going below `intervalMs`, resets the streak on a
+  clean run, and reports `jitterRatio`, `backoffMaxMs`, `consecutiveFailures` and
+  `nextRunAt` from `status()`.
+  `ExtensionLifecycleSurfaceOptions` adds `approvalAlarmArchiveEncryptionKey`,
+  `approvalAlarmMaintenanceJitterRatio` and `approvalAlarmMaintenanceBackoffMaxMs` (all
+  requiring `approvalAlarmArchiveDirectory`), `ExtensionApprovalAlarmArchiveStatus` adds
+  `encryption`, and `rehydrateApprovalAlarmArchive(query)` ingests one archived page into
+  the active stream (idempotently merging by sequence, persisting newly ingested events to
+  the journal, notifying subscribers) and returns `{scanned, rehydrated, more}` or refuses
+  with `E_EXTENSION_LIFECYCLE_UNAVAILABLE` without an archive. `NovaServerOptions.extensionAlarmArchive`
+  accepts `encryptionKey`, `jitterRatio` and `backoffMaxMs`, and the server serves
+  `POST /control/extensions/lifecycle/approvals/alarms/archive/rehydrate` with the archive
+  query keys. `index.ts` exports the new constants, helper and types.
+- **Semantics and boundaries.** Encryption keys are parsed on construction, never stored
+  in status or logs; encrypted files begin with `NAE1` followed by nonce, authentication
+  tag and ciphertext. A segment copy under another valid file name fails GCM
+  authentication because the name is bound as AAD, while password rotation is not
+  implicit: segments written under an old key are skipped rather than re-encrypted.
+  Rehydration treats archived pages as input to the stream's existing idempotent merge, so
+  conflicts with a different retained payload still refuse with `E_VALIDATION_FAILED`,
+  `rehydrated` counts only newly ingested events, and events older than the active
+  retention window notify subscribers and journal once but are not retained in the replay
+  window. Backoff never shortens below the configured interval even when `backoffMaxMs`
+  is smaller, and normal jitter is capped at the maximum maintenance interval.
+- **Tests and evidence.** `packages/node/test/extension-alarm-archive.test.ts` grows from
+  10 to 14 real tests: key validation, encrypted gzip and plain segments, `NAE1`
+  inspection, digest equality, mixed plain/gzip/encrypted reads, cross-tier dedupe,
+  wrong/missing/tampered/renamed segment skipping, duplicate and out-of-order segment
+  timestamps, blocked temporary path cleanup and encrypted pruning; lifecycle rehydration
+  paging, subscriber notification, journal persistence, idempotent replay, option
+  validation and no-archive refusal; pure jitter/backoff computation, real chained timer
+  failure growth and recovery, `nextRunAt` and failure precedence; and real HTTP status
+  encryption/backoff fields, rehydration pages, repeat idempotency, replay convergence
+  and query validation. `npm run verify` exits 0 with 1713 tests (1712 pass, 1 `psql`
+  skip, 0 fail), 175/175 files at or above 95 percent on all four dimensions (138 files
+  at 100 percent; `extension-alarm-archive.ts` 99.21/99.21/100/98.35), lint clean across
+  412 modules and layout gate 11 packages with zero deviations.
+- **Honest remaining.** Object-storage tiering and remote segment indexing, cross-node
+  lease coordination, rollback and execution recovery with log TTL, policy templates and
+  the SuperAdmin control plane, network-level consensus and the real Raft assembler, the
+  remaining D-O3 package gates, real-endpoint ablations and protocol E2E matrix CI gates,
+  RIF entailment and the G8 public leaderboard, automatic product default back-feeding and
+  the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
