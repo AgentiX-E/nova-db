@@ -76,6 +76,11 @@ import {
   snapshotChunkReferenceKey,
   snapshotContentKey,
 } from './storage-snapshot-dedup.ts';
+import {
+  isSnapshotLocked,
+  nextSnapshotLockUntil,
+  parseSnapshotLockBody,
+} from './storage-snapshot-lock.ts';
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
   createWorkbenchGateway,
@@ -1137,6 +1142,104 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     fsync: config.storage.fsync,
     limits: config.limits,
   });
+  const loadSnapshotDocument = async (descriptor: SnapshotDescriptor, tenant: string) => {
+    const snapshotId = descriptor.snapshotId;
+    if (descriptor.encryption === 'aes-256-gcm' && snapshotCodec.encryptionKey === null) {
+      throw new NovaError(
+        'E_SNAPSHOT_KEY_UNAVAILABLE',
+        `snapshot ${snapshotId} is encrypted and no snapshot encryption key is configured`,
+        { snapshotId },
+      );
+    }
+    const backend = objectStoreRegistry.backend(descriptor.backendId);
+    if (backend === null) {
+      throw new NovaError(
+        'E_SNAPSHOT_BACKEND_UNAVAILABLE',
+        `object store backend ${descriptor.backendId} is not registered`,
+        { snapshotId, backendId: descriptor.backendId },
+      );
+    }
+    const definition = engine.getTable(descriptor.table, tenant);
+    const encryptionKey = snapshotCodec.encryptionKey;
+    const tempDir = mkdtempSync(join(tmpdir(), 'novadb-snapshot-read-'));
+    let documentText: string;
+    try {
+      const pieces: Buffer[] = [];
+      for (let position = 0; position < descriptor.chunks.length; position += 1) {
+        const chunk = descriptor.chunks[position]!;
+        const targetPath = join(tempDir, `read-${position}.json`);
+        try {
+          await backend.download(chunk.key, targetPath);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new NovaError(
+            'E_SNAPSHOT_READ_FAILED',
+            `snapshot chunk ${chunk.index} download failed: ${detail}`,
+            { snapshotId, chunk: chunk.index },
+          );
+        }
+        let data: Buffer;
+        try {
+          data = readFileSync(targetPath);
+        } catch {
+          throw new NovaError(
+            'E_SNAPSHOT_CORRUPT',
+            `snapshot chunk ${chunk.index} is missing after download`,
+            { snapshotId, chunk: chunk.index },
+          );
+        }
+        if (data.length !== chunk.bytes) {
+          throw new NovaError(
+            'E_SNAPSHOT_CORRUPT',
+            `snapshot chunk ${chunk.index} size does not match the descriptor`,
+            { snapshotId, chunk: chunk.index },
+          );
+        }
+        const digest = createHash('sha256').update(data).digest('hex');
+        if (digest !== chunk.sha256) {
+          throw new NovaError(
+            'E_SNAPSHOT_CORRUPT',
+            `snapshot chunk ${chunk.index} digest does not match the descriptor`,
+            { snapshotId, chunk: chunk.index },
+          );
+        }
+        pieces.push(
+          decodeSnapshotChunk(data, {
+            snapshotId,
+            index: chunk.index,
+            compression: descriptor.compression,
+            encryption: descriptor.encryption,
+            iv: chunk.iv ?? null,
+            tag: chunk.tag ?? null,
+            encryptionKey,
+          }),
+        );
+      }
+      documentText = Buffer.concat(pieces).toString('utf8');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+    const document = parseSnapshotDocument(documentText);
+    if (
+      document.lsn !== descriptor.lsn ||
+      document.revision !== descriptor.revision ||
+      document.table.name !== descriptor.table
+    ) {
+      throw new NovaError(
+        'E_SNAPSHOT_CORRUPT',
+        'snapshot document identity does not match the descriptor',
+        { snapshotId },
+      );
+    }
+    if (canonicalJson(document.table.key) !== canonicalJson(definition.key)) {
+      throw new NovaError(
+        'E_SNAPSHOT_DEFINITION_MISMATCH',
+        `snapshot key schema does not match table ${descriptor.table}`,
+        { snapshotId, table: descriptor.table },
+      );
+    }
+    return { document, definition };
+  };
   const extensionLifecycle =
     extensionLifecycleSettings === null || options.extensionLifecycle === undefined
       ? null
@@ -1708,6 +1811,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       chunking: request.chunking,
       parentSnapshotId,
       reusedChunks,
+      lockedUntil: null,
       chunks: Object.freeze(records),
       bytes: records.reduce((total, chunk) => total + chunk.bytes, 0),
       createdAt: snapshotCatalog.timestamp(),
@@ -1727,6 +1831,15 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         reusedChunks,
         bytes: descriptor.bytes,
       },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/snapshots', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      results: { snapshots: snapshotCatalog.list(ctx.tenant) },
       applied: engine.lsn,
     };
   });
@@ -1813,6 +1926,57 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 200, results: { recycled, failed }, applied: engine.lsn };
   });
 
+  router.add('POST', '/snapshots/:id/verify', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const snapshotId = params.id!;
+    const descriptor = snapshotCatalog.active(ctx.tenant, snapshotId);
+    if (descriptor === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot ${snapshotId} not found`);
+    }
+    const { document } = await loadSnapshotDocument(descriptor, ctx.tenant);
+    return {
+      status: 200,
+      results: {
+        snapshotId,
+        table: descriptor.table,
+        lsn: descriptor.lsn,
+        revision: descriptor.revision,
+        chunks: descriptor.chunks.length,
+        bytes: descriptor.bytes,
+        entries: document.entries.length,
+        verified: true,
+      },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/snapshots/:id/lock', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const request = parseSnapshotLockBody(ctx.body);
+    const snapshotId = params.id!;
+    const descriptor = snapshotCatalog.active(ctx.tenant, snapshotId);
+    if (descriptor === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot ${snapshotId} not found`);
+    }
+    const outcome = nextSnapshotLockUntil(descriptor.lockedUntil, Date.now(), request.seconds);
+    const updated = outcome.extended
+      ? snapshotCatalog.lock(ctx.tenant, snapshotId, outcome.lockedUntil)
+      : descriptor;
+    if (updated === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot ${snapshotId} not found`);
+    }
+    return {
+      status: 200,
+      results: {
+        snapshotId,
+        lockedUntil: updated.lockedUntil,
+        extended: outcome.extended,
+      },
+      applied: engine.lsn,
+    };
+  });
+
   router.add('POST', '/snapshots/:id/restore', async (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     requireEmptyBody(ctx.body);
@@ -1821,100 +1985,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     if (descriptor === null) {
       throw new NovaError('E_NOT_FOUND', `snapshot ${snapshotId} not found`);
     }
-    if (descriptor.encryption === 'aes-256-gcm' && snapshotCodec.encryptionKey === null) {
-      throw new NovaError(
-        'E_SNAPSHOT_KEY_UNAVAILABLE',
-        `snapshot ${snapshotId} is encrypted and no snapshot encryption key is configured`,
-        { snapshotId },
-      );
-    }
-    const backend = objectStoreRegistry.backend(descriptor.backendId);
-    if (backend === null) {
-      throw new NovaError(
-        'E_SNAPSHOT_BACKEND_UNAVAILABLE',
-        `object store backend ${descriptor.backendId} is not registered`,
-        { snapshotId, backendId: descriptor.backendId },
-      );
-    }
-    const definition = engine.getTable(descriptor.table, ctx.tenant);
-    const encryptionKey = snapshotCodec.encryptionKey;
-    const tempDir = mkdtempSync(join(tmpdir(), 'novadb-snapshot-restore-'));
-    let documentText: string;
-    try {
-      const pieces: Buffer[] = [];
-      for (let position = 0; position < descriptor.chunks.length; position += 1) {
-        const chunk = descriptor.chunks[position]!;
-        const targetPath = join(tempDir, `restore-${position}.json`);
-        try {
-          await backend.download(chunk.key, targetPath);
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          throw new NovaError(
-            'E_SNAPSHOT_READ_FAILED',
-            `snapshot chunk ${chunk.index} download failed: ${detail}`,
-            { snapshotId, chunk: chunk.index },
-          );
-        }
-        let data: Buffer;
-        try {
-          data = readFileSync(targetPath);
-        } catch {
-          throw new NovaError(
-            'E_SNAPSHOT_CORRUPT',
-            `snapshot chunk ${chunk.index} is missing after download`,
-            { snapshotId, chunk: chunk.index },
-          );
-        }
-        if (data.length !== chunk.bytes) {
-          throw new NovaError(
-            'E_SNAPSHOT_CORRUPT',
-            `snapshot chunk ${chunk.index} size does not match the descriptor`,
-            { snapshotId, chunk: chunk.index },
-          );
-        }
-        const digest = createHash('sha256').update(data).digest('hex');
-        if (digest !== chunk.sha256) {
-          throw new NovaError(
-            'E_SNAPSHOT_CORRUPT',
-            `snapshot chunk ${chunk.index} digest does not match the descriptor`,
-            { snapshotId, chunk: chunk.index },
-          );
-        }
-        pieces.push(
-          decodeSnapshotChunk(data, {
-            snapshotId,
-            index: chunk.index,
-            compression: descriptor.compression,
-            encryption: descriptor.encryption,
-            iv: chunk.iv ?? null,
-            tag: chunk.tag ?? null,
-            encryptionKey,
-          }),
-        );
-      }
-      documentText = Buffer.concat(pieces).toString('utf8');
-    } finally {
-      rmSync(tempDir, { recursive: true, force: true });
-    }
-    const document = parseSnapshotDocument(documentText);
-    if (
-      document.lsn !== descriptor.lsn ||
-      document.revision !== descriptor.revision ||
-      document.table.name !== descriptor.table
-    ) {
-      throw new NovaError(
-        'E_SNAPSHOT_CORRUPT',
-        'snapshot document identity does not match the descriptor',
-        { snapshotId },
-      );
-    }
-    if (canonicalJson(document.table.key) !== canonicalJson(definition.key)) {
-      throw new NovaError(
-        'E_SNAPSHOT_DEFINITION_MISMATCH',
-        `snapshot key schema does not match table ${descriptor.table}`,
-        { snapshotId, table: descriptor.table },
-      );
-    }
+    const { document, definition } = await loadSnapshotDocument(descriptor, ctx.tenant);
     const current = engine.readAll(descriptor.table, ctx.tenant);
     const mutations = planSnapshotRestore(document.entries, current);
     let applied = engine.lsn;
@@ -1935,9 +2006,18 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   router.add('DELETE', '/snapshots/:id', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     requireEmptyBody(ctx.body);
-    const descriptor = snapshotCatalog.tombstone(ctx.tenant, params.id!);
+    const snapshotId = params.id!;
+    const active = snapshotCatalog.active(ctx.tenant, snapshotId);
+    if (active !== null && isSnapshotLocked(active.lockedUntil, Date.now())) {
+      throw new NovaError(
+        'E_SNAPSHOT_LOCKED',
+        `snapshot ${snapshotId} is locked until ${active.lockedUntil}`,
+        { snapshotId, lockedUntil: active.lockedUntil },
+      );
+    }
+    const descriptor = snapshotCatalog.tombstone(ctx.tenant, snapshotId);
     if (descriptor === null) {
-      throw new NovaError('E_NOT_FOUND', `snapshot ${params.id} not found`);
+      throw new NovaError('E_NOT_FOUND', `snapshot ${snapshotId} not found`);
     }
     return {
       status: 200,

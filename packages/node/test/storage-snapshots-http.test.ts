@@ -1308,3 +1308,181 @@ test('recycle keeps shared content-addressed objects until the last reference ex
     await ts.close();
   }
 });
+
+test('snapshot listing, immutability locks and integrity verification cover the lifecycle', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const ts = await startServer({ registry, tiers: S3_ARCHIVE_TIERS });
+  try {
+    await createTable(ts.base, 'orders', { archiveRetentionSeconds: 0 });
+    await createTable(ts.base, 'other');
+    const lsn = await seedRows(ts.base, 'orders', [
+      { pk: 'a', value: { n: 1 } },
+      { pk: 'b', value: { n: 2 } },
+    ]);
+
+    const emptyList = await call(ts.base, 'GET', '/snapshots');
+    assertOk(emptyList);
+    assert.deepEqual(resultsOf(emptyList), { snapshots: [] });
+
+    const first = await call(ts.base, 'POST', '/snapshots', { table: 'orders', lsn, chunks: 1 });
+    assertOk(first);
+    assert.equal(resultsOf(first)['snapshotId'], 's1');
+    const second = await call(ts.base, 'POST', '/snapshots', { table: 'orders', lsn, chunks: 1 });
+    assertOk(second);
+    assert.equal(resultsOf(second)['snapshotId'], 's2');
+    assert.equal(resultsOf(second)['reusedChunks'], 1);
+    const otherTable = await call(ts.base, 'POST', '/snapshots', {
+      table: 'other',
+      lsn: await currentLsn(ts.base, 'other'),
+      chunks: 1,
+    });
+    assertOk(otherTable);
+    assert.equal(resultsOf(otherTable)['snapshotId'], 's3');
+
+    const listed = await call(ts.base, 'GET', '/snapshots');
+    assertOk(listed);
+    const snapshots = resultsOf(listed)['snapshots'] as Record<string, unknown>[];
+    assert.deepEqual(
+      snapshots.map((entry) => entry['snapshotId']),
+      ['s1', 's2', 's3'],
+    );
+    assert.ok(snapshots.every((entry) => entry['lockedUntil'] === null));
+
+    const invalidLockBodies: Array<unknown[] | undefined> = [
+      undefined,
+      [{}],
+      [{ seconds: 0 }],
+      [{ seconds: 1.5 }],
+      [{ seconds: '60' }],
+      [{ seconds: 60, extra: true }],
+    ];
+    for (const entry of invalidLockBodies) {
+      const result =
+        entry === undefined
+          ? await call(ts.base, 'POST', '/snapshots/s1/lock')
+          : await call(ts.base, 'POST', '/snapshots/s1/lock', entry[0]);
+      assertProblem(result, 400, 'E_VALIDATION_FAILED');
+    }
+    assertProblem(
+      await call(ts.base, 'POST', '/snapshots/s9/lock', { seconds: 60 }),
+      404,
+      'E_NOT_FOUND',
+    );
+
+    const locked = await call(ts.base, 'POST', '/snapshots/s1/lock', { seconds: 60 });
+    assertOk(locked);
+    const lockedResults = resultsOf(locked);
+    assert.equal(lockedResults['snapshotId'], 's1');
+    assert.equal(lockedResults['extended'], true);
+    const deadline = lockedResults['lockedUntil'] as string;
+    assert.ok(Date.parse(deadline) > Date.now());
+    assert.equal(
+      resultsOf(await call(ts.base, 'GET', '/snapshots/s1'))['lockedUntil'],
+      deadline,
+    );
+
+    const later = await call(ts.base, 'POST', '/snapshots/s1/lock', { seconds: 120 });
+    assertOk(later);
+    assert.equal(resultsOf(later)['extended'], true);
+    const laterDeadline = resultsOf(later)['lockedUntil'] as string;
+    assert.ok(Date.parse(laterDeadline) > Date.parse(deadline));
+
+    const shorter = await call(ts.base, 'POST', '/snapshots/s1/lock', { seconds: 1 });
+    assertOk(shorter);
+    assert.deepEqual(resultsOf(shorter), {
+      snapshotId: 's1',
+      lockedUntil: laterDeadline,
+      extended: false,
+    });
+
+    assertProblem(await call(ts.base, 'DELETE', '/snapshots/s1'), 409, 'E_SNAPSHOT_LOCKED');
+    assertOk(await call(ts.base, 'GET', '/snapshots/s1'));
+
+    const descriptor = resultsOf(await call(ts.base, 'GET', '/snapshots/s1'));
+    const verified = await call(ts.base, 'POST', '/snapshots/s1/verify', {});
+    assertOk(verified);
+    assert.deepEqual(resultsOf(verified), {
+      snapshotId: 's1',
+      table: 'orders',
+      lsn,
+      revision: descriptor['revision'],
+      chunks: 1,
+      bytes: descriptor['bytes'],
+      entries: 2,
+      verified: true,
+    });
+    assertProblem(await call(ts.base, 'POST', '/snapshots/s9/verify'), 404, 'E_NOT_FOUND');
+    assertProblem(
+      await call(ts.base, 'POST', '/snapshots/s1/verify', { extra: 1 }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    const shortLock = await call(ts.base, 'POST', '/snapshots/s2/lock', { seconds: 1 });
+    assertOk(shortLock);
+    assert.equal(resultsOf(shortLock)['extended'], true);
+    assertProblem(await call(ts.base, 'DELETE', '/snapshots/s2'), 409, 'E_SNAPSHOT_LOCKED');
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    assertOk(await call(ts.base, 'DELETE', '/snapshots/s2'));
+    assertProblem(
+      await call(ts.base, 'POST', '/snapshots/s2/lock', { seconds: 60 }),
+      404,
+      'E_NOT_FOUND',
+    );
+
+    const recycled = await call(ts.base, 'POST', '/snapshots/recycle');
+    assertOk(recycled);
+    assert.deepEqual(resultsOf(recycled), { recycled: ['s2'], failed: [] });
+    assert.equal((await inner.list('snapshots/objects/')).length, 2);
+
+    const remaining = resultsOf(await call(ts.base, 'GET', '/snapshots'))[
+      'snapshots'
+    ] as Record<string, unknown>[];
+    assert.deepEqual(
+      remaining.map((entry) => entry['snapshotId']),
+      ['s1', 's3'],
+    );
+    assertProblem(await call(ts.base, 'DELETE', '/snapshots/s1'), 409, 'E_SNAPSHOT_LOCKED');
+  } finally {
+    await ts.close();
+  }
+});
+
+test('snapshot verification reports corrupt and unreadable chunks', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const ts = await startServer({ registry, tiers: S3_ARCHIVE_TIERS });
+  try {
+    await createTable(ts.base, 'orders');
+    const lsn = await seedRows(ts.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const created = await call(ts.base, 'POST', '/snapshots', { table: 'orders', lsn, chunks: 1 });
+    assertOk(created);
+    const descriptor = resultsOf(await call(ts.base, 'GET', '/snapshots/s1'));
+    const chunk = (descriptor['chunks'] as Record<string, unknown>[])[0]!;
+    const key = chunk['key'] as string;
+    const objects = memoryObjects(inner);
+    const original = objects.get(key);
+    assert.ok(original !== undefined);
+    const originalData = Buffer.from(original.data);
+
+    const tampered = Buffer.from('tampered', 'utf8');
+    original.data = tampered;
+    original.size = tampered.length;
+    assertProblem(await call(ts.base, 'POST', '/snapshots/s1/verify'), 409, 'E_SNAPSHOT_CORRUPT');
+
+    const sameSize = Buffer.alloc(originalData.length, 0x78);
+    original.data = sameSize;
+    original.size = sameSize.length;
+    assertProblem(await call(ts.base, 'POST', '/snapshots/s1/verify'), 409, 'E_SNAPSHOT_CORRUPT');
+
+    original.data = originalData;
+    original.size = originalData.length;
+    assertOk(await call(ts.base, 'POST', '/snapshots/s1/verify'));
+
+    objects.delete(key);
+    assertProblem(await call(ts.base, 'POST', '/snapshots/s1/verify'), 502, 'E_SNAPSHOT_READ_FAILED');
+  } finally {
+    await ts.close();
+  }
+});

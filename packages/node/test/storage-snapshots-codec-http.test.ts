@@ -214,6 +214,10 @@ test('snapshot codec compresses and encrypts chunks across restarts', async () =
     });
     await ts.close();
     ts = await startServer(registry, root, codec, false);
+    const verified = await call(ts.base, 'POST', '/snapshots/s1/verify', {});
+    assertOk(verified);
+    assert.equal(resultsOf(verified)['verified'], true);
+    assert.equal(resultsOf(verified)['entries'], 240);
     const restored = await call(ts.base, 'POST', '/snapshots/s1/restore', {});
     assertOk(restored);
     const restoredRows = await readRows(ts.base, 'orders');
@@ -237,6 +241,11 @@ test('snapshot codec compresses and encrypts chunks across restarts', async () =
       409,
       'E_SNAPSHOT_KEY_UNAVAILABLE',
     );
+    assertProblem(
+      await call(ts.base, 'POST', '/snapshots/s1/verify', {}),
+      409,
+      'E_SNAPSHOT_KEY_UNAVAILABLE',
+    );
   } finally {
     await ts.close();
   }
@@ -254,6 +263,11 @@ test('snapshot codec compresses and encrypts chunks across restarts', async () =
   try {
     assertProblem(
       await call(ts.base, 'POST', '/snapshots/s1/restore', {}),
+      409,
+      'E_SNAPSHOT_CORRUPT',
+    );
+    assertProblem(
+      await call(ts.base, 'POST', '/snapshots/s1/verify', {}),
       409,
       'E_SNAPSHOT_CORRUPT',
     );

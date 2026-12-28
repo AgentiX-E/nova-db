@@ -61,10 +61,10 @@ import type { StorageTierCatalog } from './storage-tiers.ts';
 export const STORAGE_SNAPSHOTS_FILE = 'storage-snapshots.json';
 
 /** Schema version written to the snapshot metadata document. */
-export const STORAGE_SNAPSHOTS_SCHEMA = 3;
+export const STORAGE_SNAPSHOTS_SCHEMA = 4;
 
 /** Schema versions accepted when loading an existing snapshot metadata document. */
-export const STORAGE_SNAPSHOTS_READABLE_SCHEMAS = Object.freeze([1, 2, 3] as const);
+export const STORAGE_SNAPSHOTS_READABLE_SCHEMAS = Object.freeze([1, 2, 3, 4] as const);
 
 /** Upper bound on snapshots and tombstones kept in one catalog. */
 export const MAX_STORAGE_SNAPSHOTS = 256;
@@ -114,6 +114,7 @@ const RECORD_KEYS = new Set([
   'chunking',
   'parentSnapshotId',
   'reusedChunks',
+  'lockedUntil',
   'chunks',
   'bytes',
   'createdAt',
@@ -148,6 +149,7 @@ export interface SnapshotDescriptor {
   readonly chunking: SnapshotChunking;
   readonly parentSnapshotId: string | null;
   readonly reusedChunks: number;
+  readonly lockedUntil: string | null;
   readonly chunks: readonly SnapshotChunkRecord[];
   readonly bytes: number;
   readonly createdAt: string;
@@ -198,7 +200,7 @@ export interface SnapshotCatalogOptions {
 }
 
 interface CatalogEntry {
-  readonly descriptor: SnapshotDescriptor;
+  descriptor: SnapshotDescriptor;
   deletedAt: string | null;
 }
 
@@ -762,6 +764,15 @@ function parsePersistedRecord(raw: unknown, path: string, nextSequence: number):
     }
   }
   const reusedChunks = reusedRaw === undefined ? 0 : reusedRaw;
+  const lockedUntilRaw = raw['lockedUntil'];
+  if (
+    lockedUntilRaw !== undefined &&
+    lockedUntilRaw !== null &&
+    !isIsoTimestamp(lockedUntilRaw)
+  ) {
+    stateCorrupt(`${path}.lockedUntil must be null or an ISO timestamp`);
+  }
+  const lockedUntil = lockedUntilRaw === undefined ? null : (lockedUntilRaw as string | null);
   const createdAt = raw['createdAt'];
   if (!isIsoTimestamp(createdAt)) stateCorrupt(`${path}.createdAt must be an ISO timestamp`);
   const retentionSeconds = raw['retentionSeconds'];
@@ -786,6 +797,7 @@ function parsePersistedRecord(raw: unknown, path: string, nextSequence: number):
     chunking,
     parentSnapshotId,
     reusedChunks,
+    lockedUntil,
     chunks: Object.freeze(chunks),
     bytes,
     createdAt,
@@ -902,6 +914,39 @@ export class SnapshotCatalog {
       }
     }
     return false;
+  }
+
+  /** Active descriptors of `tenant`, ordered by snapshot sequence ascending. */
+  list(tenant: string): readonly SnapshotDescriptor[] {
+    const descriptors: SnapshotDescriptor[] = [];
+    for (const entry of this.#entries.values()) {
+      if (entry.deletedAt !== null) continue;
+      if (entry.descriptor.tenant !== tenant) continue;
+      descriptors.push(entry.descriptor);
+    }
+    descriptors.sort(
+      (left, right) => Number(left.snapshotId.slice(1)) - Number(right.snapshotId.slice(1)),
+    );
+    return Object.freeze(descriptors);
+  }
+
+  /**
+   * Extend the immutability lock of an active snapshot. Returns the updated
+   * descriptor, or `null` when the snapshot is not active for `tenant`.
+   */
+  lock(tenant: string, snapshotId: string, lockedUntil: string): SnapshotDescriptor | null {
+    const entry = this.#activeEntry(tenant, snapshotId);
+    if (entry === null) return null;
+    const previous = entry.descriptor;
+    const updated: SnapshotDescriptor = Object.freeze({ ...previous, lockedUntil });
+    entry.descriptor = updated;
+    try {
+      this.#persist();
+    } catch (error) {
+      entry.descriptor = previous;
+      throw error;
+    }
+    return updated;
   }
 
   /** Most recent active descriptor of one tenant table, or `null`. */

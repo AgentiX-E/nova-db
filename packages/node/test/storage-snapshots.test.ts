@@ -116,6 +116,7 @@ function descriptorFixture(
     chunking: 'fixed',
     parentSnapshotId: null,
     reusedChunks: 0,
+    lockedUntil: null,
     chunks: [
       {
         index: 0,
@@ -696,7 +697,7 @@ test('snapshot catalog persists atomically with mode 0600 and reloads', () => {
     );
     assert.equal(statSync(file).mode & 0o777, 0o600);
     const written = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-    assert.equal(written['schema'], 3);
+    assert.equal(written['schema'], 4);
     assert.equal(written['nextSequence'], 2);
 
     const reloaded = new SnapshotCatalog({
@@ -756,7 +757,7 @@ test('snapshot catalog refuses corrupt state documents and reports I/O failures'
     (recordOf(state)['chunks'] as Record<string, unknown>[])[0]!;
   const mutate: Array<[string, (state: Record<string, unknown>) => void]> = [
     ['unknown state field', (state) => (state['extra'] = true)],
-    ['schema', (state) => (state['schema'] = 4)],
+    ['schema', (state) => (state['schema'] = 5)],
     ['schema type', (state) => (state['schema'] = '2')],
     ['nextSequence', (state) => (state['nextSequence'] = 0)],
     ['snapshots array', (state) => (state['snapshots'] = {})],
@@ -786,6 +787,8 @@ test('snapshot catalog refuses corrupt state documents and reports I/O failures'
     ['reusedChunks negative', (state) => (recordOf(state)['reusedChunks'] = -1)],
     ['reusedChunks above chunks', (state) => (recordOf(state)['reusedChunks'] = 2)],
     ['reusedChunks non-integer', (state) => (recordOf(state)['reusedChunks'] = 0.5)],
+    ['lockedUntil malformed', (state) => (recordOf(state)['lockedUntil'] = 'tomorrow')],
+    ['lockedUntil non-string', (state) => (recordOf(state)['lockedUntil'] = 5)],
     ['chunk iv without encryption', (state) => (chunkOf(state)['iv'] = 'a'.repeat(16))],
     ['chunk tag without encryption', (state) => (chunkOf(state)['tag'] = 'a'.repeat(22) + '==')],
     ['chunks array', (state) => (recordOf(state)['chunks'] = {})],
@@ -849,6 +852,7 @@ test('snapshot catalog reads legacy schema 1 records and persists codec metadata
     delete recordOfState(legacy)['chunking'];
     delete recordOfState(legacy)['parentSnapshotId'];
     delete recordOfState(legacy)['reusedChunks'];
+    delete recordOfState(legacy)['lockedUntil'];
     writeFileSync(file, JSON.stringify(legacy));
     const loaded = new SnapshotCatalog({ file });
     const descriptor = loaded.active('default', 's1');
@@ -857,16 +861,18 @@ test('snapshot catalog reads legacy schema 1 records and persists codec metadata
     assert.equal(descriptor?.chunking, 'fixed');
     assert.equal(descriptor?.parentSnapshotId, null);
     assert.equal(descriptor?.reusedChunks, 0);
+    assert.equal(descriptor?.lockedUntil, null);
     assert.equal(descriptor?.chunks[0]?.iv, undefined);
     loaded.tombstone('default', 's1');
     const written = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-    assert.equal(written['schema'], 3);
+    assert.equal(written['schema'], 4);
     const record = (written['snapshots'] as Record<string, unknown>[])[0]!;
     assert.equal(record['compression'], 'identity');
     assert.equal(record['encryption'], 'none');
     assert.equal(record['chunking'], 'fixed');
     assert.equal(record['parentSnapshotId'], null);
     assert.equal(record['reusedChunks'], 0);
+    assert.equal(record['lockedUntil'], null);
 
     const encrypted = descriptorFixture({
       compression: 'gzip',
@@ -1067,5 +1073,47 @@ test('snapshot catalog accepts cdc records beyond the fixed chunk limit and pers
     assert.equal(persisted['chunking'], 'cdc');
     assert.equal(persisted['parentSnapshotId'], 's9');
     assert.equal(persisted['reusedChunks'], 2);
+  });
+});
+
+test('snapshot catalog lists active snapshots and persists immutability locks', () => {
+  withFile((dir) => {
+    const file = join(dir, 'storage-snapshots.json');
+    const catalog = new SnapshotCatalog({ file });
+    catalog.nextSnapshotId();
+    catalog.add(descriptorFixture({ snapshotId: 's1', fencingToken: '1:5' }));
+    catalog.nextSnapshotId();
+    catalog.add(descriptorFixture({ snapshotId: 's2', fencingToken: '2:5', tenant: 'acme' }));
+    catalog.nextSnapshotId();
+    catalog.add(descriptorFixture({ snapshotId: 's3', fencingToken: '3:5' }));
+
+    assert.deepEqual(
+      catalog.list('default').map((descriptor) => descriptor.snapshotId),
+      ['s1', 's3'],
+    );
+    assert.deepEqual(catalog.list('acme').map((descriptor) => descriptor.snapshotId), ['s2']);
+    assert.deepEqual(catalog.list('missing'), []);
+
+    const locked = catalog.lock('default', 's1', '2027-01-01T00:00:00.000Z');
+    assert.equal(locked?.snapshotId, 's1');
+    assert.equal(locked?.lockedUntil, '2027-01-01T00:00:00.000Z');
+    assert.equal(catalog.active('default', 's1')?.lockedUntil, '2027-01-01T00:00:00.000Z');
+    assert.equal(catalog.lock('default', 's9', '2027-01-01T00:00:00.000Z'), null);
+    assert.equal(catalog.lock('default', 's2', '2027-01-01T00:00:00.000Z'), null);
+    catalog.tombstone('default', 's3');
+    assert.equal(catalog.lock('default', 's3', '2027-01-01T00:00:00.000Z'), null);
+    assert.deepEqual(
+      catalog.list('default').map((descriptor) => descriptor.snapshotId),
+      ['s1'],
+    );
+
+    const reloaded = new SnapshotCatalog({ file });
+    assert.equal(reloaded.active('default', 's1')?.lockedUntil, '2027-01-01T00:00:00.000Z');
+    rmSync(dir, { recursive: true, force: true });
+    assert.throws(
+      () => reloaded.lock('default', 's1', '2028-01-01T00:00:00.000Z'),
+      code('E_SNAPSHOT_STATE_FAILED'),
+    );
+    assert.equal(reloaded.active('default', 's1')?.lockedUntil, '2027-01-01T00:00:00.000Z');
   });
 });

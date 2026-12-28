@@ -994,6 +994,15 @@ export {
   snapshotContentKey,
   type SnapshotChunking,
 } from './http/storage-snapshot-dedup.ts';
+export {
+  SNAPSHOT_LOCK_BODY_KEYS,
+  SNAPSHOT_LOCK_MAX_SECONDS,
+  isSnapshotLocked,
+  nextSnapshotLockUntil,
+  parseSnapshotLockBody,
+  type SnapshotLockOutcome,
+  type SnapshotLockRequest,
+} from './http/storage-snapshot-lock.ts';
 export { Router, type RouteMatch, type RouteMiss } from './http/router.ts';
 export { chainDigest, nodeDurableFileSystem } from '@agentix-e/db-node/audit';
 export { createMonotonicClock } from '@agentix-e/db-node/core';

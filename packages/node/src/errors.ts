@@ -71,6 +71,7 @@ export type NovaErrorCode =
   | 'E_SNAPSHOT_BACKEND_UNAVAILABLE'
   | 'E_SNAPSHOT_KEY_UNAVAILABLE'
   | 'E_SNAPSHOT_PARENT_INVALID'
+  | 'E_SNAPSHOT_LOCKED'
   | 'E_FEDERATION_FORBIDDEN'
   | 'E_FEDERATION_PROTOCOL'
   | 'E_FEDERATION_QUOTA_EXCEEDED'
@@ -431,6 +432,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_SNAPSHOT_PARENT_INVALID: {
     status: 409,
     title: 'Snapshot parent reference is invalid',
+    retryable: false,
+  },
+  E_SNAPSHOT_LOCKED: {
+    status: 409,
+    title: 'Snapshot is locked by an immutability window',
     retryable: false,
   },
   E_FEDERATION_FORBIDDEN: {
