@@ -11183,6 +11183,61 @@ document faces over committed ontology records, with an `ontology` startup block
   RIF entailment and the G8 public leaderboard, automatic product default back-feeding and
   the npm release remain open.
 
+## D-N6ea corrections (Object store registry, declarative locations and deterministic arbitration)
+
+- **Problem observed.** The storage placement contract defines declarative target locations
+  and deterministic multi-backend arbitration over the frozen six-method `IStorageBackend`,
+  but the product had no registry, no location parser and no audit surface: custom storage
+  implementations could not be injected, `x-` extension schemes had no fail-closed admission
+  rule, and backend selection had no tie-breaking contract.
+- **Implementation.** `packages/node/src/http/storage-registry.ts` adds `STORAGE_TIER_IDS`,
+  `OBJECT_STORE_BUILTIN_SCHEMES`, `MAX_OBJECT_STORE_BACKENDS` (64),
+  `MAX_OBJECT_STORE_BACKEND_SCHEMES` (16), `MAX_OBJECT_STORE_LOCATION_LENGTH` (2048),
+  `MAX_OBJECT_STORE_PREFIX_LENGTH` (1024), `MAX_OBJECT_STORE_LOCATION_QUERY_KEYS` (32),
+  `parseObjectStoreLocation`, `isObjectStoreScheme` and `ObjectStoreRegistry` with the
+  `ObjectStoreLocation`, `ObjectStoreBackendRegistration`, `ObjectStoreBackendSummary`,
+  `ObjectStoreResolution`, `ObjectStoreResolutionReason` and `ObjectStoreResolveRequest`
+  types. Locations parse into frozen `{scheme, bucket, prefix, region, query}` values with
+  lower-cased schemes, built-in or `x-` schemes only, strict file-host/path rules, bucket
+  validation for non-file schemes, traversal and encoded-separator rejection, control
+  character rejection, per-segment percent decoding, sorted query keys and `region`
+  projection. `ObjectStoreRegistry` validates backend descriptors, stores frozen summaries,
+  lists them sorted with a deterministic code-unit comparator, returns backend instances
+  through `backend(name)`, freezes explicitly or on the first `resolve` call, and resolves by
+  priority, configuration epoch and global epoch with `E_TIE_BROKEN` on exact ties and
+  `E_NO_BACKEND` when no backend claims the scheme. `server.ts` adds
+  `NovaServerOptions.objectStoreRegistry` (`ConfigError('objectStoreRegistry')` otherwise),
+  the `storage` capability bit, `GET /admin/storage/backends` and
+  `POST /admin/storage/resolve`; `errors.ts` registers `E_LOCATION_MALFORMED` (400),
+  `E_BUCKET_REQUIRED` (400), `E_SCHEME_UNKNOWN` (400), `E_NO_BACKEND` (503),
+  `E_TIE_BROKEN` (409), `E_DUPLICATE_BACKEND` (409) and `E_REGISTRY_FROZEN` (409).
+  `index.ts` exports the module surface.
+- **Semantics and boundaries.** Registration is open until the first resolution, which
+  freezes first so a rejected resolution can never be followed by a registration that
+  changes its meaning; listings and resolutions return frozen values, and listings never
+  serialize backend internals. `file` locations have `bucket: null`, forbid a host and a
+  root-only path, and reject trailing slashes; bucket schemes accept an empty prefix for
+  the bucket root. Query keys are sorted and duplicate keys are refused; unknown schemes
+  without the `x-` prefix fail at parse time, while valid `x-` schemes with no registered
+  backend fail with `E_NO_BACKEND`. A tie on all three ranking fields is always refused,
+  never broken by name or registration order; names only order non-top ties in listings
+  and candidate arrays. Storage tier configuration, table-level archive overrides and
+  snapshot execution are not implemented yet and remain on the same contract.
+- **Tests and evidence.** `packages/node/test/storage-registry.test.ts` adds six real
+  tests covering scheme parsing, the rejection matrix, registration validation and
+  freeze paths, ranking and tie refusal, a real filesystem backend round trip and real
+  HTTP routes with an injected registry. `npm run verify` exits 0 with **1719** tests
+  (1718 pass, 1 `psql` skip, 0 fail), 176/176 files at or above 95 percent on all four
+  dimensions (139 files at 100 percent; `storage-registry.ts` 100/100/100/100), lint
+  clean across 414 modules and layout gate 11 packages with zero deviations.
+- **Honest remaining.** Storage tier declarations and `/admin/storage/tiers`, table-level
+  archive location overrides with `backendPriority`, snapshot creation/restore/physical
+  recycle, remote segment indexing, alarm stream leases, rollback/execution recovery,
+  policy templates, the SuperAdmin control plane, network-level consensus, the remaining
+  D-O3 package gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment
+  and the G8 leaderboard, automatic product default back-feeding and the npm release
+  remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
