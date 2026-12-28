@@ -145,6 +145,13 @@ import {
 } from './extension-alarm-stream.ts';
 import type { ExtensionApprovalAlarmReplicationConfig } from './extension-alarm-replication.ts';
 import {
+  DEFAULT_EXTENSION_ALARM_ARCHIVE_RETENTION_MS,
+  DEFAULT_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
+  EXTENSION_ALARM_ARCHIVE_DIRECTORY,
+  EXTENSION_ALARM_ARCHIVE_QUERY_KEYS,
+  parseExtensionApprovalAlarmArchiveQuery,
+} from './extension-alarm-archive.ts';
+import {
   EXTENSION_APPROVAL_FILE,
   EXTENSION_LIFECYCLE_CHECKPOINT_FILE,
   EXTENSION_LIFECYCLE_QUERY_KEYS,
@@ -803,6 +810,13 @@ export interface NovaServerOptions {
    * `extensionLifecycle` and is ignored without it.
    */
   readonly extensionAlarmFederation?: ExtensionAlarmFederationOptions;
+  /**
+   * Tiered alarm archive and background disk maintenance: reclaimed events are
+   * archived under `dataDir` before the journal is pruned and expired archive
+   * segments are removed on the maintenance interval. Requires
+   * `extensionLifecycle` and is ignored without it.
+   */
+  readonly extensionAlarmArchive?: ExtensionAlarmArchiveOptions;
 }
 
 /** Shared alarm sequencing and remote alarm replication for one node. */
@@ -811,6 +825,16 @@ export interface ExtensionAlarmFederationOptions {
   readonly sequenceLedgerFile?: string;
   /** Remote alarm streams replicated into this node; omitted disables replication. */
   readonly replication?: ExtensionApprovalAlarmReplicationConfig;
+}
+
+/** Tiered alarm archive bounds for one server instance. */
+export interface ExtensionAlarmArchiveOptions {
+  /** Set `false` to disable tiered alarm archival and background maintenance; defaults to enabled. */
+  readonly enabled?: boolean;
+  /** Oldest age an archived segment stays on disk, in milliseconds; defaults to seven days. */
+  readonly retentionMs?: number;
+  /** Interval between background maintenance runs, in milliseconds; defaults to thirty seconds. */
+  readonly intervalMs?: number;
 }
 
 type WorkbenchLifecycleRunner = (
@@ -958,6 +982,20 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             ),
             approvalAlarmRetentionMs: DEFAULT_EXTENSION_APPROVAL_ALARM_RETENTION_MS,
             approvalAlarmFollowIntervalMs: DEFAULT_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS,
+            ...(options.extensionAlarmArchive?.enabled === false
+              ? {}
+              : {
+                  approvalAlarmArchiveDirectory: join(
+                    config.dataDir,
+                    EXTENSION_ALARM_ARCHIVE_DIRECTORY,
+                  ),
+                  approvalAlarmArchiveRetentionMs:
+                    options.extensionAlarmArchive?.retentionMs ??
+                    DEFAULT_EXTENSION_ALARM_ARCHIVE_RETENTION_MS,
+                  approvalAlarmMaintenanceIntervalMs:
+                    options.extensionAlarmArchive?.intervalMs ??
+                    DEFAULT_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
+                }),
             ...(options.extensionAlarmFederation?.sequenceLedgerFile === undefined
               ? {}
               : {
@@ -3191,6 +3229,40 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       checkQueryKeys(ctx.url, NO_QUERY_KEYS);
       const status = lifecycleOrThrow().approvalAlarmFederationStatus();
       return { status: 200, results: status, applied: engine.lsn };
+    },
+  );
+
+  router.add('GET', '/control/extensions/lifecycle/approvals/alarms/archive', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const status = lifecycleOrThrow().approvalAlarmArchiveStatus();
+    return { status: 200, results: status, applied: engine.lsn };
+  });
+
+  router.add(
+    'GET',
+    '/control/extensions/lifecycle/approvals/alarms/archive/events',
+    (_params, ctx) => {
+      checkQueryKeys(ctx.url, EXTENSION_ALARM_ARCHIVE_QUERY_KEYS);
+      const query = parseExtensionApprovalAlarmArchiveQuery(ctx.url);
+      const page = lifecycleOrThrow().approvalAlarmArchivePage(query);
+      return { status: 200, results: page, applied: engine.lsn };
+    },
+  );
+
+  router.add(
+    'POST',
+    '/control/extensions/lifecycle/approvals/alarms/archive/run',
+    (_params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const maintainer = lifecycleOrThrow().approvalAlarmMaintainer();
+      if (maintainer === null) {
+        throw new NovaError(
+          'E_EXTENSION_LIFECYCLE_UNAVAILABLE',
+          'extension alarm archive is not configured',
+        );
+      }
+      const report = maintainer.runOnce();
+      return { status: 200, results: { report }, applied: engine.lsn };
     },
   );
 

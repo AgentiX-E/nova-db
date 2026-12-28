@@ -34,6 +34,7 @@ export {
 } from './store/wal.ts';
 export {
   createNovaServer,
+  type ExtensionAlarmArchiveOptions,
   type ExtensionAlarmFederationOptions,
   type NovaServer,
   type NovaServerOptions,
@@ -53,6 +54,7 @@ export {
   parseExtensionLifecycleSettings,
   parseExtensionLifecycleVersionBody,
   translateExtensionLifecycleError,
+  type ExtensionApprovalAlarmArchiveStatus,
   type ExtensionApprovalAlarmFederationStatus,
   type ExtensionApprovalResolution,
   type ExtensionLifecycleEvent,
@@ -169,6 +171,28 @@ export {
   type ExtensionApprovalAlarmSequenceLedgerOptions,
   type ExtensionApprovalAlarmSequenceSnapshot,
 } from './http/extension-alarm-sequence.ts';
+export {
+  DEFAULT_EXTENSION_ALARM_ARCHIVE_RETENTION_MS,
+  DEFAULT_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
+  EXTENSION_ALARM_ARCHIVE_DIRECTORY,
+  EXTENSION_ALARM_ARCHIVE_QUERY_KEYS,
+  EXTENSION_ALARM_ARCHIVE_SCHEMA,
+  ExtensionApprovalAlarmArchive,
+  ExtensionApprovalAlarmMaintainer,
+  MAX_EXTENSION_ALARM_ARCHIVE_RETENTION_MS,
+  MAX_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
+  MIN_EXTENSION_ALARM_ARCHIVE_RETENTION_MS,
+  MIN_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
+  parseExtensionApprovalAlarmArchiveQuery,
+  type ExtensionApprovalAlarmArchiveAppendResult,
+  type ExtensionApprovalAlarmArchiveOptions,
+  type ExtensionApprovalAlarmArchivePage,
+  type ExtensionApprovalAlarmArchiveQuery,
+  type ExtensionApprovalAlarmArchiveSegment,
+  type ExtensionApprovalAlarmMaintainerOptions,
+  type ExtensionApprovalAlarmMaintenanceReport,
+  type ExtensionApprovalAlarmMaintenanceStatus,
+} from './http/extension-alarm-archive.ts';
 export {
   DEFAULT_EXTENSION_ALARM_REPLICATION_INTERVAL_MS,
   DEFAULT_EXTENSION_ALARM_REPLICATION_MAX_PAGES,

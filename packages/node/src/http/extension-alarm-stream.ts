@@ -486,6 +486,17 @@ export class ExtensionApprovalAlarmJournal {
     readonly events: readonly ExtensionApprovalAlarmEvent[];
     readonly lines: number;
   } {
+    const collected = this.#collect(text);
+    return {
+      events: Object.freeze(this.#retained(collected.all)),
+      lines: collected.lines,
+    };
+  }
+
+  #collect(text: string): {
+    readonly all: readonly ExtensionApprovalAlarmEvent[];
+    readonly lines: number;
+  } {
     const lines = text.split('\n').filter((line) => line.trim().length > 0);
     const bySeq = new Map<number, ExtensionApprovalAlarmEvent>();
     for (const line of lines) {
@@ -500,12 +511,36 @@ export class ExtensionApprovalAlarmJournal {
     for (const event of bySeq.values()) {
       if (event.seq > this.#latestSeq) this.#latestSeq = event.seq;
     }
+    return {
+      all: [...bySeq.values()].sort((left, right) => left.seq - right.seq),
+      lines: lines.length,
+    };
+  }
+
+  #retained(
+    all: readonly ExtensionApprovalAlarmEvent[],
+  ): ExtensionApprovalAlarmEvent[] {
     const now = this.#now();
-    const retained = [...bySeq.values()]
+    return all
       .filter((event) => this.#retentionMs === null || now - event.at <= this.#retentionMs)
-      .sort((left, right) => left.seq - right.seq)
       .slice(-this.#maxEvents);
-    return { events: Object.freeze(retained), lines: lines.length };
+  }
+
+  /**
+   * Valid events the next `prune` would drop because they aged out of the
+   * retention window or fell outside the newest `maxEvents` window, oldest
+   * first. A missing or unreadable journal answers none.
+   */
+  reclaimable(): readonly ExtensionApprovalAlarmEvent[] {
+    let text: string;
+    try {
+      text = readFileSync(this.#file, 'utf8');
+    } catch {
+      return Object.freeze([]);
+    }
+    const all = this.#collect(text).all;
+    const kept = new Set(this.#retained(all).map((event) => event.seq));
+    return Object.freeze(all.filter((event) => !kept.has(event.seq)));
   }
 
   /**
@@ -823,6 +858,27 @@ export class ExtensionApprovalAlarmStream {
     // leaving anything to ingest; keep the local counter monotonic anyway.
     this.#seq = Math.max(this.#seq, journal.latestSeq);
     return ingested;
+  }
+
+  /**
+   * Valid journal events the next maintenance prune would drop because they
+   * aged out or left the newest window, oldest first; answers none without a
+   * journal.
+   */
+  reclaimableEvents(): readonly ExtensionApprovalAlarmEvent[] {
+    return this.#journal === null ? Object.freeze([]) : this.#journal.reclaimable();
+  }
+
+  /**
+   * Rewrite the journal without expired, capacity-evicted, duplicate or
+   * malformed entries, drop expired events from the in-memory window and
+   * answer the frozen retained journal events; answers none without a journal.
+   */
+  pruneJournal(): readonly ExtensionApprovalAlarmEvent[] {
+    if (this.#journal === null) return Object.freeze([]);
+    const retained = this.#journal.prune();
+    this.#evictExpired();
+    return retained;
   }
 
   #merge(

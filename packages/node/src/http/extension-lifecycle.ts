@@ -91,6 +91,14 @@ import {
   type ExtensionApprovalAlarmReplicationConfig,
   type ExtensionApprovalAlarmReplicatorStatus,
 } from './extension-alarm-replication.ts';
+import {
+  ExtensionApprovalAlarmArchive,
+  ExtensionApprovalAlarmMaintainer,
+  type ExtensionApprovalAlarmArchivePage,
+  type ExtensionApprovalAlarmArchiveQuery,
+  type ExtensionApprovalAlarmArchiveSegment,
+  type ExtensionApprovalAlarmMaintenanceStatus,
+} from './extension-alarm-archive.ts';
 import { ExtensionReplayDownloader, inspectInstalledExtension } from './lifecycle-replay.ts';
 import { ExtensionRolloutLedger } from './extension-rollout-ledger.ts';
 import {
@@ -744,6 +752,22 @@ export interface ExtensionApprovalAlarmFederationStatus {
   readonly replicator: ExtensionApprovalAlarmReplicatorStatus | null;
 }
 
+/** Observed alarm archive and background maintenance state for one surface. */
+export interface ExtensionApprovalAlarmArchiveStatus {
+  /** Archive directory, or `null` when no alarm archive is configured. */
+  readonly directory: string | null;
+  /** Configured archive retention in milliseconds, or `null` when age is unbounded. */
+  readonly retentionMs: number | null;
+  /** Archive segments ordered by first sequence number. */
+  readonly segments: readonly ExtensionApprovalAlarmArchiveSegment[];
+  /** Total archived events across every readable segment. */
+  readonly events: number;
+  /** Total archive bytes on disk across every readable segment. */
+  readonly bytes: number;
+  /** Background maintenance state, or `null` when no alarm archive is configured. */
+  readonly maintenance: ExtensionApprovalAlarmMaintenanceStatus | null;
+}
+
 export interface ExtensionLifecycleSurfaceOptions {
   /** File that persists and shares the approval ledger across processes; omitted keeps it in memory. */
   readonly approvalFile?: string;
@@ -785,6 +809,22 @@ export interface ExtensionLifecycleSurfaceOptions {
    * surface; omitted disables replication.
    */
   readonly approvalAlarmReplication?: ExtensionApprovalAlarmReplicationConfig;
+  /**
+   * Directory holding immutable archive segments of alarm events that left
+   * the active journal; omitted disables tiered archival and maintenance.
+   */
+  readonly approvalAlarmArchiveDirectory?: string;
+  /**
+   * Oldest age, in milliseconds, an archived alarm segment stays on disk
+   * before maintenance removes it; omitted keeps segments until removed by hand.
+   */
+  readonly approvalAlarmArchiveRetentionMs?: number;
+  /**
+   * Interval, in milliseconds, between background archive maintenance runs
+   * (archive reclaimed events, prune the journal, drop expired segments);
+   * omitted runs maintenance only on demand. Requires an archive directory.
+   */
+  readonly approvalAlarmMaintenanceIntervalMs?: number;
   /**
    * File that persists rollout confirmations across restarts and shares them
    * between processes; omitted keeps the upstream in-process coordinator.
@@ -850,6 +890,10 @@ export class ExtensionLifecycleSurface {
   readonly #approvalAlarmStream: ExtensionApprovalAlarmStream;
   readonly #approvalAlarmSequence: ExtensionApprovalAlarmSequenceLedger | null;
   readonly #approvalAlarmReplicator: ExtensionApprovalAlarmReplicator | null;
+  readonly #approvalAlarmArchiveState: {
+    readonly archive: ExtensionApprovalAlarmArchive;
+    readonly maintainer: ExtensionApprovalAlarmMaintainer;
+  } | null;
   readonly #checkpoint: ExtensionLifecycleCheckpointStore | null;
   readonly #rootDirectory: string;
   readonly #replayDownloader: ExtensionReplayDownloader;
@@ -909,6 +953,38 @@ export class ExtensionLifecycleSurface {
             ...options.approvalAlarmReplication,
             stream: this.#approvalAlarmStream,
           });
+    if (
+      (options.approvalAlarmArchiveRetentionMs !== undefined ||
+        options.approvalAlarmMaintenanceIntervalMs !== undefined) &&
+      options.approvalAlarmArchiveDirectory === undefined
+    ) {
+      throw new ConfigError(
+        'approvalAlarmArchiveDirectory',
+        'is required when alarm archive retention or maintenance is configured',
+      );
+    }
+    const alarmArchive =
+      options.approvalAlarmArchiveDirectory === undefined
+        ? null
+        : new ExtensionApprovalAlarmArchive({
+            directory: options.approvalAlarmArchiveDirectory,
+            ...(options.approvalAlarmArchiveRetentionMs === undefined
+              ? {}
+              : { retentionMs: options.approvalAlarmArchiveRetentionMs }),
+          });
+    this.#approvalAlarmArchiveState =
+      alarmArchive === null
+        ? null
+        : {
+            archive: alarmArchive,
+            maintainer: new ExtensionApprovalAlarmMaintainer({
+              stream: this.#approvalAlarmStream,
+              archive: alarmArchive,
+              ...(options.approvalAlarmMaintenanceIntervalMs === undefined
+                ? {}
+                : { intervalMs: options.approvalAlarmMaintenanceIntervalMs }),
+            }),
+          };
     this.#approvalAlarmOutbox =
       options.approvalAlarmOutboxFile === undefined
         ? null
@@ -1419,6 +1495,57 @@ export class ExtensionLifecycleSurface {
     });
   }
 
+  /** Tiered alarm archive, or `null` when no archive directory is configured. */
+  approvalAlarmArchive(): ExtensionApprovalAlarmArchive | null {
+    return this.#approvalAlarmArchiveState?.archive ?? null;
+  }
+
+  /** Alarm archive maintenance loop, or `null` when no archive is configured. */
+  approvalAlarmMaintainer(): ExtensionApprovalAlarmMaintainer | null {
+    return this.#approvalAlarmArchiveState?.maintainer ?? null;
+  }
+
+  /** Observed archive totals, segments and background maintenance state. */
+  approvalAlarmArchiveStatus(): ExtensionApprovalAlarmArchiveStatus {
+    const state = this.#approvalAlarmArchiveState;
+    if (state === null) {
+      return Object.freeze({
+        directory: null,
+        retentionMs: null,
+        segments: Object.freeze([]),
+        events: 0,
+        bytes: 0,
+        maintenance: null,
+      });
+    }
+    const segments = state.archive.segments();
+    let events = 0;
+    let bytes = 0;
+    for (const segment of segments) {
+      events += segment.events;
+      bytes += segment.bytes;
+    }
+    return Object.freeze({
+      directory: state.archive.directory,
+      retentionMs: state.archive.retentionMs,
+      segments,
+      events,
+      bytes,
+      maintenance: state.maintainer.status(),
+    });
+  }
+
+  /** Page over archived alarm events; answers empty without an archive. */
+  approvalAlarmArchivePage(
+    query: ExtensionApprovalAlarmArchiveQuery,
+  ): ExtensionApprovalAlarmArchivePage {
+    const archive = this.approvalAlarmArchive();
+    if (archive === null) {
+      return Object.freeze({ events: Object.freeze([]), count: 0, more: false });
+    }
+    return archive.query(query);
+  }
+
   /**
    * Retained approval alarm activity timeline and its per-actor totals.
    * `limit` narrows the activity to the newest that many entries; totals cover
@@ -1803,6 +1930,7 @@ export class ExtensionLifecycleSurface {
     if (this.#approvalAlarm !== null) this.#approvalAlarm.stop();
     this.#approvalAlarmStream.dispose();
     if (this.#approvalAlarmReplicator !== null) this.#approvalAlarmReplicator.dispose();
+    this.#approvalAlarmArchiveState?.maintainer.dispose();
     this.#persist();
   }
 
