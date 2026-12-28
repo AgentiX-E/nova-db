@@ -809,6 +809,26 @@ export {
   type ExtensionSlotLease,
   type ExtensionUpgradeLeaseStoreOptions,
 } from './http/upgrade-lease.ts';
+export {
+  STORAGE_TIER_IDS,
+  OBJECT_STORE_BUILTIN_SCHEMES,
+  MAX_OBJECT_STORE_BACKENDS,
+  MAX_OBJECT_STORE_BACKEND_SCHEMES,
+  MAX_OBJECT_STORE_LOCATION_LENGTH,
+  MAX_OBJECT_STORE_PREFIX_LENGTH,
+  MAX_OBJECT_STORE_LOCATION_QUERY_KEYS,
+  ObjectStoreRegistry,
+  isObjectStoreScheme,
+  parseObjectStoreLocation,
+  type StorageTierId,
+  type ObjectStoreBuiltinScheme,
+  type ObjectStoreLocation,
+  type ObjectStoreBackendRegistration,
+  type ObjectStoreBackendSummary,
+  type ObjectStoreResolutionReason,
+  type ObjectStoreResolution,
+  type ObjectStoreResolveRequest,
+} from './http/storage-registry.ts';
 export { Router, type RouteMatch, type RouteMiss } from './http/router.ts';
 export { chainDigest, nodeDurableFileSystem } from '@agentix-e/db-node/audit';
 export { createMonotonicClock } from '@agentix-e/db-node/core';

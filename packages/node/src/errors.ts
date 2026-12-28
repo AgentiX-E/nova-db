@@ -51,6 +51,13 @@ export type NovaErrorCode =
   | 'E_QUORUM_UNCONFIRMED'
   | 'E_FOLLOWER_BEHIND'
   | 'E_STORAGE_EPOCH_FENCED'
+  | 'E_LOCATION_MALFORMED'
+  | 'E_BUCKET_REQUIRED'
+  | 'E_SCHEME_UNKNOWN'
+  | 'E_NO_BACKEND'
+  | 'E_TIE_BROKEN'
+  | 'E_DUPLICATE_BACKEND'
+  | 'E_REGISTRY_FROZEN'
   | 'E_FEDERATION_FORBIDDEN'
   | 'E_FEDERATION_PROTOCOL'
   | 'E_FEDERATION_QUOTA_EXCEEDED'
@@ -337,6 +344,25 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_QUORUM_UNCONFIRMED: { status: 503, title: 'Read quorum could not be confirmed', retryable: true },
   E_FOLLOWER_BEHIND: { status: 409, title: 'Replica is behind the confirmed index', retryable: true },
   E_STORAGE_EPOCH_FENCED: { status: 409, title: 'Storage epoch is fenced', retryable: false },
+  E_LOCATION_MALFORMED: { status: 400, title: 'Storage location is malformed', retryable: false },
+  E_BUCKET_REQUIRED: { status: 400, title: 'Storage location requires a bucket', retryable: false },
+  E_SCHEME_UNKNOWN: { status: 400, title: 'Object store scheme is unknown', retryable: false },
+  E_NO_BACKEND: {
+    status: 503,
+    title: 'No object store backend supports the scheme',
+    retryable: false,
+  },
+  E_TIE_BROKEN: { status: 409, title: 'Object store backend priority is tied', retryable: false },
+  E_DUPLICATE_BACKEND: {
+    status: 409,
+    title: 'Object store backend is already registered',
+    retryable: false,
+  },
+  E_REGISTRY_FROZEN: {
+    status: 409,
+    title: 'Object store registry is frozen',
+    retryable: false,
+  },
   E_FEDERATION_FORBIDDEN: {
     status: 403,
     title: 'Federation peer is not allowed',

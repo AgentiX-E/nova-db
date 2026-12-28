@@ -41,6 +41,7 @@ import {
   MonitorIndexSnapshotStore,
 } from './monitor-index-snapshots.ts';
 import { Router } from './router.ts';
+import { ObjectStoreRegistry, type ObjectStoreResolveRequest } from './storage-registry.ts';
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
   createWorkbenchGateway,
@@ -210,6 +211,7 @@ const BASE_CAPABILITIES: readonly string[] = [
   'queries',
   'manifests',
   'tenancy',
+  'storage',
 ];
 
 const TENANT_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -787,6 +789,13 @@ function parseClusterIncludes(url: URL): ReadonlySet<string> {
 
 export interface NovaServerOptions {
   readonly ai?: AiPlaneOptions;
+  /**
+   * Pluggable object store registry backing the `/admin/storage` control
+   * routes. Registrations stay open until the first resolution freezes the
+   * registry; omitting this option creates an empty registry whose resolution
+   * answers `E_NO_BACKEND`.
+   */
+  readonly objectStoreRegistry?: ObjectStoreRegistry;
   /** Optional tuning for the monitor metrics-index snapshot store. */
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
@@ -949,6 +958,13 @@ function createWorkbenchLifecycleControl(
  * Every success is a five-key envelope; every failure is problem+json.
  */
 export function createNovaServer(config: UserConfig, options: NovaServerOptions = {}): NovaServer {
+  if (
+    options.objectStoreRegistry !== undefined &&
+    !(options.objectStoreRegistry instanceof ObjectStoreRegistry)
+  ) {
+    throw new ConfigError('objectStoreRegistry', 'must be an ObjectStoreRegistry');
+  }
+  const objectStoreRegistry = options.objectStoreRegistry ?? new ObjectStoreRegistry();
   const extensionReleases = parseExtensionReleaseOptions(options.extensionReleases);
   if (extensionReleases !== null && options.extensionUpgrades === undefined) {
     throw new ConfigError('extensionReleases', 'requires extensionUpgrades ports on this server');
@@ -1464,6 +1480,23 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     results: { profile: config.profile, capabilities },
     applied: engine.lsn,
   }));
+
+  router.add('GET', '/admin/storage/backends', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      results: { backends: objectStoreRegistry.list() },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/admin/storage/resolve', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const body = requireObjectBody(ctx.body);
+    rejectUnknownKeys(body, ['tier', 'location'], 'body');
+    const resolution = objectStoreRegistry.resolve(body as unknown as ObjectStoreResolveRequest);
+    return { status: 200, results: resolution, applied: engine.lsn };
+  });
 
   const groundingTableExists = (tenant: string): boolean =>
     engine
