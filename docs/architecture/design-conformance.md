@@ -6710,6 +6710,53 @@ document faces over committed ontology records, with an `ontology` startup block
   diffs, the D-O3 experiment coverage gates, real-endpoint ablations and protocol E2E matrix CI gates, the
   upstream 3.3.0 live Raft assembler, RIF entailment, public G8 leaderboards and the npm release remain open.
 
+## D-N6dp corrections (bounded alarm retention, journal pruning and alarm export)
+
+- **Retention options.** `packages/node/src/http/extension-alarm-stream.ts` adds
+  `DEFAULT/MIN/MAX_EXTENSION_APPROVAL_ALARM_RETENTION_MS` (86400000/1000/2592000000) and
+  `EXTENSION_APPROVAL_ALARM_EXPORT_QUERY_KEYS` (`format`, `since`, `until`).
+  `ExtensionApprovalAlarmJournalOptions` accepts `retentionMs` and `now` (function) with closed
+  validation (`extensionApprovalAlarmJournal.retentionMs` / `.now`); the journal exposes `retentionMs`
+  and `latestSeq` (highest valid sequence seen, including expired events).
+- **Tolerant reads and pruning.** `read()`/`load()` hide events older than `retentionMs` while keeping
+  `latestSeq`; `prune()` parses tolerantly (dropping malformed lines and duplicate sequences) and rewrites
+  the retained valid events through a sibling temporary file and rename, writing an empty file when
+  nothing remains; missing or unwritable paths are swallowed. Append compaction applies the same filter,
+  and read failures during compaction propagate to the surrounding `append` catch that already swallows
+  durability failures.
+- **Stream retention.** `ExtensionApprovalAlarmStreamOptions.retentionMs` bounds the in-memory window and
+  its journal (which receives the shared clock); `size`, `oldestSeq`, `replay` and `publish` evict aged
+  events, a restart restores a monotonic sequence from `journal.latestSeq` even when every retained event
+  expired, and `syncFromJournal()` advances the sequence over expired journal gaps while answering a
+  frozen empty list. `ExtensionLifecycleSurfaceOptions.approvalAlarmRetentionMs` forwards the option and
+  `server.ts` passes the 24-hour default.
+- **Export surface.** `parseExtensionApprovalAlarmExportQuery` validates `format` (`csv` default or
+  `ndjson`) and optional inclusive `since`/`until` safe integers (`since <= until`);
+  `renderExtensionApprovalAlarmExportCsv` renders RFC 4180 CSV with a stable header,
+  `renderExtensionApprovalAlarmExportNdjson` renders NDJSON, `renderExtensionApprovalAlarmExport`
+  dispatches and `exportExtensionApprovalAlarmEvents` filters the retained window by event timestamp.
+  `GET /control/extensions/lifecycle/approvals/alarms/export` syncs the journal first and returns a raw
+  attachment (`text/csv` or `application/x-ndjson`, `content-disposition`, `x-nova-applied`); invalid
+  values answer `400 E_VALIDATION_FAILED` and an unconfigured lifecycle surface answers
+  `503 E_EXTENSION_LIFECYCLE_UNAVAILABLE`. `index.ts` re-exports the constants, helpers and types.
+- **Tests and evidence.** `packages/node/test/extension-alarm-retention.test.ts` adds 4 real tests for
+  journal option/clock validation, missing/directory handling, tolerant reads, pruning, all-expired
+  rewrite, swallowed failed rewrite and append compaction filtering; in-memory and journaled stream
+  retention, surface forwarding and option refusal, restart continuity and follower gap sync; export query
+  parsing, CSV quoting and NDJSON rendering with timestamp filters; and real HTTP CSV/NDJSON export with
+  error matrix and 503. `npm run verify` exits 0 with 1669 tests (1668 pass, one `psql` skip, zero fail),
+  171/171 source files at or above 95% in every dimension (136 at 100%, `extension-alarm-stream.ts`
+  100/99.66/100/100, `extension-lifecycle.ts` 99.68/99.68/100/99.03, `server.ts` 99.32/99.32/100/98.56),
+  total lines 99.83%, statements 99.83%, functions 99.95%, branches 99.43%, lint 404 modules clean and
+  layout gate 11 packages with zero deviations.
+- **Honest remaining.** Alarm retention is time-based and lazy in memory (expired journal lines are hidden
+  immediately but physically rewritten only by `prune()` or append compaction), export reads the bounded
+  in-memory window rather than the full file history, and cross-node alarm replication, multi-writer
+  sequence locking, event-driven cross-process watches, subscriber cursors and tenant quotas remain open
+  alongside structured manifest diffs, rollback/execution recovery, policy templates and a SuperAdmin
+  control plane, the D-O3 experiment coverage gates, real-endpoint ablations and protocol E2E matrix CI
+  gates, the upstream 3.3.0 live Raft assembler, RIF entailment, public G8 leaderboards and the npm release.
+
 ## D-N6do corrections (cross-process alarm journal following and subscriber type filters)
 
 - **Journal snapshot.** `packages/node/src/http/extension-alarm-stream.ts` adds `ExtensionApprovalAlarmJournal.read()`: a
