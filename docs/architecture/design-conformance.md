@@ -11000,6 +11000,60 @@ document faces over committed ontology records, with an `ontology` startup block
   package gates, real-endpoint ablations, RIF entailment and the G8 public leaderboard,
   automatic product default back-feeding and the npm release remain open.
 
+## D-N6dx corrections (Alarm watcher polling fallback, retry and SSE backpressure)
+
+- **Problem observed.** D-N6dt added `fs.watch` journal following, but a watcher that
+  could not start or stopped on an error only recorded `watchError` and stayed dead, with
+  no dedicated polling fallback unless a follow interval happened to be configured and no
+  way to recover. `pipeExtensionApprovalAlarmStream` wrote every frame and heartbeat
+  unconditionally, so a slow SSE client could accumulate unbounded response buffers and
+  named subscriber acknowledgements could advance ahead of frames the client had not
+  received.
+- **Implementation.** `extension-alarm-stream.ts` adds
+  `DEFAULT/MIN/MAX_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS` (1000/20/60000),
+  `MAX_EXTENSION_APPROVAL_ALARM_STREAM_PENDING_FRAMES` (256), the `watchRetryMs` option
+  (requires `followMode: 'watch'`) and the `watchRetries` and `fallbackPolling` getters.
+  A failed or errored watcher now calls `#handleWatchFailure`, which records `watchError`,
+  stops the watcher, ensures polling coverage (the configured follow timer or a dedicated
+  one-second fallback timer) and schedules a retry on `watchRetryMs`; a successful retry
+  clears `watchError`, resets `watchRetries` and stops the fallback timer, and `dispose()`
+  cancels both timers. `ExtensionApprovalAlarmFederationStatus.stream` exposes
+  `watchRetries` and `fallbackPolling`, the lifecycle surface accepts
+  `approvalAlarmWatchRetryMs`, and the server option `extensionAlarmWatch.retryMs` passes
+  it through. `pipeExtensionApprovalAlarmStream` tracks `blocked` and a bounded `pending`
+  queue: `write` returning `false` pauses heartbeats and queues further alarm frames up to
+  the bound, `onDeliver` runs only as frames are handed to the response, `drain` flushes
+  queued frames in order, a stuck client closes with `closed` reason `backpressure`
+  without acknowledging dropped frames, and `max_events` flushes queued frames before the
+  terminal frame.
+- **Semantics and boundaries.** Polling fallback keeps `fallbackPolling` true while a
+  watcher is unavailable and a dedicated fallback timer or configured follow interval is
+  active; a configured follow interval is reused instead of starting a second timer. A
+  watcher error handler remains defensive for non-Error failures. Backpressure queueing
+  preserves frame order and acknowledgement ordering: frames still in the queue are not
+  acknowledged until written, `commit_failed` from an acknowledgement failure closes the
+  response, and heartbeat writes that report backpressure mark the connection blocked so
+  subsequent alarm frames queue.
+- **Tests and evidence.** `packages/node/test/extension-alarm-push.test.ts` validates the
+  new option bounds and server pass-through, asserts the new status fields, and adds a
+  real-filesystem test covering a broken watcher covered by the dedicated fallback timer,
+  a configured poll-interval fallback, automatic retry recovery, ignored unrelated files
+  and frozen retry counts after dispose. `packages/node/test/extension-alarm-outbox-stream.test.ts`
+  adds bounded backpressure scenarios: delayed drain, paused heartbeats, `max_events`
+  flush while blocked, `backpressure` overflow without dropped acknowledgements and
+  `commit_failed` during drain. `npm run verify` exits 0 with 1704 tests (1703 pass, 1
+  `psql` skip, 0 fail), 175/175 files at or above 95 percent on all four dimensions (138
+  files at 100 percent; `extension-alarm-stream.ts` 99.94/99.94/100/97.63), lint clean
+  across 412 modules and layout gate 11 packages with zero deviations.
+- **Honest remaining.** A lease still does not interrupt an in-flight partial read,
+  `ack_wait` redelivery and cross-node lease coordination, token-bucket burst allowance,
+  archive encryption/object-storage tiering/rehydration, maintenance timer jitter/backoff,
+  rollback and execution recovery with log TTL, policy templates and the SuperAdmin control
+  plane, network-level consensus and the real Raft assembler, the remaining D-O3 package
+  gates, real-endpoint ablations and protocol E2E matrix CI gates, RIF entailment and the
+  G8 public leaderboard, automatic product default back-feeding and the npm release remain
+  open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
