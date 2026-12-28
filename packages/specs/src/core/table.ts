@@ -1,3 +1,5 @@
+import type { StorageTierBackendPriorityConfig } from './config.ts';
+
 /** Table and item domain values shared across NovaDB packages. */
 export type JsonValue =
   | null
@@ -22,6 +24,13 @@ export interface AnalyticsPolicy {
   readonly cypher?: string;
 }
 
+/** Per-table archive location override and its resolved backend echo. */
+export interface TableArchiveConfig {
+  readonly location: string;
+  readonly backendPriority?: readonly StorageTierBackendPriorityConfig[];
+  readonly backendId?: string;
+}
+
 export interface TableDefinition {
   readonly name: string;
   readonly key: KeySchema;
@@ -31,6 +40,7 @@ export interface TableDefinition {
   readonly rcu?: number;
   readonly wcu?: number;
   readonly lifecycleRule?: Readonly<Record<string, boolean | number>>;
+  readonly archive?: TableArchiveConfig;
   readonly createdAtLsn: number;
 }
 

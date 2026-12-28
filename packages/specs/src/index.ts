@@ -226,6 +226,7 @@ export type {
   PutItemResult,
   ScanResult,
   StoredItem,
+  TableArchiveConfig,
   TableDefinition,
   TableSummary,
   WriteCondition,

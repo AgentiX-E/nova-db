@@ -138,6 +138,11 @@ function isBuiltinScheme(scheme: string): boolean {
   return (OBJECT_STORE_BUILTIN_SCHEMES as readonly string[]).includes(scheme);
 }
 
+/** Report whether a value is a well-formed object store backend identifier. */
+export function isObjectStoreBackendName(value: unknown): value is string {
+  return typeof value === 'string' && BACKEND_NAME_PATTERN.test(value);
+}
+
 function compareBackendNames(left: string, right: string): number {
   const limit = Math.min(left.length, right.length);
   for (let index = 0; index < limit; index += 1) {
@@ -324,7 +329,7 @@ function validateRegistration(registration: unknown): {
 } {
   if (!isRecord(registration)) invalid('object store registration must be an object');
   const name = registration['name'];
-  if (typeof name !== 'string' || !BACKEND_NAME_PATTERN.test(name)) {
+  if (!isObjectStoreBackendName(name)) {
     invalid('object store backend name is malformed');
   }
   const packageName = registration['package'];

@@ -410,6 +410,16 @@ test('single-node cluster engine HTTP surface covers tables, items, views, jobs,
     assert.equal(eventTable['rcu'], 1);
     assert.equal(eventTable['wcu'], 2);
     assert.deepEqual(eventTable['lifecycleRule'], { hotOnly: true });
+    assert.equal(eventTable['archive'], undefined);
+    const archivedEvent = await http(port, 'PATCH', '/engine/1/tables/events', {
+      body: { archive: { location: 's3://novadb-archive/snapshots', backendId: 'aws-s3' } },
+    });
+    assert.equal(archivedEvent.status, 200);
+    const archivedTable = resultsOf(await http(port, 'GET', '/engine/1/tables/events'))['table'] as Record<string, unknown>;
+    assert.deepEqual(archivedTable['archive'], {
+      location: 's3://novadb-archive/snapshots',
+      backendId: 'aws-s3',
+    });
     assertProblem(
       await http(port, 'GET', '/engine/1/tables/orders?include=bogus'),
       'E_VALIDATION_FAILED',

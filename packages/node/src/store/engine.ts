@@ -28,6 +28,7 @@ import type {
   RoleRecord,
   StoredItem,
   SupportGrantRecord,
+  TableArchiveConfig,
   TableDefinition,
   TableSummary,
   TenantCeiling,
@@ -41,6 +42,11 @@ import type {
 import { createMonotonicClock } from '@agentix-e/db-node/core';
 import { canonicalJson, mergePatch, isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
+import {
+  isObjectStoreBackendName,
+  parseObjectStoreLocation,
+  validateStorageTierBackendPriority,
+} from '../http/storage-registry.ts';
 import { type Mutation, type WalRecord, WalWriter, readWalFile } from './wal.ts';
 import { normalizeView } from './view.ts';
 import { tableManifest } from './manifest.ts';
@@ -482,6 +488,7 @@ export interface UpdateTableInput {
   readonly analyticsPolicy?: Readonly<Record<string, unknown>>;
   readonly indexes?: readonly string[];
   readonly lifecycleRule?: Readonly<Record<string, unknown>> | null;
+  readonly archive?: Readonly<Record<string, unknown>> | null;
   readonly backfill?: boolean | BackfillRange;
   readonly waitFor?: boolean;
 }
@@ -619,6 +626,7 @@ interface PreparedTable {
   readonly rcu: number | undefined;
   readonly wcu: number | undefined;
   readonly lifecycleRule: Readonly<Record<string, boolean | number>> | undefined;
+  readonly archive: TableArchiveConfig | undefined;
 }
 
 interface IdempotencyEntry {
@@ -1138,7 +1146,7 @@ export class Engine {
       throw new NovaError('E_VALIDATION_FAILED', 'request body must be an object');
     }
     for (const key of Object.keys(body)) {
-      if (!['analyticsPolicy', 'indexes', 'lifecycleRule', 'backfill', 'waitFor'].includes(key)) {
+      if (!['analyticsPolicy', 'indexes', 'lifecycleRule', 'archive', 'backfill', 'waitFor'].includes(key)) {
         throw new NovaError('E_VALIDATION_FAILED', `body.${key} is not a supported field`);
       }
     }
@@ -1151,6 +1159,7 @@ export class Engine {
     let analyticsPolicy = existing.analyticsPolicy;
     let indexes = existing.indexes;
     let lifecycleRule = existing.lifecycleRule;
+    let archive = existing.archive;
     let changed = false;
     if (body.analyticsPolicy !== undefined) {
       const next = this.#mergeAnalyticsPolicy(existing.analyticsPolicy, body.analyticsPolicy);
@@ -1173,6 +1182,13 @@ export class Engine {
         changed = true;
       }
     }
+    if (body.archive !== undefined) {
+      const next = body.archive === null ? undefined : this.#normalizeTableArchive(body.archive);
+      if (canonicalJson(next) !== canonicalJson(archive)) {
+        archive = next;
+        changed = true;
+      }
+    }
     const backfill = this.#parseBackfill(body.backfill, this.#lsn + 1);
     if (!changed && backfill === undefined) {
       throw new NovaError('E_VALIDATION_FAILED', 'PATCH must change a policy field or request a backfill');
@@ -1187,6 +1203,7 @@ export class Engine {
         rcu: existing.rcu,
         wcu: existing.wcu,
         lifecycleRule,
+        archive,
       },
       existing.createdAtLsn,
     );
@@ -3140,7 +3157,34 @@ export class Engine {
       ...(fields.rcu === undefined ? {} : { rcu: fields.rcu }),
       ...(fields.wcu === undefined ? {} : { wcu: fields.wcu }),
       ...(fields.lifecycleRule === undefined ? {} : { lifecycleRule: fields.lifecycleRule }),
+      ...(fields.archive === undefined ? {} : { archive: fields.archive }),
     };
+  }
+
+  #normalizeTableArchive(raw: unknown): TableArchiveConfig {
+    if (!isPlainObject(raw)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'archive must be an object or null');
+    }
+    for (const key of Object.keys(raw)) {
+      if (!['location', 'backendPriority', 'backendId'].includes(key)) {
+        throw new NovaError('E_VALIDATION_FAILED', `archive.${key} is not a supported field`);
+      }
+    }
+    parseObjectStoreLocation(raw['location'], 'archive.location');
+    const location = raw['location'] as string;
+    const backendPriority =
+      raw['backendPriority'] === undefined
+        ? undefined
+        : validateStorageTierBackendPriority(raw['backendPriority'], 'archive.backendPriority');
+    const backendId = raw['backendId'];
+    if (backendId !== undefined && !isObjectStoreBackendName(backendId)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'archive.backendId must be a valid object store backend name');
+    }
+    return Object.freeze({
+      location,
+      ...(backendPriority === undefined ? {} : { backendPriority }),
+      ...(backendId === undefined ? {} : { backendId }),
+    });
   }
 
   #validateCreateTableInput(input: unknown): PreparedTable {
@@ -3177,6 +3221,7 @@ export class Engine {
       wcu: this.#parseCapacity(input.wcu, 'wcu'),
       lifecycleRule:
         input.lifecycleRule === undefined ? undefined : this.#normalizeLifecycleRule(input.lifecycleRule),
+      archive: undefined,
     };
   }
 
@@ -3607,6 +3652,7 @@ export class Engine {
       rcu: definition.rcu,
       wcu: definition.wcu,
       lifecycleRule: definition.lifecycleRule,
+      archive: definition.archive,
     };
   }
 

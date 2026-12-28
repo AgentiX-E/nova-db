@@ -41,7 +41,12 @@ import {
   MonitorIndexSnapshotStore,
 } from './monitor-index-snapshots.ts';
 import { Router } from './router.ts';
-import { ObjectStoreRegistry, type ObjectStoreResolveRequest } from './storage-registry.ts';
+import {
+  ObjectStoreRegistry,
+  parseObjectStoreLocation,
+  validateStorageTierBackendPriority,
+  type ObjectStoreResolveRequest,
+} from './storage-registry.ts';
 import { StorageTierCatalog } from './storage-tiers.ts';
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
@@ -354,8 +359,38 @@ function tableView(definition: TableDefinition): Record<string, unknown> {
     ...(definition.rcu === undefined ? {} : { rcu: definition.rcu }),
     ...(definition.wcu === undefined ? {} : { wcu: definition.wcu }),
     ...(definition.lifecycleRule === undefined ? {} : { lifecycleRule: definition.lifecycleRule }),
+    ...(definition.archive === undefined ? {} : { archive: definition.archive }),
     links: { items: `/tables/${definition.name}/items` },
   };
+}
+
+/**
+ * Resolve a table-level `archive` override before it reaches the engine: a
+ * valid declaration is arbitrated against the object store registry for the
+ * `archive` tier and the selected backend is echoed as the read-only
+ * `archive.backendId`. Declarations with unknown fields or a client-supplied
+ * `backendId` are rejected before any arbitration could freeze the registry.
+ */
+function resolveTableArchiveBody(body: unknown, registry: ObjectStoreRegistry): unknown {
+  if (!isPlainObject(body)) return body;
+  const archive = body['archive'];
+  if (!isPlainObject(archive)) return body;
+  const keys = Object.keys(archive);
+  if (keys.includes('backendId')) {
+    throw new NovaError('E_VALIDATION_FAILED', 'archive.backendId is read-only');
+  }
+  for (const key of keys) {
+    if (key !== 'location' && key !== 'backendPriority') return body;
+  }
+  const location = archive['location'];
+  if (typeof location !== 'string') return body;
+  parseObjectStoreLocation(location, 'archive.location');
+  const backendPriority =
+    archive['backendPriority'] === undefined
+      ? undefined
+      : validateStorageTierBackendPriority(archive['backendPriority'], 'archive.backendPriority');
+  const resolution = registry.resolve({ tier: 'archive', location }, backendPriority ?? []);
+  return { ...body, archive: { ...archive, backendId: resolution.selected } };
 }
 
 function requestDigest(method: string, pathname: string, search: string, body: unknown): string {
@@ -2082,7 +2117,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   router.add('PATCH', '/tables/:table', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const waitFor = isPlainObject(ctx.body) && ctx.body.waitFor === true;
-    const outcome = engine.updateTable(params.table!, ctx.body, ctx.tenant, idemContext(ctx));
+    const body = resolveTableArchiveBody(ctx.body, objectStoreRegistry);
+    const outcome = engine.updateTable(params.table!, body, ctx.tenant, idemContext(ctx));
     const job = outcome.result.job;
     if (job === undefined) {
       return {

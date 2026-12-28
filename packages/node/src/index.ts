@@ -819,6 +819,7 @@ export {
   MAX_OBJECT_STORE_LOCATION_QUERY_KEYS,
   MAX_STORAGE_TIER_BACKEND_PRIORITIES,
   ObjectStoreRegistry,
+  isObjectStoreBackendName,
   isObjectStoreScheme,
   parseObjectStoreLocation,
   validateStorageTierBackendPriority,

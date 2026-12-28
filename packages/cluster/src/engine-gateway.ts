@@ -304,6 +304,7 @@ function tableView(definition: TableDefinition, basePath: string): Record<string
     ...(definition.rcu === undefined ? {} : { rcu: definition.rcu }),
     ...(definition.wcu === undefined ? {} : { wcu: definition.wcu }),
     ...(definition.lifecycleRule === undefined ? {} : { lifecycleRule: definition.lifecycleRule }),
+    ...(definition.archive === undefined ? {} : { archive: definition.archive }),
     links: { items: `${basePath}/tables/${definition.name}/items` },
   };
 }
