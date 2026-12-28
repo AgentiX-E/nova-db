@@ -6710,6 +6710,47 @@ document faces over committed ontology records, with an `ontology` startup block
   diffs, the D-O3 experiment coverage gates, real-endpoint ablations and protocol E2E matrix CI gates, the
   upstream 3.3.0 live Raft assembler, RIF entailment, public G8 leaderboards and the npm release remain open.
 
+## D-N6dm corrections (archived managed freeze windows and aggregated effective release policy)
+
+- **Archive ledger.** `packages/node/src/http/release-freeze-windows.ts` bumps the checkpoint to schema 2
+  (`EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA`) while schema 1 stays readable (`MIN_EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA`).
+  The document now carries an `archive` array bounded by `MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE` (128, newest kept).
+  `ExtensionReleaseFreezeWindowArchiveRecord` extends a window record with `archivedAt` plus optional `archivedBy` and `reason`
+  (`MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE_REASON_LENGTH` 256); `parseExtensionReleaseFreezeWindowArchiveBody` validates the
+  closed metadata shape (`undefined` acts as `{}`), `readArchive` returns tolerant clones (schema 1 and malformed entries answer
+  an empty archive, repeated identifiers stay as history), and `appendExtensionReleaseFreezeWindowArchive` /
+  `cloneExtensionReleaseFreezeWindowArchiveRecord` are exported. `ExtensionReleaseFreezeWindowStore.update` hands callbacks
+  `(windows, archive)` and accepts an optional `archive` replacement: either half may change independently and an archive-only
+  change still writes atomically under the ledger lock.
+- **Surface and policy aggregation.** `release-gate.ts` exports `summarizeExtensionReleaseGateRule`,
+  `applyExtensionReleaseGateManagedWindows` and `summarizeExtensionReleaseGateEffectivePolicy` together with
+  `ExtensionReleasePolicySources` and `ExtensionReleaseGateEffectivePolicy`. The aggregate merges the static policy, enabled
+  managed freeze windows (disabled and archived windows never participate), reports `sources` counts (`policyWindows`,
+  `ruleWindows`, `managedWindows`, `enabledManagedWindows`, `archivedWindows`, `rules`) and `frozenUntil` over the active policy
+  and managed windows at the summary clock; rule-scoped windows remain summarized per rule. `ExtensionReleaseGateSummary` gains
+  `archivedFreezeWindows` and `effectivePolicy`. `extension-upgrades.ts` keeps the runtime archive in sync with the shared
+  checkpoint, lets `#effectiveGatePolicy` delegate to the shared merge helper, archives removed windows inside
+  `deleteReleaseFreezeWindow(windowId, body?)` and adds `archivedReleaseFreezeWindows()` and `releasePolicy()`.
+- **HTTP, observation and Workbench.** `server.ts` adds `GET /control/extensions/releases/freeze-windows/archive` and
+  `GET /control/extensions/releases/policy`, and lets `DELETE /control/extensions/releases/freeze-windows/:windowId` accept the
+  closed `archivedBy`/`reason` query parameters. `extension-observation.ts` deep-projects the archive and effective policy;
+  `packages/extensions/workbench/src/observability.ts` adds `WorkbenchExtensionReleaseArchivedFreezeWindowObservation`,
+  `WorkbenchExtensionReleasePolicySourceObservation` and `WorkbenchExtensionReleaseEffectivePolicyObservation`; `ui/app.mjs`
+  renders `archive <count> (latest <id>) | effective <windows>w q<quorum> src <policy>+<rule>+<managed> frozen <duration|no>`.
+- **Tests and evidence.** New tests in `release-freeze-windows.test.ts` (5 -> 8), `release-gate.test.ts` (36 -> 37) and
+  `extension-releases.test.ts` (105 -> 106), plus expanded projection assertions in `extension-observation.test.ts`. Full
+  `npm run verify` exits 0 with 1654 tests (1653 pass, one `psql` skip, 0 fail), 171/171 files at or above 95% on every
+  dimension (136 at 100%; `release-freeze-windows.ts`, `release-gate.ts`, `observability.ts` and `index.ts` are
+  100/100/100/100, `extension-observation.ts` 100/100/100/99.56, `extension-upgrades.ts` 100/100/100/99.92, `server.ts`
+  99.31/99.31/100/98.55); total coverage lines 99.83%, statements 99.83%, functions 99.95%, branches 99.42%;
+  `lint: 401 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`.
+- **Honest remaining.** Release freeze windows now archive deletions with bounded history and the gate reports an aggregated
+  effective policy across static, rule and managed sources with HTTP, observation and Workbench exposure. Still open: a
+  network-level distributed consensus and SuperAdmin control plane, rollback/execution recovery and log TTL, observation push
+  buses with durable replay, structured manifest diffs, the remaining D-O3 experiment coverage gates, real-endpoint ablations
+  and protocol E2E matrix CI gates, the upstream 3.3.0 live Raft assembler, RIF entailment and public G8 leaderboards, and the
+  final wrap-up with the npm release.
+
 ## D-N6dl corrections (multi-writer quorum ledger for release-gate decisions)
 
 - **Quorum module.** `packages/node/src/http/extension-ledger-quorum.ts` (re-exported from `index.ts`) adds a durable
