@@ -142,8 +142,16 @@ import {
   parseExtensionApprovalAlarmStreamOptions,
   pipeExtensionApprovalAlarmStream,
   replayExtensionApprovalAlarmPage,
+  type ExtensionApprovalAlarmEvent,
 } from './extension-alarm-stream.ts';
 import type { ExtensionApprovalAlarmReplicationConfig } from './extension-alarm-replication.ts';
+import {
+  EXTENSION_ALARM_SUBSCRIBERS_FILE,
+  EXTENSION_ALARM_SUBSCRIBER_EVENTS_QUERY_KEYS,
+  EXTENSION_ALARM_SUBSCRIBER_LIST_QUERY_KEYS,
+  parseExtensionAlarmSubscriberLimit,
+  type ExtensionApprovalAlarmSubscriberQuotaInput,
+} from './extension-alarm-subscribers.ts';
 import {
   DEFAULT_EXTENSION_ALARM_ARCHIVE_RETENTION_MS,
   DEFAULT_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
@@ -824,6 +832,20 @@ export interface NovaServerOptions {
    * interval. Enabled by default; `{ enabled: false }` keeps polling only.
    */
   readonly extensionAlarmWatch?: ExtensionAlarmWatchOptions;
+  /**
+   * Durable named alarm subscribers and per-tenant quotas. Enabled by default
+   * with a registry file under `dataDir` and the built-in tenant limits;
+   * `{ enabled: false }` keeps cursors, overrides and usage in memory only.
+   */
+  readonly extensionAlarmSubscribers?: ExtensionAlarmSubscribersOptions;
+}
+
+/** Named alarm subscriber registry bounds for one server instance. */
+export interface ExtensionAlarmSubscribersOptions {
+  /** Set `false` to keep cursors, quotas and usage in memory only; defaults to durable storage. */
+  readonly enabled?: boolean;
+  /** Default per-tenant subscriber limits before any per-tenant override. */
+  readonly quota?: ExtensionApprovalAlarmSubscriberQuotaInput;
 }
 
 /** Push-based alarm journal watching bounds for one server instance. */
@@ -1031,6 +1053,17 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                     options.extensionAlarmArchive?.intervalMs ??
                     DEFAULT_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
                 }),
+            ...(options.extensionAlarmSubscribers?.enabled === false
+              ? {}
+              : {
+                  approvalAlarmSubscriberFile: join(
+                    config.dataDir,
+                    EXTENSION_ALARM_SUBSCRIBERS_FILE,
+                  ),
+                }),
+            ...(options.extensionAlarmSubscribers?.quota === undefined
+              ? {}
+              : { approvalAlarmSubscriberQuota: options.extensionAlarmSubscribers.quota }),
             ...(options.extensionAlarmFederation?.sequenceLedgerFile === undefined
               ? {}
               : {
@@ -3232,11 +3265,49 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const surface = lifecycleOrThrow();
     const stream = surface.approvalAlarmStream();
     stream.syncFromJournal();
-    const streamOptions = parseExtensionApprovalAlarmStreamOptions(
+    const lastEventId = headerValue(ctx.headers['last-event-id']);
+    const subscriberName = ctx.url.searchParams.get('subscriber');
+    const tenant = ctx.url.searchParams.get('tenant');
+    if ((tenant === null) !== (subscriberName === null)) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'tenant and subscriber must be provided together',
+      );
+    }
+    let streamOptions = parseExtensionApprovalAlarmStreamOptions(
       ctx.url,
-      headerValue(ctx.headers['last-event-id']),
+      lastEventId,
       stream,
     );
+    if (tenant !== null && subscriberName !== null) {
+      const subscriber = surface.approvalAlarmSubscriber(tenant, subscriberName);
+      if (subscriber === null) {
+        throw new NovaError(
+          'E_NOT_FOUND',
+          `extension alarm subscriber ${tenant}/${subscriberName} is not known`,
+          { tenant, subscriber: subscriberName },
+        );
+      }
+      const resumeFrom = lastEventId === undefined ? subscriber.cursor : streamOptions.resumeFrom;
+      if (resumeFrom > stream.latestSeq) {
+        throw new NovaError(
+          'E_RESUME_UNAVAILABLE',
+          `subscriber cursor ${resumeFrom} is ahead of the alarm stream`,
+          { tenant, subscriber: subscriberName, cursor: resumeFrom, latestSeq: stream.latestSeq },
+        );
+      }
+      let committed = subscriber.cursor;
+      streamOptions = Object.freeze({
+        ...streamOptions,
+        resumeFrom,
+        ...(subscriber.types === null ? {} : { types: subscriber.types }),
+        onDeliver: (event: ExtensionApprovalAlarmEvent) => {
+          if (event.seq <= committed) return;
+          surface.ackApprovalAlarmSubscriber(tenant, subscriberName, { cursor: event.seq });
+          committed = event.seq;
+        },
+      });
+    }
     return {
       status: 200,
       applied: engine.lsn,
@@ -3246,6 +3317,102 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       },
     };
   });
+
+  router.add('GET', '/control/extensions/lifecycle/approvals/alarms/subscribers', (_params, ctx) => {
+    checkQueryKeys(ctx.url, EXTENSION_ALARM_SUBSCRIBER_LIST_QUERY_KEYS);
+    const tenant = ctx.url.searchParams.get('tenant') ?? undefined;
+    const subscribers = lifecycleOrThrow().approvalAlarmSubscribers(tenant);
+    return { status: 200, results: { subscribers }, applied: engine.lsn };
+  });
+
+  router.add(
+    'PUT',
+    '/control/extensions/lifecycle/approvals/alarms/subscribers/:tenant/:name',
+    (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const subscriber = lifecycleOrThrow().declareApprovalAlarmSubscriber(
+        params.tenant!,
+        params.name!,
+        ctx.body,
+      );
+      return { status: 200, results: { subscriber }, applied: engine.lsn };
+    },
+  );
+
+  router.add(
+    'DELETE',
+    '/control/extensions/lifecycle/approvals/alarms/subscribers/:tenant/:name',
+    (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const removed = lifecycleOrThrow().removeApprovalAlarmSubscriber(
+        params.tenant!,
+        params.name!,
+      );
+      return { status: 200, results: removed, applied: engine.lsn };
+    },
+  );
+
+  router.add(
+    'GET',
+    '/control/extensions/lifecycle/approvals/alarms/subscribers/:tenant/:name/events',
+    (params, ctx) => {
+      checkQueryKeys(ctx.url, EXTENSION_ALARM_SUBSCRIBER_EVENTS_QUERY_KEYS);
+      const limit = parseExtensionAlarmSubscriberLimit(ctx.url);
+      const page = lifecycleOrThrow().readApprovalAlarmSubscriber(
+        params.tenant!,
+        params.name!,
+        limit,
+      );
+      return { status: 200, results: page, applied: engine.lsn };
+    },
+  );
+
+  router.add(
+    'POST',
+    '/control/extensions/lifecycle/approvals/alarms/subscribers/:tenant/:name/ack',
+    (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const subscriber = lifecycleOrThrow().ackApprovalAlarmSubscriber(
+        params.tenant!,
+        params.name!,
+        ctx.body,
+      );
+      return { status: 200, results: { subscriber }, applied: engine.lsn };
+    },
+  );
+
+  router.add(
+    'GET',
+    '/control/extensions/lifecycle/approvals/alarms/subscriber-quotas/:tenant',
+    (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const quota = lifecycleOrThrow().approvalAlarmSubscriberQuota(params.tenant!);
+      return { status: 200, results: quota, applied: engine.lsn };
+    },
+  );
+
+  router.add(
+    'PUT',
+    '/control/extensions/lifecycle/approvals/alarms/subscriber-quotas/:tenant',
+    (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const quota = lifecycleOrThrow().setApprovalAlarmSubscriberQuota(
+        params.tenant!,
+        ctx.body,
+      );
+      return { status: 200, results: quota, applied: engine.lsn };
+    },
+  );
+
+  router.add(
+    'DELETE',
+    '/control/extensions/lifecycle/approvals/alarms/subscriber-quotas/:tenant',
+    (params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const quota = lifecycleOrThrow().clearApprovalAlarmSubscriberQuota(params.tenant!);
+      return { status: 200, results: quota, applied: engine.lsn };
+    },
+  );
 
   router.add('GET', '/control/extensions/lifecycle/approvals/alarms/replay', (_params, ctx) => {
     checkQueryKeys(ctx.url, EXTENSION_APPROVAL_ALARM_REPLAY_QUERY_KEYS);

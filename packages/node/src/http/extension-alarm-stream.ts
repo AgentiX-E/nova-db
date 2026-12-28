@@ -103,6 +103,8 @@ export const EXTENSION_APPROVAL_ALARM_STREAM_QUERY_KEYS: ReadonlySet<string> = n
   'maxEvents',
   'timeoutMs',
   'heartbeatMs',
+  'tenant',
+  'subscriber',
 ]);
 
 /** File inside `dataDir` holding the durable alarm stream journal. */
@@ -1176,6 +1178,13 @@ export interface ExtensionApprovalAlarmStreamRequestOptions {
   readonly heartbeatMs: number;
   /** Last sequence already seen by the client; events above it replay first. */
   readonly resumeFrom: number;
+  /** Closed set of event types this connection accepts; omitted accepts all. */
+  readonly types?: readonly ExtensionApprovalAlarmEventType[];
+  /**
+   * Called after each alarm frame is written; a throwing callback closes the
+   * connection with `commit_failed` instead of leaving the client behind.
+   */
+  readonly onDeliver?: (event: ExtensionApprovalAlarmEvent) => void;
 }
 
 function parseStreamInteger(
@@ -1507,9 +1516,18 @@ export function pipeExtensionApprovalAlarmStream(
       timeoutTimer = null;
     }
   };
+  const accepts = (event: ExtensionApprovalAlarmEvent): boolean =>
+    options.types === undefined || options.types.includes(event.type);
   const writeEvent = (event: ExtensionApprovalAlarmEvent): void => {
     emitted += 1;
     res.write(`id: ${event.seq}\nevent: alarm\ndata: ${JSON.stringify(event)}\n\n`);
+    if (options.onDeliver !== undefined) {
+      try {
+        options.onDeliver(event);
+      } catch {
+        finish('commit_failed');
+      }
+    }
   };
   const finish = (reason: string): void => {
     if (closed) return;
@@ -1535,10 +1553,14 @@ export function pipeExtensionApprovalAlarmStream(
       unsubscribe = null;
     }
   });
-  unsubscribe = stream.subscribe(onEvent);
+  unsubscribe =
+    options.types === undefined
+      ? stream.subscribe(onEvent)
+      : stream.subscribe(onEvent, { types: options.types });
   for (const event of stream.replay(options.resumeFrom)) {
-    if (closed) break;
+    if (!accepts(event)) continue;
     writeEvent(event);
+    if (closed) break;
     if (emitted >= options.maxEvents) {
       finish('max_events');
       break;

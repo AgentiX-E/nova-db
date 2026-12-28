@@ -103,6 +103,14 @@ import {
   type ExtensionApprovalAlarmArchiveSegment,
   type ExtensionApprovalAlarmMaintenanceStatus,
 } from './extension-alarm-archive.ts';
+import {
+  ExtensionApprovalAlarmSubscriberRegistry,
+  type ExtensionApprovalAlarmSubscriberPage,
+  type ExtensionApprovalAlarmSubscriberQuotaInput,
+  type ExtensionApprovalAlarmSubscriberQuotaStatus,
+  type ExtensionApprovalAlarmSubscriberRecord,
+  type ExtensionApprovalAlarmSubscriberRemoveResult,
+} from './extension-alarm-subscribers.ts';
 import { ExtensionReplayDownloader, inspectInstalledExtension } from './lifecycle-replay.ts';
 import { ExtensionRolloutLedger } from './extension-rollout-ledger.ts';
 import {
@@ -865,6 +873,14 @@ export interface ExtensionLifecycleSurfaceOptions {
    */
   readonly approvalAlarmMaintenanceIntervalMs?: number;
   /**
+   * File persisting named alarm subscriber cursors, tenant quota overrides
+   * and quota windows across restarts and processes; omitted keeps the
+   * subscriber registry in memory only.
+   */
+  readonly approvalAlarmSubscriberFile?: string;
+  /** Default per-tenant subscriber limits before any per-tenant override. */
+  readonly approvalAlarmSubscriberQuota?: ExtensionApprovalAlarmSubscriberQuotaInput;
+  /**
    * File that persists rollout confirmations across restarts and shares them
    * between processes; omitted keeps the upstream in-process coordinator.
    * A custom `coordinator` in the settings always takes precedence.
@@ -933,6 +949,7 @@ export class ExtensionLifecycleSurface {
     readonly archive: ExtensionApprovalAlarmArchive;
     readonly maintainer: ExtensionApprovalAlarmMaintainer;
   } | null;
+  readonly #approvalAlarmSubscribers: ExtensionApprovalAlarmSubscriberRegistry;
   readonly #checkpoint: ExtensionLifecycleCheckpointStore | null;
   readonly #rootDirectory: string;
   readonly #replayDownloader: ExtensionReplayDownloader;
@@ -1038,6 +1055,14 @@ export class ExtensionLifecycleSurface {
                 : { intervalMs: options.approvalAlarmMaintenanceIntervalMs }),
             }),
           };
+    this.#approvalAlarmSubscribers = new ExtensionApprovalAlarmSubscriberRegistry({
+      ...(options.approvalAlarmSubscriberFile === undefined
+        ? {}
+        : { file: options.approvalAlarmSubscriberFile }),
+      ...(options.approvalAlarmSubscriberQuota === undefined
+        ? {}
+        : { quota: options.approvalAlarmSubscriberQuota }),
+    });
     this.#approvalAlarmOutbox =
       options.approvalAlarmOutboxFile === undefined
         ? null
@@ -1606,6 +1631,98 @@ export class ExtensionLifecycleSurface {
       return Object.freeze({ events: Object.freeze([]), count: 0, more: false });
     }
     return archive.query(query);
+  }
+
+  /** Durable named alarm subscriber registry with tenant quotas. */
+  approvalAlarmSubscriberRegistry(): ExtensionApprovalAlarmSubscriberRegistry {
+    return this.#approvalAlarmSubscribers;
+  }
+
+  /** Named alarm subscribers ordered by tenant then name, optionally one tenant. */
+  approvalAlarmSubscribers(tenant?: string): readonly ExtensionApprovalAlarmSubscriberRecord[] {
+    return this.#approvalAlarmSubscribers.list(tenant);
+  }
+
+  /** One named alarm subscriber, or `null` when it is unknown. */
+  approvalAlarmSubscriber(
+    tenant: string,
+    name: string,
+  ): ExtensionApprovalAlarmSubscriberRecord | null {
+    return this.#approvalAlarmSubscribers.get(tenant, name);
+  }
+
+  /** Declare or update one named alarm subscriber against the live stream head. */
+  declareApprovalAlarmSubscriber(
+    tenant: string,
+    name: string,
+    body: unknown,
+  ): ExtensionApprovalAlarmSubscriberRecord {
+    this.#approvalAlarmStream.syncFromJournal();
+    return this.#approvalAlarmSubscribers.declare(
+      tenant,
+      name,
+      body,
+      this.#approvalAlarmStream.latestSeq,
+    );
+  }
+
+  /**
+   * One filtered, cursor-bounded page for a named subscriber; the page does
+   * not move the cursor and charges the tenant event quota.
+   */
+  readApprovalAlarmSubscriber(
+    tenant: string,
+    name: string,
+    limit: number,
+  ): ExtensionApprovalAlarmSubscriberPage {
+    this.#approvalAlarmStream.syncFromJournal();
+    return this.#approvalAlarmSubscribers.read(
+      tenant,
+      name,
+      limit,
+      this.#approvalAlarmStream,
+    );
+  }
+
+  /** Advance one named subscriber cursor from an acknowledgment body. */
+  ackApprovalAlarmSubscriber(
+    tenant: string,
+    name: string,
+    body: unknown,
+  ): ExtensionApprovalAlarmSubscriberRecord {
+    this.#approvalAlarmStream.syncFromJournal();
+    return this.#approvalAlarmSubscribers.ack(
+      tenant,
+      name,
+      body,
+      this.#approvalAlarmStream.latestSeq,
+    );
+  }
+
+  /** Remove one named alarm subscriber; answer whether one existed. */
+  removeApprovalAlarmSubscriber(
+    tenant: string,
+    name: string,
+  ): ExtensionApprovalAlarmSubscriberRemoveResult {
+    return this.#approvalAlarmSubscribers.remove(tenant, name);
+  }
+
+  /** Effective tenant subscriber quota, subscriber count and window usage. */
+  approvalAlarmSubscriberQuota(tenant: string): ExtensionApprovalAlarmSubscriberQuotaStatus {
+    return this.#approvalAlarmSubscribers.quotaStatus(tenant);
+  }
+
+  /** Override one or both tenant subscriber limits and answer the new status. */
+  setApprovalAlarmSubscriberQuota(
+    tenant: string,
+    body: unknown,
+  ): ExtensionApprovalAlarmSubscriberQuotaStatus {
+    return this.#approvalAlarmSubscribers.setQuota(tenant, body);
+  }
+
+  /** Drop one tenant's subscriber quota override and answer the default status. */
+  clearApprovalAlarmSubscriberQuota(tenant: string): ExtensionApprovalAlarmSubscriberQuotaStatus {
+    return this.#approvalAlarmSubscribers.clearQuota(tenant);
   }
 
   /**
