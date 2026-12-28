@@ -11474,6 +11474,81 @@ document faces over committed ontology records, with an `ontology` startup block
   package gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment and the
   G8 leaderboard, automatic product default back-feeding and the npm release remain open.
 
+## D-N6ef corrections (S3-compatible protocol backend with SigV4, retries and request budget)
+
+- **Problem observed.** The storage contract declares `s3` as a built-in object store scheme and
+  documents `s3://` locations, tiers and table archive overrides, but the node package shipped
+  no protocol client for it: `s3` tiers stayed fail-closed with `E_NO_BACKEND`, and the documented
+  S3/GCS/Azure clients with request signing, retries and compatibility evidence remained open.
+- **Implementation.** `packages/node/src/http/storage-s3.ts` adds constants
+  `S3_DEFAULT_REGION` (`us-east-1`), `S3_DEFAULT_REQUEST_BUDGET` (4),
+  `S3_DEFAULT_REQUEST_TIMEOUT_MS` (30000), `S3_DEFAULT_MAX_ATTEMPTS` (3),
+  `S3_DEFAULT_RETRY_BASE_DELAY_MS` (100), `S3_DEFAULT_RETRY_MAX_DELAY_MS` (5000),
+  `S3_MAX_ATTEMPTS` (8), `S3_MAX_REQUEST_TIMEOUT_MS` (600000),
+  `S3_MAX_RETRY_DELAY_MS` (60000), `S3_MAX_LIST_KEYS` (1000) and
+  `S3_REGISTRATION_NAME` (`novadb-s3`); the `S3Credentials`, `S3CredentialsProvider`,
+  `S3AddressingStyle`, `S3ObjectStoreOptions` and `S3ObjectStoreRegistrationOptions` types; the
+  `S3ObjectStoreBackend` class (`name` `s3`) implementing the six `IStorageBackend` methods; the
+  exported `S3ObjectStoreError` (`status`, `code`); and `createS3ObjectStoreRegistration`, which
+  defaults to name `novadb-s3`, package `@agentix-e/novadb-node`, scheme `s3` and zero priority,
+  `configEpoch` and `globalEpoch`. `index.ts` exports the new constants, classes, function and
+  types. No default registry, server route or error catalogue entry changes.
+- **Semantics and boundaries.** Options are validated eagerly: bucket pattern, optional region,
+  endpoint origin (`http` or `https`, no embedded credentials, query, fragment or path; default
+  `https://s3.<region>.amazonaws.com`), `path` or `virtual` addressing, static or provider-backed
+  credentials, `requestBudget` 1..1024 (default 4), `requestTimeoutMs` 1..600000 (default 30000),
+  `maxAttempts` 1..8 (default 3), `retryBaseDelayMs` and `retryMaxDelayMs` 0..60000 (defaults 100
+  and 5000, base must not exceed max) and optional non-empty PEM `tlsCa`; static credentials and
+  provider results are validated, and violations answer `400 E_VALIDATION_FAILED`. Keys and
+  prefixes mirror the file backend rules (relative non-empty segments, no `.`/`..`, no backslash
+  or control characters, at most 1024 characters; prefixes may be empty or end with `/`). Every
+  attempt resolves credentials and signs the request with AWS Signature Version 4: RFC 3986
+  encoded path, sorted canonical query, signed `host`, `x-amz-content-sha256`, `x-amz-date`,
+  optional `content-length` for uploads and `x-amz-security-token`, and the `AWS4-HMAC-SHA256`
+  authorization scoped to `date/region/s3/aws4_request`. Uploads require a regular source file,
+  stream-hash it with SHA-256 and stream the body on `PUT`; downloads stream into a `<dest>.partial`
+  sibling and rename into place, removing the staging file on failure; `list(prefix)` requests
+  `ListObjectsV2` pages (`list-type=2`, `max-keys=1000`, optional `prefix` and
+  `continuation-token`), decodes named and numeric XML entities, rejects malformed pages with
+  non-retryable `MalformedListResponse`, rejects repeated continuation tokens with
+  `ListPaginationLoop` and sorts keys; `delete` treats `404` as idempotent success; `health()`
+  sends one `HEAD` bucket request and returns `{ok, message}` without throwing; `getUsageBytes()`
+  sums listed sizes. Retryable statuses (`408`, `429`, `5xx`) and transport failures (whitelisted
+  errno codes, `aborted`, `socket hang up`, premature close) retry up to `maxAttempts` using
+  integer-second `Retry-After` or exponential backoff capped by `retryMaxDelayMs`; a per-attempt
+  abort timer maps to `ETIMEDOUT`, and a semaphore enforces `requestBudget` across concurrent
+  attempts. Final failures raise `S3ObjectStoreError` with HTTP `status` or `null` and the S3 or
+  transport `code`; the server's snapshot routes wrap them into the existing `E_SNAPSHOT_*`
+  problems. Virtual-hosted addressing places the bucket in the `Host` header and TLS servername;
+  path addressing prefixes the request path. The default registry still leaves `s3` fail-closed
+  until a registration is injected.
+- **Tests and evidence.** `packages/node/test/storage-s3.test.ts` adds 9 real tests against an
+  independently written SigV4-verifying local S3-compatible HTTP/HTTPS server: option, key and
+  prefix validation without network traffic; registration defaults and overrides; the upstream
+  `runStorageBackendConformance` report passing all eight checks plus XML entity keys and
+  wrong-secret, wrong-token and missing-token `403` refusals; virtual-hosted addressing with
+  rotating async credential providers; private-CA HTTPS, wrong-bucket and provider-failure health
+  reporting and closed-port failures; retry matrices for `503` with `Retry-After`, invalid
+  `Retry-After`, `408`, `429`, empty-body `500` exhaustion, socket resets, truncated download with
+  `.partial` cleanup, timeout recovery, `ETIMEDOUT` exhaustion and bounded delays; three-page
+  prefix listings, malformed XML matrix, entity decoding and token loops; a barrier-driven
+  concurrency test capping five uploads at two active requests with `requestBudget: 2`; and
+  idempotent `DELETE` `404`. `packages/node/test/storage-s3-http.test.ts` adds 2 real HTTP tests
+  with `createNovaServer`: backend and tier listings, signed snapshot capture/descriptor/restore/
+  logical delete/recycle, per-table archive override under a second prefix, corrupt and missing
+  chunk restore problems, upload rollback after exhausted retries and retryable failed recycle
+  recovery. `npm run verify` exits 0 with **1767** tests (1766 pass, 1 `psql` skip, 0 fail),
+  180/180 files at or above 95 percent on all four dimensions (141 at 100 percent;
+  `storage-s3.ts` 99.79/99.79/100/97.41), total lines 99.83 / statements 99.83 / functions 99.95 /
+  branches 99.39 percent, lint 427 modules and layout gate 11 packages with zero deviations.
+- **Honest remaining.** Multipart upload and resumable transfer, checksum/ETag conditional writes,
+  GCS JSON/XML and Azure SharedKey protocol backends, snapshot compression/encryption/incremental
+  chains, remote archive segment indexing and tier migration execution, storage leases,
+  rollback/execution recovery and log TTL, policy templates and the SuperAdmin control plane,
+  network-level consensus, the remaining D-O3 package gates, real-endpoint ablations and protocol
+  E2E CI gates, RIF entailment and the G8 leaderboard, automatic product default back-feeding and
+  the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
