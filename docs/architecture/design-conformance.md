@@ -11334,6 +11334,91 @@ document faces over committed ontology records, with an `ontology` startup block
   and the G8 leaderboard, automatic product default back-feeding and the npm
   release remain open.
 
+## D-N6ed corrections (Archive snapshot capture, restore and logical/physical recycle)
+
+- **Problem observed.** The storage contract declares `POST /snapshots` with an applied
+  LSN guard, chunked archive documents and `{snapshotId, location, applied}`,
+  `GET /snapshots/{id}` descriptors carrying `location`, `backendId`, `fencingToken`
+  and chunk records, `POST /snapshots/{id}/restore`, a logical `DELETE /snapshots/{id}`
+  that reports `physicalRecycle: false`, and independent physical object removal after
+  `archiveRetentionSeconds`. None of these routes existed, so archive tiers could not
+  hold or restore table snapshots.
+- **Implementation.** `packages/node/src/http/storage-snapshots.ts` adds constants
+  `STORAGE_SNAPSHOTS_FILE` (`storage-snapshots.json`), `STORAGE_SNAPSHOTS_SCHEMA` (1),
+  `MAX_STORAGE_SNAPSHOTS` (256), `MIN_SNAPSHOT_CHUNKS` (1), `MAX_SNAPSHOT_CHUNKS` (64),
+  `MAX_SNAPSHOT_ENTRIES` (100000), `MAX_SNAPSHOT_DOCUMENT_BYTES` (64 MiB),
+  `DEFAULT_SNAPSHOT_ARCHIVE_RETENTION_SECONDS` (604800),
+  `SNAPSHOT_DOCUMENT_FORMAT_VERSION` (1) and `SNAPSHOT_ID_PATTERN`; types
+  `SnapshotChunkRecord`, `SnapshotDescriptor`, `SnapshotTableSnapshot`,
+  `SnapshotDocument`, `SnapshotTarget`, `SnapshotCreateRequest` and
+  `SnapshotCatalogOptions`; and functions `parseSnapshotsCreateBody`,
+  `assertSnapshotDocumentBytes`, `buildSnapshotDocument`, `splitSnapshotChunks`,
+  `parseSnapshotDocument`, `formatSnapshotLocation`, `snapshotChunkKey`,
+  `resolveSnapshotTarget`, `snapshotRetentionSeconds`, `planSnapshotRestore` and the
+  persistent `SnapshotCatalog`. `storage-registry.ts` adds
+  `ObjectStoreRegistry.resolveTarget` and the `ObjectStoreResolvedTarget` type.
+  `errors.ts` adds eleven catalogued codes: `E_SNAPSHOT_LSN_MISMATCH` (409),
+  `E_SNAPSHOT_DEFINITION_MISMATCH` (409), `E_SNAPSHOT_CORRUPT` (409),
+  `E_SNAPSHOT_WRITE_FAILED` (502, retryable), `E_SNAPSHOT_READ_FAILED` (502,
+  retryable), `E_SNAPSHOT_RECYCLE_FAILED` (502, retryable), `E_SNAPSHOT_STATE_FAILED`
+  (500, retryable), `E_SNAPSHOT_STATE_CORRUPT` (500), `E_SNAPSHOT_LIMIT` (409),
+  `E_SNAPSHOT_TOO_LARGE` (413) and `E_SNAPSHOT_BACKEND_UNAVAILABLE` (503, retryable).
+  `server.ts` constructs the catalog at startup, authorizes `/snapshots*` through
+  `dataPlaneOperation` (`GET` requires `novadb.table:read`, other methods require
+  `novadb.table:write`) and serves `POST /snapshots`, `GET /snapshots/:id`,
+  `POST /snapshots/:id/restore`, `DELETE /snapshots/:id` and `POST /snapshots/recycle`.
+  `index.ts` exports the new constants, functions and types.
+- **Semantics and boundaries.** Capture requires `lsn` equal to the current applied
+  LSN, reads the table and its revision, resolves the target from the table `archive`
+  override or the `archive` tier, writes a canonical JSON document (format 1, unique
+  row keys, at most 100000 entries and 64 MiB), splits it into the requested 1..64
+  balanced chunks (a document shorter than the chunk count yields one byte per chunk
+  and an empty document one empty chunk), uploads each chunk and records `index`, `key`,
+  `bytes` and `sha256`. Upload failures delete already uploaded chunks on a best-effort
+  basis and surface `502 E_SNAPSHOT_WRITE_FAILED` with `{snapshotId, chunk}`; a failed
+  capture leaves the catalog and engine untouched. Descriptors carry the sequential
+  `snapshotId`, tenant, table, LSN, revision, location, `backendId`, fencing token
+  `<sequence>:<lsn>`, chunk records, total bytes, creation time and retention derived
+  from `lifecycleRule.archiveRetentionSeconds` (invalid or absent values fall back to
+  seven days). Catalog state is written atomically to `storage-snapshots.json` with
+  mode `0600`, reloaded strictly at startup and rolled back in memory when persistence
+  fails. Restore downloads every chunk to a temporary directory, verifies size and
+  SHA-256, parses and validates the document, checks the identity fields and key schema
+  against the current table, computes the row diff (`PUT` changed or missing rows,
+  `DELETE` rows absent from the snapshot) and applies it through `engine.batchWrite`
+  in `limits.maxBatchItems` batches, returning `{applied, restoredTier: "hot"}`; a
+  snapshot with no differences performs no write. Logical `DELETE` only records a
+  tombstone and returns `{applied, physicalRecycle: false}`. `POST /snapshots/recycle`
+  scans the caller tenant's tombstones whose `deletedAt + retentionSeconds` has
+  elapsed, deletes each chunk through the recorded backend, reports unrecycled
+  snapshots in `failed` (`E_SNAPSHOT_BACKEND_UNAVAILABLE` or
+  `E_SNAPSHOT_RECYCLE_FAILED`), stops at the first chunk failure for that snapshot and
+  removes catalog records only for snapshots whose chunks were all deleted. Remote
+  archive segment indexing, tier migration execution and real S3/GCS/Azure protocol
+  backends remain open.
+- **Tests and evidence.** `packages/node/test/storage-snapshots.test.ts` adds 12 real
+  tests covering create-body validation, chunk splitting and byte limits, location and
+  key derivation, document round-trip plus malformed-shape rejection, restore diff
+  planning, target resolution (table override, tier fallback, arbitration mismatch and
+  missing tier), retention fallback, in-memory catalog behavior, capacity, atomic
+  persistence/reload, corrupt state and I/O failures and rollback.
+  `packages/node/test/storage-snapshots-http.test.ts` adds 8 real HTTP tests covering
+  capture/read/restore/logical delete, empty-table restore and restart, request and
+  route validation without engine writes, tier and override resolution failures, upload
+  rollback, corrupt chunks/documents/definitions, physical recycle with retention,
+  failure, missing backend and restart, and corrupt catalog startup refusal. `npm run
+  verify` exits 0 with **1750** tests (1749 pass, 1 `psql` skip, 0 fail), 178/178 files
+  at or above 95 percent on all four dimensions (140 at 100 percent;
+  `storage-snapshots.ts` 100/100/100/99.65, `server.ts` 99.44/99.44/100/98.53),
+  total lines 99.83 / statements 99.83 / functions 99.95 / branches 99.41 percent,
+  lint 420 modules and layout gate 11 packages with zero deviations.
+- **Honest remaining.** Remote archive segment indexing and tier migration execution,
+  real S3/GCS/Azure protocol backends, storage leases, rollback/execution recovery and
+  log TTL, policy templates and the SuperAdmin control plane, network-level consensus,
+  the remaining D-O3 package gates, real-endpoint ablations and protocol E2E CI gates,
+  RIF entailment and the G8 leaderboard, automatic product default back-feeding and the
+  npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
