@@ -257,6 +257,7 @@ export type NovaErrorCode =
   | 'E_EXTENSION_APPROVAL_STORE_FAILED'
   | 'E_EXTENSION_ROLLOUT_STORE_CORRUPT'
   | 'E_EXTENSION_ROLLOUT_STORE_FAILED'
+  | 'E_EXTENSION_ALARM_SEQUENCE_FAILED'
   | 'E_INTERNAL';
 
 interface ErrorSpec {
@@ -748,6 +749,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_EXTENSION_ROLLOUT_STORE_FAILED: {
     status: 500,
     title: 'Persisted extension rollout ledger could not be read or written',
+    retryable: true,
+  },
+  E_EXTENSION_ALARM_SEQUENCE_FAILED: {
+    status: 500,
+    title: 'Extension alarm sequence ledger could not be read or written',
     retryable: true,
   },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },

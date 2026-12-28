@@ -82,6 +82,15 @@ import {
   type ExtensionApprovalAlarmOutboxStats,
 } from './extension-alarm-outbox.ts';
 import { ExtensionApprovalAlarmStream } from './extension-alarm-stream.ts';
+import {
+  ExtensionApprovalAlarmSequenceLedger,
+  type ExtensionApprovalAlarmSequenceSnapshot,
+} from './extension-alarm-sequence.ts';
+import {
+  ExtensionApprovalAlarmReplicator,
+  type ExtensionApprovalAlarmReplicationConfig,
+  type ExtensionApprovalAlarmReplicatorStatus,
+} from './extension-alarm-replication.ts';
 import { ExtensionReplayDownloader, inspectInstalledExtension } from './lifecycle-replay.ts';
 import { ExtensionRolloutLedger } from './extension-rollout-ledger.ts';
 import {
@@ -726,6 +735,15 @@ export interface ExtensionLifecycleReplayReport {
  * make approvals and rollout confirmations durable across restarts, while
  * `lifecycleFile` persists slot snapshots and the event trail.
  */
+export interface ExtensionApprovalAlarmFederationStatus {
+  /** Shared sequence ledger state, or `null` when sequences are local. */
+  readonly sequenceLedger:
+    | (ExtensionApprovalAlarmSequenceSnapshot & { readonly file: string })
+    | null;
+  /** Cross-node replicator state, or `null` when replication is disabled. */
+  readonly replicator: ExtensionApprovalAlarmReplicatorStatus | null;
+}
+
 export interface ExtensionLifecycleSurfaceOptions {
   /** File that persists and shares the approval ledger across processes; omitted keeps it in memory. */
   readonly approvalFile?: string;
@@ -756,6 +774,17 @@ export interface ExtensionLifecycleSurfaceOptions {
    * and requires `approvalAlarmJournalFile` when set.
    */
   readonly approvalAlarmFollowIntervalMs?: number;
+  /**
+   * JSON sequence ledger shared by every node that appends to the alarm
+   * journal; when set, published alarms take globally unique sequences from
+   * the ledger instead of a local counter and are tagged with the node id.
+   */
+  readonly approvalAlarmSequenceLedgerFile?: string;
+  /**
+   * Cross-node alarm replication: remote alarm streams pulled into this
+   * surface; omitted disables replication.
+   */
+  readonly approvalAlarmReplication?: ExtensionApprovalAlarmReplicationConfig;
   /**
    * File that persists rollout confirmations across restarts and shares them
    * between processes; omitted keeps the upstream in-process coordinator.
@@ -819,6 +848,8 @@ export class ExtensionLifecycleSurface {
   readonly #approvalAlarm: ExtensionApprovalAlarmNotifier | null;
   readonly #approvalAlarmOutbox: ExtensionApprovalAlarmOutbox | null;
   readonly #approvalAlarmStream: ExtensionApprovalAlarmStream;
+  readonly #approvalAlarmSequence: ExtensionApprovalAlarmSequenceLedger | null;
+  readonly #approvalAlarmReplicator: ExtensionApprovalAlarmReplicator | null;
   readonly #checkpoint: ExtensionLifecycleCheckpointStore | null;
   readonly #rootDirectory: string;
   readonly #replayDownloader: ExtensionReplayDownloader;
@@ -850,6 +881,10 @@ export class ExtensionLifecycleSurface {
       ...(parsed.approvals === undefined ? {} : { ttlMs: parsed.approvals.ttlMs }),
       ...(options.approvalFile === undefined ? {} : { file: options.approvalFile }),
     });
+    this.#approvalAlarmSequence =
+      options.approvalAlarmSequenceLedgerFile === undefined
+        ? null
+        : new ExtensionApprovalAlarmSequenceLedger({ file: options.approvalAlarmSequenceLedgerFile });
     this.#approvalAlarmStream = new ExtensionApprovalAlarmStream({
       ...(options.approvalAlarmJournalFile === undefined
         ? {}
@@ -860,7 +895,20 @@ export class ExtensionLifecycleSurface {
       ...(options.approvalAlarmFollowIntervalMs === undefined
         ? {}
         : { followIntervalMs: options.approvalAlarmFollowIntervalMs }),
+      ...(this.#approvalAlarmSequence === null
+        ? {}
+        : {
+            origin: parsed.nodeId,
+            sequenceAllocator: this.#approvalAlarmSequence,
+          }),
     });
+    this.#approvalAlarmReplicator =
+      options.approvalAlarmReplication === undefined
+        ? null
+        : new ExtensionApprovalAlarmReplicator({
+            ...options.approvalAlarmReplication,
+            stream: this.#approvalAlarmStream,
+          });
     this.#approvalAlarmOutbox =
       options.approvalAlarmOutboxFile === undefined
         ? null
@@ -1348,6 +1396,29 @@ export class ExtensionLifecycleSurface {
     return this.#approvalAlarmStream;
   }
 
+  /** Shared alarm sequence ledger, or `null` when sequences are local. */
+  approvalAlarmSequenceLedger(): ExtensionApprovalAlarmSequenceLedger | null {
+    return this.#approvalAlarmSequence;
+  }
+
+  /** Cross-node alarm replicator, or `null` when replication is disabled. */
+  approvalAlarmReplicator(): ExtensionApprovalAlarmReplicator | null {
+    return this.#approvalAlarmReplicator;
+  }
+
+  /** Observed alarm sequence coordination and cross-node replication state. */
+  approvalAlarmFederationStatus(): ExtensionApprovalAlarmFederationStatus {
+    const sequence = this.approvalAlarmSequenceLedger();
+    const replicator = this.approvalAlarmReplicator();
+    return Object.freeze({
+      sequenceLedger:
+        sequence === null
+          ? null
+          : Object.freeze({ file: sequence.file, ...sequence.snapshot() }),
+      replicator: replicator === null ? null : replicator.status(),
+    });
+  }
+
   /**
    * Retained approval alarm activity timeline and its per-actor totals.
    * `limit` narrows the activity to the newest that many entries; totals cover
@@ -1731,6 +1802,7 @@ export class ExtensionLifecycleSurface {
     if (this.#approvalReminder !== null) this.#approvalReminder.stop();
     if (this.#approvalAlarm !== null) this.#approvalAlarm.stop();
     this.#approvalAlarmStream.dispose();
+    if (this.#approvalAlarmReplicator !== null) this.#approvalAlarmReplicator.dispose();
     this.#persist();
   }
 

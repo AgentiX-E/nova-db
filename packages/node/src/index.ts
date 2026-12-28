@@ -32,7 +32,12 @@ export {
   type Mutation,
   type WalRecord,
 } from './store/wal.ts';
-export { createNovaServer, type NovaServer, type NovaServerOptions } from './http/server.ts';
+export {
+  createNovaServer,
+  type ExtensionAlarmFederationOptions,
+  type NovaServer,
+  type NovaServerOptions,
+} from './http/server.ts';
 export {
   DEFAULT_EXTENSION_LIFECYCLE_EVENT_LIMIT,
   EXTENSION_HOST_IDENTITY,
@@ -48,6 +53,7 @@ export {
   parseExtensionLifecycleSettings,
   parseExtensionLifecycleVersionBody,
   translateExtensionLifecycleError,
+  type ExtensionApprovalAlarmFederationStatus,
   type ExtensionApprovalResolution,
   type ExtensionLifecycleEvent,
   type ExtensionLifecycleInstallBody,
@@ -155,6 +161,30 @@ export {
   type ExtensionApprovalAlarmSubscriptionOptions,
   type ExtensionApprovalAlarmStreamResponse,
 } from './http/extension-alarm-stream.ts';
+export {
+  EXTENSION_APPROVAL_ALARM_ORIGIN_PATTERN,
+  EXTENSION_APPROVAL_ALARM_SEQUENCE_SCHEMA,
+  ExtensionApprovalAlarmSequenceLedger,
+  type ExtensionApprovalAlarmSequenceAllocator,
+  type ExtensionApprovalAlarmSequenceLedgerOptions,
+  type ExtensionApprovalAlarmSequenceSnapshot,
+} from './http/extension-alarm-sequence.ts';
+export {
+  DEFAULT_EXTENSION_ALARM_REPLICATION_INTERVAL_MS,
+  DEFAULT_EXTENSION_ALARM_REPLICATION_MAX_PAGES,
+  EXTENSION_ALARM_REPLICATION_CURSOR_SCHEMA,
+  ExtensionApprovalAlarmReplicator,
+  MAX_EXTENSION_ALARM_REPLICATION_INTERVAL_MS,
+  MAX_EXTENSION_ALARM_REPLICATION_MAX_PAGES,
+  MAX_EXTENSION_ALARM_REPLICATION_SOURCES,
+  MIN_EXTENSION_ALARM_REPLICATION_INTERVAL_MS,
+  type ExtensionApprovalAlarmReplicationConfig,
+  type ExtensionApprovalAlarmReplicationSource,
+  type ExtensionApprovalAlarmReplicationSourceResult,
+  type ExtensionApprovalAlarmReplicationReport,
+  type ExtensionApprovalAlarmReplicatorOptions,
+  type ExtensionApprovalAlarmReplicatorStatus,
+} from './http/extension-alarm-replication.ts';
 export {
   DEFAULT_EXTENSION_APPROVAL_ALARM_BACKOFF_MS,
   DEFAULT_EXTENSION_APPROVAL_ALARM_INTERVAL_MS,

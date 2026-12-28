@@ -3,12 +3,15 @@
  *
  * A ledger mutation takes a sibling `<file>.lock` around reload, change and
  * atomic write-back, so two processes pointing at the same document serialize
- * instead of overwriting each other. A lock older than the stale window is
- * reclaimed, so a crashed holder cannot block mutations forever; a lock that
- * cannot be removed or waited out fails with the ledger's own retryable store
- * error code instead of silently dropping the mutation.
+ * instead of overwriting each other. A lock older than the stale window, or a
+ * dangling symlink left in its place, is reclaimed, so a crashed holder cannot
+ * block mutations forever; a lock that cannot be removed or waited out fails
+ * with the ledger's own retryable store error code instead of silently
+ * dropping the mutation. When a refused lock disappears before its state can
+ * be inspected, the waiter retries without removing a lock another process may
+ * have just created.
  */
-import { closeSync, mkdirSync, openSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, lstatSync, mkdirSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { ConfigError, NovaError, type NovaErrorCode } from '../errors.ts';
 
@@ -81,8 +84,9 @@ function tryCreateLock(lock: string, options: ExtensionLedgerLockOptions): boole
 /**
  * Run `action` while holding the ledger lock, releasing it unconditionally.
  *
- * Waiting honours `lockTimeoutMs`; a lock file whose mtime is at least
- * `lockStaleMs` old, or whose stat fails, is reclaimed before retrying.
+ * Waiting honours `lockTimeoutMs`; a lock entry older than `lockStaleMs` or a
+ * symlink occupying the lock path is reclaimed before retrying, while a lock
+ * that vanished after a refused create is simply retried.
  */
 export function withExtensionLedgerLock<T>(
   options: ExtensionLedgerLockOptions,
@@ -108,11 +112,14 @@ export function withExtensionLedgerLock<T>(
         rmSync(lock, { force: true });
       }
     }
-    let stale: boolean;
-    try {
-      stale = statSync(lock).mtimeMs <= staleBefore;
-    } catch {
-      stale = true;
+    // `lstat` inspects the lock itself: a symlink (including a dangling one)
+    // or an entry older than the stale window is reclaimable, while a lock
+    // that vanished after `open` refused it was already released and must not
+    // be removed blindly because another process may hold a fresh one.
+    let stale = false;
+    const lockState = lstatSync(lock, { throwIfNoEntry: false });
+    if (lockState !== undefined) {
+      stale = lockState.isSymbolicLink() || lockState.mtimeMs <= staleBefore;
     }
     if (stale) {
       try {

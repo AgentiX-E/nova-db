@@ -22,6 +22,11 @@
  * best effort: losing durability never blocks alarm delivery. Journals and
  * streams can bound retained events by age with `retentionMs`, prune expired
  * events explicitly and export the retained window as CSV or NDJSON.
+ *
+ * Several writers can share one stream: an origin label tags every event with
+ * its writer, a sequence allocator (such as the lock-protected sequence
+ * ledger) hands out globally unique monotonic sequences, and `ingest` merges
+ * events replicated from other nodes into the retained window by sequence.
  */
 import {
   appendFileSync,
@@ -34,6 +39,10 @@ import { dirname } from 'node:path';
 import { ConfigError, NovaError } from '../errors.ts';
 import { isPlainObject } from '../envelope.ts';
 import type { ExtensionApprovalAlarmKind } from './extension-approvals.ts';
+import {
+  EXTENSION_APPROVAL_ALARM_ORIGIN_PATTERN,
+  type ExtensionApprovalAlarmSequenceAllocator,
+} from './extension-alarm-sequence.ts';
 
 /** Closed set of alarm lifecycle event types carried by the push channel. */
 export const EXTENSION_APPROVAL_ALARM_EVENT_TYPES = Object.freeze([
@@ -152,6 +161,8 @@ export interface ExtensionApprovalAlarmEvent {
   readonly snoozedUntil?: number;
   /** Operator or system actor, on acknowledgement and snooze events. */
   readonly actor?: string;
+  /** Writer origin that published the event, when the stream is origin-tagged. */
+  readonly origin?: string;
 }
 
 /** Event input published to the stream before sequence assignment. */
@@ -185,6 +196,16 @@ export interface ExtensionApprovalAlarmStreamOptions {
    * `journalFile`.
    */
   readonly followIntervalMs?: number;
+  /**
+   * Writer origin stamped on every event this stream publishes; must match
+   * `[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}`.
+   */
+  readonly origin?: string;
+  /**
+   * Allocator handing out globally unique sequences for every publish; it
+   * requires `origin` and replaces the local counter with `allocate(origin)`.
+   */
+  readonly sequenceAllocator?: ExtensionApprovalAlarmSequenceAllocator;
 }
 
 /** Options for one alarm stream subscription. */
@@ -214,6 +235,8 @@ const STREAM_OPTION_KEYS: ReadonlySet<string> = new Set([
   'journalFile',
   'retentionMs',
   'followIntervalMs',
+  'origin',
+  'sequenceAllocator',
 ]);
 
 /** Closed set of keys carried by one persisted alarm event. */
@@ -231,6 +254,7 @@ const ALARM_EVENT_OPTIONAL_KEYS: ReadonlySet<string> = new Set([
   'retryAt',
   'snoozedUntil',
   'actor',
+  'origin',
 ]);
 
 function positiveBoundedInteger(value: unknown, path: string, min: number, max: number): number {
@@ -243,6 +267,16 @@ function positiveBoundedInteger(value: unknown, path: string, min: number, max: 
     throw new ConfigError(path, `must be an integer in [${min}, ${max}]`);
   }
   return value;
+}
+
+function isAlarmSequenceAllocator(
+  value: unknown,
+): value is ExtensionApprovalAlarmSequenceAllocator {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { readonly allocate?: unknown }).allocate === 'function'
+  );
 }
 
 function validOptionalInteger(value: unknown): boolean {
@@ -293,6 +327,17 @@ export function validateExtensionApprovalAlarmEventInput(
   if (actor !== undefined && (typeof actor !== 'string' || actor.length === 0)) {
     throw new NovaError('E_VALIDATION_FAILED', 'alarm event actor must be a non-empty string');
   }
+  const origin = input['origin'];
+  if (
+    origin !== undefined &&
+    (typeof origin !== 'string' || !EXTENSION_APPROVAL_ALARM_ORIGIN_PATTERN.test(origin))
+  ) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      'alarm event origin must match [A-Za-z0-9][A-Za-z0-9._:@-]{0,127}',
+      { origin },
+    );
+  }
   return input as unknown as ExtensionApprovalAlarmEventInput;
 }
 
@@ -332,6 +377,7 @@ export function parseExtensionApprovalAlarmEvent(
     ...(valid.retryAt === undefined ? {} : { retryAt: valid.retryAt }),
     ...(valid.snoozedUntil === undefined ? {} : { snoozedUntil: valid.snoozedUntil }),
     ...(valid.actor === undefined ? {} : { actor: valid.actor }),
+    ...(valid.origin === undefined ? {} : { origin: valid.origin }),
   });
 }
 
@@ -531,6 +577,11 @@ export class ExtensionApprovalAlarmStream {
   readonly #now: () => number;
   readonly #journal: ExtensionApprovalAlarmJournal | null;
   readonly #retentionMs: number | null;
+  readonly #origin: string | null;
+  readonly #sequence: {
+    readonly origin: string;
+    readonly allocator: ExtensionApprovalAlarmSequenceAllocator;
+  } | null;
   readonly #events: ExtensionApprovalAlarmEvent[] = [];
   readonly #subscribers = new Set<(event: ExtensionApprovalAlarmEvent) => void>();
   #seq = 0;
@@ -583,6 +634,33 @@ export class ExtensionApprovalAlarmStream {
             MIN_EXTENSION_APPROVAL_ALARM_RETENTION_MS,
             MAX_EXTENSION_APPROVAL_ALARM_RETENTION_MS,
           );
+    const origin = options.origin;
+    if (
+      origin !== undefined &&
+      (typeof origin !== 'string' || !EXTENSION_APPROVAL_ALARM_ORIGIN_PATTERN.test(origin))
+    ) {
+      throw new ConfigError(
+        'extensionApprovalAlarmStream.origin',
+        'must match [A-Za-z0-9][A-Za-z0-9._:@-]{0,127}',
+      );
+    }
+    this.#origin = origin ?? null;
+    const allocator = options.sequenceAllocator;
+    if (allocator === undefined) {
+      this.#sequence = null;
+    } else if (!isAlarmSequenceAllocator(allocator)) {
+      throw new ConfigError(
+        'extensionApprovalAlarmStream.sequenceAllocator',
+        'must provide an allocate function',
+      );
+    } else if (origin === undefined) {
+      throw new ConfigError(
+        'extensionApprovalAlarmStream.origin',
+        'is required when sequenceAllocator is set',
+      );
+    } else {
+      this.#sequence = Object.freeze({ origin, allocator });
+    }
     this.#journal =
       journalFile === undefined
         ? null
@@ -629,6 +707,11 @@ export class ExtensionApprovalAlarmStream {
     return this.#retentionMs;
   }
 
+  /** Writer origin stamped on published events, or `null` when untagged. */
+  get origin(): string | null {
+    return this.#origin;
+  }
+
   /** Sequence number of the most recent event, or zero before the first one. */
   get latestSeq(): number {
     return this.#seq;
@@ -671,9 +754,14 @@ export class ExtensionApprovalAlarmStream {
     const valid = validateExtensionApprovalAlarmEventInput(input);
     if (this.#journal !== null) this.syncFromJournal();
     this.#evictExpired();
-    this.#seq += 1;
+    const seq =
+      this.#sequence === null
+        ? this.#seq + 1
+        : this.#sequence.allocator.allocate(this.#sequence.origin);
+    this.#seq = Math.max(this.#seq, seq);
+    const origin = this.#origin ?? valid.origin;
     const event: ExtensionApprovalAlarmEvent = Object.freeze({
-      seq: this.#seq,
+      seq,
       type: valid.type,
       at: valid.at ?? this.#now(),
       approvalId: valid.approvalId,
@@ -683,6 +771,7 @@ export class ExtensionApprovalAlarmStream {
       ...(valid.retryAt === undefined ? {} : { retryAt: valid.retryAt }),
       ...(valid.snoozedUntil === undefined ? {} : { snoozedUntil: valid.snoozedUntil }),
       ...(valid.actor === undefined ? {} : { actor: valid.actor }),
+      ...(origin === undefined ? {} : { origin }),
     });
     this.#events.push(event);
     if (this.#events.length > this.#maxEvents) this.#events.shift();
@@ -692,35 +781,99 @@ export class ExtensionApprovalAlarmStream {
   }
 
   /**
+   * Merge alarm events replicated from other sources into the retained window
+   * by sequence number and notify local subscribers for each new event.
+   *
+   * Every input is validated; a same-sequence event with a different payload
+   * refuses the whole merge with `E_VALIDATION_FAILED` before the window
+   * changes, while an identical duplicate is idempotent. New events persist to
+   * the journal when one is configured. Answers the frozen sorted list of
+   * newly ingested events.
+   */
+  ingest(events: readonly ExtensionApprovalAlarmEvent[]): readonly ExtensionApprovalAlarmEvent[] {
+    return this.#merge(events, true);
+  }
+
+  /**
    * Ingest events appended to the journal by another process and notify local
    * subscribers for each new event, in sequence order.
    *
-   * Only events strictly above the highest sequence already known are
-   * ingested, so a follower never duplicates events it published itself or
-   * already synced; the newest `maxEvents` events stay retained. Answers the
-   * frozen list of newly ingested events, or an empty list when the stream has
-   * no journal or nothing changed.
+   * Events already retained locally are skipped, as are older events below
+   * the oldest retained one once the window is full, so a follower catches up
+   * on out-of-order writers without re-announcing evicted history; the newest
+   * `maxEvents` events stay retained. Answers the frozen list of newly
+   * ingested events, or an empty list when the stream has no journal or
+   * nothing changed.
    */
   syncFromJournal(): readonly ExtensionApprovalAlarmEvent[] {
     if (this.#journal === null) return Object.freeze([]);
     const journal = this.#journal;
-    const fresh = journal.read().filter((event) => event.seq > this.#seq);
-    if (fresh.length === 0) {
-      // Expired or compacted events can advance the highest sequence without
-      // leaving anything to ingest; keep the local counter monotonic anyway.
-      this.#seq = Math.max(this.#seq, journal.latestSeq);
-      return Object.freeze([]);
-    }
-    const ingested: ExtensionApprovalAlarmEvent[] = [];
-    for (const event of fresh) {
-      this.#seq = event.seq;
-      this.#events.push(event);
-      if (this.#events.length > this.#maxEvents) this.#events.shift();
-      ingested.push(event);
-    }
+    const present = new Set(this.#events.map((event) => event.seq));
+    const oldest = this.#events.length === 0 ? null : this.#events[0]!.seq;
+    const candidates = journal.read().filter((event) => {
+      if (present.has(event.seq)) return false;
+      if (oldest !== null && present.size >= this.#maxEvents && event.seq < oldest) return false;
+      return true;
+    });
+    const ingested =
+      candidates.length === 0
+        ? Object.freeze([] as readonly ExtensionApprovalAlarmEvent[])
+        : this.#merge(candidates, false);
+    // Expired or compacted events can advance the highest sequence without
+    // leaving anything to ingest; keep the local counter monotonic anyway.
     this.#seq = Math.max(this.#seq, journal.latestSeq);
+    return ingested;
+  }
+
+  #merge(
+    events: readonly ExtensionApprovalAlarmEvent[],
+    persist: boolean,
+  ): readonly ExtensionApprovalAlarmEvent[] {
+    if (!Array.isArray(events)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'ingested alarm events must be an array');
+    }
+    const incoming: ExtensionApprovalAlarmEvent[] = [];
+    for (const raw of events) {
+      const parsed = parseExtensionApprovalAlarmEvent(raw);
+      if (parsed === null) {
+        throw new NovaError('E_VALIDATION_FAILED', 'ingested alarm event is not valid');
+      }
+      incoming.push(parsed);
+    }
+    incoming.sort((left, right) => left.seq - right.seq);
     this.#evictExpired();
-    const frozen = Object.freeze(ingested);
+    const bySeq = new Map<number, ExtensionApprovalAlarmEvent>();
+    for (const existing of this.#events) bySeq.set(existing.seq, existing);
+    const fresh: ExtensionApprovalAlarmEvent[] = [];
+    let maxSeq = this.#seq;
+    for (const event of incoming) {
+      if (event.seq > maxSeq) maxSeq = event.seq;
+      const existing = bySeq.get(event.seq);
+      if (existing !== undefined) {
+        if (JSON.stringify(existing) !== JSON.stringify(event)) {
+          throw new NovaError(
+            'E_VALIDATION_FAILED',
+            `alarm event sequence ${event.seq} conflicts with a different retained event`,
+            { seq: event.seq },
+          );
+        }
+        continue;
+      }
+      bySeq.set(event.seq, event);
+      fresh.push(event);
+    }
+    this.#seq = maxSeq;
+    if (fresh.length === 0) return Object.freeze([]);
+    const merged = [...bySeq.values()]
+      .sort((left, right) => left.seq - right.seq)
+      .slice(-this.#maxEvents);
+    this.#events.length = 0;
+    this.#events.push(...merged);
+    if (persist && this.#journal !== null) {
+      for (const event of fresh) this.#journal.append(event);
+    }
+    this.#evictExpired();
+    const frozen = Object.freeze(fresh);
     this.#notify(frozen);
     return frozen;
   }

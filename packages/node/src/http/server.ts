@@ -143,6 +143,7 @@ import {
   pipeExtensionApprovalAlarmStream,
   replayExtensionApprovalAlarmPage,
 } from './extension-alarm-stream.ts';
+import type { ExtensionApprovalAlarmReplicationConfig } from './extension-alarm-replication.ts';
 import {
   EXTENSION_APPROVAL_FILE,
   EXTENSION_LIFECYCLE_CHECKPOINT_FILE,
@@ -796,6 +797,20 @@ export interface NovaServerOptions {
    * E_EXTENSION_LIFECYCLE_UNAVAILABLE`.
    */
   readonly extensionLifecycle?: ExtensionLifecycleSettings;
+  /**
+   * Cross-node extension alarm coordination: share one sequence ledger between
+   * writers and replicate remote nodes' alarm streams into this node. Requires
+   * `extensionLifecycle` and is ignored without it.
+   */
+  readonly extensionAlarmFederation?: ExtensionAlarmFederationOptions;
+}
+
+/** Shared alarm sequencing and remote alarm replication for one node. */
+export interface ExtensionAlarmFederationOptions {
+  /** Shared sequence ledger file; omitted keeps local per-stream numbering. */
+  readonly sequenceLedgerFile?: string;
+  /** Remote alarm streams replicated into this node; omitted disables replication. */
+  readonly replication?: ExtensionApprovalAlarmReplicationConfig;
 }
 
 type WorkbenchLifecycleRunner = (
@@ -943,6 +958,15 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             ),
             approvalAlarmRetentionMs: DEFAULT_EXTENSION_APPROVAL_ALARM_RETENTION_MS,
             approvalAlarmFollowIntervalMs: DEFAULT_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS,
+            ...(options.extensionAlarmFederation?.sequenceLedgerFile === undefined
+              ? {}
+              : {
+                  approvalAlarmSequenceLedgerFile:
+                    options.extensionAlarmFederation.sequenceLedgerFile,
+                }),
+            ...(options.extensionAlarmFederation?.replication === undefined
+              ? {}
+              : { approvalAlarmReplication: options.extensionAlarmFederation.replication }),
             rolloutFile: join(config.dataDir, EXTENSION_ROLLOUT_FILE),
             lifecycleFile: join(config.dataDir, EXTENSION_LIFECYCLE_CHECKPOINT_FILE),
           },
@@ -3159,6 +3183,16 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const page = replayExtensionApprovalAlarmPage(stream, query);
     return { status: 200, results: page, applied: engine.lsn };
   });
+
+  router.add(
+    'GET',
+    '/control/extensions/lifecycle/approvals/alarms/replication',
+    (_params, ctx) => {
+      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      const status = lifecycleOrThrow().approvalAlarmFederationStatus();
+      return { status: 200, results: status, applied: engine.lsn };
+    },
+  );
 
   router.add('GET', '/control/extensions/lifecycle/approvals/alarms/export', (_params, ctx) => {
     checkQueryKeys(ctx.url, EXTENSION_APPROVAL_ALARM_EXPORT_QUERY_KEYS);
