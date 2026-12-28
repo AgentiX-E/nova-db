@@ -891,6 +891,27 @@ export {
   type GcsObjectStoreRegistrationOptions,
 } from './http/storage-gcs.ts';
 export {
+  AZURE_BLOB_ENDPOINT_SUFFIX,
+  AZURE_STORAGE_API_VERSION,
+  AZURE_DEFAULT_REQUEST_BUDGET,
+  AZURE_DEFAULT_REQUEST_TIMEOUT_MS,
+  AZURE_DEFAULT_MAX_ATTEMPTS,
+  AZURE_DEFAULT_RETRY_BASE_DELAY_MS,
+  AZURE_DEFAULT_RETRY_MAX_DELAY_MS,
+  AZURE_MAX_ATTEMPTS,
+  AZURE_MAX_REQUEST_TIMEOUT_MS,
+  AZURE_MAX_RETRY_DELAY_MS,
+  AZURE_MAX_LIST_RESULTS,
+  AZURE_REGISTRATION_NAME,
+  AzureObjectStoreBackend,
+  AzureObjectStoreError,
+  createAzureObjectStoreRegistration,
+  type AzureCredentials,
+  type AzureCredentialsProvider,
+  type AzureObjectStoreOptions,
+  type AzureObjectStoreRegistrationOptions,
+} from './http/storage-azure.ts';
+export {
   MIN_OBJECT_STORE_REQUEST_BUDGET,
   MAX_OBJECT_STORE_REQUEST_BUDGET,
   MAX_DERIVED_OBJECT_STORE_REQUEST_BUDGET,
