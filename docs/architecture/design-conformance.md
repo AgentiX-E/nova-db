@@ -11765,6 +11765,57 @@ document faces over committed ontology records, with an `ontology` startup block
   package gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment and the G8
   leaderboard, automatic product default back-feeding and the npm release remain open.
 
+## D-N6ej corrections (snapshot content-addressed deduplication, content-defined chunking and parent chains)
+
+- **Scope.** `packages/node/src/http/storage-snapshot-dedup.ts` (new) adds
+  `SNAPSHOT_CHUNKING_VALUES` (`fixed`, `cdc`), `DEFAULT_SNAPSHOT_CHUNKING` (`cdc`),
+  `SNAPSHOT_CONTENT_KEY_PREFIX` (`objects`), `SNAPSHOT_CDC_MIN_CHUNK_BYTES` (4096),
+  `SNAPSHOT_CDC_MAX_CHUNK_BYTES` (65536), `SNAPSHOT_CDC_MASK` (0x3fff),
+  `SNAPSHOT_CDC_MAX_CHUNKS` (16384), the `SnapshotChunking` type, `isSnapshotChunking`,
+  `chunkSnapshotDocument`, `snapshotContentKey` and `snapshotChunkReferenceKey`.
+  `storage-snapshots.ts` raises `STORAGE_SNAPSHOTS_SCHEMA` to 3 (readable schemas 1, 2 and 3),
+  adds `chunking`, `parentSnapshotId` and `reusedChunks` to descriptors, extends
+  `parseSnapshotsCreateBody`, and adds `allDescriptors`, `hasObject` and `latestActive` to
+  `SnapshotCatalog`. `server.ts` switches capture to content keys and reuse, updates the
+  response, validates parents and rewrites recycle to reference-count shared objects. `errors.ts`
+  adds `E_SNAPSHOT_PARENT_INVALID` (409, not retryable). `index.ts` re-exports the new module.
+- **Semantics and boundaries.** Request `chunking` defaults to `cdc` when `chunks` is absent;
+  `fixed` requires `chunks` in 1..64; `cdc` rejects `chunks`. Content-defined chunking uses a
+  deterministic gear rolling hash bounded by 4096 and 65536 bytes with mask `0x3fff`; the
+  concatenation of chunks reproduces the document and empty documents yield one empty chunk.
+  Stored bytes are keyed by `<prefix>/objects/<sha256 of stored bytes>`, making objects
+  immutable and identical stored content shared across snapshots and chunk positions; with
+  random-IV encryption identical plaintext chunks produce different stored bytes and do not
+  deduplicate, while identity and gzip do. Reuse consults every catalog record (active or
+  tombstoned) for the same backend and key, plus objects uploaded earlier in the same request;
+  a reused chunk is never uploaded and a failing request deletes only objects it uploaded
+  itself. `parentSnapshotId` omitted chains to the latest active snapshot of the same tenant
+  table; `null` disables chaining; an explicit id must be active and belong to the same table,
+  otherwise `E_SNAPSHOT_PARENT_INVALID`. Recycle computes retained references from all records
+  that stay in the catalog (non-due records plus due records whose backend is unavailable), so
+  a shared object is never deleted while any surviving snapshot references it; objects are
+  deleted exactly once per pass and failures fail every still-referencing snapshot without
+  dropping their records. Old snapshots keep their legacy per-snapshot keys and restore
+  unchanged; schema 1 and 2 records acquire `fixed`, `null` and `0` defaults.
+- **Tests and evidence.** `storage-snapshot-dedup.test.ts` adds 4 real unit tests;
+  `storage-snapshots.test.ts` adds 2 (schema 3 cdc record above 64 chunks and catalog
+  queries); `storage-snapshots-http.test.ts` adds 2 real HTTP tests (default cdc chain with
+  reuse, explicit fixed/`parentSnapshotId` paths and parent refusal matrices; shared-object
+  reference-counted recycle with delete failure and retry). S3, GCS, Azure and built-in backend
+  HTTP tests were updated to assert content keys and descriptor-ordered reconstruction.
+  `npm run verify` reports **1810** tests (1809 pass, 1 `psql` skip, 0 fail), 184/184 files at
+  or above 95 percent on all four dimensions (143 at 100 percent; `storage-snapshot-dedup.ts`
+  100/100/100/100, `storage-snapshots.ts` 100/100/100/99.72, `server.ts` 99.45/99.45/100/98.5),
+  total lines 99.83 / statements 99.83 / functions 99.95 / branches 99.35 percent, lint 440
+  modules clean and layout gate 11 packages with zero deviations.
+- **Honest remaining.** Key rotation and envelope encryption/KMS, zstd levels, object lock/WORM
+  and PITR, multipart/resumable upload and checksum/ETag conditional writes, scheduled snapshot
+  capture, GCS XML API and service-account token exchange, Azure SAS/Entra ID, tier migration
+  execution and remote archive segment indexing, storage leases, rollback recovery and log TTL,
+  policy templates and SuperAdmin controls, network-level consensus, the remaining D-O3 gates,
+  real-endpoint ablations and protocol E2E CI gates, RIF entailment and the G8 leaderboard,
+  automatic default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
