@@ -871,6 +871,26 @@ export {
   type S3ObjectStoreRegistrationOptions,
 } from './http/storage-s3.ts';
 export {
+  GCS_DEFAULT_ENDPOINT,
+  GCS_DEFAULT_REQUEST_BUDGET,
+  GCS_DEFAULT_REQUEST_TIMEOUT_MS,
+  GCS_DEFAULT_MAX_ATTEMPTS,
+  GCS_DEFAULT_RETRY_BASE_DELAY_MS,
+  GCS_DEFAULT_RETRY_MAX_DELAY_MS,
+  GCS_MAX_ATTEMPTS,
+  GCS_MAX_REQUEST_TIMEOUT_MS,
+  GCS_MAX_RETRY_DELAY_MS,
+  GCS_MAX_LIST_RESULTS,
+  GCS_REGISTRATION_NAME,
+  GcsObjectStoreBackend,
+  GcsObjectStoreError,
+  createGcsObjectStoreRegistration,
+  type GcsCredentials,
+  type GcsCredentialsProvider,
+  type GcsObjectStoreOptions,
+  type GcsObjectStoreRegistrationOptions,
+} from './http/storage-gcs.ts';
+export {
   MIN_OBJECT_STORE_REQUEST_BUDGET,
   MAX_OBJECT_STORE_REQUEST_BUDGET,
   MAX_DERIVED_OBJECT_STORE_REQUEST_BUDGET,
