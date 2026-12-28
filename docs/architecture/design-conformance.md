@@ -10866,6 +10866,86 @@ document faces over committed ontology records, with an `ontology` startup block
   real-endpoint ablations, RIF entailment and the G8 public leaderboard, automatic product
   default back-feeding and the npm release remain open.
 
+## D-N6dv corrections (subscriber leases, fencing epochs and rolling quota windows)
+
+- **Problem observed.** D-N6du stored durable subscriber cursors and a tenant quota, but
+  nothing stopped two consumers of the same subscriber name from acknowledging past each
+  other, and a refused consumer waited for a fixed minute boundary even when an older batch
+  had already aged out. The honest remaining list of D-N6du named both: no consumption lease
+  between competing consumers and a fixed rather than sliding quota window.
+- **Implementation.** `packages/node/src/http/extension-alarm-subscribers.ts` raises
+  `EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA` to 2 and adds
+  `EXTENSION_APPROVAL_ALARM_SUBSCRIBER_LEASE_OWNER_PATTERN`,
+  `DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS` (30000),
+  `MIN_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS` (1000),
+  `MAX_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS` (600000),
+  `MAX_EXTENSION_ALARM_SUBSCRIBER_USAGE_BATCHES` (65536) and
+  `EXTENSION_ALARM_SUBSCRIBER_LEASE_QUERY_KEYS` (`owner`). Subscriber records carry
+  `lease: {owner, expiresAt} | null` and a monotonic `leaseEpoch`; a schema 1 document is
+  accepted and migrated in memory (no lease, epoch 0, its fixed usage becomes one batch, a
+  zero-count batch is dropped) before any write rewrites it as schema 2. `claim(tenant, name,
+  {owner, ttlMs?})` answers `{subscriber, lease}`: an unclaimed or lapsed subscriber receives
+  `leaseEpoch + 1`, the current holder renews to `max(existing, now + ttlMs)` without advancing
+  the epoch, and any other owner refuses with `E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD` (409,
+  retryable, details `owner`/`expiresAt`/`epoch`). `release(tenant, name, owner)` clears a live
+  lease held by `owner` and advances the epoch, clears a lapsed lease only for its owner, and
+  returns a subscriber without a lease unchanged. `ack` accepts `{cursor, epoch?}`: a live
+  lease requires the matching epoch and any mismatched epoch is fenced, while an epoch-less
+  acknowledgment succeeds again once the lease is gone. Event quota usage is persisted as
+  timestamped batches `entries: [{at, count}]`: batches older than sixty seconds lapse
+  individually, batches charged in the same millisecond merge, a page charges only the events
+  it returns, and a refusal reports `used` plus `retryAfterSeconds` computed from the oldest
+  batch whose lapse frees enough capacity (60 seconds when no batch is active and the page
+  alone exceeds the quota). `quotaStatus.usage.windowResetAt` reports the oldest live batch,
+  and `setQuota`/`clearQuota` prune stale batches. `parseExtensionAlarmSubscriberLeaseBody`,
+  `parseExtensionAlarmSubscriberLeaseOwner` and `parseExtensionAlarmSubscriberEpoch` validate
+  the new inputs. `extension-alarm-stream.ts` adds `epoch` to
+  `EXTENSION_APPROVAL_ALARM_STREAM_QUERY_KEYS`; the named SSE route rejects `epoch` without
+  `tenant` and `subscriber`, binds the epoch into every automatic acknowledgment, and an
+  unbound connection against another consumer's live lease writes its first frame and closes
+  with `commit_failed`. `extension-lifecycle.ts` adds `claimApprovalAlarmSubscriberLease` and
+  `releaseApprovalAlarmSubscriberLease`; `server.ts` adds `POST
+  .../subscribers/:tenant/:name/lease` and `DELETE .../subscribers/:tenant/:name/lease?owner=`
+  and accepts the optional `epoch` on the ack route; `errors.ts` registers
+  `E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD` and `index.ts` re-exports the new API.
+- **Semantics and boundaries.** A lease is a time-bounded hint with a fencing token, not a
+  lock on reads: `read` stays available to any caller and still charges the tenant quota, while
+  `ack` is what a lease fences. Expiry is evaluated against the injected clock, so a lapsed
+  lease can be taken over immediately at `expiresAt` without an explicit release. Renewal of a
+  longer lease returns the unchanged record (same object in memory, no write) and never
+  updates `updatedAt`, which still tracks cursor and filter changes. `release` of a lapsed
+  lease held by someone else is an idempotent no-op that leaves the stored lease visible until
+  its owner releases or another owner claims. Rolling usage batches are capped when read back
+  (`MAX_EXTENSION_ALARM_SUBSCRIBER_USAGE_BATCHES`), keeping the document bounded while a
+  window can hold at most sixty thousand distinct millisecond timestamps. The quota error
+  contract (`tenant`, `scope`, `limit`, `used`, `retryAfterSeconds`) is unchanged from D-N6du.
+- **Tests and evidence.** `packages/node/test/extension-alarm-subscribers.test.ts` grows to
+  ten tests: parser matrices for lease bodies, owners, epochs and ack epochs; a leasing matrix
+  (default and explicit TTLs, renewal idempotence and extension, competing-owner 409,
+  epoch-required and stale-epoch fencing, release fencing, expiry takeover, lapsed-lease
+  release semantics) beside a rolling-window matrix (per-batch expiry, merged same-millisecond
+  batches, exact `retryAfterSeconds` at thirty and one second, page larger than quota, pruning
+  on `setQuota`/`clearQuota`); a schema 1 migration test asserting the rewritten schema 2
+  document; schema 2 corrupt matrices for lease fields and usage batches; three real child
+  processes racing to claim one lease (exactly one winner at epoch 1, two
+  `E_EXTENSION_ALARM_SUBSCRIBER_LEASE_HELD`); a real HTTP test covering the lease claim,
+  renewal, release and conflict routes, ack epoch fencing, named SSE with and without the
+  bound epoch (`commit_failed` versus resume and advance), and `epoch` query validation.
+  `npm run verify` exits 0 with 1700 tests (1699 pass, 1 `psql` skip, 0 fail), 175/175 files
+  at or above 95 percent on all four dimensions (138 files at 100 percent;
+  `extension-alarm-subscribers.ts` 100/100/100/100, `extension-alarm-stream.ts`
+  99.87/99.87/100/99.51, `extension-lifecycle.ts` 99.74/99.74/100/99.12, `server.ts`
+  99.38/99.38/100/98.66), lint clean across 412 modules and layout gate 11 packages with zero
+  deviations.
+- **Honest remaining.** Subscriber state is not exposed in Workbench panels yet, a lease does
+  not expire a consumer's partial read, the rolling window has no token-bucket burst allowance,
+  the watcher has no list fallback and SSE has no backpressure, archive encryption, object
+  storage and rehydration, maintenance timer jitter and backoff, rollback and execution
+  recovery with log TTL, policy templates, the SuperAdmin control plane, network-level
+  consensus and the real Raft assembler, the remaining D-O3 package gates, real-endpoint
+  ablations, RIF entailment and the G8 public leaderboard, automatic product default
+  back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
