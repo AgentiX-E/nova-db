@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import process from 'node:process';
@@ -52,26 +52,13 @@ const args = [
   '--test-concurrency=2',
   ...testFiles,
 ];
-const run = spawnSync(process.execPath, args, {
-  cwd: ROOT,
-  encoding: 'utf8',
-  maxBuffer: 64 * 1024 * 1024,
+const run = spawn(process.execPath, args, { cwd: ROOT, stdio: ['ignore', 'inherit', 'inherit'] });
+const status = await new Promise((resolve) => {
+  run.on('exit', (code) => resolve(code));
 });
-if (run.stdout) process.stdout.write(run.stdout);
-if (run.stderr) process.stderr.write(run.stderr);
-if (run.error) {
-  process.stderr.write(`coverage: test runner failed to start: ${run.error.message}\n`);
-} else if (run.signal) {
-  process.stderr.write(`coverage: test runner terminated by signal ${run.signal}\n`);
-}
-if (run.status !== 0) {
-  process.exitCode = run.status ?? 1;
-  await new Promise((resolve) => {
-    process.stdout.write('', () => {
-      process.stderr.write('', resolve);
-    });
-  });
-  process.exit(process.exitCode ?? 1);
+if (status !== 0) {
+  process.stderr.write(`coverage: test runner exited with ${status}\n`);
+  process.exit(status ?? 1);
 }
 const summary = JSON.parse(readFileSync(join(REPORT_DIR, 'coverage-summary.json'), 'utf8'));
 const dims = ['lines', 'statements', 'functions', 'branches'];
