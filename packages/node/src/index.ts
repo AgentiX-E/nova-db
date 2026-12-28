@@ -850,6 +850,27 @@ export {
   type BuiltinObjectStoreOptions,
 } from './http/storage-backends.ts';
 export {
+  S3_DEFAULT_REGION,
+  S3_DEFAULT_REQUEST_BUDGET,
+  S3_DEFAULT_REQUEST_TIMEOUT_MS,
+  S3_DEFAULT_MAX_ATTEMPTS,
+  S3_DEFAULT_RETRY_BASE_DELAY_MS,
+  S3_DEFAULT_RETRY_MAX_DELAY_MS,
+  S3_MAX_ATTEMPTS,
+  S3_MAX_REQUEST_TIMEOUT_MS,
+  S3_MAX_RETRY_DELAY_MS,
+  S3_MAX_LIST_KEYS,
+  S3_REGISTRATION_NAME,
+  S3ObjectStoreBackend,
+  S3ObjectStoreError,
+  createS3ObjectStoreRegistration,
+  type S3AddressingStyle,
+  type S3Credentials,
+  type S3CredentialsProvider,
+  type S3ObjectStoreOptions,
+  type S3ObjectStoreRegistrationOptions,
+} from './http/storage-s3.ts';
+export {
   MIN_OBJECT_STORE_REQUEST_BUDGET,
   MAX_OBJECT_STORE_REQUEST_BUDGET,
   MAX_DERIVED_OBJECT_STORE_REQUEST_BUDGET,
