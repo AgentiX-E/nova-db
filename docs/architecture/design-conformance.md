@@ -11419,6 +11419,61 @@ document faces over committed ontology records, with an `ontology` startup block
   RIF entailment and the G8 leaderboard, automatic product default back-feeding and the
   npm release remain open.
 
+## D-N6ee corrections (Built-in object store backends and default composition-root registration)
+
+- **Problem observed.** The storage contract declares built-in `file` and `memory` schemes and
+  four default tiers at `file:///var/lib/novadb/<tier>`, but `createNovaServer` built an empty
+  registry whenever no registry was injected. The default configuration therefore answered
+  `503 E_NO_BACKEND` on `GET /admin/storage/tiers` and could not capture a snapshot without a
+  caller-supplied backend.
+- **Implementation.** `packages/node/src/http/storage-backends.ts` adds constants
+  `MAX_OBJECT_STORE_KEY_LENGTH` (1024), `FILE_OBJECT_STORE_PARTIAL_SUFFIX` (`.partial`),
+  `BUILTIN_OBJECT_STORE_PACKAGE` (`@agentix-e/novadb-node`),
+  `BUILTIN_MEMORY_BACKEND_NAME` (`novadb-memory`), `BUILTIN_FILE_BACKEND_NAME`
+  (`novadb-file`), `BUILTIN_OBJECT_STORE_PRIORITY` (0),
+  `BUILTIN_OBJECT_STORE_CONFIG_EPOCH` (0), `BUILTIN_OBJECT_STORE_GLOBAL_EPOCH` (0), the
+  `FileObjectStoreOptions` and `BuiltinObjectStoreOptions` types, the
+  `FileObjectStoreBackend` class implementing the six `IStorageBackend` methods,
+  `createBuiltinObjectStoreRegistrations` and `createDefaultObjectStoreRegistry`.
+  `server.ts` imports the module and uses `createDefaultObjectStoreRegistry()` when
+  `NovaServerOptions.objectStoreRegistry` is omitted; the option documentation states the
+  built-in registration behavior. `index.ts` exports the constants, class, functions and
+  types.
+- **Semantics and boundaries.** Keys and prefixes are validated against absolute paths,
+  backslashes, control characters, overlong values, empty segments and `.`/`..`, answering
+  `400 E_VALIDATION_FAILED`; roots reject empty values and unsafe characters. Uploads and
+  downloads stage through a `.partial` sibling and rename into place, removing the staging
+  file when a copy fails so a partial object never appears. `list(prefix)` walks only the
+  directory the prefix names, filters keys by prefix, skips `.partial` files and non-regular
+  entries (including symlinks), and sorts keys; `health()` checks write access on the root;
+  `getUsageBytes()` sums regular non-partial files. The root defaults to `/`, mapping
+  `file:///var/lib/novadb/archive` to the absolute filesystem path, while `fileRoot` scopes
+  a deployment or test. The memory backend wraps the upstream `InMemoryStorageBackend`
+  (`in-memory`). Built-ins register under `@agentix-e/novadb-node` with priority 0 and zero
+  epochs, so an extension backend with a positive priority or epoch wins arbitration, and an
+  injected registry replaces the built-ins completely. `s3`, `gs`, `azure` and `x-*`
+  schemes remain fail-closed with `503 E_NO_BACKEND` until contributed.
+- **Tests and evidence.** `packages/node/test/storage-backends.test.ts` adds 3 real tests
+  covering key, prefix and root validation, filesystem round-trips with atomic staging
+  cleanup, scoped listing and deterministic order, `.partial` and symlink exclusion, health
+  and usage accounting, default `/` root mapping, built-in registration fields, `fileRoot`
+  scoping, default registry resolution and fail-closed schemes, extension priority override
+  and both default-option paths. `packages/node/test/storage-backends-http.test.ts` adds 3
+  real HTTP tests proving backend and tier listings, resolution evidence, a full file-tier
+  snapshot capture/read/restore/delete/recycle cycle with real chunk files, fail-closed `s3`
+  tiers and snapshots leaving no catalog state, memory-tier snapshot round-trips and the
+  four default tiers resolving to `novadb-file`. `npm run verify` exits 0 with **1756**
+  tests (1755 pass, 1 `psql` skip, 0 fail), 179/179 files at or above 95 percent on all four
+  dimensions (141 at 100 percent; `storage-backends.ts` 100/100/100/100, `server.ts`
+  99.44/99.44/100/98.53), total lines 99.83 / statements 99.83 / functions 99.95 / branches
+  99.41 percent, lint 423 modules and layout gate 11 packages with zero deviations.
+- **Honest remaining.** Built-in S3/GCS/Azure protocol clients with request signing, snapshot
+  compression/encryption/incremental chains, remote archive segment indexing and tier
+  migration execution, storage leases, rollback/execution recovery and log TTL, policy
+  templates and the SuperAdmin control plane, network-level consensus, the remaining D-O3
+  package gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment and the
+  G8 leaderboard, automatic product default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
