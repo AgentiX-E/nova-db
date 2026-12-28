@@ -10796,6 +10796,76 @@ document faces over committed ontology records, with an `ontology` startup block
   rotation, federation invalidation background subscriptions, RIF, the remaining D-O3
   packages, Workbench/AI ablations and the npm release remain open.
 
+## D-N6du corrections (named alarm subscribers with durable cursors and tenant quotas)
+
+- **Problem observed.** Alarm streams already persisted events, replayed by cursor and
+  replicated across nodes, but a consumer had to remember its own `Last-Event-ID`, there was
+  no per-tenant record of which events one consumer had acknowledged, and a tenant could not
+  bound how many alarm consumers it declared or how many events those consumers read.
+- **Implementation.** `packages/node/src/http/extension-alarm-subscribers.ts` adds
+  `ExtensionApprovalAlarmSubscriberRegistry` over `EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA`
+  1 in `EXTENSION_ALARM_SUBSCRIBERS_FILE` (`extension-alarm-subscribers.json`). Each record
+  holds `tenant`, `name`, monotonic `cursor`, an optional closed `types` filter and
+  `createdAt`/`updatedAt`; `declare`, `read`, `ack`, `remove`, `list`, `get`, `quotaStatus`,
+  `setQuota` and `clearQuota` form the surface, and `parseExtensionAlarmSubscriberDeclareBody`,
+  `parseExtensionAlarmSubscriberAckBody`, `parseExtensionAlarmSubscriberQuotaBody` and
+  `parseExtensionAlarmSubscriberLimit` parse and validate request inputs. File-backed
+  registries hold the shared ledger lock around reload and atomic `0600` write-back through a
+  renamed temporary file; a missing file starts empty, malformed or foreign documents refuse
+  with `E_EXTENSION_ALARM_SUBSCRIBER_CORRUPT`, and read, write or lock failures refuse with
+  retryable `E_EXTENSION_ALARM_SUBSCRIBER_FAILED` (both registered in `errors.ts`).
+  `extension-alarm-stream.ts` widens `EXTENSION_APPROVAL_ALARM_STREAM_QUERY_KEYS` with
+  `tenant` and `subscriber` and adds optional `types` filtering plus `onDeliver` to
+  `pipeExtensionApprovalAlarmStream`; a throwing callback closes the connection with
+  `commit_failed`. `extension-lifecycle.ts` adds `approvalAlarmSubscriberFile` and
+  `approvalAlarmSubscriberQuota`, exposes the registry and lifecycle subscriber methods and
+  syncs the journal before subscriber operations. `NovaServerOptions.extensionAlarmSubscribers`
+  (`enabled?`, `quota?`) persists under `dataDir` by default, disables persistence in memory
+  with `enabled: false`, and serves the eight subscriber and quota routes beside the existing
+  alarm routes; the SSE route with `tenant` and `subscriber` uses the stored cursor or a valid
+  `Last-Event-ID`, filters replay and live frames by the subscriber's types and acknowledges
+  each written frame without moving backwards. `index.ts` re-exports the new API.
+- **Semantics and boundaries.** A subscriber belongs to one tenant; `declare` defaults its
+  cursor to the stream head and refuses with `E_QUOTA_EXCEEDED` when the tenant already holds
+  its `subscribers` limit. Updating an existing subscriber keeps its cursor unless the supplied
+  cursor equals it (any other move requires `ack`) and an unchanged filter is idempotent
+  without touching `updatedAt`. `read` never moves the cursor, filters retained events above
+  the cursor, and charges returned events to a fixed 60-second tenant window persisted beside
+  the cursors; a page that would exceed the remaining `eventsPerMinute` refuses with
+  `E_QUOTA_EXCEEDED` (including `retryAfterSeconds` and `scope`) and charges nothing. `ack`
+  refuses backwards cursors and cursors beyond `latestSeq` with `E_VALIDATION_FAILED` and is
+  idempotent at the current cursor. Named SSE streams acknowledge each written frame; frames
+  already at or below the stored cursor (for example after an older `Last-Event-ID` override)
+  are delivered but never move it backwards, and a stored cursor ahead of the stream refuses
+  with `E_RESUME_UNAVAILABLE`. Quotas bound page reads and subscriber counts only; SSE
+  connections keep their existing `maxEvents`, `timeoutMs` and `heartbeatMs` bounds.
+- **Tests and evidence.** `packages/node/test/extension-alarm-subscribers.test.ts` adds 7 real
+  tests: closed registry option, config quota, body, limit and quota-shape validation; an
+  in-memory matrix over declaration, type filters, cursor pages, idempotent and rejecting
+  acknowledgements, tenant subscriber limits, a fixed-window event quota with retries across
+  window expiry, quota merge and clear, and ordered listing; a file round-trip plus a
+  corruption matrix (JSON, schema, subscriber, quota and usage shapes), a hand-authored valid
+  document, directory and write failures and a held and stale lock; three real child processes
+  acknowledging distinct subscribers and three more competing for a two-subscriber quota; SSE
+  pipe type filtering and `commit_failed`; HTTP routes over a real server with durable pages,
+  quota and validation errors, named SSE reconnect including live external writes,
+  `Last-Event-ID` overrides, filtered timeouts and a cursor-ahead refusal; and lifecycle
+  wiring, default persistence, memory-only mode and 503 without the lifecycle surface.
+  `npm run verify` exits 0 with 1697 tests (1696 pass, one `psql` skip, zero fail), 175/175
+  source files at or above 95 percent in every dimension (138 at 100 percent;
+  `extension-alarm-subscribers.ts` 100/100/100/100, `extension-alarm-stream.ts`
+  99.87/99.87/100/99.51, `extension-lifecycle.ts` 99.73/99.73/100/99.12, `server.ts`
+  99.37/99.37/100/98.55, `errors.ts` and `index.ts` 100/100/100/100), total lines 99.83
+  percent, statements 99.83 percent, functions 99.95 percent, branches 99.41 percent; lint
+  clean across 412 modules and layout gate 11 packages with zero deviations.
+- **Honest remaining.** Subscriber cursors are not yet leased between competing consumers of
+  the same name, the quota window is fixed rather than sliding, subscriber state is not exposed
+  in Workbench panels, archive encryption, object-storage tiering and rehydration, manifest
+  diffs, lifecycle rollback and execution recovery, policy templates, the SuperAdmin control
+  plane, network-level consensus and the real Raft assembler, the remaining D-O3 package gates,
+  real-endpoint ablations, RIF entailment and the G8 public leaderboard, automatic product
+  default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
