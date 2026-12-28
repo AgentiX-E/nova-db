@@ -849,6 +849,8 @@ export interface ExtensionAlarmSubscribersOptions {
   readonly enabled?: boolean;
   /** Default per-tenant subscriber limits before any per-tenant override. */
   readonly quota?: ExtensionApprovalAlarmSubscriberQuotaInput;
+  /** Visibility timeout for read pages, in milliseconds; omitted keeps stateless peeks. */
+  readonly ackWaitMs?: number;
 }
 
 /** Push-based alarm journal watching bounds for one server instance. */
@@ -1072,6 +1074,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             ...(options.extensionAlarmSubscribers?.quota === undefined
               ? {}
               : { approvalAlarmSubscriberQuota: options.extensionAlarmSubscribers.quota }),
+            ...(options.extensionAlarmSubscribers?.ackWaitMs === undefined
+              ? {}
+              : {
+                  approvalAlarmSubscriberAckWaitMs:
+                    options.extensionAlarmSubscribers.ackWaitMs,
+                }),
             ...(options.extensionAlarmFederation?.sequenceLedgerFile === undefined
               ? {}
               : {

@@ -32,10 +32,15 @@ import {
   EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS,
   EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA,
   ExtensionApprovalAlarmSubscriberRegistry,
+  MAX_EXTENSION_ALARM_SUBSCRIBER_ACK_WAIT_MS,
+  MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS,
   MAX_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE,
+  MAX_EXTENSION_ALARM_SUBSCRIBER_INFLIGHT,
   MAX_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS,
   MAX_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT,
   MAX_EXTENSION_ALARM_SUBSCRIBER_USAGE_BATCHES,
+  MIN_EXTENSION_ALARM_SUBSCRIBER_ACK_WAIT_MS,
+  MIN_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS,
   MIN_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE,
   MIN_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS,
   MIN_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT,
@@ -175,6 +180,29 @@ async function readSse(response: Response): Promise<SseBlock[]> {
 test('subscriber registry validates options, quotas and request shapes', () => {
   const defaults = new ExtensionApprovalAlarmSubscriberRegistry();
   assert.equal(defaults.file, null);
+  assert.equal(defaults.ackWaitMs, null);
+  assert.equal(
+    new ExtensionApprovalAlarmSubscriberRegistry({
+      ackWaitMs: MIN_EXTENSION_ALARM_SUBSCRIBER_ACK_WAIT_MS,
+    }).ackWaitMs,
+    MIN_EXTENSION_ALARM_SUBSCRIBER_ACK_WAIT_MS,
+  );
+  assert.equal(
+    new ExtensionApprovalAlarmSubscriberRegistry({
+      ackWaitMs: MAX_EXTENSION_ALARM_SUBSCRIBER_ACK_WAIT_MS,
+    }).ackWaitMs,
+    MAX_EXTENSION_ALARM_SUBSCRIBER_ACK_WAIT_MS,
+  );
+  assert.deepEqual(
+    new ExtensionApprovalAlarmSubscriberRegistry({
+      quota: { burstEvents: MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS },
+    }).defaultQuota,
+    {
+      subscribers: DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT,
+      eventsPerMinute: DEFAULT_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE,
+      burstEvents: MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS,
+    },
+  );
   assert.deepEqual(defaults.defaultQuota, {
     subscribers: DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT,
     eventsPerMinute: DEFAULT_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE,
@@ -267,6 +295,35 @@ test('subscriber registry validates options, quotas and request shapes', () => {
           quota: { eventsPerMinute: invalid as never },
         }),
       configError('extensionApprovalAlarmSubscriberRegistry.quota.eventsPerMinute'),
+    );
+  }
+  for (const invalid of [
+    0,
+    MIN_EXTENSION_ALARM_SUBSCRIBER_ACK_WAIT_MS - 1,
+    MAX_EXTENSION_ALARM_SUBSCRIBER_ACK_WAIT_MS + 1,
+    1.5,
+    '5000',
+  ]) {
+    assert.throws(
+      () =>
+        new ExtensionApprovalAlarmSubscriberRegistry({
+          ackWaitMs: invalid as never,
+        }),
+      configError('extensionApprovalAlarmSubscriberRegistry.ackWaitMs'),
+    );
+  }
+  for (const invalid of [
+    0,
+    MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS + 1,
+    2.5,
+    '10',
+  ]) {
+    assert.throws(
+      () =>
+        new ExtensionApprovalAlarmSubscriberRegistry({
+          quota: { burstEvents: invalid as never },
+        }),
+      configError('extensionApprovalAlarmSubscriberRegistry.quota.burstEvents'),
     );
   }
   for (const invalid of [0, 60_001, 1.5, '2000']) {
@@ -516,6 +573,11 @@ test('subscriber registry validates options, quotas and request shapes', () => {
     { eventsPerMinute: 0 },
     { eventsPerMinute: MAX_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE + 1 },
     { eventsPerMinute: '5' },
+    { burstEvents: 0 },
+    { burstEvents: MIN_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS - 1 },
+    { burstEvents: MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS + 1 },
+    { burstEvents: 1.5 },
+    { burstEvents: '5' },
   ]) {
     assert.throws(
       () => parseExtensionAlarmSubscriberQuotaBody(invalid),
@@ -533,6 +595,23 @@ test('subscriber registry validates options, quotas and request shapes', () => {
     parseExtensionAlarmSubscriberQuotaBody({ subscribers: 3, eventsPerMinute: 9 }),
     { subscribers: 3, eventsPerMinute: 9 },
   );
+  assert.deepEqual(
+    parseExtensionAlarmSubscriberQuotaBody({
+      burstEvents: MIN_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS,
+    }),
+    { burstEvents: MIN_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS },
+  );
+  assert.deepEqual(
+    parseExtensionAlarmSubscriberQuotaBody({
+      subscribers: 3,
+      eventsPerMinute: 9,
+      burstEvents: MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS,
+    }),
+    { subscribers: 3, eventsPerMinute: 9, burstEvents: MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS },
+  );
+  assert.deepEqual(parseExtensionAlarmSubscriberQuotaBody({ burstEvents: null }), {
+    burstEvents: null,
+  });
 
   assert.equal(
     parseExtensionAlarmSubscriberLimit(new URL('http://localhost/events')),
@@ -899,7 +978,14 @@ test('subscriber registry persists cursors, quotas and windows under corrupt and
       quotas: unknown = {},
       usage: unknown = {},
       schema: unknown = EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA,
-    ): string => JSON.stringify({ schema, subscribers, quotas, usage });
+      inflight: unknown = {},
+      buckets: unknown = {},
+    ): string =>
+      JSON.stringify(
+        schema === EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA
+          ? { schema, subscribers, quotas, usage, inflight, buckets }
+          : { schema, subscribers, quotas, usage },
+      );
     const validRecord = {
       tenant: 'tenant-a',
       name: 'sub',
@@ -912,7 +998,7 @@ test('subscriber registry persists cursors, quotas and windows under corrupt and
     };
     expectCorrupt('not json');
     expectCorrupt('[]');
-    expectCorrupt(doc([], {}, {}, 3));
+    expectCorrupt(doc([], {}, {}, 4));
     expectCorrupt(doc([], {}, {}, 0));
     expectCorrupt(JSON.stringify({ schema: 1, subscribers: {}, quotas: {}, usage: {} }));
     expectCorrupt(JSON.stringify({ schema: 1, subscribers: [], quotas: [], usage: {} }));
@@ -1039,7 +1125,7 @@ test('subscriber registry persists cursors, quotas and windows under corrupt and
     assert.equal(loadedStatus.usage.eventsUsed, 3);
     assert.equal(loadedStatus.usage.windowResetAt, 900 + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS);
 
-    // A schema 1 document migrates in memory and rewrites as schema 2.
+    // A schema 1 document migrates in memory and rewrites as schema 3.
     const legacyPath = join(root, 'legacy.json');
     writeFileSync(
       legacyPath,
@@ -1796,12 +1882,14 @@ test('server subscriber persistence toggles, lifecycle wiring and unavailable su
     approvalAlarmJournalFile: join(root, 'surface-alarms.jsonl'),
     approvalAlarmSubscriberFile: join(root, 'surface-subscribers.json'),
     approvalAlarmSubscriberQuota: { subscribers: 3, eventsPerMinute: 40 },
+    approvalAlarmSubscriberAckWaitMs: 5_000,
   });
   try {
     assert.deepEqual(surface.approvalAlarmSubscriberRegistry().defaultQuota, {
       subscribers: 3,
       eventsPerMinute: 40,
     });
+    assert.equal(surface.approvalAlarmSubscriberRegistry().ackWaitMs, 5_000);
     const record = surface.declareApprovalAlarmSubscriber('tenant-a', 'dash', { cursor: 0 });
     assert.equal(record.cursor, 0);
     assert.deepEqual(surface.approvalAlarmSubscribers('tenant-a'), [record]);
@@ -1891,6 +1979,21 @@ test('server subscriber persistence toggles, lifecycle wiring and unavailable su
       file: join(durableRoot, EXTENSION_ALARM_SUBSCRIBERS_FILE),
     });
     assert.equal(persisted.get('tenant-a', 'kept')?.cursor, 0);
+    assert.throws(
+      () =>
+        createNovaServer(
+          parseUserConfig({
+            dataDir: durableRoot,
+            listen: { host: '127.0.0.1', port: 0 },
+            storage: { fsync: false },
+          }),
+          {
+            extensionLifecycle: surfaceSettings(durableRoot),
+            extensionAlarmSubscribers: { ackWaitMs: 10 },
+          },
+        ),
+      configError('extensionApprovalAlarmSubscriberRegistry.ackWaitMs'),
+    );
   } finally {
     rmSync(durableRoot, { recursive: true, force: true });
   }
@@ -2500,6 +2603,861 @@ test('HTTP lease routes fence competing consumers and named SSE accepts a bound 
       { cursor: 3 },
     );
     assert.equal(unleasedAck.status, 200, unleasedAck.text);
+  } finally {
+    await server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
+test('subscriber ack waits hide in-flight events, redeliver them and abandon on lease or filter changes', () => {
+  let clock = 1_000;
+  const stream = seededStream(() => clock);
+  const registry = new ExtensionApprovalAlarmSubscriberRegistry({
+    now: () => clock,
+    quota: { subscribers: 4, eventsPerMinute: 100 },
+    ackWaitMs: 30_000,
+  });
+  assert.equal(registry.ackWaitMs, 30_000);
+  registry.declare('tenant-a', 'work', { cursor: 0 }, 4);
+
+  const first = registry.read('tenant-a', 'work', 2, stream);
+  assert.deepEqual(first.events.map((event) => event.seq), [1, 2]);
+  assert.equal(first.redelivered, 0);
+  assert.equal(first.inflight, 0);
+  assert.equal(first.pending, 4);
+  assert.equal(first.more, true);
+
+  clock = 1_500;
+  const second = registry.read('tenant-a', 'work', 10, stream);
+  assert.deepEqual(second.events.map((event) => event.seq), [3, 4]);
+  assert.equal(second.redelivered, 0);
+  assert.equal(second.inflight, 2);
+  assert.equal(second.pending, 2);
+  assert.equal(second.more, false);
+
+  clock = 2_000;
+  const hidden = registry.read('tenant-a', 'work', 10, stream);
+  assert.deepEqual(hidden.events, []);
+  assert.equal(hidden.count, 0);
+  assert.equal(hidden.nextAfter, 0);
+  assert.equal(hidden.redelivered, 0);
+  assert.equal(hidden.inflight, 4);
+  assert.equal(hidden.pending, 0);
+  assert.equal(hidden.more, false);
+
+  // A millisecond before expiry all four remain hidden.
+  clock = 30_999;
+  assert.equal(registry.read('tenant-a', 'work', 10, stream).inflight, 4);
+
+  // The first pair expires and redelivers one event at a time.
+  clock = 31_000;
+  const firstRedelivery = registry.read('tenant-a', 'work', 1, stream);
+  assert.deepEqual(firstRedelivery.events.map((event) => event.seq), [1]);
+  assert.equal(firstRedelivery.redelivered, 1);
+  assert.equal(firstRedelivery.inflight, 2);
+  assert.equal(firstRedelivery.pending, 2);
+  assert.equal(firstRedelivery.more, true);
+  const secondRedelivery = registry.read('tenant-a', 'work', 10, stream);
+  assert.deepEqual(secondRedelivery.events.map((event) => event.seq), [2]);
+  assert.equal(secondRedelivery.redelivered, 1);
+  assert.equal(secondRedelivery.inflight, 3);
+  assert.equal(secondRedelivery.pending, 1);
+  assert.equal(secondRedelivery.more, false);
+
+  // Acknowledging the cursor clears every in-flight entry up to it.
+  registry.ack('tenant-a', 'work', { cursor: 2 }, 4);
+  clock = 31_100;
+  const afterAck = registry.read('tenant-a', 'work', 10, stream);
+  assert.deepEqual(afterAck.events, []);
+  assert.equal(afterAck.inflight, 2);
+
+  // The second pair expires together and redelivers with incremented counts.
+  clock = 31_500;
+  const thirdRedelivery = registry.read('tenant-a', 'work', 10, stream);
+  assert.deepEqual(thirdRedelivery.events.map((event) => event.seq), [3, 4]);
+  assert.equal(thirdRedelivery.redelivered, 2);
+  assert.equal(thirdRedelivery.inflight, 0);
+  assert.equal(thirdRedelivery.pending, 2);
+  assert.equal(thirdRedelivery.nextAfter, 4);
+
+  // Taking over a lapsed or unclaimed lease abandons in-flight entries.
+  clock = 31_600;
+  registry.claim('tenant-a', 'work', { owner: 'worker-a' });
+  const afterClaim = registry.read('tenant-a', 'work', 10, stream);
+  assert.deepEqual(afterClaim.events.map((event) => event.seq), [3, 4]);
+  assert.equal(afterClaim.redelivered, 0);
+  assert.equal(afterClaim.inflight, 0);
+
+  // Releasing the lease abandons entries too.
+  clock = 31_700;
+  registry.release('tenant-a', 'work', 'worker-a');
+  const afterRelease = registry.read('tenant-a', 'work', 10, stream);
+  assert.deepEqual(afterRelease.events.map((event) => event.seq), [3, 4]);
+  assert.equal(afterRelease.redelivered, 0);
+  assert.equal(afterRelease.inflight, 0);
+
+  // Renewing the same lease keeps in-flight entries; a new epoch abandons them.
+  clock = 31_800;
+  registry.claim('tenant-a', 'work', { owner: 'worker-a', ttlMs: 1_000 });
+  const firstHeld = registry.read('tenant-a', 'work', 1, stream);
+  assert.deepEqual(firstHeld.events.map((event) => event.seq), [3]);
+  clock = 31_900;
+  const renewed = registry.claim('tenant-a', 'work', { owner: 'worker-a', ttlMs: 1_000 });
+  assert.equal(renewed.lease.expiresAt, 32_900);
+  const stillHeld = registry.read('tenant-a', 'work', 10, stream);
+  assert.deepEqual(stillHeld.events.map((event) => event.seq), [4]);
+  assert.equal(stillHeld.inflight, 1);
+  clock = 32_900;
+  const takenOver = registry.claim('tenant-a', 'work', { owner: 'worker-b', ttlMs: 1_000 });
+  assert.equal(takenOver.lease.epoch, renewed.lease.epoch + 1);
+  const afterTakeover = registry.read('tenant-a', 'work', 10, stream);
+  assert.deepEqual(afterTakeover.events.map((event) => event.seq), [3, 4]);
+  assert.equal(afterTakeover.redelivered, 0);
+  assert.equal(afterTakeover.inflight, 0);
+
+  // Changing the type filter abandons in-flight deliveries as well.
+  clock = 33_000;
+  registry.declare('tenant-a', 'work', { types: ['alarm.delivered'] }, 4);
+  const filtered = registry.read('tenant-a', 'work', 10, stream);
+  assert.deepEqual(filtered.events.map((event) => event.seq), [3]);
+  assert.equal(filtered.redelivered, 0);
+  assert.equal(filtered.inflight, 0);
+
+  // Without ackWaitMs the page stays a stateless peek with zeroed counters.
+  const stateless = new ExtensionApprovalAlarmSubscriberRegistry({
+    now: () => clock,
+    quota: { subscribers: 2, eventsPerMinute: 100 },
+  });
+  stateless.declare('tenant-a', 'peek', { cursor: 0 }, 4);
+  const peekOne = stateless.read('tenant-a', 'peek', 2, stream);
+  const peekTwo = stateless.read('tenant-a', 'peek', 2, stream);
+  assert.deepEqual(peekOne.events.map((event) => event.seq), [1, 2]);
+  assert.deepEqual(peekTwo.events.map((event) => event.seq), [1, 2]);
+  assert.equal(peekOne.inflight, 0);
+  assert.equal(peekOne.redelivered, 0);
+});
+
+test('token bucket quotas allow bursts, refill with millisecond remainders and switch back to rolling windows', () => {
+  let clock = 1_000;
+  const stream = seededStream(() => clock);
+  const registry = new ExtensionApprovalAlarmSubscriberRegistry({
+    now: () => clock,
+    quota: { subscribers: 4, eventsPerMinute: 90, burstEvents: 2 },
+  });
+  assert.deepEqual(registry.defaultQuota, {
+    subscribers: 4,
+    eventsPerMinute: 90,
+    burstEvents: 2,
+  });
+  registry.declare('tenant-a', 'dash', { cursor: 0 }, 4);
+
+  const initial = registry.quotaStatus('tenant-a');
+  assert.deepEqual(initial.quota, {
+    subscribers: 4,
+    eventsPerMinute: 90,
+    burstEvents: 2,
+  });
+  assert.deepEqual(initial.usage, { subscribers: 1, eventsUsed: 0, windowResetAt: null });
+  assert.deepEqual(initial.bucket, { tokens: 2, capacity: 2 });
+
+  const burst = registry.read('tenant-a', 'dash', 2, stream);
+  assert.deepEqual(burst.events.map((event) => event.seq), [1, 2]);
+  registry.ack('tenant-a', 'dash', { cursor: 2 }, 4);
+  const drained = registry.quotaStatus('tenant-a');
+  assert.deepEqual(drained.usage, {
+    subscribers: 1,
+    eventsUsed: 2,
+    windowResetAt: 1_000 + Math.ceil((2 * 60_000) / 90),
+  });
+  assert.deepEqual(drained.bucket, { tokens: 0, capacity: 2 });
+  assert.equal(registry.quotaStatuses().length, 1);
+
+  assert.throws(
+    () => registry.read('tenant-a', 'dash', 1, stream),
+    (error: unknown): boolean =>
+      error instanceof NovaError &&
+      error.code === 'E_QUOTA_EXCEEDED' &&
+      error.context?.['tenant'] === 'tenant-a' &&
+      error.context?.['scope'] === 'extensionAlarmSubscriberEvents' &&
+      error.context?.['limit'] === 90 &&
+      error.context?.['used'] === 2 &&
+      error.context?.['capacity'] === 2 &&
+      error.context?.['tokens'] === 0 &&
+      error.context?.['retryAfterSeconds'] === 1,
+  );
+
+  // Refusals do not persist partial refills; the same elapsed time still grades exactly.
+  clock = 1_666;
+  assert.equal(registry.quotaStatus('tenant-a').bucket?.tokens, 0);
+  assert.throws(
+    () => registry.read('tenant-a', 'dash', 1, stream),
+    (error: unknown): boolean =>
+      error instanceof NovaError && error.context?.['retryAfterSeconds'] === 1,
+  );
+  clock = 1_667;
+  const refilled = registry.read('tenant-a', 'dash', 1, stream);
+  assert.deepEqual(refilled.events.map((event) => event.seq), [3]);
+  registry.ack('tenant-a', 'dash', { cursor: 3 }, 4);
+  const afterRefill = registry.quotaStatus('tenant-a');
+  assert.deepEqual(afterRefill.bucket, { tokens: 0, capacity: 2 });
+  assert.equal(afterRefill.usage.eventsUsed, 2);
+  assert.equal(afterRefill.usage.windowResetAt, 1_667 + Math.ceil((2 * 60_000 - 30) / 90));
+
+  clock = 2_000;
+  assert.throws(
+    () => registry.read('tenant-a', 'dash', 1, stream),
+    (error: unknown): boolean =>
+      error instanceof NovaError && error.context?.['retryAfterSeconds'] === 1,
+  );
+  clock = 2_334;
+  const withRemainder = registry.read('tenant-a', 'dash', 1, stream);
+  assert.deepEqual(withRemainder.events.map((event) => event.seq), [4]);
+  const carried = registry.quotaStatus('tenant-a');
+  assert.deepEqual(carried.bucket, { tokens: 0, capacity: 2 });
+  assert.equal(carried.usage.windowResetAt, 2_334 + Math.ceil((2 * 60_000 - 60) / 90));
+
+  // A page larger than the bucket capacity can never pass and reports its deficit.
+  registry.declare('tenant-a', 'big', { cursor: 0 }, 4);
+  assert.throws(
+    () => registry.read('tenant-a', 'big', 3, stream),
+    (error: unknown): boolean =>
+      error instanceof NovaError &&
+      error.code === 'E_QUOTA_EXCEEDED' &&
+      error.context?.['capacity'] === 2 &&
+      error.context?.['tokens'] === 0 &&
+      error.context?.['used'] === 2 &&
+      error.context?.['retryAfterSeconds'] === 2,
+  );
+  registry.remove('tenant-a', 'big');
+
+  // Changing capacity keeps stored tokens bounded and resets fractional progress.
+  clock = 3_000;
+  const widened = registry.setQuota('tenant-a', { burstEvents: 5 });
+  assert.deepEqual(widened.quota, {
+    subscribers: 4,
+    eventsPerMinute: 90,
+    burstEvents: 5,
+  });
+  assert.deepEqual(widened.bucket, { tokens: 1, capacity: 5 });
+  assert.equal(widened.usage.eventsUsed, 4);
+  assert.equal(widened.usage.windowResetAt, 3_000 + Math.ceil((4 * 60_000) / 90));
+
+  clock = 4_000;
+  const clamped = registry.setQuota('tenant-a', { burstEvents: 1 });
+  assert.deepEqual(clamped.quota, {
+    subscribers: 4,
+    eventsPerMinute: 90,
+    burstEvents: 1,
+  });
+  assert.deepEqual(clamped.bucket, { tokens: 1, capacity: 1 });
+  assert.deepEqual(clamped.usage, { subscribers: 1, eventsUsed: 0, windowResetAt: null });
+
+  // Switching back to the rolling window drops the bucket and frees the window.
+  const rolling = registry.setQuota('tenant-a', { burstEvents: null });
+  assert.deepEqual(rolling.quota, { subscribers: 4, eventsPerMinute: 90 });
+  assert.equal(Object.hasOwn(rolling, 'bucket'), false);
+  assert.deepEqual(rolling.usage, { subscribers: 1, eventsUsed: 0, windowResetAt: null });
+
+  const rollingRead = registry.read('tenant-a', 'dash', 1, stream);
+  assert.deepEqual(rollingRead.events.map((event) => event.seq), [4]);
+  const rollingStatus = registry.quotaStatus('tenant-a');
+  assert.equal(Object.hasOwn(rollingStatus, 'bucket'), false);
+  assert.equal(rollingStatus.usage.eventsUsed, 1);
+  assert.equal(
+    rollingStatus.usage.windowResetAt,
+    4_000 + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS,
+  );
+
+  // Re-enabling the bucket clears rolling batches and starts full.
+  const restored = registry.setQuota('tenant-a', { burstEvents: 3 });
+  assert.deepEqual(restored.quota, {
+    subscribers: 4,
+    eventsPerMinute: 90,
+    burstEvents: 3,
+  });
+  assert.deepEqual(restored.bucket, { tokens: 3, capacity: 3 });
+  assert.deepEqual(restored.usage, { subscribers: 1, eventsUsed: 0, windowResetAt: null });
+  registry.read('tenant-a', 'dash', 2, stream);
+  assert.equal(registry.quotaStatus('tenant-a').bucket?.tokens, 2);
+
+  // Rewriting unchanged limits leaves a stored bucket untouched.
+  const unchanged = registry.setQuota('tenant-a', { subscribers: 4 });
+  assert.deepEqual(unchanged.quota, {
+    subscribers: 4,
+    eventsPerMinute: 90,
+    burstEvents: 3,
+  });
+  assert.deepEqual(unchanged.bucket, { tokens: 2, capacity: 3 });
+  assert.equal(unchanged.usage.eventsUsed, 1);
+
+  // Changing only the refill rate keeps stored tokens and resets fractional progress.
+  const slower = registry.setQuota('tenant-a', { eventsPerMinute: 30 });
+  assert.deepEqual(slower.quota, {
+    subscribers: 4,
+    eventsPerMinute: 30,
+    burstEvents: 3,
+  });
+  assert.deepEqual(slower.bucket, { tokens: 2, capacity: 3 });
+  registry.setQuota('tenant-a', { eventsPerMinute: 90 });
+
+  // Clearing the override falls back to the burst-capable default and clamps tokens.
+  const cleared = registry.clearQuota('tenant-a');
+  assert.deepEqual(cleared.quota, {
+    subscribers: 4,
+    eventsPerMinute: 90,
+    burstEvents: 2,
+  });
+  assert.deepEqual(cleared.bucket, { tokens: 2, capacity: 2 });
+  assert.equal(cleared.usage.eventsUsed, 0);
+
+  // A default without a bucket drops stored buckets and active rolling windows.
+  let later = 60_000;
+  const plain = new ExtensionApprovalAlarmSubscriberRegistry({ now: () => later });
+  plain.declare('tenant-a', 'dash', { cursor: 0 }, 4);
+  plain.setQuota('tenant-a', { burstEvents: 2, eventsPerMinute: 6 });
+  plain.read('tenant-a', 'dash', 1, stream);
+  assert.equal(Object.hasOwn(plain.quotaStatus('tenant-a'), 'bucket'), true);
+  const backToRolling = plain.setQuota('tenant-a', { burstEvents: null, eventsPerMinute: 6 });
+  assert.equal(Object.hasOwn(backToRolling, 'bucket'), false);
+  plain.read('tenant-a', 'dash', 1, stream);
+  assert.equal(plain.quotaStatus('tenant-a').usage.eventsUsed, 1);
+  later += EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS;
+  const pruned = plain.clearQuota('tenant-a');
+  assert.equal(pruned.usage.eventsUsed, 0);
+  assert.equal(pruned.usage.windowResetAt, null);
+
+  // Clearing a broad burst override clamps stored tokens to the default capacity.
+  const defaultBurst = new ExtensionApprovalAlarmSubscriberRegistry({
+    now: () => later,
+    quota: { subscribers: 4, eventsPerMinute: 60, burstEvents: 2 },
+  });
+  defaultBurst.setQuota('tenant-a', { eventsPerMinute: 60, burstEvents: 5 });
+  defaultBurst.declare('tenant-a', 'dash', { cursor: 0 }, 4);
+  defaultBurst.read('tenant-a', 'dash', 1, stream);
+  assert.equal(defaultBurst.quotaStatus('tenant-a').bucket?.tokens, 4);
+  const clearedBurst = defaultBurst.clearQuota('tenant-a');
+  assert.deepEqual(clearedBurst.quota, {
+    subscribers: 4,
+    eventsPerMinute: 60,
+    burstEvents: 2,
+  });
+  assert.deepEqual(clearedBurst.bucket, { tokens: 2, capacity: 2 });
+  assert.equal(clearedBurst.usage.eventsUsed, 0);
+
+  // Clearing a rolling override while the default bursts drops rolling batches.
+  const burstRolling = new ExtensionApprovalAlarmSubscriberRegistry({
+    now: () => later,
+    quota: { subscribers: 4, eventsPerMinute: 60, burstEvents: 3 },
+  });
+  burstRolling.setQuota('tenant-a', { burstEvents: null });
+  burstRolling.declare('tenant-a', 'dash', { cursor: 0 }, 4);
+  burstRolling.read('tenant-a', 'dash', 1, stream);
+  assert.equal(burstRolling.quotaStatus('tenant-a').usage.eventsUsed, 1);
+  const backToDefaultBurst = burstRolling.clearQuota('tenant-a');
+  assert.deepEqual(backToDefaultBurst.quota, {
+    subscribers: 4,
+    eventsPerMinute: 60,
+    burstEvents: 3,
+  });
+  assert.deepEqual(backToDefaultBurst.bucket, { tokens: 3, capacity: 3 });
+  assert.equal(backToDefaultBurst.usage.eventsUsed, 0);
+
+  // Clearing a bucket override with a plain default deletes the stored bucket.
+  const plainBucket = new ExtensionApprovalAlarmSubscriberRegistry({ now: () => later });
+  plainBucket.setQuota('tenant-a', { eventsPerMinute: 60, burstEvents: 2 });
+  plainBucket.declare('tenant-a', 'dash', { cursor: 0 }, 4);
+  plainBucket.read('tenant-a', 'dash', 1, stream);
+  assert.equal(Object.hasOwn(plainBucket.quotaStatus('tenant-a'), 'bucket'), true);
+  const dropped = plainBucket.clearQuota('tenant-a');
+  assert.deepEqual(dropped.quota, {
+    subscribers: DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT,
+    eventsPerMinute: DEFAULT_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE,
+  });
+  assert.equal(Object.hasOwn(dropped, 'bucket'), false);
+});
+
+test('subscriber schema 3 persists in-flight deliveries and buckets across instances', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-subscribers-durable-schema3-'));
+  let clock = 1_000;
+  const stream = seededStream(() => clock);
+  try {
+    const file = join(root, 'subscribers.json');
+    const options = {
+      file,
+      now: () => clock,
+      quota: { subscribers: 3, eventsPerMinute: 60, burstEvents: 4 },
+      ackWaitMs: 5_000,
+    } as const;
+    const first = new ExtensionApprovalAlarmSubscriberRegistry(options);
+    first.declare('tenant-a', 'dash', { cursor: 0 }, 4);
+    const firstPage = first.read('tenant-a', 'dash', 2, stream);
+    assert.deepEqual(firstPage.events.map((event) => event.seq), [1, 2]);
+    const stored = JSON.parse(readFileSync(file, 'utf8')) as {
+      schema: number;
+      inflight: Record<string, { entries: { seq: number; expiresAt: number; deliveries: number }[] }>;
+      buckets: Record<string, { tokens: number; updatedAt: number; remainder: number }>;
+    };
+    assert.equal(stored.schema, 3);
+    assert.deepEqual(stored.inflight, {
+      'tenant-a/dash': {
+        entries: [
+          { seq: 1, expiresAt: 6_000, deliveries: 1 },
+          { seq: 2, expiresAt: 6_000, deliveries: 1 },
+        ],
+      },
+    });
+    assert.deepEqual(stored.buckets, {
+      'tenant-a': { tokens: 2, updatedAt: 1_000, remainder: 0 },
+    });
+
+    // A second instance hides the persisted in-flight entries and shares the bucket.
+    clock = 1_500;
+    const second = new ExtensionApprovalAlarmSubscriberRegistry(options);
+    const secondPage = second.read('tenant-a', 'dash', 10, stream);
+    assert.deepEqual(secondPage.events.map((event) => event.seq), [3, 4]);
+    assert.equal(secondPage.inflight, 2);
+    assert.equal(secondPage.redelivered, 0);
+    const afterSecond = second.quotaStatus('tenant-a');
+    assert.deepEqual(afterSecond.bucket, { tokens: 0, capacity: 4 });
+    assert.equal(afterSecond.usage.eventsUsed, 4);
+
+    clock = 5_999;
+    const stillHidden = second.read('tenant-a', 'dash', 10, stream);
+    assert.equal(stillHidden.events.length, 0);
+    assert.equal(stillHidden.inflight, 4);
+
+    // Expired entries redeliver with incremented counts and refill the bucket.
+    clock = 6_000;
+    const redelivered = second.read('tenant-a', 'dash', 10, stream);
+    assert.deepEqual(redelivered.events.map((event) => event.seq), [1, 2]);
+    assert.equal(redelivered.redelivered, 2);
+    assert.equal(redelivered.inflight, 2);
+    assert.deepEqual(second.quotaStatus('tenant-a').bucket, { tokens: 2, capacity: 4 });
+    const updated = JSON.parse(readFileSync(file, 'utf8')) as {
+      inflight: Record<string, { entries: { seq: number; expiresAt: number; deliveries: number }[] }>;
+      buckets: Record<string, { tokens: number; updatedAt: number; remainder: number }>;
+    };
+    assert.deepEqual(updated.inflight['tenant-a/dash'], {
+      entries: [
+        { seq: 1, expiresAt: 11_000, deliveries: 2 },
+        { seq: 2, expiresAt: 11_000, deliveries: 2 },
+        { seq: 3, expiresAt: 6_500, deliveries: 1 },
+        { seq: 4, expiresAt: 6_500, deliveries: 1 },
+      ],
+    });
+    assert.deepEqual(updated.buckets['tenant-a'], {
+      tokens: 2,
+      updatedAt: 6_000,
+      remainder: 0,
+    });
+
+    // Acknowledging one sequence prunes only the in-flight entries it covers.
+    second.ack('tenant-a', 'dash', { cursor: 1 }, 4);
+    const acked = JSON.parse(readFileSync(file, 'utf8')) as {
+      inflight: Record<string, { entries: { seq: number }[] }>;
+    };
+    assert.deepEqual(
+      acked.inflight['tenant-a/dash']?.entries.map((entry) => entry.seq),
+      [2, 3, 4],
+    );
+    second.ack('tenant-a', 'dash', { cursor: 4 }, 4);
+    const cleared = JSON.parse(readFileSync(file, 'utf8')) as {
+      inflight: Record<string, unknown>;
+    };
+    assert.deepEqual(cleared.inflight, {});
+
+    // Claiming a fresh lease clears every stored in-flight entry.
+    const claimed = second.claim('tenant-a', 'dash', { owner: 'worker-a' });
+    assert.equal(claimed.lease.epoch, 1);
+    second.read('tenant-a', 'dash', 1, stream);
+    second.release('tenant-a', 'dash', 'worker-a');
+    const released = JSON.parse(readFileSync(file, 'utf8')) as {
+      inflight: Record<string, unknown>;
+    };
+    assert.deepEqual(released.inflight, {});
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('subscriber registry validates schema 3 documents, migrates schema 2 and rejects invalid in-flight and bucket rows', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-subscribers-schema3-'));
+  let clock = 1_000;
+  const stream = seededStream(() => clock);
+  try {
+    const path = join(root, 'schema.json');
+    const write = (document: unknown): void => {
+      writeFileSync(path, JSON.stringify(document), 'utf8');
+    };
+    const validRecord = {
+      tenant: 'tenant-a',
+      name: 'sub',
+      cursor: 1,
+      types: null,
+      createdAt: 10,
+      updatedAt: 10,
+      lease: null,
+      leaseEpoch: 0,
+    };
+    const baseDocument = (
+      overrides: Record<string, unknown> = {},
+    ): Record<string, unknown> => ({
+      schema: 3,
+      subscribers: [validRecord],
+      quotas: {},
+      usage: {},
+      inflight: {},
+      buckets: {},
+      ...overrides,
+    });
+    const expectCorrupt = (document: unknown): void => {
+      write(document);
+      assert.throws(
+        () => new ExtensionApprovalAlarmSubscriberRegistry({ file: path }),
+        isCode('E_EXTENSION_ALARM_SUBSCRIBER_CORRUPT'),
+        JSON.stringify(document),
+      );
+    };
+
+    expectCorrupt(baseDocument({ inflight: undefined }));
+    expectCorrupt(baseDocument({ buckets: undefined }));
+    expectCorrupt(baseDocument({ inflight: [] }));
+    expectCorrupt(baseDocument({ inflight: { 'tenant-a/missing': { entries: [] } } }));
+    expectCorrupt(baseDocument({ inflight: { 'tenant-a/sub': 'x' } }));
+    expectCorrupt(baseDocument({ inflight: { 'tenant-a/sub': { entries: 'x' } } }));
+    expectCorrupt(
+      baseDocument({
+        inflight: { 'tenant-a/sub': { entries: new Array(MAX_EXTENSION_ALARM_SUBSCRIBER_INFLIGHT + 1).fill(null) } },
+      }),
+    );
+    expectCorrupt(baseDocument({ inflight: { 'tenant-a/sub': { entries: ['x'] } } }));
+    for (const entry of [
+      { seq: 1, expiresAt: 10, deliveries: 1 },
+      { seq: 0, expiresAt: 10, deliveries: 1 },
+      { seq: 1.5, expiresAt: 10, deliveries: 1 },
+      { seq: -1, expiresAt: 10, deliveries: 1 },
+      { seq: 2, expiresAt: -1, deliveries: 1 },
+      { seq: 2, expiresAt: '10', deliveries: 1 },
+      { seq: 2, expiresAt: 10, deliveries: 0 },
+      { seq: 2, expiresAt: 10, deliveries: 1.5 },
+      { seq: 2, expiresAt: 10, deliveries: '1' },
+    ]) {
+      expectCorrupt(baseDocument({ inflight: { 'tenant-a/sub': { entries: [entry] } } }));
+    }
+    expectCorrupt(
+      baseDocument({
+        inflight: {
+          'tenant-a/sub': {
+            entries: [
+              { seq: 3, expiresAt: 10, deliveries: 1 },
+              { seq: 3, expiresAt: 10, deliveries: 1 },
+            ],
+          },
+        },
+      }),
+    );
+    expectCorrupt(
+      baseDocument({
+        inflight: {
+          'tenant-a/sub': {
+            entries: [
+              { seq: 3, expiresAt: 10, deliveries: 1 },
+              { seq: 2, expiresAt: 10, deliveries: 1 },
+            ],
+          },
+        },
+      }),
+    );
+
+    expectCorrupt(baseDocument({ buckets: [] }));
+    expectCorrupt(baseDocument({ buckets: { BAD: { tokens: 1, updatedAt: 0, remainder: 0 } } }));
+    expectCorrupt(baseDocument({ buckets: { 'tenant-a': 'x' } }));
+    for (const bucket of [
+      { tokens: -1, updatedAt: 0, remainder: 0 },
+      { tokens: MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS + 1, updatedAt: 0, remainder: 0 },
+      { tokens: 1.5, updatedAt: 0, remainder: 0 },
+      { tokens: 1, updatedAt: -1, remainder: 0 },
+      { tokens: 1, updatedAt: 1.5, remainder: 0 },
+      { tokens: 1, updatedAt: 0, remainder: -1 },
+      { tokens: 1, updatedAt: 0, remainder: EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS },
+      { tokens: 1, updatedAt: 0, remainder: 1.5 },
+    ]) {
+      expectCorrupt(baseDocument({ buckets: { 'tenant-a': bucket } }));
+    }
+    for (const quota of [
+      { subscribers: 1, eventsPerMinute: 1, burstEvents: 0 },
+      { subscribers: 1, eventsPerMinute: 1, burstEvents: 1.5 },
+      { subscribers: 1, eventsPerMinute: 1, burstEvents: MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS + 1 },
+      { subscribers: 1, eventsPerMinute: 1, burstEvents: null },
+    ]) {
+      expectCorrupt(baseDocument({ quotas: { 'tenant-a': quota } }));
+    }
+
+    // A hand-authored schema 3 document loads in-flight rows, a bucket and burst quota.
+    write(
+      baseDocument({
+        subscribers: [validRecord, { ...validRecord, name: 'empty' }],
+        quotas: { 'tenant-a': { subscribers: 4, eventsPerMinute: 60, burstEvents: 5 } },
+        usage: { 'tenant-a': { entries: [{ at: 900, count: 3 }] } },
+        inflight: {
+          'tenant-a/sub': {
+            entries: [
+              { seq: 2, expiresAt: 2_000, deliveries: 2 },
+              { seq: 3, expiresAt: 3_000, deliveries: 1 },
+            ],
+          },
+          'tenant-a/empty': { entries: [] },
+        },
+        buckets: {
+          'tenant-a': { tokens: 3, updatedAt: 900, remainder: 100 },
+          'tenant-c': { tokens: 1, updatedAt: 0, remainder: 0 },
+        },
+      }),
+    );
+    const loaded = new ExtensionApprovalAlarmSubscriberRegistry({
+      file: path,
+      now: () => clock,
+      ackWaitMs: 5_000,
+    });
+    const status = loaded.quotaStatus('tenant-a');
+    assert.deepEqual(status.quota, { subscribers: 4, eventsPerMinute: 60, burstEvents: 5 });
+    assert.deepEqual(status.bucket, { tokens: 3, capacity: 5 });
+    assert.equal(status.usage.eventsUsed, 2);
+    assert.equal(status.usage.windowResetAt, 1_000 + Math.ceil((2 * 60_000 - 6_100) / 60));
+    assert.ok(loaded.quotaStatuses().some((entry) => entry.tenant === 'tenant-c'));
+
+    const adopted = loaded.setQuota('tenant-c', { burstEvents: 2 });
+    assert.deepEqual(adopted.quota, {
+      subscribers: DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT,
+      eventsPerMinute: DEFAULT_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE,
+      burstEvents: 2,
+    });
+    assert.deepEqual(adopted.bucket, { tokens: 1, capacity: 2 });
+    assert.equal(adopted.usage.eventsUsed, 1);
+
+    const page = loaded.read('tenant-a', 'sub', 10, stream);
+    assert.deepEqual(page.events.map((event) => event.seq), [4]);
+    assert.equal(page.inflight, 2);
+    assert.equal(page.pending, 1);
+    assert.equal(page.redelivered, 0);
+    assert.deepEqual(loaded.quotaStatus('tenant-a').bucket, { tokens: 2, capacity: 5 });
+
+    // A schema 2 document loads its lease and rolling batches, then rewrites as schema 3.
+    const schemaTwo = {
+      schema: 2,
+      subscribers: [
+        {
+          ...validRecord,
+          lease: { owner: 'worker-a', expiresAt: 9_999 },
+          leaseEpoch: 2,
+        },
+      ],
+      quotas: { 'tenant-a': { subscribers: 4, eventsPerMinute: 20 } },
+      usage: { 'tenant-a': { entries: [{ at: 900, count: 3 }] } },
+    };
+    write(schemaTwo);
+    const migrated = new ExtensionApprovalAlarmSubscriberRegistry({
+      file: path,
+      now: () => clock,
+    });
+    assert.equal(migrated.get('tenant-a', 'sub')?.leaseEpoch, 2);
+    assert.deepEqual(migrated.get('tenant-a', 'sub')?.lease, {
+      owner: 'worker-a',
+      expiresAt: 9_999,
+    });
+    const migratedPage = migrated.read('tenant-a', 'sub', 10, stream);
+    assert.equal(migratedPage.redelivered, 0);
+    assert.equal(migratedPage.inflight, 0);
+    assert.equal(migratedPage.count, 3);
+    migrated.ack('tenant-a', 'sub', { cursor: 2, epoch: 2 }, 4);
+    const rewritten = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+    assert.equal(rewritten['schema'], EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA);
+    assert.deepEqual(rewritten['inflight'], {});
+    assert.deepEqual(rewritten['buckets'], {});
+    assert.deepEqual(rewritten['usage'], {
+      'tenant-a': {
+        entries: [
+          { at: 900, count: 3 },
+          { at: 1_000, count: 3 },
+        ],
+      },
+    });
+    assert.deepEqual(
+      (rewritten['subscribers'] as ExtensionApprovalAlarmSubscriberRecord[])[0]?.lease,
+      { owner: 'worker-a', expiresAt: 9_999 },
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HTTP subscriber routes expose in-flight page fields, burst quotas and bucket switches', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-subscribers-burst-http-'));
+  const journalPath = join(root, EXTENSION_APPROVAL_ALARM_JOURNAL_FILE);
+  const seed = new ExtensionApprovalAlarmStream({ journalFile: journalPath });
+  seed.publish(input('alarm.enqueued', { approvalId: 'a1' }));
+  seed.publish(input('alarm.failed', { approvalId: 'a1' }));
+  seed.publish(input('alarm.delivered', { approvalId: 'a2' }));
+  seed.dispose();
+  const server = createNovaServer(
+    parseUserConfig({
+      dataDir: root,
+      listen: { host: '127.0.0.1', port: 0 },
+      storage: { fsync: false },
+    }),
+    {
+      extensionLifecycle: surfaceSettings(root),
+      extensionAlarmSubscribers: {
+        ackWaitMs: 30_000,
+        quota: { subscribers: 4, eventsPerMinute: 60, burstEvents: 2 },
+      },
+    },
+  );
+  const listening = await server.listen();
+  const base = `http://${listening.host}:${listening.port}`;
+  const prefix = '/control/extensions/lifecycle/approvals/alarms';
+  try {
+    const declared = await callJson(
+      base,
+      'PUT',
+      `${prefix}/subscribers/tenant-a/burst`,
+      { cursor: 0 },
+    );
+    assert.equal(declared.status, 200, declared.text);
+    const first = await callJson(
+      base,
+      'GET',
+      `${prefix}/subscribers/tenant-a/burst/events?limit=1`,
+    );
+    assert.equal(first.status, 200, first.text);
+    const firstPage = first.body['results'] as {
+      events: ExtensionApprovalAlarmEvent[];
+      count: number;
+      pending: number;
+      more: boolean;
+      redelivered: number;
+      inflight: number;
+    };
+    assert.deepEqual(firstPage.events.map((event) => event.seq), [1]);
+    assert.equal(firstPage.count, 1);
+    assert.equal(firstPage.redelivered, 0);
+    assert.equal(firstPage.inflight, 0);
+    assert.equal(firstPage.pending, 3);
+    assert.equal(firstPage.more, true);
+
+    const second = await callJson(
+      base,
+      'GET',
+      `${prefix}/subscribers/tenant-a/burst/events?limit=1`,
+    );
+    assert.equal(second.status, 200, second.text);
+    const secondPage = second.body['results'] as {
+      events: ExtensionApprovalAlarmEvent[];
+      pending: number;
+      inflight: number;
+      redelivered: number;
+    };
+    assert.deepEqual(secondPage.events.map((event) => event.seq), [2]);
+    assert.equal(secondPage.inflight, 1);
+    assert.equal(secondPage.pending, 2);
+    assert.equal(secondPage.redelivered, 0);
+
+    const status = await callJson(base, 'GET', `${prefix}/subscriber-quotas/tenant-a`);
+    assert.equal(status.status, 200, status.text);
+    const statusBody = status.body['results'] as {
+      tenant: string;
+      quota: { subscribers: number; eventsPerMinute: number; burstEvents?: number };
+      usage: { subscribers: number; eventsUsed: number; windowResetAt: number | null };
+      bucket?: { tokens: number; capacity: number };
+    };
+    assert.equal(statusBody.tenant, 'tenant-a');
+    assert.deepEqual(statusBody.quota, { subscribers: 4, eventsPerMinute: 60, burstEvents: 2 });
+    assert.equal(statusBody.usage.subscribers, 1);
+    assert.equal(statusBody.usage.eventsUsed, 2);
+    assert.equal(typeof statusBody.usage.windowResetAt, 'number');
+    assert.deepEqual(statusBody.bucket, { tokens: 0, capacity: 2 });
+
+    const exhausted = await callJson(
+      base,
+      'GET',
+      `${prefix}/subscribers/tenant-a/burst/events?limit=1`,
+    );
+    assert.equal(exhausted.status, 429);
+    assert.equal(exhausted.body['code'], 'E_QUOTA_EXCEEDED');
+    assert.equal((exhausted.body['context'] as Record<string, unknown>)['capacity'], 2);
+
+    const badBurst = await callJson(
+      base,
+      'PUT',
+      `${prefix}/subscriber-quotas/tenant-a`,
+      { burstEvents: 0 },
+    );
+    assert.equal(badBurst.status, 400);
+    const switched = await callJson(
+      base,
+      'PUT',
+      `${prefix}/subscriber-quotas/tenant-a`,
+      { burstEvents: null },
+    );
+    assert.equal(switched.status, 200, switched.text);
+    const switchedBody = switched.body['results'] as {
+      quota: { subscribers: number; eventsPerMinute: number; burstEvents?: number };
+      usage: { subscribers: number; eventsUsed: number; windowResetAt: number | null };
+      bucket?: unknown;
+    };
+    assert.deepEqual(switchedBody.quota, { subscribers: 4, eventsPerMinute: 60 });
+    assert.equal(Object.hasOwn(switchedBody, 'bucket'), false);
+    assert.deepEqual(switchedBody.usage, { subscribers: 1, eventsUsed: 0, windowResetAt: null });
+
+    // In-flight entries survive the limiter switch while the rolling window charges.
+    const rollingPage = await callJson(
+      base,
+      'GET',
+      `${prefix}/subscribers/tenant-a/burst/events?limit=1`,
+    );
+    assert.equal(rollingPage.status, 200, rollingPage.text);
+    const rollingBody = rollingPage.body['results'] as {
+      events: ExtensionApprovalAlarmEvent[];
+      inflight: number;
+      pending: number;
+    };
+    assert.deepEqual(rollingBody.events.map((event) => event.seq), [3]);
+    assert.equal(rollingBody.inflight, 2);
+    assert.equal(rollingBody.pending, 1);
+
+    const burstAgain = await callJson(
+      base,
+      'PUT',
+      `${prefix}/subscriber-quotas/tenant-a`,
+      { burstEvents: 3 },
+    );
+    assert.equal(burstAgain.status, 200, burstAgain.text);
+    const burstAgainBody = burstAgain.body['results'] as {
+      quota: { subscribers: number; eventsPerMinute: number; burstEvents?: number };
+      usage: { subscribers: number; eventsUsed: number; windowResetAt: number | null };
+      bucket?: { tokens: number; capacity: number };
+    };
+    assert.deepEqual(burstAgainBody.quota, {
+      subscribers: 4,
+      eventsPerMinute: 60,
+      burstEvents: 3,
+    });
+    assert.deepEqual(burstAgainBody.bucket, { tokens: 3, capacity: 3 });
+    assert.deepEqual(burstAgainBody.usage, { subscribers: 1, eventsUsed: 0, windowResetAt: null });
+
+    const cleared = await callJson(base, 'DELETE', `${prefix}/subscriber-quotas/tenant-a`);
+    assert.equal(cleared.status, 200, cleared.text);
+    const clearedBody = cleared.body['results'] as {
+      quota: { subscribers: number; eventsPerMinute: number; burstEvents?: number };
+      bucket?: { tokens: number; capacity: number };
+    };
+    assert.deepEqual(clearedBody.quota, {
+      subscribers: 4,
+      eventsPerMinute: 60,
+      burstEvents: 2,
+    });
+    assert.deepEqual(clearedBody.bucket, { tokens: 2, capacity: 2 });
   } finally {
     await server.close();
     rmSync(root, { recursive: true, force: true });

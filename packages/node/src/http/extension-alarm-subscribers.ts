@@ -21,12 +21,24 @@
  * expire individually, so bursty consumers regain capacity as soon as their
  * oldest batch ages out instead of waiting for a fixed boundary. A refused
  * page charges nothing and reports how long until enough capacity returns.
- * Quota overrides are persisted beside the cursors, so every process enforces
- * the same limits. Registry mutations hold the shared ledger lock around a
+ * A tenant may instead carry a token bucket (`burstEvents`): the bucket holds
+ * up to that many tokens, refills at `eventsPerMinute` per minute with exact
+ * millisecond remainders, allows bursts up to its capacity and reports the
+ * tokens needed for the refused page. Quota overrides are persisted beside
+ * the cursors, so every process enforces the same limits.
+ *
+ * When `ackWaitMs` is configured, a read page marks its events as in flight
+ * for that many milliseconds. Live in-flight events are hidden from later
+ * pages, become visible again when their ack wait lapses (incrementing their
+ * delivery count), and are abandoned immediately when a lease is taken over
+ * or released; acknowledging a cursor clears every in-flight entry up to it.
+ * Without `ackWaitMs`, reads stay stateless peeks over the cursor.
+ *
+ * Registry mutations hold the shared ledger lock around a
  * fresh reload and atomic write-back (a `0600` temporary file renamed into
  * place), mirroring the outbox, sequence and archive ledgers; a missing file
- * starts empty, a schema 1 document migrates in memory (cursors, filters,
- * quota overrides and its single fixed-window usage batch), while unreadable,
+ * starts empty, a schema 1 or 2 document migrates in memory (cursors, filters,
+ * quota overrides and legacy fixed-window usage batches), while unreadable,
  * malformed or foreign documents refuse with
  * `E_EXTENSION_ALARM_SUBSCRIBER_CORRUPT` and I/O or lock failures with the
  * retryable `E_EXTENSION_ALARM_SUBSCRIBER_FAILED` instead of forgetting
@@ -55,7 +67,7 @@ import {
 } from './extension-ledger-lock.ts';
 
 /** Schema version written into every alarm subscriber registry document. */
-export const EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA = 2;
+export const EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA = 3;
 
 /** File inside `dataDir` holding durable alarm subscriber cursors and quotas. */
 export const EXTENSION_ALARM_SUBSCRIBERS_FILE = 'extension-alarm-subscribers.json';
@@ -101,6 +113,21 @@ export const MAX_EXTENSION_ALARM_SUBSCRIBER_LEASE_TTL_MS = 600_000;
 /** Largest number of rolling usage batches a stored tenant may hold. */
 export const MAX_EXTENSION_ALARM_SUBSCRIBER_USAGE_BATCHES = 65_536;
 
+/** Shortest ack wait (in milliseconds) a registry may configure. */
+export const MIN_EXTENSION_ALARM_SUBSCRIBER_ACK_WAIT_MS = 1_000;
+
+/** Longest ack wait (in milliseconds) a registry may configure. */
+export const MAX_EXTENSION_ALARM_SUBSCRIBER_ACK_WAIT_MS = 600_000;
+
+/** Smallest token-bucket burst capacity a tenant quota may configure. */
+export const MIN_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS = 1;
+
+/** Largest token-bucket burst capacity a tenant quota may configure. */
+export const MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS = 1_000_000;
+
+/** Largest number of in-flight delivery entries a subscriber may hold. */
+export const MAX_EXTENSION_ALARM_SUBSCRIBER_INFLIGHT = 4_096;
+
 /** Query keys accepted by the subscriber list control route. */
 export const EXTENSION_ALARM_SUBSCRIBER_LIST_QUERY_KEYS: ReadonlySet<string> = new Set(['tenant']);
 
@@ -118,16 +145,23 @@ export const EXTENSION_ALARM_SUBSCRIBER_LEASE_QUERY_KEYS: ReadonlySet<string> = 
 export interface ExtensionApprovalAlarmSubscriberQuota {
   /** Maximum number of named subscribers the tenant may declare. */
   readonly subscribers: number;
-  /** Maximum events the tenant may read from subscriber pages per minute. */
+  /** Refill rate for event reads per minute. */
   readonly eventsPerMinute: number;
+  /**
+   * Token-bucket capacity allowing bursts above the per-minute rate; omitted
+   * keeps the rolling sixty-second window as the only event limiter.
+   */
+  readonly burstEvents?: number;
 }
 
 /** Partial per-tenant subscriber limits used for defaults and overrides. */
 export interface ExtensionApprovalAlarmSubscriberQuotaInput {
   /** Maximum number of named subscribers the tenant may declare. */
   readonly subscribers?: number;
-  /** Maximum events the tenant may read from subscriber pages per minute. */
+  /** Refill rate for event reads per minute. */
   readonly eventsPerMinute?: number;
+  /** Token-bucket capacity; `null` clears it back to the rolling window. */
+  readonly burstEvents?: number | null;
 }
 
 /** Live consumption lease held by one consumer of a named subscriber. */
@@ -201,6 +235,10 @@ export interface ExtensionApprovalAlarmSubscriberPage {
   readonly pending: number;
   /** Whether accepted retained events above `nextAfter` were left out by `limit`. */
   readonly more: boolean;
+  /** Events in this page that had been delivered before and redelivered. */
+  readonly redelivered: number;
+  /** Accepted retained events hidden from this page by live in-flight deliveries. */
+  readonly inflight: number;
 }
 
 /** Effective quota and current usage of one tenant. */
@@ -218,6 +256,13 @@ export interface ExtensionApprovalAlarmSubscriberQuotaStatus {
     /** Epoch ms when the oldest active batch lapses, or `null` when idle. */
     readonly windowResetAt: number | null;
   };
+  /** Effective token-bucket tokens at status time; present only when enabled. */
+  readonly bucket?: {
+    /** Tokens available for the next read page. */
+    readonly tokens: number;
+    /** Configured bucket capacity. */
+    readonly capacity: number;
+  };
 }
 
 /** Result of removing one named subscriber. */
@@ -234,6 +279,13 @@ export interface ExtensionApprovalAlarmSubscriberRegistryOptions {
   readonly now?: () => number;
   /** Default per-tenant limits before overrides; omitted uses the built-in defaults. */
   readonly quota?: ExtensionApprovalAlarmSubscriberQuotaInput;
+  /**
+   * Visibility timeout for read pages, in milliseconds. When set, delivered
+   * events stay hidden until acknowledged, redeliver after this wait lapses
+   * and are abandoned when a lease is taken over or released; omitted keeps
+   * reads as stateless peeks over the cursor.
+   */
+  readonly ackWaitMs?: number;
   /** Longest wait for the shared ledger lock, in milliseconds. */
   readonly lockTimeoutMs?: number;
   /** Age after which a leftover ledger lock is reclaimed, in milliseconds. */
@@ -252,21 +304,52 @@ interface SubscriberUsage {
   readonly entries: readonly SubscriberUsageBatch[];
 }
 
+/** One in-flight delivery record tracked while an ack wait is active. */
+interface SubscriberInflightEntry {
+  /** Sequence number of the delivered event. */
+  readonly seq: number;
+  /** Epoch ms when the delivery lapses and becomes redeliverable. */
+  readonly expiresAt: number;
+  /** Number of times the event has been delivered. */
+  readonly deliveries: number;
+}
+
+interface SubscriberInflight {
+  readonly entries: readonly SubscriberInflightEntry[];
+}
+
+/** Persisted token-bucket state for one tenant. */
+interface SubscriberBucket {
+  /** Whole tokens currently available. */
+  readonly tokens: number;
+  /** Epoch ms of the last refill. */
+  readonly updatedAt: number;
+  /** Fractional progress in millisecond-times-rate units, below one token. */
+  readonly remainder: number;
+}
+
 interface SubscriberDocument {
   readonly subscribers: Map<string, ExtensionApprovalAlarmSubscriberRecord>;
   readonly quotas: Map<string, ExtensionApprovalAlarmSubscriberQuota>;
   readonly usage: Map<string, SubscriberUsage>;
+  readonly inflight: Map<string, SubscriberInflight>;
+  readonly buckets: Map<string, SubscriberBucket>;
 }
 
 const REGISTRY_OPTION_KEYS: ReadonlySet<string> = new Set([
   'file',
   'now',
   'quota',
+  'ackWaitMs',
   'lockTimeoutMs',
   'lockStaleMs',
 ]);
 
-const QUOTA_KEYS: ReadonlySet<string> = new Set(['subscribers', 'eventsPerMinute']);
+const QUOTA_KEYS: ReadonlySet<string> = new Set([
+  'subscribers',
+  'eventsPerMinute',
+  'burstEvents',
+]);
 
 const DEFAULT_QUOTA: ExtensionApprovalAlarmSubscriberQuota = Object.freeze({
   subscribers: DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT,
@@ -284,7 +367,25 @@ function isBoundedInteger(value: unknown, min: number, max: number): value is nu
 }
 
 function emptyDocument(): SubscriberDocument {
-  return { subscribers: new Map(), quotas: new Map(), usage: new Map() };
+  return {
+    subscribers: new Map(),
+    quotas: new Map(),
+    usage: new Map(),
+    inflight: new Map(),
+    buckets: new Map(),
+  };
+}
+
+function freezeQuota(
+  subscribers: number,
+  eventsPerMinute: number,
+  burstEvents: number | undefined,
+): ExtensionApprovalAlarmSubscriberQuota {
+  return Object.freeze({
+    subscribers,
+    eventsPerMinute,
+    ...(burstEvents === undefined ? {} : { burstEvents }),
+  });
 }
 
 function subscriberKey(tenant: string, name: string): string {
@@ -534,7 +635,13 @@ export function parseExtensionAlarmSubscriberEpoch(url: URL): number | undefined
   return requireEpoch(Number(raw));
 }
 
-/** Parse the body of a tenant quota override: `{ subscribers?, eventsPerMinute? }`. */
+/**
+ * Parse the body of a tenant quota override:
+ * `{ subscribers?, eventsPerMinute?, burstEvents? }`. `burstEvents` accepts a
+ * bucket capacity inside `[MIN_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS,
+ * MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS]` or `null` to return to the
+ * rolling window.
+ */
 export function parseExtensionAlarmSubscriberQuotaBody(
   body: unknown,
 ): ExtensionApprovalAlarmSubscriberQuotaInput {
@@ -548,13 +655,21 @@ export function parseExtensionAlarmSubscriberQuotaBody(
       });
     }
   }
-  if (!Object.hasOwn(body, 'subscribers') && !Object.hasOwn(body, 'eventsPerMinute')) {
+  if (
+    !Object.hasOwn(body, 'subscribers') &&
+    !Object.hasOwn(body, 'eventsPerMinute') &&
+    !Object.hasOwn(body, 'burstEvents')
+  ) {
     throw new NovaError(
       'E_VALIDATION_FAILED',
-      'quota body must name subscribers or eventsPerMinute',
+      'quota body must name subscribers, eventsPerMinute or burstEvents',
     );
   }
-  const result: { subscribers?: number; eventsPerMinute?: number } = {};
+  const result: {
+    subscribers?: number;
+    eventsPerMinute?: number;
+    burstEvents?: number | null;
+  } = {};
   if (Object.hasOwn(body, 'subscribers')) {
     const subscribers = body['subscribers'];
     if (
@@ -588,6 +703,25 @@ export function parseExtensionAlarmSubscriberQuotaBody(
       );
     }
     result.eventsPerMinute = eventsPerMinute;
+  }
+  if (Object.hasOwn(body, 'burstEvents')) {
+    const burstEvents = body['burstEvents'];
+    if (burstEvents !== null) {
+      if (
+        !isBoundedInteger(
+          burstEvents,
+          MIN_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS,
+          MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS,
+        )
+      ) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          `burstEvents must be null or an integer in [${MIN_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS}, ${MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS}]`,
+          { burstEvents },
+        );
+      }
+    }
+    result.burstEvents = burstEvents;
   }
   return Object.freeze(result);
 }
@@ -625,26 +759,33 @@ function parseConfigQuota(value: unknown): ExtensionApprovalAlarmSubscriberQuota
   }
   const subscribers = value['subscribers'];
   const eventsPerMinute = value['eventsPerMinute'];
-  return Object.freeze({
-    subscribers:
-      subscribers === undefined
-        ? DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT
-        : requireConfigBound(
-            subscribers,
-            'extensionApprovalAlarmSubscriberRegistry.quota.subscribers',
-            MIN_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT,
-            MAX_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT,
-          ),
-    eventsPerMinute:
-      eventsPerMinute === undefined
-        ? DEFAULT_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE
-        : requireConfigBound(
-            eventsPerMinute,
-            'extensionApprovalAlarmSubscriberRegistry.quota.eventsPerMinute',
-            MIN_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE,
-            MAX_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE,
-          ),
-  });
+  const burstEvents = value['burstEvents'];
+  return freezeQuota(
+    subscribers === undefined
+      ? DEFAULT_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT
+      : requireConfigBound(
+          subscribers,
+          'extensionApprovalAlarmSubscriberRegistry.quota.subscribers',
+          MIN_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT,
+          MAX_EXTENSION_ALARM_SUBSCRIBER_LIMIT_PER_TENANT,
+        ),
+    eventsPerMinute === undefined
+      ? DEFAULT_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE
+      : requireConfigBound(
+          eventsPerMinute,
+          'extensionApprovalAlarmSubscriberRegistry.quota.eventsPerMinute',
+          MIN_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE,
+          MAX_EXTENSION_ALARM_SUBSCRIBER_EVENTS_PER_MINUTE,
+        ),
+    burstEvents === undefined
+      ? undefined
+      : requireConfigBound(
+          burstEvents,
+          'extensionApprovalAlarmSubscriberRegistry.quota.burstEvents',
+          MIN_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS,
+          MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS,
+        ),
+  );
 }
 
 function requireConfigBound(value: unknown, path: string, min: number, max: number): number {
@@ -656,7 +797,7 @@ function requireConfigBound(value: unknown, path: string, min: number, max: numb
 
 function parseStoredSubscriber(
   value: unknown,
-  legacy: boolean,
+  leaseLess: boolean,
 ): ExtensionApprovalAlarmSubscriberRecord | null {
   if (!isPlainObject(value)) return null;
   const tenant = value['tenant'];
@@ -679,7 +820,7 @@ function parseStoredSubscriber(
   }
   let lease: ExtensionApprovalAlarmSubscriberRecord['lease'] = null;
   let leaseEpoch = 0;
-  if (!legacy) {
+  if (!leaseLess) {
     const rawLease = value['lease'];
     const rawEpoch = value['leaseEpoch'];
     if (!isNonNegativeSafeInteger(rawEpoch)) return null;
@@ -728,12 +869,23 @@ function parseStoredQuota(value: unknown): ExtensionApprovalAlarmSubscriberQuota
   ) {
     return null;
   }
-  return Object.freeze({ subscribers, eventsPerMinute });
+  const burstEvents = value['burstEvents'];
+  if (
+    burstEvents !== undefined &&
+    !isBoundedInteger(
+      burstEvents,
+      MIN_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS,
+      MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS,
+    )
+  ) {
+    return null;
+  }
+  return freezeQuota(subscribers, eventsPerMinute, burstEvents);
 }
 
-function parseStoredUsage(value: unknown, legacy: boolean): SubscriberUsage | null {
+function parseStoredUsage(value: unknown, fixedWindow: boolean): SubscriberUsage | null {
   if (!isPlainObject(value)) return null;
-  if (legacy) {
+  if (fixedWindow) {
     const windowStart = value['windowStart'];
     const events = value['events'];
     if (!isNonNegativeSafeInteger(windowStart) || !isNonNegativeSafeInteger(events)) {
@@ -764,6 +916,98 @@ function parseStoredUsage(value: unknown, legacy: boolean): SubscriberUsage | nu
     batches.push(Object.freeze({ at, count }));
   }
   return Object.freeze({ entries: Object.freeze(batches) });
+}
+
+function parseStoredInflight(
+  value: unknown,
+  subscribers: Map<string, ExtensionApprovalAlarmSubscriberRecord>,
+): Map<string, SubscriberInflight> | null {
+  if (!isPlainObject(value)) return null;
+  const map = new Map<string, SubscriberInflight>();
+  for (const [key, raw] of Object.entries(value)) {
+    const subscriber = subscribers.get(key);
+    if (subscriber === undefined || !isPlainObject(raw)) return null;
+    const rawEntries = raw['entries'];
+    if (
+      !Array.isArray(rawEntries) ||
+      rawEntries.length > MAX_EXTENSION_ALARM_SUBSCRIBER_INFLIGHT
+    ) {
+      return null;
+    }
+    const entries: SubscriberInflightEntry[] = [];
+    let previousSeq = subscriber.cursor;
+    for (const item of rawEntries) {
+      if (!isPlainObject(item)) return null;
+      const seq = item['seq'];
+      const expiresAt = item['expiresAt'];
+      const deliveries = item['deliveries'];
+      if (
+        !isNonNegativeSafeInteger(seq) ||
+        seq <= previousSeq ||
+        !isNonNegativeSafeInteger(expiresAt) ||
+        !isBoundedInteger(deliveries, 1, Number.MAX_SAFE_INTEGER)
+      ) {
+        return null;
+      }
+      entries.push(Object.freeze({ seq, expiresAt, deliveries }));
+      previousSeq = seq;
+    }
+    if (entries.length > 0) {
+      map.set(key, Object.freeze({ entries: Object.freeze(entries) }));
+    }
+  }
+  return map;
+}
+
+function parseStoredBucket(value: unknown): SubscriberBucket | null {
+  if (!isPlainObject(value)) return null;
+  const tokens = value['tokens'];
+  const updatedAt = value['updatedAt'];
+  const remainder = value['remainder'];
+  if (
+    !isBoundedInteger(tokens, 0, MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS) ||
+    !isNonNegativeSafeInteger(updatedAt) ||
+    !isBoundedInteger(remainder, 0, EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS - 1)
+  ) {
+    return null;
+  }
+  return Object.freeze({ tokens, updatedAt, remainder });
+}
+
+function refillSubscriberBucket(
+  bucket: SubscriberBucket,
+  now: number,
+  capacity: number,
+  rate: number,
+): SubscriberBucket {
+  const elapsed = Math.max(0, now - bucket.updatedAt);
+  const fullMs = Math.ceil((capacity * EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS) / rate);
+  if (elapsed >= fullMs) {
+    return Object.freeze({
+      tokens: capacity,
+      updatedAt: now,
+      remainder: 0,
+    });
+  }
+  const numerator = elapsed * rate + bucket.remainder;
+  const gained = Math.floor(numerator / EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS);
+  const tokens = Math.min(capacity, bucket.tokens + gained);
+  return Object.freeze({
+    tokens,
+    updatedAt: now,
+    remainder: tokens === capacity ? 0 : numerator % EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS,
+  });
+}
+
+function parseStoredBuckets(value: unknown): Map<string, SubscriberBucket> | null {
+  if (!isPlainObject(value)) return null;
+  const map = new Map<string, SubscriberBucket>();
+  for (const [tenant, raw] of Object.entries(value)) {
+    const bucket = parseStoredBucket(raw);
+    if (!TENANT_ID_PATTERN.test(tenant) || bucket === null) return null;
+    map.set(tenant, bucket);
+  }
+  return map;
 }
 
 function readSubscriberFile(file: string): SubscriberDocument {
@@ -801,17 +1045,18 @@ function readSubscriberFile(file: string): SubscriberDocument {
     );
   }
   const schema = parsed['schema'];
-  if (schema !== 1 && schema !== EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA) {
+  if (schema !== 1 && schema !== 2 && schema !== EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA) {
     throw new NovaError(
       'E_EXTENSION_ALARM_SUBSCRIBER_CORRUPT',
       `extension alarm subscriber registry ${file} does not match a supported schema`,
       { file },
     );
   }
-  const legacy = schema !== EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA;
+  const leaseLess = schema === 1;
+  const fixedWindow = schema === 1;
   const document = emptyDocument();
   for (const entry of parsed['subscribers']) {
-    const record = parseStoredSubscriber(entry, legacy);
+    const record = parseStoredSubscriber(entry, leaseLess);
     if (record === null) {
       throw new NovaError(
         'E_EXTENSION_ALARM_SUBSCRIBER_CORRUPT',
@@ -841,7 +1086,7 @@ function readSubscriberFile(file: string): SubscriberDocument {
     document.quotas.set(tenant, quota);
   }
   for (const [tenant, value] of Object.entries(parsed['usage'])) {
-    const usage = parseStoredUsage(value, legacy);
+    const usage = parseStoredUsage(value, fixedWindow);
     if (!TENANT_ID_PATTERN.test(tenant) || usage === null) {
       throw new NovaError(
         'E_EXTENSION_ALARM_SUBSCRIBER_CORRUPT',
@@ -849,8 +1094,28 @@ function readSubscriberFile(file: string): SubscriberDocument {
         { file, tenant },
       );
     }
-    if (legacy && usage.entries.length === 0) continue;
+    if (fixedWindow && usage.entries.length === 0) continue;
     document.usage.set(tenant, usage);
+  }
+  if (schema === EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA) {
+    const inflight = parseStoredInflight(parsed['inflight'], document.subscribers);
+    if (inflight === null) {
+      throw new NovaError(
+        'E_EXTENSION_ALARM_SUBSCRIBER_CORRUPT',
+        `extension alarm subscriber registry ${file} holds invalid in-flight deliveries`,
+        { file },
+      );
+    }
+    const buckets = parseStoredBuckets(parsed['buckets']);
+    if (buckets === null) {
+      throw new NovaError(
+        'E_EXTENSION_ALARM_SUBSCRIBER_CORRUPT',
+        `extension alarm subscriber registry ${file} holds invalid token buckets`,
+        { file },
+      );
+    }
+    for (const [key, entries] of inflight) document.inflight.set(key, entries);
+    for (const [tenant, bucket] of buckets) document.buckets.set(tenant, bucket);
   }
   return document;
 }
@@ -884,6 +1149,14 @@ function writeSubscriberFile(file: string, document: SubscriberDocument): void {
   for (const tenant of [...document.usage.keys()].sort()) {
     usage[tenant] = document.usage.get(tenant)!;
   }
+  const inflight: Record<string, SubscriberInflight> = {};
+  for (const key of [...document.inflight.keys()].sort()) {
+    inflight[key] = document.inflight.get(key)!;
+  }
+  const buckets: Record<string, SubscriberBucket> = {};
+  for (const tenant of [...document.buckets.keys()].sort()) {
+    buckets[tenant] = document.buckets.get(tenant)!;
+  }
   try {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     writeFileSync(
@@ -893,6 +1166,8 @@ function writeSubscriberFile(file: string, document: SubscriberDocument): void {
         subscribers,
         quotas,
         usage,
+        inflight,
+        buckets,
       })}\n`,
       { encoding: 'utf8', mode: 0o600 },
     );
@@ -923,6 +1198,7 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
   readonly #file: string | null;
   readonly #now: () => number;
   readonly #defaultQuota: ExtensionApprovalAlarmSubscriberQuota;
+  readonly #ackWaitMs: number | null;
   readonly #lockTimeoutMs: number;
   readonly #lockStaleMs: number;
   #document: SubscriberDocument = emptyDocument();
@@ -954,6 +1230,16 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
     this.#now = (now as (() => number) | undefined) ?? Date.now;
     this.#defaultQuota =
       options.quota === undefined ? DEFAULT_QUOTA : parseConfigQuota(options.quota);
+    const ackWaitMs = options.ackWaitMs;
+    this.#ackWaitMs =
+      ackWaitMs === undefined
+        ? null
+        : requireConfigBound(
+            ackWaitMs,
+            'extensionApprovalAlarmSubscriberRegistry.ackWaitMs',
+            MIN_EXTENSION_ALARM_SUBSCRIBER_ACK_WAIT_MS,
+            MAX_EXTENSION_ALARM_SUBSCRIBER_ACK_WAIT_MS,
+          );
     this.#lockTimeoutMs = parseExtensionLedgerLockBudget(
       options.lockTimeoutMs,
       'extensionApprovalAlarmSubscriberRegistry.lockTimeoutMs',
@@ -977,6 +1263,11 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
   /** Default per-tenant limits applied before any per-tenant override. */
   get defaultQuota(): ExtensionApprovalAlarmSubscriberQuota {
     return this.#defaultQuota;
+  }
+
+  /** Configured ack wait in milliseconds, or `null` when reads stay stateless peeks. */
+  get ackWaitMs(): number | null {
+    return this.#ackWaitMs;
   }
 
   /** Named subscribers ordered by tenant then name, optionally narrowed to one tenant. */
@@ -1071,6 +1362,7 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
         updatedAt: this.#now(),
       });
       this.#document.subscribers.set(key, updated);
+      this.#document.inflight.delete(key);
       this.#write();
       return updated;
     });
@@ -1078,9 +1370,11 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
 
   /**
    * Read one filtered, cursor-bounded page for a subscriber without moving
-   * its cursor. Every returned event charges the tenant's per-minute event
-   * quota; a page that would exceed the remaining quota refuses with
-   * `E_QUOTA_EXCEEDED` and charges nothing.
+   * its cursor. Every returned event charges the tenant's event quota; a page
+   * that would exhaust the quota refuses with `E_QUOTA_EXCEEDED` and charges
+   * nothing. With `ackWaitMs` configured, returned events stay hidden from
+   * later pages until acknowledged or until their ack wait lapses; lapsed
+   * events are redelivered and counted in `redelivered`.
    */
   read(
     tenant: string,
@@ -1092,7 +1386,8 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
     const nameId = requireSubscriberName(name);
     const pageLimit = requireLimit(limit);
     return this.#mutate(() => {
-      const record = this.#document.subscribers.get(subscriberKey(tenantId, nameId));
+      const key = subscriberKey(tenantId, nameId);
+      const record = this.#document.subscribers.get(key);
       if (record === undefined) {
         throw new NovaError(
           'E_NOT_FOUND',
@@ -1105,53 +1400,70 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
         record.types === null
           ? retained
           : retained.filter((event) => record.types!.includes(event.type));
-      const events = Object.freeze(accepted.slice(0, pageLimit));
-      if (events.length > 0) {
-        const quota = this.#quotaFor(tenantId);
-        const now = this.#now();
-        const active = this.#activeUsage(tenantId, now);
-        const used = active.reduce((sum, entry) => sum + entry.count, 0);
-        if (used + events.length > quota.eventsPerMinute) {
-          const excess = used + events.length - quota.eventsPerMinute;
-          let accumulated = 0;
-          let retryAt = now + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS;
-          for (const entry of active) {
-            accumulated += entry.count;
-            if (accumulated >= excess) {
-              retryAt = entry.at + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS;
-              break;
-            }
+      const now = this.#now();
+      const ackWaitMs = this.#ackWaitMs;
+      let events: readonly ExtensionApprovalAlarmEvent[];
+      let redelivered = 0;
+      let hidden = 0;
+      let nextInflight: readonly SubscriberInflightEntry[] | null = null;
+      if (ackWaitMs === null) {
+        events = Object.freeze(accepted.slice(0, pageLimit));
+      } else {
+        const acceptedSeqs = new Set(accepted.map((event) => event.seq));
+        const tracked = new Map<number, SubscriberInflightEntry>();
+        for (const entry of this.#document.inflight.get(key)?.entries ?? []) {
+          if (entry.seq > record.cursor && acceptedSeqs.has(entry.seq)) {
+            tracked.set(entry.seq, entry);
           }
-          const retryAfterSeconds = Math.max(1, Math.ceil((retryAt - now) / 1000));
-          throw new NovaError(
-            'E_QUOTA_EXCEEDED',
-            `tenant ${tenantId} alarm subscriber event quota exceeded`,
-            {
-              tenant: tenantId,
-              scope: 'extensionAlarmSubscriberEvents',
-              limit: quota.eventsPerMinute,
-              used,
-              retryAfterSeconds,
-            },
+        }
+        const liveSeqs = new Set<number>();
+        for (const entry of tracked.values()) {
+          if (entry.expiresAt > now) {
+            liveSeqs.add(entry.seq);
+            hidden += 1;
+          }
+        }
+        const visible = accepted.filter((event) => !liveSeqs.has(event.seq));
+        events = Object.freeze(visible.slice(0, pageLimit));
+        for (const event of events) {
+          const previous = tracked.get(event.seq);
+          if (previous !== undefined) redelivered += 1;
+          tracked.set(
+            event.seq,
+            Object.freeze({
+              seq: event.seq,
+              expiresAt: now + ackWaitMs,
+              deliveries: previous === undefined ? 1 : previous.deliveries + 1,
+            }),
           );
         }
-        const entries = [...active];
-        const last = entries[entries.length - 1];
-        if (last !== undefined && last.at === now) {
-          entries[entries.length - 1] = Object.freeze({
-            at: now,
-            count: last.count + events.length,
-          });
-        } else {
-          entries.push(Object.freeze({ at: now, count: events.length }));
-        }
-        this.#document.usage.set(
-          tenantId,
-          Object.freeze({ entries: Object.freeze(entries) }),
+        nextInflight = Object.freeze(
+          [...tracked.values()].sort((left, right) => left.seq - right.seq),
         );
+      }
+      if (events.length > 0) {
+        const quota = this.#quotaFor(tenantId);
+        const capacity = quota.burstEvents;
+        if (capacity === undefined) {
+          this.#chargeWindow(tenantId, quota, events.length, now);
+        } else {
+          const bucket = this.#reserveBucket(
+            tenantId,
+            capacity,
+            quota.eventsPerMinute,
+            events.length,
+            now,
+          );
+          this.#document.buckets.set(tenantId, bucket);
+          this.#document.usage.delete(tenantId);
+        }
+        if (nextInflight !== null) {
+          this.#document.inflight.set(key, Object.freeze({ entries: nextInflight }));
+        }
         this.#write();
       }
       const last = events.length === 0 ? record.cursor : events[events.length - 1]!.seq;
+      const pending = accepted.length - hidden;
       return Object.freeze({
         subscriber: record,
         events,
@@ -1160,8 +1472,10 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
         nextAfter: last,
         earliestSeq: stream.oldestSeq,
         latestSeq: stream.latestSeq,
-        pending: accepted.length,
-        more: accepted.length > events.length,
+        pending,
+        more: pending > events.length,
+        redelivered,
+        inflight: hidden,
       });
     });
   }
@@ -1235,6 +1549,12 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
         updatedAt: this.#now(),
       });
       this.#document.subscribers.set(key, updated);
+      const inflight = this.#document.inflight.get(key);
+      if (inflight !== undefined) {
+        const remaining = inflight.entries.filter((entry) => entry.seq > cursor);
+        if (remaining.length === 0) this.#document.inflight.delete(key);
+        else this.#document.inflight.set(key, Object.freeze({ entries: Object.freeze(remaining) }));
+      }
       this.#write();
       return updated;
     });
@@ -1313,6 +1633,7 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
         leaseEpoch,
       });
       this.#document.subscribers.set(key, claimed);
+      this.#document.inflight.delete(key);
       this.#write();
       return Object.freeze({
         subscriber: claimed,
@@ -1365,6 +1686,7 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
         leaseEpoch: record.leaseEpoch + 1,
       });
       this.#document.subscribers.set(key, released);
+      this.#document.inflight.delete(key);
       this.#write();
       return released;
     });
@@ -1375,8 +1697,12 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
     const tenantId = requireTenant(tenant);
     const nameId = requireSubscriberName(name);
     return this.#mutate(() => {
-      const removed = this.#document.subscribers.delete(subscriberKey(tenantId, nameId));
-      if (removed) this.#write();
+      const key = subscriberKey(tenantId, nameId);
+      const removed = this.#document.subscribers.delete(key);
+      if (removed) {
+        this.#document.inflight.delete(key);
+        this.#write();
+      }
       return Object.freeze({ removed });
     });
   }
@@ -1398,6 +1724,7 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
     for (const record of this.#document.subscribers.values()) tenants.add(record.tenant);
     for (const tenant of this.#document.quotas.keys()) tenants.add(tenant);
     for (const tenant of this.#document.usage.keys()) tenants.add(tenant);
+    for (const tenant of this.#document.buckets.keys()) tenants.add(tenant);
     return Object.freeze(
       [...tenants]
         .sort((left, right) => (left < right ? -1 : 1))
@@ -1415,14 +1742,49 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
     const input = parseExtensionAlarmSubscriberQuotaBody(body);
     return this.#mutate(() => {
       const current = this.#quotaFor(tenantId);
-      this.#document.quotas.set(
-        tenantId,
-        Object.freeze({
-          subscribers: input.subscribers ?? current.subscribers,
-          eventsPerMinute: input.eventsPerMinute ?? current.eventsPerMinute,
-        }),
+      const next = freezeQuota(
+        input.subscribers ?? current.subscribers,
+        input.eventsPerMinute ?? current.eventsPerMinute,
+        input.burstEvents === undefined
+          ? current.burstEvents
+          : input.burstEvents === null
+            ? undefined
+            : input.burstEvents,
       );
-      this.#pruneUsage(tenantId, this.#now());
+      this.#document.quotas.set(tenantId, next);
+      const now = this.#now();
+      if (next.burstEvents === undefined) {
+        this.#document.buckets.delete(tenantId);
+        this.#pruneUsage(tenantId, now);
+      } else {
+        this.#document.usage.delete(tenantId);
+        const bucket = this.#document.buckets.get(tenantId);
+        const previousCapacity = current.burstEvents;
+        if (
+          bucket !== undefined &&
+          (previousCapacity === undefined ||
+            next.burstEvents !== previousCapacity ||
+            next.eventsPerMinute !== current.eventsPerMinute)
+        ) {
+          const refilled =
+            previousCapacity === undefined
+              ? bucket
+              : refillSubscriberBucket(
+                  bucket,
+                  now,
+                  previousCapacity,
+                  current.eventsPerMinute,
+                );
+          this.#document.buckets.set(
+            tenantId,
+            Object.freeze({
+              tokens: Math.min(refilled.tokens, next.burstEvents),
+              updatedAt: now,
+              remainder: 0,
+            }),
+          );
+        }
+      }
       this.#write();
       return this.#quotaStatusOf(tenantId);
     });
@@ -1433,9 +1795,123 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
     const tenantId = requireTenant(tenant);
     return this.#mutate(() => {
       const dropped = this.#document.quotas.delete(tenantId);
-      const pruned = this.#pruneUsage(tenantId, this.#now());
-      if (dropped || pruned) this.#write();
+      const quota = this.#quotaFor(tenantId);
+      const now = this.#now();
+      let changed = dropped;
+      if (quota.burstEvents === undefined) {
+        if (this.#document.buckets.delete(tenantId)) changed = true;
+        if (this.#pruneUsage(tenantId, now)) changed = true;
+      } else {
+        if (this.#document.usage.delete(tenantId)) changed = true;
+        const bucket = this.#document.buckets.get(tenantId);
+        if (bucket !== undefined && bucket.tokens > quota.burstEvents) {
+          this.#document.buckets.set(
+            tenantId,
+            Object.freeze({
+              tokens: quota.burstEvents,
+              updatedAt: now,
+              remainder: 0,
+            }),
+          );
+          changed = true;
+        }
+      }
+      if (changed) this.#write();
       return this.#quotaStatusOf(tenantId);
+    });
+  }
+
+  /** Charge a rolling-window read or throw when it exceeds the tenant quota. */
+  #chargeWindow(
+    tenantId: string,
+    quota: ExtensionApprovalAlarmSubscriberQuota,
+    events: number,
+    now: number,
+  ): void {
+    const active = this.#activeUsage(tenantId, now);
+    const used = active.reduce((sum, entry) => sum + entry.count, 0);
+    if (used + events > quota.eventsPerMinute) {
+      const excess = used + events - quota.eventsPerMinute;
+      let accumulated = 0;
+      let retryAt = now + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS;
+      for (const entry of active) {
+        accumulated += entry.count;
+        if (accumulated >= excess) {
+          retryAt = entry.at + EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS;
+          break;
+        }
+      }
+      const retryAfterSeconds = Math.max(1, Math.ceil((retryAt - now) / 1000));
+      throw new NovaError(
+        'E_QUOTA_EXCEEDED',
+        `tenant ${tenantId} alarm subscriber event quota exceeded`,
+        {
+          tenant: tenantId,
+          scope: 'extensionAlarmSubscriberEvents',
+          limit: quota.eventsPerMinute,
+          used,
+          retryAfterSeconds,
+        },
+      );
+    }
+    const entries = [...active];
+    const last = entries[entries.length - 1];
+    if (last !== undefined && last.at === now) {
+      entries[entries.length - 1] = Object.freeze({
+        at: now,
+        count: last.count + events,
+      });
+    } else {
+      entries.push(Object.freeze({ at: now, count: events }));
+    }
+    this.#document.usage.set(tenantId, Object.freeze({ entries: Object.freeze(entries) }));
+  }
+
+  /** Refilled token bucket for one tenant without mutating the document. */
+  #refilledBucket(
+    tenantId: string,
+    capacity: number,
+    rate: number,
+    now: number,
+  ): SubscriberBucket {
+    const stored = this.#document.buckets.get(tenantId);
+    return stored === undefined
+      ? Object.freeze({ tokens: capacity, updatedAt: now, remainder: 0 })
+      : refillSubscriberBucket(stored, now, capacity, rate);
+  }
+
+  /** Reserve tokens for one read page, or refuse with `E_QUOTA_EXCEEDED`. */
+  #reserveBucket(
+    tenantId: string,
+    capacity: number,
+    rate: number,
+    events: number,
+    now: number,
+  ): SubscriberBucket {
+    const current = this.#refilledBucket(tenantId, capacity, rate, now);
+    if (current.tokens < events) {
+      const deficit = events - current.tokens;
+      const waitMs = Math.ceil(
+        (deficit * EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS - current.remainder) / rate,
+      );
+      throw new NovaError(
+        'E_QUOTA_EXCEEDED',
+        `tenant ${tenantId} alarm subscriber event quota exceeded`,
+        {
+          tenant: tenantId,
+          scope: 'extensionAlarmSubscriberEvents',
+          limit: rate,
+          used: capacity - current.tokens,
+          capacity,
+          tokens: current.tokens,
+          retryAfterSeconds: Math.max(1, Math.ceil(waitMs / 1000)),
+        },
+      );
+    }
+    return Object.freeze({
+      tokens: current.tokens - events,
+      updatedAt: now,
+      remainder: current.remainder,
     });
   }
 
@@ -1477,7 +1953,29 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
   }
 
   #quotaStatusOf(tenant: string): ExtensionApprovalAlarmSubscriberQuotaStatus {
-    const active = this.#activeUsage(tenant, this.#now());
+    const now = this.#now();
+    const quota = this.#quotaFor(tenant);
+    const subscribers = this.#countForTenant(tenant);
+    const capacity = quota.burstEvents;
+    if (capacity !== undefined) {
+      const bucket = this.#refilledBucket(tenant, capacity, quota.eventsPerMinute, now);
+      const eventsUsed = capacity - bucket.tokens;
+      let windowResetAt: number | null = null;
+      if (eventsUsed > 0) {
+        const waitMs = Math.ceil(
+          (eventsUsed * EXTENSION_ALARM_SUBSCRIBER_QUOTA_WINDOW_MS - bucket.remainder) /
+            quota.eventsPerMinute,
+        );
+        windowResetAt = now + waitMs;
+      }
+      return Object.freeze({
+        tenant,
+        quota,
+        usage: Object.freeze({ subscribers, eventsUsed, windowResetAt }),
+        bucket: Object.freeze({ tokens: bucket.tokens, capacity }),
+      });
+    }
+    const active = this.#activeUsage(tenant, now);
     let eventsUsed = 0;
     let windowResetAt: number | null = null;
     for (const entry of active) {
@@ -1488,9 +1986,9 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
     }
     return Object.freeze({
       tenant,
-      quota: this.#quotaFor(tenant),
+      quota,
       usage: Object.freeze({
-        subscribers: this.#countForTenant(tenant),
+        subscribers,
         eventsUsed,
         windowResetAt,
       }),

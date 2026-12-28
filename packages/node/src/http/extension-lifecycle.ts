@@ -891,6 +891,12 @@ export interface ExtensionLifecycleSurfaceOptions {
   /** Default per-tenant subscriber limits before any per-tenant override. */
   readonly approvalAlarmSubscriberQuota?: ExtensionApprovalAlarmSubscriberQuotaInput;
   /**
+   * Visibility timeout, in milliseconds, for subscriber read pages. When set,
+   * delivered events stay hidden until acknowledged, redeliver after this
+   * wait lapses and are abandoned when a lease is taken over or released.
+   */
+  readonly approvalAlarmSubscriberAckWaitMs?: number;
+  /**
    * File that persists rollout confirmations across restarts and shares them
    * between processes; omitted keeps the upstream in-process coordinator.
    * A custom `coordinator` in the settings always takes precedence.
@@ -1075,6 +1081,9 @@ export class ExtensionLifecycleSurface {
       ...(options.approvalAlarmSubscriberQuota === undefined
         ? {}
         : { quota: options.approvalAlarmSubscriberQuota }),
+      ...(options.approvalAlarmSubscriberAckWaitMs === undefined
+        ? {}
+        : { ackWaitMs: options.approvalAlarmSubscriberAckWaitMs }),
     });
     this.#approvalAlarmOutbox =
       options.approvalAlarmOutboxFile === undefined

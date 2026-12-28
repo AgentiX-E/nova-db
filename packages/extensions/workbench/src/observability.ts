@@ -347,6 +347,10 @@ export interface WorkbenchExtensionAlarmSubscriberQuotaObservation {
   readonly eventsUsed: number;
   /** Epoch ms when the oldest active usage batch lapses, or `null` when idle. */
   readonly windowResetAt: number | null;
+  /** Token-bucket burst capacity; present only when the bucket limiter is enabled. */
+  readonly burstEvents?: number;
+  /** Tokens available in the bucket at observation time; present only when enabled. */
+  readonly bucketTokens?: number;
 }
 
 function alarmEventInteger(value: unknown, field: string, min: number): number {

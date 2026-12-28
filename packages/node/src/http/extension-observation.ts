@@ -820,6 +820,8 @@ function projectAlarmSubscriber(
 function projectAlarmSubscriberQuota(
   status: ExtensionApprovalAlarmSubscriberQuotaStatus,
 ): WorkbenchExtensionAlarmSubscriberQuotaObservation {
+  const burstEvents = status.quota.burstEvents;
+  const bucket = status.bucket;
   return {
     tenant: status.tenant,
     subscribers: status.quota.subscribers,
@@ -827,6 +829,8 @@ function projectAlarmSubscriberQuota(
     subscriberCount: status.usage.subscribers,
     eventsUsed: status.usage.eventsUsed,
     windowResetAt: status.usage.windowResetAt,
+    ...(burstEvents === undefined ? {} : { burstEvents }),
+    ...(bucket === undefined ? {} : { bucketTokens: bucket.tokens }),
   };
 }
 

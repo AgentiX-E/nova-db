@@ -211,6 +211,12 @@ function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
         quota: { subscribers: 8, eventsPerMinute: 120 },
         usage: { subscribers: 1, eventsUsed: 0, windowResetAt: null },
       },
+      {
+        tenant: 'gamma',
+        quota: { subscribers: 4, eventsPerMinute: 60, burstEvents: 5 },
+        usage: { subscribers: 0, eventsUsed: 2, windowResetAt: 900 },
+        bucket: { tokens: 3, capacity: 5 },
+      },
     ],
     approvalAlarmActivity: () => ({
       activity: [
@@ -1041,6 +1047,16 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
       subscriberCount: 1,
       eventsUsed: 0,
       windowResetAt: null,
+    },
+    {
+      tenant: 'gamma',
+      subscribers: 4,
+      eventsPerMinute: 60,
+      subscriberCount: 0,
+      eventsUsed: 2,
+      windowResetAt: 900,
+      burstEvents: 5,
+      bucketTokens: 3,
     },
   ]);
   assert.deepEqual(observation.leases, []);
