@@ -857,6 +857,8 @@ export interface ExtensionAlarmWatchOptions {
   readonly enabled?: boolean;
   /** Debounce window coalescing journal change events, in milliseconds; defaults to 10. */
   readonly debounceMs?: number;
+  /** Delay before retrying a failed watcher, in milliseconds; defaults to 1000. */
+  readonly retryMs?: number;
 }
 
 /** Shared alarm sequencing and remote alarm replication for one node. */
@@ -1033,6 +1035,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                   ...(options.extensionAlarmWatch?.debounceMs === undefined
                     ? {}
                     : { approvalAlarmWatchDebounceMs: options.extensionAlarmWatch.debounceMs }),
+                  ...(options.extensionAlarmWatch?.retryMs === undefined
+                    ? {}
+                    : { approvalAlarmWatchRetryMs: options.extensionAlarmWatch.retryMs }),
                 }),
             ...(options.extensionAlarmArchive?.enabled === false
               ? {}

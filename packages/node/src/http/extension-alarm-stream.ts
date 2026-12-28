@@ -30,7 +30,9 @@
  * Followers can either poll the journal (`followMode: 'poll'`) or watch its
  * directory with `fs.watch` (`followMode: 'watch'`), coalescing change bursts
  * into one debounced `syncFromJournal` so cross-process events arrive without
- * a polling interval.
+ * a polling interval. When a watcher cannot start or stops on an error, the
+ * stream keeps the journal covered with a polling fallback and retries the
+ * watcher on `watchRetryMs` until it is healthy again.
  */
 import {
   appendFileSync,
@@ -148,6 +150,18 @@ export const MIN_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS = 1;
 /** Longest watch debounce window a stream may configure, in milliseconds. */
 export const MAX_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS = 1_000;
 
+/** Default delay before retrying a failed journal watcher, in milliseconds. */
+export const DEFAULT_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS = 1_000;
+
+/** Shortest watcher retry delay a stream may configure, in milliseconds. */
+export const MIN_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS = 20;
+
+/** Longest watcher retry delay a stream may configure, in milliseconds. */
+export const MAX_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS = 60_000;
+
+/** Most alarm frames one backpressured SSE response may buffer before it closes. */
+export const MAX_EXTENSION_APPROVAL_ALARM_STREAM_PENDING_FRAMES = 256;
+
 /** Default maximum age of retained alarm events, in milliseconds (24 hours). */
 export const DEFAULT_EXTENSION_APPROVAL_ALARM_RETENTION_MS = 86_400_000;
 
@@ -235,6 +249,12 @@ export interface ExtensionApprovalAlarmStreamOptions {
    */
   readonly watchDebounceMs?: number;
   /**
+   * Delay before retrying a journal watcher that failed to start or stopped
+   * on an error while polling fallback covers following; defaults to 1000 and
+   * requires `followMode: 'watch'`.
+   */
+  readonly watchRetryMs?: number;
+  /**
    * Writer origin stamped on every event this stream publishes; must match
    * `[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}`.
    */
@@ -275,6 +295,7 @@ const STREAM_OPTION_KEYS: ReadonlySet<string> = new Set([
   'followIntervalMs',
   'followMode',
   'watchDebounceMs',
+  'watchRetryMs',
   'origin',
   'sequenceAllocator',
 ]);
@@ -661,11 +682,17 @@ export class ExtensionApprovalAlarmStream {
   readonly #subscribers = new Set<(event: ExtensionApprovalAlarmEvent) => void>();
   readonly #followMode: ExtensionApprovalAlarmFollowMode;
   readonly #watchDebounceMs: number;
+  readonly #watchRetryMs: number;
   #seq = 0;
   #followTimer: ReturnType<typeof setInterval> | null = null;
+  #fallbackTimer: ReturnType<typeof setInterval> | null = null;
+  #watchRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  #watchJournalFile: string | null = null;
   #watcher: FSWatcher | null = null;
   #watchTimer: ReturnType<typeof setTimeout> | null = null;
   #watchError: string | null = null;
+  #watchRetries = 0;
+  #disposed = false;
 
   constructor(options: ExtensionApprovalAlarmStreamOptions = {}) {
     if (!isPlainObject(options)) {
@@ -812,6 +839,23 @@ export class ExtensionApprovalAlarmStream {
             MIN_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS,
             MAX_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS,
           );
+    const retryValue = options.watchRetryMs;
+    if (retryValue !== undefined && followMode !== 'watch') {
+      throw new ConfigError(
+        'extensionApprovalAlarmStream.watchRetryMs',
+        "requires followMode 'watch'",
+      );
+    }
+    this.#watchRetryMs =
+      retryValue === undefined
+        ? DEFAULT_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS
+        : positiveBoundedInteger(
+            retryValue,
+            'extensionApprovalAlarmStream.watchRetryMs',
+            MIN_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS,
+            MAX_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS,
+          );
+    this.#watchJournalFile = watchJournalFile;
     if (watchJournalFile !== null) this.#startWatch(watchJournalFile);
   }
 
@@ -835,8 +879,25 @@ export class ExtensionApprovalAlarmStream {
     return this.#watchError;
   }
 
+  /** Consecutive watcher restart attempts since the watcher was last healthy. */
+  get watchRetries(): number {
+    return this.#watchRetries;
+  }
+
+  /**
+   * Whether polling currently covers journal following while the watcher is
+   * unavailable: a dedicated fallback timer or a configured poll interval.
+   */
+  get fallbackPolling(): boolean {
+    if (this.#followMode !== 'watch' || this.#watcher !== null || this.#journal === null) {
+      return false;
+    }
+    return this.#followTimer !== null || this.#fallbackTimer !== null;
+  }
+
   /** Start watching the journal directory and create it when missing. */
   #startWatch(journalFile: string): void {
+    if (this.#disposed) return;
     const directory = dirname(journalFile);
     try {
       mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -846,13 +907,54 @@ export class ExtensionApprovalAlarmStream {
         this.#scheduleWatch();
       });
       watcher.on('error', (failure) => {
-        this.#watchError = failure instanceof Error ? failure.message : String(failure);
-        this.#stopWatch();
+        this.#handleWatchFailure(failure);
       });
       this.#watcher = watcher;
+      this.#watchError = null;
+      this.#watchRetries = 0;
+      this.#stopFallbackPolling();
     } catch (failure) {
-      this.#watchError = failure instanceof Error ? failure.message : String(failure);
+      this.#handleWatchFailure(failure);
     }
+  }
+
+  /** Record a watcher failure, keep polling cover and schedule another attempt. */
+  #handleWatchFailure(failure: unknown): void {
+    this.#watchError = failure instanceof Error ? failure.message : String(failure);
+    this.#stopWatch();
+    if (this.#disposed) return;
+    this.#ensureFallbackPolling();
+    this.#scheduleWatchRetry();
+  }
+
+  /** Poll the journal on the follow interval while no watcher is active. */
+  #ensureFallbackPolling(): void {
+    if (this.#journal === null || this.#followTimer !== null || this.#fallbackTimer !== null) {
+      return;
+    }
+    this.#fallbackTimer = setInterval(() => {
+      this.syncFromJournal();
+    }, DEFAULT_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS);
+    this.#fallbackTimer.unref();
+  }
+
+  /** Stop the dedicated fallback poll timer once the watcher is healthy again. */
+  #stopFallbackPolling(): void {
+    if (this.#fallbackTimer !== null) {
+      clearInterval(this.#fallbackTimer);
+      this.#fallbackTimer = null;
+    }
+  }
+
+  /** Retry creating the watcher after `watchRetryMs` while the stream is alive. */
+  #scheduleWatchRetry(): void {
+    if (this.#disposed || this.#watchJournalFile === null || this.#watchRetryTimer !== null) return;
+    this.#watchRetryTimer = setTimeout(() => {
+      this.#watchRetryTimer = null;
+      this.#watchRetries += 1;
+      if (this.#watchJournalFile !== null) this.#startWatch(this.#watchJournalFile);
+    }, this.#watchRetryMs);
+    this.#watchRetryTimer.unref();
   }
 
   /** Coalesce a burst of journal change events into one deferred sync. */
@@ -1077,10 +1179,16 @@ export class ExtensionApprovalAlarmStream {
 
   /** Stop following the journal; the stream stays usable for manual syncs. */
   dispose(): void {
+    this.#disposed = true;
     if (this.#followTimer !== null) {
       clearInterval(this.#followTimer);
       this.#followTimer = null;
     }
+    if (this.#watchRetryTimer !== null) {
+      clearTimeout(this.#watchRetryTimer);
+      this.#watchRetryTimer = null;
+    }
+    this.#stopFallbackPolling();
     this.#stopWatch();
   }
 
@@ -1477,7 +1585,7 @@ export interface ExtensionApprovalAlarmStreamResponse {
   writeHead(statusCode: number, headers: Record<string, string>): unknown;
   write(chunk: string): unknown;
   end(): unknown;
-  on(event: 'close', listener: () => void): unknown;
+  on(event: 'close' | 'drain', listener: () => void): unknown;
   flushHeaders?(): void;
 }
 
@@ -1490,6 +1598,14 @@ export interface ExtensionApprovalAlarmStreamResponse {
  * frames, with `timeout` at its deadline, or silently when the client leaves;
  * idle connections receive `: heartbeat` comments. The `closed` frame carries
  * no `id`, so a reconnecting client resumes from the last alarm it saw.
+ *
+ * A slow client is handled with bounded backpressure: once `write` reports a
+ * full buffer, further alarm frames queue up to
+ * `MAX_EXTENSION_APPROVAL_ALARM_STREAM_PENDING_FRAMES` and `onDeliver` runs
+ * only as frames are handed to the response; a `drain` event flushes the queue
+ * in order, heartbeats pause while blocked, and a client that stays blocked
+ * past the buffer bound is closed with the `backpressure` reason without
+ * acknowledging the dropped frames.
  */
 export function pipeExtensionApprovalAlarmStream(
   stream: ExtensionApprovalAlarmStream,
@@ -1503,10 +1619,15 @@ export function pipeExtensionApprovalAlarmStream(
   });
   res.flushHeaders?.();
   let closed = false;
+  let blocked = false;
   let emitted = 0;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
   let unsubscribe: (() => void) | null = null;
+  const pending: Array<{
+    readonly frame: string;
+    readonly event: ExtensionApprovalAlarmEvent;
+  }> = [];
   const clearTimers = (): void => {
     if (heartbeatTimer !== null) {
       clearInterval(heartbeatTimer);
@@ -1519,18 +1640,35 @@ export function pipeExtensionApprovalAlarmStream(
   };
   const accepts = (event: ExtensionApprovalAlarmEvent): boolean =>
     options.types === undefined || options.types.includes(event.type);
-  const writeEvent = (event: ExtensionApprovalAlarmEvent): void => {
-    emitted += 1;
-    res.write(`id: ${event.seq}\nevent: alarm\ndata: ${JSON.stringify(event)}\n\n`);
-    if (options.onDeliver !== undefined) {
-      try {
-        options.onDeliver(event);
-      } catch {
-        finish('commit_failed');
-      }
+  function notifyDelivered(event: ExtensionApprovalAlarmEvent): boolean {
+    if (options.onDeliver === undefined) return true;
+    try {
+      options.onDeliver(event);
+      return true;
+    } catch {
+      finish('commit_failed');
+      return false;
     }
-  };
-  const finish = (reason: string): void => {
+  }
+  function flushPendingOnFinish(): void {
+    while (pending.length > 0) {
+      const next = pending.shift()!;
+      const ok = res.write(next.frame);
+      if (!notifyDelivered(next.event)) return;
+      if (ok === false) blocked = true;
+    }
+  }
+  function resumeAfterDrain(): void {
+    if (closed) return;
+    blocked = false;
+    while (pending.length > 0 && !blocked && !closed) {
+      const next = pending.shift()!;
+      const ok = res.write(next.frame);
+      if (!notifyDelivered(next.event)) return;
+      if (ok === false) blocked = true;
+    }
+  }
+  function finish(reason: string): void {
     if (closed) return;
     closed = true;
     clearTimers();
@@ -1538,21 +1676,43 @@ export function pipeExtensionApprovalAlarmStream(
       unsubscribe();
       unsubscribe = null;
     }
+    if (reason !== 'backpressure') flushPendingOnFinish();
+    pending.length = 0;
     res.write(`event: closed\ndata: ${JSON.stringify({ reason })}\n\n`);
     res.end();
-  };
+  }
+  function sendEvent(event: ExtensionApprovalAlarmEvent): void {
+    if (closed) return;
+    const frame = `id: ${event.seq}\nevent: alarm\ndata: ${JSON.stringify(event)}\n\n`;
+    emitted += 1;
+    if (blocked) {
+      if (pending.length >= MAX_EXTENSION_APPROVAL_ALARM_STREAM_PENDING_FRAMES) {
+        finish('backpressure');
+        return;
+      }
+      pending.push({ frame, event });
+    } else {
+      const ok = res.write(frame);
+      if (!notifyDelivered(event)) return;
+      if (ok === false) blocked = true;
+    }
+    if (emitted >= options.maxEvents) finish('max_events');
+  }
   const onEvent = (event: ExtensionApprovalAlarmEvent): void => {
     if (closed) return;
-    writeEvent(event);
-    if (emitted >= options.maxEvents) finish('max_events');
+    sendEvent(event);
   };
   res.on('close', () => {
     closed = true;
     clearTimers();
+    pending.length = 0;
     if (unsubscribe !== null) {
       unsubscribe();
       unsubscribe = null;
     }
+  });
+  res.on('drain', () => {
+    resumeAfterDrain();
   });
   unsubscribe =
     options.types === undefined
@@ -1560,12 +1720,9 @@ export function pipeExtensionApprovalAlarmStream(
       : stream.subscribe(onEvent, { types: options.types });
   for (const event of stream.replay(options.resumeFrom)) {
     if (!accepts(event)) continue;
-    writeEvent(event);
     if (closed) break;
-    if (emitted >= options.maxEvents) {
-      finish('max_events');
-      break;
-    }
+    sendEvent(event);
+    if (closed) break;
   }
   if (closed) return;
   timeoutTimer = setTimeout(() => {
@@ -1573,7 +1730,8 @@ export function pipeExtensionApprovalAlarmStream(
   }, options.timeoutMs);
   timeoutTimer.unref?.();
   heartbeatTimer = setInterval(() => {
-    res.write(': heartbeat\n\n');
+    if (closed || blocked) return;
+    if (res.write(': heartbeat\n\n') === false) blocked = true;
   }, options.heartbeatMs);
   heartbeatTimer.unref?.();
 }

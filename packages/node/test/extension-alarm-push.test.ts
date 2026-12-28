@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,10 +12,14 @@ import { createNovaServer } from '../src/http/server.ts';
 import {
   DEFAULT_EXTENSION_APPROVAL_ALARM_FOLLOW_MODE,
   DEFAULT_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS,
+  DEFAULT_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS,
   EXTENSION_APPROVAL_ALARM_JOURNAL_FILE,
   ExtensionApprovalAlarmStream,
   MAX_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS,
+  MAX_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS,
+  MIN_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS,
   MIN_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS,
+  MIN_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS,
   type ExtensionApprovalAlarmEvent,
   type ExtensionApprovalAlarmEventInput,
 } from '../src/http/extension-alarm-stream.ts';
@@ -191,6 +195,7 @@ test('stream watch options validate and watch a journal across real processes', 
     const journalPath = join(root, 'nested', 'alarms.jsonl');
     assert.equal(DEFAULT_EXTENSION_APPROVAL_ALARM_FOLLOW_MODE, 'poll');
     assert.equal(DEFAULT_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS, 10);
+    assert.equal(DEFAULT_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS, 1_000);
     assert.throws(
       () =>
         new ExtensionApprovalAlarmStream({
@@ -205,6 +210,10 @@ test('stream watch options validate and watch a journal across real processes', 
     assert.throws(
       () => new ExtensionApprovalAlarmStream({ journalFile: journalPath, watchDebounceMs: 5 }),
       configError('extensionApprovalAlarmStream.watchDebounceMs'),
+    );
+    assert.throws(
+      () => new ExtensionApprovalAlarmStream({ journalFile: journalPath, watchRetryMs: 5 }),
+      configError('extensionApprovalAlarmStream.watchRetryMs'),
     );
     for (const invalid of [
       0,
@@ -223,6 +232,23 @@ test('stream watch options validate and watch a journal across real processes', 
         configError('extensionApprovalAlarmStream.watchDebounceMs'),
       );
     }
+    for (const invalid of [
+      0,
+      MIN_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS - 1,
+      MAX_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS + 1,
+      1.5,
+      '5',
+    ]) {
+      assert.throws(
+        () =>
+          new ExtensionApprovalAlarmStream({
+            journalFile: journalPath,
+            followMode: 'watch',
+            watchRetryMs: invalid as never,
+          }),
+        configError('extensionApprovalAlarmStream.watchRetryMs'),
+      );
+    }
     const minimum = new ExtensionApprovalAlarmStream({
       journalFile: journalPath,
       followMode: 'watch',
@@ -231,6 +257,8 @@ test('stream watch options validate and watch a journal across real processes', 
     assert.equal(minimum.followMode, 'watch');
     assert.equal(minimum.watching, true);
     assert.equal(minimum.watchError, null);
+    assert.equal(minimum.watchRetries, 0);
+    assert.equal(minimum.fallbackPolling, false);
     minimum.dispose();
     minimum.dispose();
     assert.equal(minimum.watching, false);
@@ -270,11 +298,15 @@ test('stream watch options validate and watch a journal across real processes', 
     const broken = new ExtensionApprovalAlarmStream({
       journalFile: join(blockedParent, 'alarms.jsonl'),
       followMode: 'watch',
+      watchRetryMs: MAX_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS,
     });
     assert.equal(broken.followMode, 'watch');
     assert.equal(broken.watching, false);
     assert.ok(broken.watchError !== null && broken.watchError.length > 0);
+    assert.equal(broken.watchRetries, 0);
+    assert.equal(broken.fallbackPolling, true);
     broken.dispose();
+    assert.equal(broken.fallbackPolling, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -296,12 +328,15 @@ test('lifecycle and server expose watch state and reject invalid debounce bounds
       approvalAlarmJournalFile: journalPath,
       approvalAlarmFollowMode: 'watch',
       approvalAlarmWatchDebounceMs: 2,
+      approvalAlarmWatchRetryMs: MIN_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS,
     });
     assert.deepEqual(surface.approvalAlarmFederationStatus().stream, {
       journalFile: journalPath,
       followMode: 'watch',
       watching: true,
       watchError: null,
+      watchRetries: 0,
+      fallbackPolling: false,
     });
     const writer = new ExtensionApprovalAlarmStream({ journalFile: journalPath });
     writer.publish(input('alarm.enqueued'));
@@ -329,13 +364,31 @@ test('lifecycle and server expose watch state and reject invalid debounce bounds
         ),
       configError('extensionApprovalAlarmStream.watchDebounceMs'),
     );
+    assert.throws(
+      () =>
+        createNovaServer(
+          parseUserConfig({
+            dataDir: serverRoot,
+            listen: { host: '127.0.0.1', port: 0 },
+            storage: { fsync: false },
+          }),
+          {
+            extensionLifecycle: surfaceSettings(serverRoot),
+            extensionAlarmWatch: { retryMs: 0 },
+          },
+        ),
+      configError('extensionApprovalAlarmStream.watchRetryMs'),
+    );
     const server = createNovaServer(
       parseUserConfig({
         dataDir: serverRoot,
         listen: { host: '127.0.0.1', port: 0 },
         storage: { fsync: false },
       }),
-      { extensionLifecycle: surfaceSettings(serverRoot) },
+      {
+        extensionLifecycle: surfaceSettings(serverRoot),
+        extensionAlarmWatch: { retryMs: MIN_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS },
+      },
     );
     const listening = await server.listen();
     try {
@@ -351,6 +404,8 @@ test('lifecycle and server expose watch state and reject invalid debounce bounds
         followMode: 'watch',
         watching: true,
         watchError: null,
+        watchRetries: 0,
+        fallbackPolling: false,
       });
     } finally {
       await server.close();
@@ -386,6 +441,8 @@ test('lifecycle and server expose watch state and reject invalid debounce bounds
         followMode: 'poll',
         watching: false,
         watchError: null,
+        watchRetries: 0,
+        fallbackPolling: false,
       });
     } finally {
       await server.close();
@@ -731,6 +788,93 @@ test('streaming replicator resets on HTTP 409 and reports HTTP failures', async 
       replicator.dispose();
       await sse.close();
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('failed journal watchers fall back to polling and recover on retry', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-watch-fallback-'));
+  try {
+    // A failed watcher with a far retry timer is covered by the dedicated
+    // fallback poll timer, which ingests events written after the path heals.
+    const blocked = join(root, 'blocked');
+    writeFileSync(blocked, 'file', 'utf8');
+    const fallbackJournal = join(blocked, 'alarms.jsonl');
+    const fallback = new ExtensionApprovalAlarmStream({
+      journalFile: fallbackJournal,
+      followMode: 'watch',
+      watchRetryMs: MAX_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS,
+      watchDebounceMs: MIN_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS,
+    });
+    assert.equal(fallback.watching, false);
+    assert.ok(fallback.watchError !== null && fallback.watchError.length > 0);
+    assert.equal(fallback.fallbackPolling, true);
+    rmSync(blocked, { force: true });
+    mkdirSync(blocked, { recursive: true });
+    const seen: number[] = [];
+    fallback.subscribe((event) => {
+      seen.push(event.seq);
+    });
+    const writer = new ExtensionApprovalAlarmStream({ journalFile: fallbackJournal });
+    writer.publish(input('alarm.enqueued'));
+    await waitFor(() => fallback.latestSeq === 1 && seen.length === 1);
+    assert.equal(fallback.watching, false);
+    assert.equal(fallback.fallbackPolling, true);
+    assert.equal(fallback.watchRetries, 0);
+    fallback.dispose();
+    writer.dispose();
+    assert.equal(fallback.fallbackPolling, false);
+
+    // A configured poll interval covers the failure without a second timer,
+    // and the watcher recovers as soon as a retry succeeds.
+    const recoveringParent = join(root, 'recovering');
+    writeFileSync(recoveringParent, 'file', 'utf8');
+    const recoveringJournal = join(recoveringParent, 'alarms.jsonl');
+    const recovering = new ExtensionApprovalAlarmStream({
+      journalFile: recoveringJournal,
+      followMode: 'watch',
+      followIntervalMs: MIN_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS,
+      watchRetryMs: MIN_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS,
+      watchDebounceMs: MIN_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS,
+    });
+    assert.equal(recovering.watching, false);
+    assert.equal(recovering.fallbackPolling, true);
+    rmSync(recoveringParent, { force: true });
+    mkdirSync(recoveringParent, { recursive: true });
+    await waitFor(() => recovering.watching && recovering.watchError === null);
+    assert.equal(recovering.fallbackPolling, false);
+    assert.equal(recovering.watchRetries, 0);
+    const recovered: number[] = [];
+    recovering.subscribe((event) => {
+      recovered.push(event.seq);
+    });
+    const recoveredWriter = new ExtensionApprovalAlarmStream({ journalFile: recoveringJournal });
+    recoveredWriter.publish(input('alarm.delivered'));
+    await waitFor(() => recovering.latestSeq === 1 && recovered.length === 1);
+    // Unrelated files in the watched directory are ignored by the watcher.
+    writeFileSync(join(recoveringParent, 'unrelated.txt'), 'noise', 'utf8');
+    await sleep(40);
+    assert.equal(recovering.latestSeq, 1);
+    assert.equal(recovered.length, 1);
+    recovering.dispose();
+    recoveredWriter.dispose();
+
+    // Retries are counted while the watcher stays broken and freeze on dispose.
+    const deadParent = join(root, 'dead');
+    writeFileSync(deadParent, 'file', 'utf8');
+    const dead = new ExtensionApprovalAlarmStream({
+      journalFile: join(deadParent, 'alarms.jsonl'),
+      followMode: 'watch',
+      watchRetryMs: MIN_EXTENSION_APPROVAL_ALARM_WATCH_RETRY_MS,
+    });
+    await waitFor(() => dead.watchRetries >= 1);
+    const retries = dead.watchRetries;
+    dead.dispose();
+    await sleep(60);
+    assert.equal(dead.watchRetries, retries);
+    assert.equal(dead.watching, false);
+    assert.equal(dead.fallbackPolling, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

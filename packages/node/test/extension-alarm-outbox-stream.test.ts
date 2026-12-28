@@ -23,6 +23,7 @@ import {
   EXTENSION_APPROVAL_ALARM_EVENT_TYPES,
   ExtensionApprovalAlarmStream,
   MAX_EXTENSION_APPROVAL_ALARM_STREAM_EVENTS,
+  MAX_EXTENSION_APPROVAL_ALARM_STREAM_PENDING_FRAMES,
   parseExtensionApprovalAlarmStreamOptions,
   pipeExtensionApprovalAlarmStream,
   type ExtensionApprovalAlarmStreamResponse,
@@ -1806,4 +1807,211 @@ test('alarm SSE control route rejects invalid resume markers and query values', 
     await server.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('alarm stream pipe bounds slow-client backpressure and resumes on drain', async () => {
+  const stream = new ExtensionApprovalAlarmStream({ now: () => 5 });
+  for (let index = 0; index < 3; index += 1) {
+    stream.publish({
+      type: 'alarm.enqueued',
+      approvalId: `approval-${index + 1}`,
+      kind: 'near-due',
+      deadlineAt: 10,
+    });
+  }
+  const writes: string[] = [];
+  const delivered: number[] = [];
+  let held = true;
+  let ended = 0;
+  const closeHandlers: Array<() => void> = [];
+  const drainHandlers: Array<() => void> = [];
+  const response = {
+    writeHead(): void {},
+    write(chunk: string): boolean {
+      writes.push(chunk);
+      return !held;
+    },
+    end(): void {
+      ended += 1;
+    },
+    on(event: 'close' | 'drain', listener: () => void): void {
+      if (event === 'close') closeHandlers.push(listener);
+      if (event === 'drain') drainHandlers.push(listener);
+    },
+  } as unknown as ExtensionApprovalAlarmStreamResponse;
+  pipeExtensionApprovalAlarmStream(
+    stream,
+    {
+      maxEvents: 10,
+      timeoutMs: 10_000,
+      heartbeatMs: 5,
+      resumeFrom: 0,
+      onDeliver: (event) => {
+        delivered.push(event.seq);
+      },
+    },
+    response,
+  );
+  assert.deepEqual(delivered, [1]);
+  assert.equal(writes.length, 1);
+  assert.match(writes[0]!, /^id: 1\nevent: alarm\ndata: /);
+  await new Promise((resolve) => {
+    setTimeout(resolve, 30);
+  });
+  assert.equal(
+    writes.some((chunk) => chunk.includes(': heartbeat')),
+    false,
+  );
+  held = false;
+  for (const handler of drainHandlers) handler();
+  assert.deepEqual(delivered, [1, 2, 3]);
+  assert.equal(writes.filter((chunk) => chunk.startsWith('id: ')).length, 3);
+  stream.publish({
+    type: 'alarm.delivered',
+    approvalId: 'approval-live',
+    kind: 'near-due',
+    deadlineAt: 10,
+  });
+  assert.deepEqual(delivered, [1, 2, 3, 4]);
+  assert.equal(writes.filter((chunk) => chunk.startsWith('id: ')).length, 4);
+  for (const handler of closeHandlers) handler();
+  assert.equal(ended, 0);
+  assert.equal(stream.subscriberCount, 0);
+
+  // Reaching maxEvents while blocked flushes the queued frames before the
+  // terminal closed frame so every accepted event is still delivered.
+  const limited = new ExtensionApprovalAlarmStream({ now: () => 5 });
+  for (let index = 0; index < 3; index += 1) {
+    limited.publish({
+      type: 'alarm.enqueued',
+      approvalId: `limited-${index + 1}`,
+      kind: 'near-due',
+      deadlineAt: 10,
+    });
+  }
+  const limitedWrites: string[] = [];
+  const limitedDelivered: number[] = [];
+  let limitedEnded = 0;
+  const limitedResponse = {
+    writeHead(): void {},
+    write(chunk: string): boolean {
+      limitedWrites.push(chunk);
+      return false;
+    },
+    end(): void {
+      limitedEnded += 1;
+    },
+    on(): void {},
+  } as unknown as ExtensionApprovalAlarmStreamResponse;
+  pipeExtensionApprovalAlarmStream(
+    limited,
+    {
+      maxEvents: 2,
+      timeoutMs: 10_000,
+      heartbeatMs: 10_000,
+      resumeFrom: 0,
+      onDeliver: (event) => {
+        limitedDelivered.push(event.seq);
+      },
+    },
+    limitedResponse,
+  );
+  assert.deepEqual(limitedDelivered, [1, 2]);
+  assert.equal(limitedEnded, 1);
+  assert.equal(limitedWrites.length, 3);
+  assert.match(limitedWrites[2]!, /^event: closed\ndata: \{"reason":"max_events"\}\n\n$/);
+
+  // A client that stays blocked beyond the pending bound closes with the
+  // backpressure reason and never acknowledges the dropped frames.
+  const overflow = new ExtensionApprovalAlarmStream({ now: () => 5, maxEvents: 1_024 });
+  for (let index = 0; index < MAX_EXTENSION_APPROVAL_ALARM_STREAM_PENDING_FRAMES + 2; index += 1) {
+    overflow.publish({
+      type: 'alarm.enqueued',
+      approvalId: `overflow-${index + 1}`,
+      kind: 'near-due',
+      deadlineAt: 10,
+    });
+  }
+  const overflowWrites: string[] = [];
+  const overflowDelivered: number[] = [];
+  let overflowEnded = 0;
+  const stuckResponse = {
+    writeHead(): void {},
+    write(chunk: string): boolean {
+      overflowWrites.push(chunk);
+      return false;
+    },
+    end(): void {
+      overflowEnded += 1;
+    },
+    on(): void {},
+  } as unknown as ExtensionApprovalAlarmStreamResponse;
+  pipeExtensionApprovalAlarmStream(
+    overflow,
+    {
+      maxEvents: 1_000,
+      timeoutMs: 10_000,
+      heartbeatMs: 10_000,
+      resumeFrom: 0,
+      onDeliver: (event) => {
+        overflowDelivered.push(event.seq);
+      },
+    },
+    stuckResponse,
+  );
+  assert.deepEqual(overflowDelivered, [1]);
+  assert.equal(overflowEnded, 1);
+  assert.equal(overflowWrites.length, 2);
+  assert.match(
+    overflowWrites[1]!,
+    /^event: closed\ndata: \{"reason":"backpressure"\}\n\n$/,
+  );
+  assert.equal(overflow.subscriberCount, 0);
+
+  // A delivery callback that fails while draining the queue closes the
+  // connection with commit_failed.
+  const failing = new ExtensionApprovalAlarmStream({ now: () => 5 });
+  failing.publish({ type: 'alarm.enqueued', approvalId: 'failing-1', kind: 'near-due', deadlineAt: 10 });
+  failing.publish({ type: 'alarm.enqueued', approvalId: 'failing-2', kind: 'near-due', deadlineAt: 10 });
+  const failingWrites: string[] = [];
+  const failingDelivered: number[] = [];
+  let failingHeld = true;
+  let failingEnded = 0;
+  const failingDrain: Array<() => void> = [];
+  const failingResponse = {
+    writeHead(): void {},
+    write(chunk: string): boolean {
+      failingWrites.push(chunk);
+      return !failingHeld;
+    },
+    end(): void {
+      failingEnded += 1;
+    },
+    on(event: 'close' | 'drain', listener: () => void): void {
+      if (event === 'drain') failingDrain.push(listener);
+    },
+  } as unknown as ExtensionApprovalAlarmStreamResponse;
+  pipeExtensionApprovalAlarmStream(
+    failing,
+    {
+      maxEvents: 10,
+      timeoutMs: 10_000,
+      heartbeatMs: 10_000,
+      resumeFrom: 0,
+      onDeliver: (event) => {
+        failingDelivered.push(event.seq);
+        if (event.seq === 2) throw new Error('ack failed');
+      },
+    },
+    failingResponse,
+  );
+  assert.deepEqual(failingDelivered, [1]);
+  failingHeld = false;
+  for (const handler of failingDrain) handler();
+  assert.deepEqual(failingDelivered, [1, 2]);
+  assert.equal(failingEnded, 1);
+  assert.match(
+    failingWrites[failingWrites.length - 1]!,
+    /^event: closed\ndata: \{"reason":"commit_failed"\}\n\n$/,
+  );
 });

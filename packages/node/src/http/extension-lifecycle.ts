@@ -773,6 +773,10 @@ export interface ExtensionApprovalAlarmFederationStatus {
     readonly watching: boolean;
     /** Why watching could not start or stopped, or `null` when healthy. */
     readonly watchError: string | null;
+    /** Consecutive watcher restart attempts since the watcher was last healthy. */
+    readonly watchRetries: number;
+    /** Whether polling currently covers journal following while the watcher is unavailable. */
+    readonly fallbackPolling: boolean;
   };
 }
 
@@ -835,6 +839,11 @@ export interface ExtensionLifecycleSurfaceOptions {
    * sync; omitted uses 10 and requires `approvalAlarmFollowMode: 'watch'`.
    */
   readonly approvalAlarmWatchDebounceMs?: number;
+  /**
+   * Delay before retrying a failed journal watcher while polling covers
+   * following; omitted uses 1000 and requires `approvalAlarmFollowMode: 'watch'`.
+   */
+  readonly approvalAlarmWatchRetryMs?: number;
   /**
    * JSON sequence ledger shared by every node that appends to the alarm
    * journal; when set, published alarms take globally unique sequences from
@@ -1002,6 +1011,9 @@ export class ExtensionLifecycleSurface {
       ...(options.approvalAlarmWatchDebounceMs === undefined
         ? {}
         : { watchDebounceMs: options.approvalAlarmWatchDebounceMs }),
+      ...(options.approvalAlarmWatchRetryMs === undefined
+        ? {}
+        : { watchRetryMs: options.approvalAlarmWatchRetryMs }),
       ...(this.#approvalAlarmSequence === null
         ? {}
         : {
@@ -1577,6 +1589,8 @@ export class ExtensionLifecycleSurface {
         followMode: stream.followMode,
         watching: stream.watching,
         watchError: stream.watchError,
+        watchRetries: stream.watchRetries,
+        fallbackPolling: stream.fallbackPolling,
       }),
     });
   }

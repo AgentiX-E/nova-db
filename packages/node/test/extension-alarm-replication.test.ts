@@ -1006,6 +1006,8 @@ test('alarm replicator validates options, pages remote replay, persists cursors 
         followMode: 'poll',
         watching: false,
         watchError: null,
+        watchRetries: 0,
+        fallbackPolling: false,
       },
     });
     bare.close();
@@ -1041,6 +1043,8 @@ test('alarm replicator validates options, pages remote replay, persists cursors 
         followMode: 'poll',
         watching: false,
         watchError: null,
+        watchRetries: 0,
+        fallbackPolling: false,
       },
     });
     surface.close();
@@ -1142,6 +1146,8 @@ test('HTTP alarm federation shares sequences and replicates remote streams acros
         followMode: 'watch',
         watching: true,
         watchError: null,
+        watchRetries: 0,
+        fallbackPolling: false,
       },
     });
     const initialB = await readResults(
@@ -1291,6 +1297,8 @@ test('HTTP alarm federation shares sequences and replicates remote streams acros
         followMode: 'watch',
         watching: true,
         watchError: null,
+        watchRetries: 0,
+        fallbackPolling: false,
       },
     });
   } finally {
