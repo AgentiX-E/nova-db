@@ -6710,6 +6710,61 @@ document faces over committed ontology records, with an `ontology` startup block
   diffs, the D-O3 experiment coverage gates, real-endpoint ablations and protocol E2E matrix CI gates, the
   upstream 3.3.0 live Raft assembler, RIF entailment, public G8 leaderboards and the npm release remain open.
 
+## D-N6ds corrections (compressed alarm archive segments and shared archive lock)
+
+- **Compression.** `packages/node/src/http/extension-alarm-archive.ts` exports
+  `ExtensionAlarmArchiveCompression` (`'none'` | `'gzip'`),
+  `DEFAULT_EXTENSION_ALARM_ARCHIVE_COMPRESSION` (`'none'`),
+  `DEFAULT/MIN/MAX_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL` (6/1/9), and new closed options
+  `compression?`, `compressionLevel?`, `lockTimeoutMs?` and `lockStaleMs?` validated through
+  `boundedInteger` and `parseExtensionLedgerLockBudget`. `ExtensionApprovalAlarmArchive` exposes
+  `compression`, `compressionLevel`, `lockTimeoutMs` and `lockStaleMs` getters.
+  `compression: 'gzip'` writes `alarm-archive-<firstSeq>-<lastSeq>.jsonl.gz` segments with
+  `gzipSync(Buffer.from(body, 'utf8'), { level })`; the schema header is unchanged. Scans accept
+  `^alarm-archive-\d+-\d+\.jsonl(?:\.gz)?$`, decode gzip with `gunzipSync`, skip corrupt gzip
+  payloads, and report `compressed` plus on-disk `bytes` per segment. Mixed plain and gzip segments
+  in one directory sort by first sequence and de-duplicate by sequence.
+- **Shared archive lock.** `append()` and `prune()` run inside
+  `withExtensionLedgerLock` over `<archiveDir>/.archive.lock` with the archive's `lockTimeoutMs`
+  and `lockStaleMs` and `E_EXTENSION_ALARM_ARCHIVE_FAILED` as the failure code. A second process
+  that waited out the first re-scans inside the lock, skips sequences the winner archived and
+  answers `{file: null, archived: 0}`; a held lock past the timeout fails with the retryable
+  `E_EXTENSION_ALARM_ARCHIVE_FAILED`, and a lock older than `lockStaleMs` or a symlink at the lock
+  path is reclaimed. `prune()` returns empty without taking the lock when retention is absent or
+  the directory is missing or not a directory.
+- **Maintenance reports.** `ExtensionApprovalAlarmMaintainer.runOnce()` catches archive prune
+  failures as well as append failures, records the message as `error` (stringifying non-Error
+  throws) and keeps the first failure when both steps fail; append failure still leaves the active
+  journal untouched.
+- **Surface and HTTP wiring.** `ExtensionLifecycleSurfaceOptions` adds
+  `approvalAlarmArchiveCompression` and `approvalAlarmArchiveCompressionLevel` (both require
+  `approvalAlarmArchiveDirectory`), and `ExtensionApprovalAlarmArchiveStatus` reports
+  `compression` (`null` without an archive). `NovaServerOptions.extensionAlarmArchive`
+  (`ExtensionAlarmArchiveOptions`) adds `compression` and `compressionLevel` and writes gzip
+  segments by default (`compression: 'none'` keeps plain segments). `index.ts` re-exports the new
+  constants, type and getters.
+- **Tests and evidence.** `packages/node/test/extension-alarm-archive.test.ts` grows from 6 to 10
+  real tests: gzip option validation with defaults, gzip segment round-trip through `gunzipSync`,
+  mixed plain/gzip segments with queries, corrupt gzip and foreign-schema gzip skipping, stale
+  gzip temporary cleanup and segment pruning; three real writer processes sharing one directory
+  (exactly one writes, the others answer `{file: null, archived: 0}`), a held lock causing
+  retryable timeouts on append and prune, and stale lock reclaim; maintainer prune failure and
+  append-plus-prune failure reports with lifecycle gzip option wiring and surface status; live
+  HTTP plain compression status and invalid gzip level rejection. `npm run verify` exits 0 with
+  1684 tests (1683 pass, one `psql` skip, zero fail), 174/174 source files at or above 95% in every
+  dimension (138 at 100%, `extension-alarm-archive.ts` 98.67/98.67/100/96.21,
+  `extension-alarm-stream.ts` 100/100/100/99.72, `extension-lifecycle.ts`
+  99.71/99.71/100/99.1, `server.ts` 99.34/99.34/100/98.6, `errors.ts` and `index.ts` four-way
+  100%), total lines 99.82%, statements 99.82%, functions 99.95%, branches 99.42%, `lint: 409
+  modules clean`, layout gate 11 packages with zero deviations; cost ¥0.
+- **Honest remaining.** Archive segments are still not encrypted and have no object-storage tier,
+  archived events are not re-imported into the active window, the maintenance timer has no jitter
+  or backoff, push-based cross-process/peer alarm watching, subscriber cursors and per-tenant
+  quotas, rollback/execution recovery and log TTL, policy templates and a SuperAdmin control
+  plane, network-level consensus and a real Raft assembler, D-O3 experiment coverage gates,
+  real-endpoint ablations and protocol E2E matrix CI gates, RIF entailment, public G8
+  leaderboards and the npm release remain open.
+
 ## D-N6dr corrections (tiered alarm archive and background disk maintenance)
 
 - **Archive store.** `packages/node/src/http/extension-alarm-archive.ts` exports
