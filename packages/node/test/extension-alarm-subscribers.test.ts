@@ -558,6 +558,7 @@ test('subscriber cursors page filtered events, acknowledge monotonically and enf
     now: () => clock,
     quota: { subscribers: 2, eventsPerMinute: 10 },
   });
+  assert.deepEqual(registry.quotaStatuses(), []);
 
   assert.throws(
     () => registry.declare('tenant-a', 'bad', { cursor: 5 }, 4),
@@ -780,6 +781,35 @@ test('subscriber cursors page filtered events, acknowledge monotonically and enf
   assert.equal(registry.remove('tenant-a', 'head').removed, true);
   assert.equal(registry.get('tenant-a', 'head'), null);
   assert.equal(registry.get('tenant-a', 'all')?.cursor, 2);
+
+  // Every tenant holding subscribers, a quota override or usage batches is reported once, sorted.
+  registry.setQuota('tenant-c', { eventsPerMinute: 7 });
+  registry.remove('tenant-b', 'reader');
+  registry.remove('tenant-b', 'tail');
+  assert.deepEqual(
+    registry.quotaStatuses().map((status) => ({
+      tenant: status.tenant,
+      quota: status.quota,
+      usage: status.usage,
+    })),
+    [
+      {
+        tenant: 'tenant-a',
+        quota: { subscribers: 2, eventsPerMinute: 10 },
+        usage: { subscribers: 1, eventsUsed: 0, windowResetAt: null },
+      },
+      {
+        tenant: 'tenant-b',
+        quota: { subscribers: 2, eventsPerMinute: 10 },
+        usage: { subscribers: 0, eventsUsed: 1, windowResetAt: 122_100 },
+      },
+      {
+        tenant: 'tenant-c',
+        quota: { subscribers: 2, eventsPerMinute: 7 },
+        usage: { subscribers: 0, eventsUsed: 0, windowResetAt: null },
+      },
+    ],
+  );
 });
 
 test('subscriber registry persists cursors, quotas and windows under corrupt and I/O failure matrices', async () => {

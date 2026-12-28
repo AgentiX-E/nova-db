@@ -275,6 +275,38 @@
           <a id="extensions-alarm-export" href="/workbench/extensions/alarm-activity/export?format=csv" download>Export CSV</a>
         </div>
         <ol id="extensions-alarm-activity" class="extensions-timeline" aria-labelledby="extensions-alarm-activity-heading"></ol>
+        <h4 id="extensions-subscribers-heading">Alarm subscribers</h4>
+        <p id="extensions-subscriber-summary" class="extensions-summary"></p>
+        <div class="table-wrap" role="region" aria-label="Alarm subscribers" tabindex="0">
+          <table id="extensions-subscribers" aria-labelledby="extensions-subscribers-heading">
+            <thead>
+              <tr>
+                <th scope="col">Tenant</th>
+                <th scope="col">Subscriber</th>
+                <th scope="col">Cursor</th>
+                <th scope="col">Types</th>
+                <th scope="col">Lease holder</th>
+                <th scope="col">Lease expires</th>
+                <th scope="col">Epoch</th>
+              </tr>
+            </thead>
+            <tbody id="extensions-subscribers-body"></tbody>
+          </table>
+        </div>
+        <h4 id="extensions-subscriber-quotas-heading">Subscriber quotas</h4>
+        <div class="table-wrap" role="region" aria-label="Alarm subscriber quotas" tabindex="0">
+          <table id="extensions-subscriber-quotas" aria-labelledby="extensions-subscriber-quotas-heading">
+            <thead>
+              <tr>
+                <th scope="col">Tenant</th>
+                <th scope="col">Subscribers</th>
+                <th scope="col">Events window</th>
+                <th scope="col">Resets</th>
+              </tr>
+            </thead>
+            <tbody id="extensions-subscriber-quotas-body"></tbody>
+          </table>
+        </div>
         <h4 id="extensions-alarm-events-heading">Live alarm events</h4>
         <ol id="extensions-alarm-events" class="extensions-timeline" aria-labelledby="extensions-alarm-events-heading"></ol>
       </section>

@@ -61,6 +61,8 @@ import {
   projectExtensionAlarmEvent,
   renderWorkbenchExtensionAlarmActivityExport,
   sliceExtensionAlarmActivity,
+  sliceExtensionAlarmSubscribers,
+  sliceExtensionAlarmSubscriberQuotas,
   sliceExtensionApprovals,
   sliceExtensionAudits,
   sliceExtensionEvents,
@@ -369,6 +371,56 @@ function sampleObservation(): WorkbenchExtensionObservation {
         at: 30,
         actor: null,
         snoozedUntil: null,
+      },
+    ],
+    alarmSubscribers: [
+      {
+        tenant: 'acme',
+        name: 'dash',
+        cursor: 4,
+        types: ['alarm.delivered', 'alarm.acknowledged'],
+        createdAt: 40,
+        updatedAt: 45,
+        lease: { owner: 'worker-a', expiresAt: 500 },
+        leaseEpoch: 2,
+      },
+      {
+        tenant: 'acme',
+        name: 'pager',
+        cursor: 0,
+        types: null,
+        createdAt: 41,
+        updatedAt: 41,
+        lease: null,
+        leaseEpoch: 0,
+      },
+      {
+        tenant: 'beta',
+        name: 'audit',
+        cursor: 7,
+        types: [],
+        createdAt: 42,
+        updatedAt: 43,
+        lease: { owner: 'worker-b', expiresAt: 900 },
+        leaseEpoch: 1,
+      },
+    ],
+    alarmSubscriberQuotas: [
+      {
+        tenant: 'acme',
+        subscribers: 32,
+        eventsPerMinute: 600,
+        subscriberCount: 2,
+        eventsUsed: 12,
+        windowResetAt: 60_050,
+      },
+      {
+        tenant: 'beta',
+        subscribers: 8,
+        eventsPerMinute: 120,
+        subscriberCount: 1,
+        eventsUsed: 0,
+        windowResetAt: null,
       },
     ],
     slots: [
@@ -766,6 +818,9 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     alarmAcknowledgements: 0,
     alarmSnoozes: 0,
     alarmActors: 0,
+    alarmSubscribers: 0,
+    leasedAlarmSubscribers: 0,
+    alarmSubscriberTenants: 0,
     rollouts: 0,
     readyRollouts: 0,
     events: 0,
@@ -796,6 +851,9 @@ test('extension observation summary counts slots, approvals, rollouts, leases an
     alarmAcknowledgements: 2,
     alarmSnoozes: 1,
     alarmActors: 2,
+    alarmSubscribers: 3,
+    leasedAlarmSubscribers: 2,
+    alarmSubscriberTenants: 2,
     rollouts: 2,
     readyRollouts: 1,
     events: 3,
@@ -1841,6 +1899,8 @@ test('extension observation digest is canonical across key order and tracks chan
     approvalMetrics: observation.approvalMetrics,
     alarmMetrics: observation.alarmMetrics,
     alarmActivity: observation.alarmActivity,
+    alarmSubscriberQuotas: observation.alarmSubscriberQuotas,
+    alarmSubscribers: observation.alarmSubscribers,
     audits: observation.audits,
     releases: observation.releases,
     leases: observation.leases,
@@ -1885,6 +1945,8 @@ test('extension observation overview and stream snapshots reuse one payload', ()
     approvalMetrics: null,
     alarmMetrics: null,
     alarmActivity: [],
+    alarmSubscribers: [],
+    alarmSubscriberQuotas: [],
     slots: [],
     rollouts: [],
     events: [],
@@ -1903,6 +1965,14 @@ test('extension observation overview and stream snapshots reuse one payload', ()
   assert.deepEqual(
     overview.alarmActivity.map((entry) => entry.activity),
     ['snoozed', 'acknowledged'],
+  );
+  assert.deepEqual(
+    overview.alarmSubscribers.map((subscriber) => `${subscriber.tenant}/${subscriber.name}`),
+    ['acme/dash', 'acme/pager'],
+  );
+  assert.deepEqual(
+    overview.alarmSubscriberQuotas.map((quota) => quota.tenant),
+    ['acme', 'beta'],
   );
   assert.equal(overview.slots.length, 4);
   assert.equal(overview.rollouts.length, 2);
@@ -2351,6 +2421,8 @@ test('extension observation deltas carry only changed fields and event ids are d
     'approvalMetrics',
     'alarmMetrics',
     'alarmActivity',
+    'alarmSubscribers',
+    'alarmSubscriberQuotas',
     'slots',
     'rollouts',
     'events',
@@ -3159,6 +3231,70 @@ test('alarm activity slices, summary totals and delta frames follow the alarm ti
   assert.deepEqual([...metricsDelta.changed], ['summary', 'alarmMetrics']);
   assert.equal(summarizeExtensionObservation(acked).alarmAcknowledgements, 3);
   assert.equal(summarizeExtensionObservation(acked).alarmActors, 2);
+});
+
+test('alarm subscriber slices, summary counts, legacy observations and delta frames follow stored leases', () => {
+  const observation = sampleObservation();
+  assert.deepEqual(sliceExtensionAlarmSubscribers(null, 10), []);
+  assert.deepEqual(sliceExtensionAlarmSubscriberQuotas(null, 10), []);
+  assert.deepEqual(
+    sliceExtensionAlarmSubscribers(observation, 10).map((subscriber) => subscriber.name),
+    ['dash', 'pager', 'audit'],
+  );
+  assert.deepEqual(
+    sliceExtensionAlarmSubscribers(observation, 1).map((subscriber) => subscriber.name),
+    ['dash'],
+  );
+  assert.deepEqual(
+    sliceExtensionAlarmSubscriberQuotas(observation, 1).map((quota) => quota.tenant),
+    ['acme'],
+  );
+  assert.equal(observation.alarmSubscribers[0]?.lease?.owner, 'worker-a');
+  assert.equal(observation.alarmSubscriberQuotas[0]?.windowResetAt, 60_050);
+
+  const summary = summarizeExtensionObservation(observation);
+  assert.equal(summary.alarmSubscribers, 3);
+  assert.equal(summary.leasedAlarmSubscribers, 2);
+  assert.equal(summary.alarmSubscriberTenants, 2);
+
+  // Legacy restored observations recorded before subscribers existed still project.
+  const legacy = {
+    ...observation,
+    alarmSubscribers: undefined,
+    alarmSubscriberQuotas: undefined,
+  } as unknown as WorkbenchExtensionObservation;
+  assert.deepEqual(sliceExtensionAlarmSubscribers(legacy, 10), []);
+  assert.deepEqual(sliceExtensionAlarmSubscriberQuotas(legacy, 10), []);
+  const legacySummary = summarizeExtensionObservation(legacy);
+  assert.equal(legacySummary.alarmSubscribers, 0);
+  assert.equal(legacySummary.leasedAlarmSubscribers, 0);
+  assert.equal(legacySummary.alarmSubscriberTenants, 0);
+  const legacyOverview = extensionObservationOverview(legacy, 10);
+  assert.deepEqual(legacyOverview.alarmSubscribers, []);
+  assert.deepEqual(legacyOverview.alarmSubscriberQuotas, []);
+
+  const base = extensionObservationStreamSnapshot(observation, 10);
+  const leased: WorkbenchExtensionObservation = {
+    ...observation,
+    alarmSubscribers: observation.alarmSubscribers.map((subscriber, index) =>
+      index === 1
+        ? { ...subscriber, lease: { owner: 'worker-c', expiresAt: 700 }, leaseEpoch: 1 }
+        : subscriber,
+    ),
+    alarmSubscriberQuotas: observation.alarmSubscriberQuotas.map((quota, index) =>
+      index === 0 ? { ...quota, eventsUsed: 13 } : quota,
+    ),
+  };
+  const delta = extensionObservationDelta(base, extensionObservationStreamSnapshot(leased, 10));
+  assert.ok(delta !== null);
+  assert.deepEqual([...delta.changed], ['summary', 'alarmSubscribers', 'alarmSubscriberQuotas']);
+  assert.deepEqual(Object.keys(delta.patch), [
+    'summary',
+    'alarmSubscribers',
+    'alarmSubscriberQuotas',
+  ]);
+  assert.equal((delta.patch.summary as { leasedAlarmSubscribers: number }).leasedAlarmSubscribers, 3);
+  assert.deepEqual({ ...base.overview, ...delta.patch }, extensionObservationOverview(leased, 10));
 });
 
 function alarmEventSource(): {

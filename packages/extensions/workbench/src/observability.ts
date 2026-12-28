@@ -303,6 +303,52 @@ export interface WorkbenchExtensionAlarmEventSource {
   subscribe(listener: (event: WorkbenchExtensionAlarmEvent) => void): () => void;
 }
 
+/** Stored consumption lease of one named alarm subscriber. */
+export interface WorkbenchExtensionAlarmSubscriberLeaseObservation {
+  /** Consumer name the lease was granted to. */
+  readonly owner: string;
+  /** Epoch ms when the stored lease lapses unless renewed or released first. */
+  readonly expiresAt: number;
+}
+
+/**
+ * One named approval alarm subscriber with its durable cursor, optional type
+ * filter, stored consumption lease and fencing epoch.
+ */
+export interface WorkbenchExtensionAlarmSubscriberObservation {
+  /** Tenant that owns the subscription and its quota. */
+  readonly tenant: string;
+  /** Name unique within the tenant. */
+  readonly name: string;
+  /** Last sequence acknowledged; zero before the first acknowledgement. */
+  readonly cursor: number;
+  /** Closed set of accepted alarm event types, or `null` when all types are accepted. */
+  readonly types: readonly WorkbenchExtensionAlarmEventType[] | null;
+  /** Epoch ms when the subscription was created. */
+  readonly createdAt: number;
+  /** Epoch ms of the latest cursor or filter change. */
+  readonly updatedAt: number;
+  /** Stored consumption lease, or `null` when unclaimed. */
+  readonly lease: WorkbenchExtensionAlarmSubscriberLeaseObservation | null;
+  /** Fencing epoch advanced on every takeover or release and never reused. */
+  readonly leaseEpoch: number;
+}
+
+/** Effective subscriber quota and rolling-window usage of one tenant. */
+export interface WorkbenchExtensionAlarmSubscriberQuotaObservation {
+  readonly tenant: string;
+  /** Maximum number of named subscribers the tenant may declare. */
+  readonly subscribers: number;
+  /** Maximum events the tenant may read from subscriber pages per minute. */
+  readonly eventsPerMinute: number;
+  /** Number of named subscribers the tenant currently holds. */
+  readonly subscriberCount: number;
+  /** Events charged inside the rolling minute window. */
+  readonly eventsUsed: number;
+  /** Epoch ms when the oldest active usage batch lapses, or `null` when idle. */
+  readonly windowResetAt: number | null;
+}
+
 function alarmEventInteger(value: unknown, field: string, min: number): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < min) {
     throw new NovaError(
@@ -956,6 +1002,10 @@ export interface WorkbenchExtensionObservation {
   readonly alarmMetrics: WorkbenchExtensionAlarmMetricsObservation | null;
   /** Retained alarm acknowledgement and snooze timeline, oldest first. */
   readonly alarmActivity: readonly WorkbenchExtensionAlarmActivityObservation[];
+  /** Named alarm subscribers ordered by tenant then name. */
+  readonly alarmSubscribers: readonly WorkbenchExtensionAlarmSubscriberObservation[];
+  /** Subscriber quotas of tenants holding subscribers, overrides or usage, ordered by tenant. */
+  readonly alarmSubscriberQuotas: readonly WorkbenchExtensionAlarmSubscriberQuotaObservation[];
   readonly slots: readonly WorkbenchExtensionSlotObservation[];
   readonly rollouts: readonly WorkbenchExtensionRolloutObservation[];
   readonly events: readonly WorkbenchExtensionEventObservation[];
@@ -1026,6 +1076,8 @@ export const EXTENSION_OBSERVATION_FIELDS = Object.freeze([
   'approvalMetrics',
   'alarmMetrics',
   'alarmActivity',
+  'alarmSubscribers',
+  'alarmSubscriberQuotas',
   'slots',
   'rollouts',
   'events',
@@ -1077,6 +1129,8 @@ export interface WorkbenchExtensionOverview {
   readonly approvalMetrics: WorkbenchExtensionApprovalMetricsObservation | null;
   readonly alarmMetrics: WorkbenchExtensionAlarmMetricsObservation | null;
   readonly alarmActivity: readonly WorkbenchExtensionAlarmActivityObservation[];
+  readonly alarmSubscribers: readonly WorkbenchExtensionAlarmSubscriberObservation[];
+  readonly alarmSubscriberQuotas: readonly WorkbenchExtensionAlarmSubscriberQuotaObservation[];
   readonly slots: readonly WorkbenchExtensionSlotObservation[];
   readonly rollouts: readonly WorkbenchExtensionRolloutObservation[];
   readonly events: readonly WorkbenchExtensionEventObservation[];
@@ -1193,6 +1247,8 @@ export function extensionObservationOverview(
     approvalMetrics: observation === null ? null : observation.approvalMetrics,
     alarmMetrics: observation === null ? null : observation.alarmMetrics,
     alarmActivity: sliceExtensionAlarmActivity(observation, limit, window),
+    alarmSubscribers: sliceExtensionAlarmSubscribers(observation, limit),
+    alarmSubscriberQuotas: sliceExtensionAlarmSubscriberQuotas(observation, limit),
     slots: observation === null ? [] : observation.slots,
     rollouts: observation === null ? [] : observation.rollouts,
     events: sliceExtensionEvents(observation, limit, window),
@@ -1521,6 +1577,12 @@ export interface WorkbenchExtensionObservationSummary {
   readonly alarmSnoozes: number;
   /** Distinct named and unnamed actors present in the alarm activity timeline. */
   readonly alarmActors: number;
+  /** Named alarm subscribers stored across every tenant. */
+  readonly alarmSubscribers: number;
+  /** Named alarm subscribers carrying a stored lease, whether live or lapsed. */
+  readonly leasedAlarmSubscribers: number;
+  /** Distinct tenants holding at least one named alarm subscriber. */
+  readonly alarmSubscriberTenants: number;
   readonly rollouts: number;
   readonly readyRollouts: number;
   readonly events: number;
@@ -1587,6 +1649,9 @@ export function summarizeExtensionObservation(
       alarmAcknowledgements: 0,
       alarmSnoozes: 0,
       alarmActors: 0,
+      alarmSubscribers: 0,
+      leasedAlarmSubscribers: 0,
+      alarmSubscriberTenants: 0,
       rollouts: 0,
       readyRollouts: 0,
       events: 0,
@@ -1626,6 +1691,13 @@ export function summarizeExtensionObservation(
   const alarmAcknowledgements = observation.alarmMetrics?.acknowledgements ?? 0;
   const alarmSnoozes = observation.alarmMetrics?.snoozes ?? 0;
   const alarmActors = observation.alarmMetrics?.actors.length ?? 0;
+  const alarmSubscribers = observation.alarmSubscribers ?? [];
+  let leasedAlarmSubscribers = 0;
+  const alarmSubscriberTenants = new Set<string>();
+  for (const subscriber of alarmSubscribers) {
+    if (subscriber.lease !== null) leasedAlarmSubscribers += 1;
+    alarmSubscriberTenants.add(subscriber.tenant);
+  }
   let readyRollouts = 0;
   for (const rollout of observation.rollouts) {
     if (rollout.ready) readyRollouts += 1;
@@ -1663,6 +1735,9 @@ export function summarizeExtensionObservation(
     alarmAcknowledgements,
     alarmSnoozes,
     alarmActors,
+    alarmSubscribers: alarmSubscribers.length,
+    leasedAlarmSubscribers,
+    alarmSubscriberTenants: alarmSubscriberTenants.size,
     rollouts: observation.rollouts.length,
     readyRollouts,
     events: observation.events.length,
@@ -1923,6 +1998,34 @@ export function sliceExtensionAlarmActivity(
   return observation.alarmActivity
     .filter((entry) => extensionWithinTimeWindow(entry.at, window))
     .slice(-limit);
+}
+
+/**
+ * The first `limit` named alarm subscribers in observation order, which the
+ * node projection sorts by tenant then name. An unconfigured observation
+ * yields an empty list, and a legacy restored observation without subscriber
+ * fields is treated as empty instead of failing the overview.
+ */
+export function sliceExtensionAlarmSubscribers(
+  observation: WorkbenchExtensionObservation | null,
+  limit: number,
+): readonly WorkbenchExtensionAlarmSubscriberObservation[] {
+  if (observation === null) return [];
+  return (observation.alarmSubscribers ?? []).slice(0, limit);
+}
+
+/**
+ * The first `limit` tenant subscriber quota rows in observation order, which
+ * the node projection sorts by tenant. An unconfigured observation yields an
+ * empty list, and a legacy restored observation without quota fields is
+ * treated as empty instead of failing the overview.
+ */
+export function sliceExtensionAlarmSubscriberQuotas(
+  observation: WorkbenchExtensionObservation | null,
+  limit: number,
+): readonly WorkbenchExtensionAlarmSubscriberQuotaObservation[] {
+  if (observation === null) return [];
+  return (observation.alarmSubscriberQuotas ?? []).slice(0, limit);
 }
 
 /**

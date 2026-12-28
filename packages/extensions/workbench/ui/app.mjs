@@ -53,6 +53,11 @@ const extensionsApprovalsEl = document.querySelector('#extensions-approvals');
 const extensionsAlarmSummaryEl = document.querySelector('#extensions-alarm-summary');
 const extensionsAlarmActivityEl = document.querySelector('#extensions-alarm-activity');
 const extensionsAlarmEventsEl = document.querySelector('#extensions-alarm-events');
+const extensionsSubscriberSummaryEl = document.querySelector('#extensions-subscriber-summary');
+const extensionsSubscribersBodyEl = document.querySelector('#extensions-subscribers-body');
+const extensionsSubscriberQuotasBodyEl = document.querySelector(
+  '#extensions-subscriber-quotas-body',
+);
 const extensionsAlarmFilterActivityEl = document.querySelector('#extensions-alarm-filter-activity');
 const extensionsAlarmFilterKindEl = document.querySelector('#extensions-alarm-filter-kind');
 const extensionsAlarmLoadOlderEl = document.querySelector('#extensions-alarm-load-older');
@@ -1832,6 +1837,53 @@ function renderAlarmActivity(results) {
   renderLiveAlarmEvents();
 }
 
+function renderAlarmSubscribers(results) {
+  const summary = results.summary;
+  const subscribers = results.alarmSubscribers ?? [];
+  const quotas = results.alarmSubscriberQuotas ?? [];
+  const tenants = summary?.alarmSubscriberTenants ?? 0;
+  const tenantLabel = tenants === 1 ? 'tenant' : 'tenants';
+  extensionsSubscriberSummaryEl.textContent = `Alarm subscribers: ${summary?.alarmSubscribers ?? 0} across ${tenants} ${tenantLabel} (leased ${summary?.leasedAlarmSubscribers ?? 0}).`;
+  const now = Date.now();
+  renderExtensionTable(
+    extensionsSubscribersBodyEl,
+    subscribers.map((subscriber) => {
+      const lease = subscriber.lease ?? null;
+      let types = 'all';
+      if (subscriber.types !== null) {
+        types = subscriber.types.length === 0 ? 'none' : subscriber.types.join(', ');
+      }
+      let leaseState = '-';
+      if (lease !== null) {
+        const state = lease.expiresAt > now ? 'active' : 'expired';
+        leaseState = `${new Date(lease.expiresAt).toISOString()} [${state}]`;
+      }
+      return [
+        subscriber.tenant,
+        subscriber.name,
+        String(subscriber.cursor),
+        types,
+        lease === null ? '-' : lease.owner,
+        leaseState,
+        String(subscriber.leaseEpoch),
+      ];
+    }),
+    'No alarm subscribers.',
+    7,
+  );
+  renderExtensionTable(
+    extensionsSubscriberQuotasBodyEl,
+    quotas.map((quota) => [
+      quota.tenant,
+      `${quota.subscriberCount}/${quota.subscribers}`,
+      `${quota.eventsUsed}/${quota.eventsPerMinute}`,
+      quota.windowResetAt === null ? '-' : new Date(quota.windowResetAt).toISOString(),
+    ]),
+    'No subscriber quotas.',
+    4,
+  );
+}
+
 function reportExtensionFailure(error) {
   extensionsStatusEl.dataset.state = 'error';
   extensionsStatusEl.textContent = 'Extensions observation failed.';
@@ -1941,6 +1993,7 @@ function renderExtensions(results) {
   renderExtensionAudits();
   renderReleaseWatcher(results.releases);
   renderAlarmActivity(results);
+  renderAlarmSubscribers(results);
   const overviewAudits = results.audits ?? [];
   const newestAuditSeq = overviewAudits.length === 0 ? null : overviewAudits[overviewAudits.length - 1].seq;
   const auditChanged = newestAuditSeq !== lastOverviewAuditSeq;

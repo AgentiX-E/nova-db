@@ -15,6 +15,8 @@ import { readFileSync } from 'node:fs';
 import type {
   WorkbenchExtensionAlarmActivityObservation,
   WorkbenchExtensionAlarmMetricsObservation,
+  WorkbenchExtensionAlarmSubscriberObservation,
+  WorkbenchExtensionAlarmSubscriberQuotaObservation,
   WorkbenchExtensionApprovalMetricsObservation,
   WorkbenchExtensionApprovalObservation,
   WorkbenchExtensionAuditObservation,
@@ -63,6 +65,10 @@ import type {
   ExtensionApprovalMetrics,
   ExtensionApprovalRecord,
 } from './extension-approvals.ts';
+import type {
+  ExtensionApprovalAlarmSubscriberQuotaStatus,
+  ExtensionApprovalAlarmSubscriberRecord,
+} from './extension-alarm-subscribers.ts';
 import {
   EXTENSION_SLOT_IDS,
   type ExtensionLeaseView,
@@ -793,6 +799,37 @@ export function observeExtensionAuditPage(
   };
 }
 
+function projectAlarmSubscriber(
+  record: ExtensionApprovalAlarmSubscriberRecord,
+): WorkbenchExtensionAlarmSubscriberObservation {
+  return {
+    tenant: record.tenant,
+    name: record.name,
+    cursor: record.cursor,
+    types: record.types === null ? null : [...record.types],
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    lease:
+      record.lease === null
+        ? null
+        : { owner: record.lease.owner, expiresAt: record.lease.expiresAt },
+    leaseEpoch: record.leaseEpoch,
+  };
+}
+
+function projectAlarmSubscriberQuota(
+  status: ExtensionApprovalAlarmSubscriberQuotaStatus,
+): WorkbenchExtensionAlarmSubscriberQuotaObservation {
+  return {
+    tenant: status.tenant,
+    subscribers: status.quota.subscribers,
+    eventsPerMinute: status.quota.eventsPerMinute,
+    subscriberCount: status.usage.subscribers,
+    eventsUsed: status.usage.eventsUsed,
+    windowResetAt: status.usage.windowResetAt,
+  };
+}
+
 /**
  * Build the Workbench observation from whichever extension surfaces this node
  * configured. Returns `null` when neither surface exists so the Workbench
@@ -807,6 +844,8 @@ export function observeExtensionLifecycle(
   let approvalMetrics: WorkbenchExtensionApprovalMetricsObservation | null = null;
   let alarmMetrics: WorkbenchExtensionAlarmMetricsObservation | null = null;
   const alarmActivity: WorkbenchExtensionAlarmActivityObservation[] = [];
+  const alarmSubscribers: WorkbenchExtensionAlarmSubscriberObservation[] = [];
+  const alarmSubscriberQuotas: WorkbenchExtensionAlarmSubscriberQuotaObservation[] = [];
   const slots: WorkbenchExtensionSlotObservation[] = [];
   const rollouts: WorkbenchExtensionRolloutObservation[] = [];
   const events: WorkbenchExtensionEventObservation[] = [];
@@ -832,6 +871,10 @@ export function observeExtensionLifecycle(
     const alarmReport = lifecycle.approvalAlarmActivity();
     alarmMetrics = projectAlarmMetrics(alarmReport.metrics);
     alarmActivity.push(...alarmReport.activity.map(projectAlarmActivity));
+    alarmSubscribers.push(...lifecycle.approvalAlarmSubscribers().map(projectAlarmSubscriber));
+    alarmSubscriberQuotas.push(
+      ...lifecycle.approvalAlarmSubscriberQuotas().map(projectAlarmSubscriberQuota),
+    );
   }
   const leases =
     upgrades === null ? [] : EXTENSION_SLOT_IDS.map((slotId) => projectLease(upgrades.lease(slotId)));
@@ -857,6 +900,8 @@ export function observeExtensionLifecycle(
     approvalMetrics,
     alarmMetrics,
     alarmActivity,
+    alarmSubscribers,
+    alarmSubscriberQuotas,
     slots,
     rollouts,
     events,

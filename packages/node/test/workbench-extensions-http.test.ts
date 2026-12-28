@@ -9,6 +9,10 @@ import { gzipSync } from 'node:zlib';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer, type NovaServerOptions } from '../src/http/server.ts';
 import type { ExtensionLifecycleGate } from '../src/http/extension-approvals.ts';
+import {
+  EXTENSION_APPROVAL_ALARM_JOURNAL_FILE,
+  ExtensionApprovalAlarmStream,
+} from '../src/http/extension-alarm-stream.ts';
 import type { ExtensionUpgradePorts } from '../src/http/extension-upgrades.ts';
 
 interface HttpResult {
@@ -244,11 +248,16 @@ test('workbench extension observation reports unavailable without an extension s
     assert.deepEqual(results['leases'], []);
     assert.equal(results['releases'], null);
     assert.deepEqual(results['audits'], []);
+    assert.deepEqual(results['alarmSubscribers'], []);
+    assert.deepEqual(results['alarmSubscriberQuotas'], []);
     const summary = results['summary'] as Record<string, unknown>;
     assert.equal(summary['available'], false);
     assert.equal(summary['audits'], 0);
     assert.equal(summary['failedAudits'], 0);
     assert.equal(summary['nodeId'], null);
+    assert.equal(summary['alarmSubscribers'], 0);
+    assert.equal(summary['leasedAlarmSubscribers'], 0);
+    assert.equal(summary['alarmSubscriberTenants'], 0);
     assert.deepEqual(summary['slots'], { total: 0, busy: 0, stateCounts: {} });
 
     const events = resultsOf(await call(ts.base, 'GET', '/workbench/extensions/events'));
@@ -1325,5 +1334,98 @@ test('workbench extension stream replays retained deltas after reconnect over re
   } finally {
     await ts.close();
     await registry.close();
+  }
+});
+
+test('workbench extension observation projects named alarm subscribers, leases and quota usage', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-subs-'));
+  const journalPath = join(dir, EXTENSION_APPROVAL_ALARM_JOURNAL_FILE);
+  const seed = new ExtensionApprovalAlarmStream({ journalFile: journalPath });
+  seed.publish({ type: 'alarm.enqueued', approvalId: 'a1', kind: 'near-due', deadlineAt: 5_000 });
+  seed.publish({ type: 'alarm.delivered', approvalId: 'a1', kind: 'near-due', deadlineAt: 5_000 });
+  seed.dispose();
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+  });
+  const server = createNovaServer(config, {
+    extensionLifecycle: {
+      nodeId: 'node-subscribers',
+      rootDirectory: join(dir, 'root'),
+      registries: [{ url: 'http://127.0.0.1:9' }],
+    },
+  });
+  const listening = await server.listen();
+  const base = `http://${listening.host}:${listening.port}`;
+  const prefix = '/control/extensions/lifecycle/approvals/alarms';
+  try {
+    const declared = await call(base, 'PUT', `${prefix}/subscribers/tenant-a/dash`, {
+      types: ['alarm.enqueued'],
+      cursor: 0,
+    });
+    assert.equal(declared.status, 200, declared.text);
+    const claimed = await call(base, 'POST', `${prefix}/subscribers/tenant-a/dash/lease`, {
+      owner: 'worker-1',
+      ttlMs: 60_000,
+    });
+    assert.equal(claimed.status, 200, claimed.text);
+    const read = await call(base, 'GET', `${prefix}/subscribers/tenant-a/dash/events?limit=1`);
+    assert.equal(read.status, 200, read.text);
+
+    const results = await overview(base);
+    const subscribers = recordsOf(results['alarmSubscribers']);
+    assert.equal(subscribers.length, 1);
+    const subscriber = subscribers[0]!;
+    assert.equal(subscriber['tenant'], 'tenant-a');
+    assert.equal(subscriber['name'], 'dash');
+    assert.equal(subscriber['cursor'], 0);
+    assert.deepEqual(subscriber['types'], ['alarm.enqueued']);
+    assert.equal(typeof subscriber['createdAt'], 'number');
+    assert.equal(typeof subscriber['updatedAt'], 'number');
+    assert.equal(subscriber['leaseEpoch'], 1);
+    const lease = subscriber['lease'] as Record<string, unknown>;
+    assert.equal(lease['owner'], 'worker-1');
+    assert.equal(typeof lease['expiresAt'], 'number');
+
+    const quotas = recordsOf(results['alarmSubscriberQuotas']);
+    assert.equal(quotas.length, 1);
+    const quota = quotas[0]!;
+    assert.equal(quota['tenant'], 'tenant-a');
+    assert.equal(quota['subscribers'], 32);
+    assert.equal(quota['eventsPerMinute'], 600);
+    assert.equal(quota['subscriberCount'], 1);
+    assert.equal(quota['eventsUsed'], 1);
+    assert.equal(typeof quota['windowResetAt'], 'number');
+
+    const summary = results['summary'] as Record<string, unknown>;
+    assert.equal(summary['alarmSubscribers'], 1);
+    assert.equal(summary['leasedAlarmSubscribers'], 1);
+    assert.equal(summary['alarmSubscriberTenants'], 1);
+
+    // A release clears the stored lease while keeping the subscriber and its quota row.
+    const released = await call(
+      base,
+      'DELETE',
+      `${prefix}/subscribers/tenant-a/dash/lease?owner=worker-1`,
+    );
+    assert.equal(released.status, 200, released.text);
+    const afterRelease = await overview(base);
+    const releasedSubscriber = recordsOf(afterRelease['alarmSubscribers'])[0]!;
+    assert.equal(releasedSubscriber['lease'], null);
+    assert.equal(releasedSubscriber['leaseEpoch'], 2);
+    assert.equal((afterRelease['summary'] as Record<string, unknown>)['leasedAlarmSubscribers'], 0);
+
+    // Limit bounds both projected lists while the summary always counts the full observation.
+    const second = await call(base, 'PUT', `${prefix}/subscribers/tenant-b/audit`, { cursor: 0 });
+    assert.equal(second.status, 200, second.text);
+    const limited = await overview(base, '?limit=1');
+    assert.equal(recordsOf(limited['alarmSubscribers']).length, 1);
+    assert.equal(recordsOf(limited['alarmSubscriberQuotas']).length, 1);
+    assert.equal((limited['summary'] as Record<string, unknown>)['alarmSubscribers'], 2);
+    assert.equal((limited['summary'] as Record<string, unknown>)['alarmSubscriberTenants'], 2);
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

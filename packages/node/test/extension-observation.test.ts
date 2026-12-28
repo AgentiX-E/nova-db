@@ -178,6 +178,40 @@ function fakeLifecycle(seenLimits: number[] = []): ExtensionLifecycleSurface {
       expiredAcknowledged: 0,
       expiredSnoozed: 0,
     }),
+    approvalAlarmSubscribers: () => [
+      {
+        tenant: 'acme',
+        name: 'dash',
+        cursor: 2,
+        types: ['alarm.delivered'],
+        createdAt: 700,
+        updatedAt: 705,
+        lease: { owner: 'worker-a', expiresAt: 900 },
+        leaseEpoch: 3,
+      },
+      {
+        tenant: 'beta',
+        name: 'audit',
+        cursor: 0,
+        types: null,
+        createdAt: 710,
+        updatedAt: 710,
+        lease: null,
+        leaseEpoch: 0,
+      },
+    ],
+    approvalAlarmSubscriberQuotas: () => [
+      {
+        tenant: 'acme',
+        quota: { subscribers: 32, eventsPerMinute: 600 },
+        usage: { subscribers: 1, eventsUsed: 4, windowResetAt: 800 },
+      },
+      {
+        tenant: 'beta',
+        quota: { subscribers: 8, eventsPerMinute: 120 },
+        usage: { subscribers: 1, eventsUsed: 0, windowResetAt: null },
+      },
+    ],
     approvalAlarmActivity: () => ({
       activity: [
         {
@@ -969,6 +1003,46 @@ test('observeExtensionLifecycle projects lifecycle state, closed slots, events a
       snoozedUntil: null,
     },
   ]);
+  assert.deepEqual(observation.alarmSubscribers, [
+    {
+      tenant: 'acme',
+      name: 'dash',
+      cursor: 2,
+      types: ['alarm.delivered'],
+      createdAt: 700,
+      updatedAt: 705,
+      lease: { owner: 'worker-a', expiresAt: 900 },
+      leaseEpoch: 3,
+    },
+    {
+      tenant: 'beta',
+      name: 'audit',
+      cursor: 0,
+      types: null,
+      createdAt: 710,
+      updatedAt: 710,
+      lease: null,
+      leaseEpoch: 0,
+    },
+  ]);
+  assert.deepEqual(observation.alarmSubscriberQuotas, [
+    {
+      tenant: 'acme',
+      subscribers: 32,
+      eventsPerMinute: 600,
+      subscriberCount: 1,
+      eventsUsed: 4,
+      windowResetAt: 800,
+    },
+    {
+      tenant: 'beta',
+      subscribers: 8,
+      eventsPerMinute: 120,
+      subscriberCount: 1,
+      eventsUsed: 0,
+      windowResetAt: null,
+    },
+  ]);
   assert.deepEqual(observation.leases, []);
   assert.equal(observation.releases, null);
   assert.deepEqual(observation.audits, []);
@@ -985,6 +1059,8 @@ test('observeExtensionLifecycle projects upgrade leases and release watcher stat
   assert.equal(withReleases.approvalMetrics, null);
   assert.equal(withReleases.alarmMetrics, null);
   assert.deepEqual(withReleases.alarmActivity, []);
+  assert.deepEqual(withReleases.alarmSubscribers, []);
+  assert.deepEqual(withReleases.alarmSubscriberQuotas, []);
   assert.deepEqual(withReleases.slots, []);
   assert.deepEqual(withReleases.rollouts, []);
   assert.deepEqual(withReleases.events, []);

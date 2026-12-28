@@ -1735,6 +1735,11 @@ export class ExtensionLifecycleSurface {
     return this.#approvalAlarmSubscribers.quotaStatus(tenant);
   }
 
+  /** Effective subscriber quotas and usage for every known tenant, ordered by tenant. */
+  approvalAlarmSubscriberQuotas(): readonly ExtensionApprovalAlarmSubscriberQuotaStatus[] {
+    return this.#approvalAlarmSubscribers.quotaStatuses();
+  }
+
   /** Override one or both tenant subscriber limits and answer the new status. */
   setApprovalAlarmSubscriberQuota(
     tenant: string,

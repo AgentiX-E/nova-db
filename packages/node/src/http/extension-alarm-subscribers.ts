@@ -1389,6 +1389,23 @@ export class ExtensionApprovalAlarmSubscriberRegistry {
   }
 
   /**
+   * Effective quota and active window usage for every tenant holding
+   * subscribers, a quota override or usage batches, ordered by tenant.
+   */
+  quotaStatuses(): readonly ExtensionApprovalAlarmSubscriberQuotaStatus[] {
+    this.#reload();
+    const tenants = new Set<string>();
+    for (const record of this.#document.subscribers.values()) tenants.add(record.tenant);
+    for (const tenant of this.#document.quotas.keys()) tenants.add(tenant);
+    for (const tenant of this.#document.usage.keys()) tenants.add(tenant);
+    return Object.freeze(
+      [...tenants]
+        .sort((left, right) => (left < right ? -1 : 1))
+        .map((tenant) => this.#quotaStatusOf(tenant)),
+    );
+  }
+
+  /**
    * Override one or both limits for a tenant, merging omitted fields with the
    * current effective limits, and answer the updated status. Lowering the
    * subscriber limit keeps existing subscribers and only refuses new ones.

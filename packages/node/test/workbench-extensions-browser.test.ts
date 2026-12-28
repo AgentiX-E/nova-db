@@ -943,6 +943,77 @@ test('workbench extension panel renders observed slots and pending approvals acc
       (await page.locator('#extensions-alarm-activity li').last().textContent()) ?? '',
       new RegExp(`near-due acknowledged \\| ai \\| ${unloadApprovalId} \\| ops$`),
     );
+
+    // Named alarm subscribers, leases and rolling quota usage project onto the
+    // Workbench panel from the same lifecycle surface.
+    const subscriberDeclared = await call(
+      ts.base,
+      'PUT',
+      '/control/extensions/lifecycle/approvals/alarms/subscribers/tenant-a/ops-dash',
+      { types: ['alarm.acknowledged'], cursor: 0 },
+    );
+    assert.equal(subscriberDeclared.status, 200, await subscriberDeclared.text());
+    const subscriberLease = await call(
+      ts.base,
+      'POST',
+      '/control/extensions/lifecycle/approvals/alarms/subscribers/tenant-a/ops-dash/lease',
+      { owner: 'worker-1', ttlMs: 60_000 },
+    );
+    assert.equal(subscriberLease.status, 200, await subscriberLease.text());
+    const subscriberRead = await call(
+      ts.base,
+      'GET',
+      '/control/extensions/lifecycle/approvals/alarms/subscribers/tenant-a/ops-dash/events?limit=1',
+    );
+    assert.equal(subscriberRead.status, 200, await subscriberRead.text());
+    await page.click('#extensions-refresh');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return (
+        scope.document.querySelector('#extensions-subscriber-summary')?.textContent ===
+        'Alarm subscribers: 1 across 1 tenant (leased 1).'
+      );
+    });
+    assert.deepEqual(await page.locator('#extensions-subscribers thead th').allTextContents(), [
+      'Tenant',
+      'Subscriber',
+      'Cursor',
+      'Types',
+      'Lease holder',
+      'Lease expires',
+      'Epoch',
+    ]);
+    const subscriberCells = await page
+      .locator('#extensions-subscribers tbody tr')
+      .first()
+      .locator('td')
+      .allTextContents();
+    assert.deepEqual(subscriberCells.slice(0, 5), [
+      'tenant-a',
+      'ops-dash',
+      '0',
+      'alarm.acknowledged',
+      'worker-1',
+    ]);
+    assert.match(subscriberCells[5] ?? '', /^\d{4}-\d{2}-\d{2}T.*Z \[active\]$/);
+    assert.equal(subscriberCells[6], '1');
+    assert.deepEqual(await page.locator('#extensions-subscriber-quotas thead th').allTextContents(), [
+      'Tenant',
+      'Subscribers',
+      'Events window',
+      'Resets',
+    ]);
+    const quotaCells = await page
+      .locator('#extensions-subscriber-quotas tbody tr')
+      .first()
+      .locator('td')
+      .allTextContents();
+    assert.deepEqual(quotaCells.slice(0, 3), ['tenant-a', '1/32', '1/600']);
+    assert.match(quotaCells[3] ?? '', /^\d{4}-\d{2}-\d{2}T.*Z$/);
     assert.deepEqual(await runAxe(page), []);
 
     await waitForCondition(
