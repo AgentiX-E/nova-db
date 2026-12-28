@@ -111,6 +111,8 @@ function descriptorFixture(
     location: 's3://bucket/prefix/s1',
     backendId: 'aws-s3',
     fencingToken: `${sequence}:${lsn}`,
+    compression: 'identity',
+    encryption: 'none',
     chunks: [
       {
         index: 0,
@@ -124,6 +126,10 @@ function descriptorFixture(
     retentionSeconds: 3600,
     ...overrides,
   };
+}
+
+function recordOfState(state: Record<string, unknown>): Record<string, unknown> {
+  return (state['snapshots'] as Record<string, unknown>[])[0]!;
 }
 
 function stateFixture(): Record<string, unknown> {
@@ -646,7 +652,7 @@ test('snapshot catalog persists atomically with mode 0600 and reloads', () => {
     );
     assert.equal(statSync(file).mode & 0o777, 0o600);
     const written = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-    assert.equal(written['schema'], 1);
+    assert.equal(written['schema'], 2);
     assert.equal(written['nextSequence'], 2);
 
     const reloaded = new SnapshotCatalog({
@@ -706,7 +712,8 @@ test('snapshot catalog refuses corrupt state documents and reports I/O failures'
     (recordOf(state)['chunks'] as Record<string, unknown>[])[0]!;
   const mutate: Array<[string, (state: Record<string, unknown>) => void]> = [
     ['unknown state field', (state) => (state['extra'] = true)],
-    ['schema', (state) => (state['schema'] = 2)],
+    ['schema', (state) => (state['schema'] = 3)],
+    ['schema type', (state) => (state['schema'] = '2')],
     ['nextSequence', (state) => (state['nextSequence'] = 0)],
     ['snapshots array', (state) => (state['snapshots'] = {})],
     [
@@ -726,6 +733,10 @@ test('snapshot catalog refuses corrupt state documents and reports I/O failures'
     ['location malformed', (state) => (recordOf(state)['location'] = 'not-a-location')],
     ['backendId', (state) => (recordOf(state)['backendId'] = '')],
     ['fencingToken', (state) => (recordOf(state)['fencingToken'] = '2:5')],
+    ['compression', (state) => (recordOf(state)['compression'] = 'br')],
+    ['encryption', (state) => (recordOf(state)['encryption'] = 'chacha')],
+    ['chunk iv without encryption', (state) => (chunkOf(state)['iv'] = 'a'.repeat(16))],
+    ['chunk tag without encryption', (state) => (chunkOf(state)['tag'] = 'a'.repeat(22) + '==')],
     ['chunks array', (state) => (recordOf(state)['chunks'] = {})],
     ['chunks empty', (state) => (recordOf(state)['chunks'] = [])],
     [
@@ -775,6 +786,75 @@ test('snapshot catalog refuses corrupt state documents and reports I/O failures'
     loaded.removeAll(['s1']);
     const empty = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
     assert.deepEqual(empty['snapshots'], []);
+  });
+});
+
+test('snapshot catalog reads legacy schema 1 records and persists codec metadata', () => {
+  withFile((dir) => {
+    const file = join(dir, 'storage-snapshots.json');
+    const legacy = stateFixture();
+    delete recordOfState(legacy)['compression'];
+    delete recordOfState(legacy)['encryption'];
+    writeFileSync(file, JSON.stringify(legacy));
+    const loaded = new SnapshotCatalog({ file });
+    const descriptor = loaded.active('default', 's1');
+    assert.equal(descriptor?.compression, 'identity');
+    assert.equal(descriptor?.encryption, 'none');
+    assert.equal(descriptor?.chunks[0]?.iv, undefined);
+    loaded.tombstone('default', 's1');
+    const written = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(written['schema'], 2);
+    const record = (written['snapshots'] as Record<string, unknown>[])[0]!;
+    assert.equal(record['compression'], 'identity');
+    assert.equal(record['encryption'], 'none');
+
+    const encrypted = descriptorFixture({
+      compression: 'gzip',
+      encryption: 'aes-256-gcm',
+      bytes: 12,
+      chunks: [
+        {
+          index: 0,
+          key: 'prefix/s1/chunk-0000.json',
+          bytes: 12,
+          sha256: 'b'.repeat(64),
+          iv: Buffer.alloc(12, 1).toString('base64'),
+          tag: Buffer.alloc(16, 2).toString('base64'),
+        },
+      ],
+    });
+    const encryptedFile = join(dir, 'encrypted.json');
+    const catalog = new SnapshotCatalog({ file: encryptedFile });
+    catalog.nextSnapshotId();
+    catalog.add(encrypted);
+    const reloaded = new SnapshotCatalog({ file: encryptedFile });
+    const restored = reloaded.active('default', 's1');
+    assert.equal(restored?.compression, 'gzip');
+    assert.equal(restored?.encryption, 'aes-256-gcm');
+    assert.equal(restored?.chunks[0]?.iv, encrypted.chunks[0]?.iv);
+    assert.equal(restored?.chunks[0]?.tag, encrypted.chunks[0]?.tag);
+
+    const encryptedState = JSON.parse(readFileSync(encryptedFile, 'utf8')) as Record<string, unknown>;
+    const recordOf = (state: Record<string, unknown>): Record<string, unknown> =>
+      (state['snapshots'] as Record<string, unknown>[])[0]!;
+    const chunkOf = (state: Record<string, unknown>): Record<string, unknown> =>
+      (recordOf(state)['chunks'] as Record<string, unknown>[])[0]!;
+    const corruptions: Array<[string, (state: Record<string, unknown>) => void]> = [
+      ['encrypted chunk missing iv', (state) => delete chunkOf(state)['iv']],
+      ['encrypted chunk malformed iv', (state) => (chunkOf(state)['iv'] = 'short')],
+      ['encrypted chunk missing tag', (state) => delete chunkOf(state)['tag']],
+      ['encrypted chunk malformed tag', (state) => (chunkOf(state)['tag'] = 'short')],
+    ];
+    for (const [label, change] of corruptions) {
+      const state = JSON.parse(JSON.stringify(encryptedState)) as Record<string, unknown>;
+      change(state);
+      writeFileSync(encryptedFile, JSON.stringify(state));
+      assert.throws(
+        () => new SnapshotCatalog({ file: encryptedFile }),
+        code('E_SNAPSHOT_STATE_CORRUPT'),
+        label,
+      );
+    }
   });
 });
 

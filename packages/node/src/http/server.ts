@@ -52,6 +52,12 @@ import {
 import { createDefaultObjectStoreRegistry } from './storage-backends.ts';
 import { StorageTierCatalog } from './storage-tiers.ts';
 import {
+  decodeSnapshotChunk,
+  encodeSnapshotChunk,
+  parseSnapshotCodecOptions,
+  type SnapshotCodecOptions,
+} from './storage-snapshot-codec.ts';
+import {
   STORAGE_SNAPSHOTS_FILE,
   SnapshotCatalog,
   buildSnapshotDocument,
@@ -866,6 +872,16 @@ export interface NovaServerOptions {
    * the four built-in local tiers apply.
    */
   readonly storageTiers?: StorageTierCatalog;
+  /**
+   * Codec applied to chunks of newly captured archive snapshots: optional
+   * `gzip` compression and optional application-layer `aes-256-gcm`
+   * encryption with a base64-encoded 32-byte key. Chunks keep their codec
+   * metadata in the snapshot descriptor and are decoded according to that
+   * descriptor on restore, so the configured key only needs to be present on
+   * nodes that restore encrypted snapshots. Defaults to identity compression
+   * without encryption.
+   */
+  readonly snapshotCodec?: SnapshotCodecOptions;
   /** Optional tuning for the monitor metrics-index snapshot store. */
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
@@ -1039,6 +1055,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     throw new ConfigError('storageTiers', 'must be a StorageTierCatalog');
   }
   const storageTiers = options.storageTiers ?? new StorageTierCatalog(config.storage.tiers);
+  const snapshotCodec = parseSnapshotCodecOptions(options.snapshotCodec);
   const extensionReleases = parseExtensionReleaseOptions(options.extensionReleases);
   if (extensionReleases !== null && options.extensionUpgrades === undefined) {
     throw new ConfigError('extensionReleases', 'requires extensionUpgrades ports on this server');
@@ -1607,10 +1624,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const records: SnapshotChunkRecord[] = [];
     try {
       for (let index = 0; index < chunks.length; index += 1) {
-        const data = chunks[index]!;
+        const encoded = encodeSnapshotChunk(chunks[index]!, snapshotCodec, snapshotId, index);
         const key = snapshotChunkKey(target.parsed, snapshotId, index);
         const sourcePath = join(tempDir, `chunk-${index}.json`);
-        writeFileSync(sourcePath, data);
+        writeFileSync(sourcePath, encoded.data);
         try {
           await target.backend.upload(sourcePath, key);
         } catch (error) {
@@ -1632,8 +1649,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           Object.freeze({
             index,
             key,
-            bytes: data.length,
-            sha256: createHash('sha256').update(data).digest('hex'),
+            bytes: encoded.data.length,
+            sha256: createHash('sha256').update(encoded.data).digest('hex'),
+            ...(encoded.iv === null ? {} : { iv: encoded.iv }),
+            ...(encoded.tag === null ? {} : { tag: encoded.tag }),
           }),
         );
       }
@@ -1649,6 +1668,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       location,
       backendId: target.backendId,
       fencingToken: `${sequence}:${request.lsn}`,
+      compression: snapshotCodec.compression,
+      encryption: snapshotCodec.encryption,
       chunks: Object.freeze(records),
       bytes: records.reduce((total, chunk) => total + chunk.bytes, 0),
       createdAt: snapshotCatalog.timestamp(),
@@ -1718,6 +1739,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     if (descriptor === null) {
       throw new NovaError('E_NOT_FOUND', `snapshot ${snapshotId} not found`);
     }
+    if (descriptor.encryption === 'aes-256-gcm' && snapshotCodec.encryptionKey === null) {
+      throw new NovaError(
+        'E_SNAPSHOT_KEY_UNAVAILABLE',
+        `snapshot ${snapshotId} is encrypted and no snapshot encryption key is configured`,
+        { snapshotId },
+      );
+    }
     const backend = objectStoreRegistry.backend(descriptor.backendId);
     if (backend === null) {
       throw new NovaError(
@@ -1727,6 +1755,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       );
     }
     const definition = engine.getTable(descriptor.table, ctx.tenant);
+    const encryptionKey = snapshotCodec.encryptionKey;
     const tempDir = mkdtempSync(join(tmpdir(), 'novadb-snapshot-restore-'));
     let documentText: string;
     try {
@@ -1769,7 +1798,17 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             { snapshotId, chunk: chunk.index },
           );
         }
-        pieces.push(data);
+        pieces.push(
+          decodeSnapshotChunk(data, {
+            snapshotId,
+            index: chunk.index,
+            compression: descriptor.compression,
+            encryption: descriptor.encryption,
+            iv: chunk.iv ?? null,
+            tag: chunk.tag ?? null,
+            encryptionKey,
+          }),
+        );
       }
       documentText = Buffer.concat(pieces).toString('utf8');
     } finally {

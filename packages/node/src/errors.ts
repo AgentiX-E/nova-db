@@ -69,6 +69,7 @@ export type NovaErrorCode =
   | 'E_SNAPSHOT_LIMIT'
   | 'E_SNAPSHOT_TOO_LARGE'
   | 'E_SNAPSHOT_BACKEND_UNAVAILABLE'
+  | 'E_SNAPSHOT_KEY_UNAVAILABLE'
   | 'E_FEDERATION_FORBIDDEN'
   | 'E_FEDERATION_PROTOCOL'
   | 'E_FEDERATION_QUOTA_EXCEEDED'
@@ -420,6 +421,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     status: 503,
     title: 'Snapshot object store backend is unavailable',
     retryable: true,
+  },
+  E_SNAPSHOT_KEY_UNAVAILABLE: {
+    status: 409,
+    title: 'Snapshot encryption key is unavailable',
+    retryable: false,
   },
   E_FEDERATION_FORBIDDEN: {
     status: 403,

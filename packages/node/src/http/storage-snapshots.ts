@@ -34,6 +34,15 @@ import type {
 import { canonicalJson, isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
 import {
+  SNAPSHOT_CODEC_MAX_DOCUMENT_BYTES,
+  isSnapshotCodecIv,
+  isSnapshotCodecTag,
+  isSnapshotCompression,
+  isSnapshotEncryption,
+  type SnapshotCompression,
+  type SnapshotEncryption,
+} from './storage-snapshot-codec.ts';
+import {
   isObjectStoreBackendName,
   parseObjectStoreLocation,
   type ObjectStoreLocation,
@@ -45,8 +54,11 @@ import type { StorageTierCatalog } from './storage-tiers.ts';
 /** Metadata file written under the data directory. */
 export const STORAGE_SNAPSHOTS_FILE = 'storage-snapshots.json';
 
-/** Schema version of the snapshot metadata document. */
-export const STORAGE_SNAPSHOTS_SCHEMA = 1;
+/** Schema version written to the snapshot metadata document. */
+export const STORAGE_SNAPSHOTS_SCHEMA = 2;
+
+/** Schema versions accepted when loading an existing snapshot metadata document. */
+export const STORAGE_SNAPSHOTS_READABLE_SCHEMAS = Object.freeze([1, 2] as const);
 
 /** Upper bound on snapshots and tombstones kept in one catalog. */
 export const MAX_STORAGE_SNAPSHOTS = 256;
@@ -61,7 +73,7 @@ export const MAX_SNAPSHOT_CHUNKS = 64;
 export const MAX_SNAPSHOT_ENTRIES = 100_000;
 
 /** Upper bound on one canonical snapshot document, in bytes (64 MiB). */
-export const MAX_SNAPSHOT_DOCUMENT_BYTES = 67_108_864;
+export const MAX_SNAPSHOT_DOCUMENT_BYTES = SNAPSHOT_CODEC_MAX_DOCUMENT_BYTES;
 
 /** Default archive retention for tables that declare no lifecycle rule (7 days). */
 export const DEFAULT_SNAPSHOT_ARCHIVE_RETENTION_SECONDS = 604_800;
@@ -91,13 +103,15 @@ const RECORD_KEYS = new Set([
   'location',
   'backendId',
   'fencingToken',
+  'compression',
+  'encryption',
   'chunks',
   'bytes',
   'createdAt',
   'retentionSeconds',
   'deletedAt',
 ]);
-const CHUNK_KEYS = new Set(['index', 'key', 'bytes', 'sha256']);
+const CHUNK_KEYS = new Set(['index', 'key', 'bytes', 'sha256', 'iv', 'tag']);
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 
 /** One stored chunk object referenced by a snapshot descriptor. */
@@ -106,6 +120,8 @@ export interface SnapshotChunkRecord {
   readonly key: string;
   readonly bytes: number;
   readonly sha256: string;
+  readonly iv?: string;
+  readonly tag?: string;
 }
 
 /** Public snapshot descriptor echoed by `GET /snapshots/{id}`. */
@@ -118,6 +134,8 @@ export interface SnapshotDescriptor {
   readonly location: string;
   readonly backendId: string;
   readonly fencingToken: string;
+  readonly compression: SnapshotCompression;
+  readonly encryption: SnapshotEncryption;
   readonly chunks: readonly SnapshotChunkRecord[];
   readonly bytes: number;
   readonly createdAt: string;
@@ -576,7 +594,12 @@ export function snapshotRetentionSeconds(definition: TableDefinition): number {
   return DEFAULT_SNAPSHOT_ARCHIVE_RETENTION_SECONDS;
 }
 
-function parsePersistedChunk(raw: unknown, position: number, path: string): SnapshotChunkRecord {
+function parsePersistedChunk(
+  raw: unknown,
+  position: number,
+  path: string,
+  encryption: SnapshotEncryption,
+): SnapshotChunkRecord {
   if (!isPlainObject(raw)) stateCorrupt(`${path} must be an object`);
   rejectUnknownFields(raw, CHUNK_KEYS, path, stateCorrupt);
   if (raw['index'] !== position) stateCorrupt(`${path}.index must equal ${position}`);
@@ -590,6 +613,17 @@ function parsePersistedChunk(raw: unknown, position: number, path: string): Snap
   }
   const digest = raw['sha256'];
   if (!isSha256Hex(digest)) stateCorrupt(`${path}.sha256 must be a hex digest`);
+  const iv = raw['iv'];
+  const tag = raw['tag'];
+  if (encryption === 'aes-256-gcm') {
+    if (!isSnapshotCodecIv(iv)) stateCorrupt(`${path}.iv must be a base64 12-byte IV`);
+    if (!isSnapshotCodecTag(tag)) {
+      stateCorrupt(`${path}.tag must be a base64 16-byte authentication tag`);
+    }
+    return Object.freeze({ index: position, key, bytes, sha256: digest, iv, tag });
+  }
+  if (iv !== undefined) stateCorrupt(`${path}.iv requires aes-256-gcm encryption`);
+  if (tag !== undefined) stateCorrupt(`${path}.tag requires aes-256-gcm encryption`);
   return Object.freeze({ index: position, key, bytes, sha256: digest });
 }
 
@@ -637,6 +671,16 @@ function parsePersistedRecord(raw: unknown, path: string, nextSequence: number):
   if (fencingToken !== `${sequence}:${lsn}`) {
     stateCorrupt(`${path}.fencingToken does not match snapshot sequence and lsn`);
   }
+  const compressionRaw = raw['compression'];
+  if (compressionRaw !== undefined && !isSnapshotCompression(compressionRaw)) {
+    stateCorrupt(`${path}.compression is not supported`);
+  }
+  const compression: SnapshotCompression = compressionRaw ?? 'identity';
+  const encryptionRaw = raw['encryption'];
+  if (encryptionRaw !== undefined && !isSnapshotEncryption(encryptionRaw)) {
+    stateCorrupt(`${path}.encryption is not supported`);
+  }
+  const encryption: SnapshotEncryption = encryptionRaw ?? 'none';
   const rawChunks = raw['chunks'];
   if (!Array.isArray(rawChunks)) stateCorrupt(`${path}.chunks must be an array`);
   if (rawChunks.length === 0 || rawChunks.length > MAX_SNAPSHOT_CHUNKS) {
@@ -645,7 +689,12 @@ function parsePersistedRecord(raw: unknown, path: string, nextSequence: number):
   const chunks: SnapshotChunkRecord[] = [];
   let totalBytes = 0;
   for (let index = 0; index < rawChunks.length; index += 1) {
-    const chunk = parsePersistedChunk(rawChunks[index], index, `${path}.chunks[${index}]`);
+    const chunk = parsePersistedChunk(
+      rawChunks[index],
+      index,
+      `${path}.chunks[${index}]`,
+      encryption,
+    );
     totalBytes += chunk.bytes;
     chunks.push(chunk);
   }
@@ -673,6 +722,8 @@ function parsePersistedRecord(raw: unknown, path: string, nextSequence: number):
     location,
     backendId,
     fencingToken,
+    compression,
+    encryption,
     chunks: Object.freeze(chunks),
     bytes,
     createdAt,
@@ -684,7 +735,11 @@ function parsePersistedRecord(raw: unknown, path: string, nextSequence: number):
 function parseSnapshotStateDocument(raw: unknown): ParsedState {
   if (!isPlainObject(raw)) stateCorrupt('snapshot state must be an object');
   rejectUnknownFields(raw, STATE_KEYS, 'snapshot state', stateCorrupt);
-  if (raw['schema'] !== STORAGE_SNAPSHOTS_SCHEMA) {
+  const schema = raw['schema'];
+  if (
+    typeof schema !== 'number' ||
+    !(STORAGE_SNAPSHOTS_READABLE_SCHEMAS as readonly number[]).includes(schema)
+  ) {
     stateCorrupt('snapshot state schema is not supported');
   }
   const nextSequence = raw['nextSequence'];
