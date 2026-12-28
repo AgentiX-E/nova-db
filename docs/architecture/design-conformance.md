@@ -4741,7 +4741,7 @@ document faces over committed ontology records, with an `ontology` startup block
   `pnpm run verify`) exits 0: 1014 real tests (1013 pass, one `psql` skip, zero fail), all 143
   source files at or above 95 percent in all four dimensions (116 at 100 percent;
   `ontology/federation/federation.ts` 100/100/100/97.6, `config.ts` 100/100/100/100,
-  `ontology/algebra/sparql.ts` 98.81/98.81/100/97.02, `service/federation.ts`
+  `ontology/algebra/sparql.ts` 98.88/98.88/100/97.02, `service/federation.ts`
   100/100/100/100, `store/query.ts` 98.51/98.51/97.22/99.39), lint clean across 315 modules
   and layout gate 11 packages. The W3C SPARQL gate readout is unchanged: 68/68 positive
   syntax, 41/41 negative syntax, 301/301 query evaluation, 42/42 positive update syntax,
@@ -4913,7 +4913,7 @@ document faces over committed ontology records, with an `ontology` startup block
   100/100/100/97.72, `service/federation.ts` 100/100/100/100, `store/query.ts`
   98.61/98.61/97.43/99.43, `store/engine.ts` 99.94/99.94/100/98.84,
   `ontology/semantics/ontology.ts` 99.62/99.62/100/98.93, `ontology/algebra/sparql.ts`
-  98.81/98.81/100/97.15), lint clean across 317 modules and layout gate 11 packages with zero
+  98.88/98.88/100/97.15), lint clean across 317 modules and layout gate 11 packages with zero
   deviations. The fixed W3C SPARQL gate readout is unchanged: 68/68 positive syntax, 41/41
   negative syntax, 301/301 query evaluation, 42/42 positive update syntax, 21/21 negative update
   syntax, 94/94 update evaluation, 30 named unsupported and per-regime 36/36, 3/3, 1/1.
@@ -11289,6 +11289,50 @@ document faces over committed ontology records, with an `ontology` startup block
   the remaining D-O3 package gates, real-endpoint ablations and protocol E2E CI gates,
   RIF entailment and the G8 leaderboard, automatic product default back-feeding and the
   npm release remain open.
+
+## D-N6ec corrections (Per-table archive overrides and resolved backend echo)
+
+- **Problem observed.** The storage placement contract declares a table-level
+  `archive.location` with an optional `backendPriority` and a read-only
+  `archive.backendId` echo, set through `PATCH /tables/{table}`, but the engine
+  rejected `archive` as an unsupported field and `GET /tables/{table}` could not
+  echo an effective archive backend.
+- **Implementation.** `packages/specs/src/core/table.ts` adds `TableArchiveConfig`
+  (`location`, optional `backendPriority`, read-only `backendId`) and an optional
+  `archive` field on `TableDefinition`. `packages/node/src/store/engine.ts` accepts
+  `archive` (object or `null`) in `updateTable`, validates unknown fields, the
+  shared declarative location parser, per-package `backendPriority` entries and
+  any `backendId` through the exported `isObjectStoreBackendName`, and persists the
+  frozen declaration in `TableDefinition.archive` through `UPDATE_TABLE` WAL.
+  `packages/node/src/http/server.ts` adds `resolveTableArchiveBody`, which resolves
+  table overrides against the object store registry for the `archive` tier and
+  stores the selected `backendId`; `tableView` echoes the stored `archive`.
+  `packages/cluster/src/engine-gateway.ts` echoes `archive` in its table view.
+- **Semantics and boundaries.** A valid `archive` payload carries `location`,
+  optional `backendPriority` and the arbitration-selected `backendId`; a client
+  supplied `backendId` or unknown field is rejected with `E_VALIDATION_FAILED`.
+  `archive: null` clears the override so the table inherits the `archive` tier.
+  Declarations are parsed and validated before arbitration, so malformed
+  declarations never freeze the registry; valid declarations freeze it on
+  resolution and ties or missing backends answer `409 E_TIE_BROKEN` /
+  `503 E_NO_BACKEND` with `engineWriteDelta` 0 without writing the table.
+  `POST /tables` does not accept `archive`; snapshot creation, restore, physical
+  recycle, remote archive segment indexing and tier migration remain open.
+- **Tests and evidence.** `packages/node/test/table-archive.test.ts` adds four real
+  tests over HTTP and the engine: resolution, priority override, persistence and
+  clearing; a rejection matrix that keeps the registry unfrozen; fail-closed tie
+  and missing backend outcomes; and engine validation plus WAL replay. The cluster
+  gateway test asserts the echoed override. `npm run verify` exits 0 with
+  **1730** tests (1729 pass, 1 `psql` skip, 0 fail), 177/177 files at or above
+  95 percent on all four dimensions (140 at 100 percent), lint 417 modules and
+  layout gate 11 packages with zero deviations.
+- **Honest remaining.** Snapshot creation/restore/physical recycle, remote archive
+  segment indexing and tier migration, real S3/GCS/Azure protocol backends,
+  storage leases, rollback/execution recovery and log TTL, policy templates and
+  the SuperAdmin control plane, network-level consensus, the remaining D-O3
+  package gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment
+  and the G8 leaderboard, automatic product default back-feeding and the npm
+  release remain open.
 
 ## Rules for future iterations
 
