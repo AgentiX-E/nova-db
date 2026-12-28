@@ -6710,6 +6710,77 @@ document faces over committed ontology records, with an `ontology` startup block
   diffs, the D-O3 experiment coverage gates, real-endpoint ablations and protocol E2E matrix CI gates, the
   upstream 3.3.0 live Raft assembler, RIF entailment, public G8 leaderboards and the npm release remain open.
 
+## D-N6dr corrections (tiered alarm archive and background disk maintenance)
+
+- **Archive store.** `packages/node/src/http/extension-alarm-archive.ts` exports
+  `EXTENSION_ALARM_ARCHIVE_SCHEMA` (1), `EXTENSION_ALARM_ARCHIVE_DIRECTORY`,
+  `DEFAULT/MIN/MAX_EXTENSION_ALARM_ARCHIVE_RETENTION_MS` (604800000/1000/31536000000),
+  `DEFAULT/MIN/MAX_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS` (30000/20/86400000),
+  `EXTENSION_ALARM_ARCHIVE_QUERY_KEYS`, `parseExtensionApprovalAlarmArchiveQuery`,
+  `ExtensionApprovalAlarmArchive` and `ExtensionApprovalAlarmMaintainer` with their option, segment,
+  append, query, page, report and status interfaces. Segments are immutable JSON Lines files named
+  `alarm-archive-<firstSeq>-<lastSeq>.jsonl` whose first line records `{schema: 1, firstSeq, lastSeq,
+  count}`; `append()` validates every input (`E_VALIDATION_FAILED`), skips sequences already stored
+  in any readable segment, and writes only fresh events through a `0600` temporary file and
+  `renameSync`, raising the retryable `E_EXTENSION_ALARM_ARCHIVE_FAILED` (HTTP 500) when the
+  temporary file or rename fails. Segment scans tolerate a missing or unreadable directory,
+  non-matching entries, unreadable or directory entries named like segments, malformed lines,
+  foreign schema headers, header-only files and duplicate sequences across segments (first segment in
+  name order wins); `query()` filters inclusive `since`/`until`, exclusive `after` and `limit` and
+  answers `{events, count, more}`. `prune()` removes segments whose newest event is older than
+  `retentionMs` and abandoned `alarm-archive-*.tmp` files past the same age, returning removed segment
+  names.
+- **Reclaim and prune hooks.** `ExtensionApprovalAlarmJournal.reclaimable()` answers the valid
+  events the next `prune()` would drop (aged out of `retentionMs` or beyond the newest `maxEvents`
+  window), computed through shared `#collect`/`#retained` helpers so reads and retention stay
+  identical. `ExtensionApprovalAlarmStream.reclaimableEvents()` delegates to the journal (empty
+  without one) and `pruneJournal()` rewrites the journal, evicts expired events from memory and
+  answers the retained events.
+- **Maintenance loop.** `ExtensionApprovalAlarmMaintainer` validates a stream instance, an archive
+  instance and an optional bounded `intervalMs`; `runOnce()` reads reclaimable events, archives
+  them first, calls `pruneJournal()` only when the archive write succeeded, then prunes the archive
+  tier, and records `{at, archived, pruned, removedSegments}` plus `error` (stringifying non-Error
+  throws) when archiving failed so the journal keeps its events for retry. With `intervalMs` it runs
+  on an unref'd timer; `status()` reports `{intervalMs, lastReport}` and `dispose()` stops the timer.
+- **Surface and HTTP wiring.** `ExtensionLifecycleSurfaceOptions` adds
+  `approvalAlarmArchiveDirectory`, `approvalAlarmArchiveRetentionMs` and
+  `approvalAlarmMaintenanceIntervalMs` (the last two require the directory, `ConfigError` path
+  `approvalAlarmArchiveDirectory`). The surface builds one archive and its maintainer together,
+  exposing `approvalAlarmArchive()`, `approvalAlarmMaintainer()`, `approvalAlarmArchiveStatus()`
+  (`ExtensionApprovalAlarmArchiveStatus`) and `approvalAlarmArchivePage()` and disposing the
+  maintainer on `close()`. `server.ts` adds `ExtensionAlarmArchiveOptions` (`enabled?`, `retentionMs?`,
+  `intervalMs?`) through `NovaServerOptions.extensionAlarmArchive`, enabled by default under
+  `<dataDir>/extension-approval-alarm-archive` with seven-day archive retention and a 30-second
+  interval, disabled by `enabled: false`, and serves `GET
+  /control/extensions/lifecycle/approvals/alarms/archive`, `GET
+  /control/extensions/lifecycle/approvals/alarms/archive/events` and `POST
+  /control/extensions/lifecycle/approvals/alarms/archive/run` (503
+  `E_EXTENSION_LIFECYCLE_UNAVAILABLE` without lifecycle settings or with the archive disabled).
+  `errors.ts` registers `E_EXTENSION_ALARM_ARCHIVE_FAILED`; `index.ts` re-exports the new constants,
+  classes and types.
+- **Tests and evidence.** `packages/node/test/extension-alarm-archive.test.ts` adds 6 real tests:
+  archive option validation, tolerant segment scans, append de-duplication and paged queries with
+  time/sequence bounds, segment and stale-temp pruning, directory-as-file and rename-conflict I/O
+  failures; journal and stream reclaim plus on-demand prune; maintainer validation, archive-first
+  ordering, failure isolation with an untouched journal, non-Error reporting, memory-only runs and a
+  live 20 ms timer; archive query parser bounds; lifecycle surface option validation, status and
+  close; and live HTTP archive status, paged archived events, manual maintenance, 400 validation,
+  default options, disabled mode and 503 guards. `npm run verify` exits 0 with 1680 tests (1679 pass,
+  one `psql` skip, zero fail), 174/174 source files at or above 95% in every dimension (138 at 100%,
+  `extension-alarm-archive.ts` 99.02/99.02/100/96.64, `extension-alarm-stream.ts`
+  100/100/100/99.72, `extension-lifecycle.ts` 99.71/99.71/100/98.94, `server.ts`
+  99.34/99.34/100/98.59, `errors.ts` and `index.ts` four-way 100%), total lines 99.83%, statements
+  99.83%, functions 99.95%, branches 99.42%, `lint: 409 modules clean`, layout gate 11 packages with
+  zero deviations; cost ¥0.
+- **Honest remaining.** Archive segments are plain JSON Lines files (no compression, encryption or
+  object-storage tier), maintenance is per-node single-writer (no cross-node lock on the shared
+  archive directory), archived events are not re-imported into the active window, and the
+  maintenance timer has no jitter or backoff. Push-based event-driven cross-process/peer watching,
+  subscriber cursors and per-tenant quotas, structured manifest diffs, rollback/execution recovery
+  and log TTL, policy templates and a SuperAdmin control plane, network-level consensus and a real
+  Raft assembler, D-O3 experiment coverage gates, real-endpoint ablations and protocol E2E matrix CI
+  gates, RIF entailment, public G8 leaderboards and the npm release remain open.
+
 ## D-N6dq corrections (cross-node alarm replication and shared sequence ledgers)
 
 - **Shared sequence ledger.** `packages/node/src/http/extension-alarm-sequence.ts` exports
