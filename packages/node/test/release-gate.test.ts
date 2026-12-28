@@ -10,6 +10,7 @@ import {
   ExtensionReleaseGateStore,
   MAX_EXTENSION_RELEASE_GATE_RECORDS,
   appendExtensionReleaseGateRecord,
+  applyExtensionReleaseGateManagedWindows,
   cloneExtensionReleaseGateFreezeWindow,
   decideExtensionReleaseGate,
   extensionReleaseGateFrozenUntil,
@@ -30,6 +31,8 @@ import {
   replaceExtensionReleaseGateRecord,
   selectExtensionReleaseGateSigningKey,
   signExtensionReleaseGateWebhook,
+  summarizeExtensionReleaseGateEffectivePolicy,
+  summarizeExtensionReleaseGateRule,
   summarizeExtensionReleaseGateSigningKeys,
   verifyExtensionReleaseGateWebhook,
   verifyExtensionReleaseGateWebhookSignature,
@@ -3449,4 +3452,115 @@ test('release gate callback dead letters validate, clone and reject malformed st
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+
+test('effective release policy aggregates static, rule and managed freeze window sources', () => {
+  const now = Date.UTC(2026, 0, 5, 10, 0);
+  const policy = parseExtensionReleaseGatePolicy({
+    actions: ['updated'],
+    slots: ['ai'],
+    quorum: 2,
+    ttlMs: 60_000,
+    remindBeforeMs: 10_000,
+    escalations: [{ beforeMs: 20_000 }],
+    freezeWindows: [{ startAt: now - 1_000, endAt: now + 1_000, slots: ['ai'] }],
+    rules: [
+      {
+        actions: ['updated'],
+        minMajorDelta: 1,
+        entryPatterns: ['/srv/*/index.js'],
+        fromEntryPatterns: ['/srv/*/old.js'],
+        condition: 'majorDelta >= 1',
+        quorum: 3,
+        ttlMs: 30_000,
+        freezeWindows: [{ startAt: now - 500, endAt: now + 5_000 }],
+      },
+      { actions: ['updated'], slots: ['ai'] },
+    ],
+  });
+  const managed = [
+    { enabled: true, window: { startAt: now - 1_000, endAt: now + 3_000 } },
+    { enabled: false, window: { startAt: now - 1_000, endAt: now + 9_000 } },
+    { enabled: true, window: { startAt: now + 10_000, endAt: now + 20_000 } },
+  ];
+  const effective = summarizeExtensionReleaseGateEffectivePolicy(policy, managed, 4, now);
+  assert.equal(effective.quorum, 2);
+  assert.equal(effective.ttlMs, 60_000);
+  assert.equal(effective.remindBeforeMs, 10_000);
+  assert.deepEqual(effective.actions, ['updated']);
+  assert.deepEqual(effective.slots, ['ai']);
+  assert.deepEqual(effective.escalations, [{ beforeMs: 20_000 }]);
+  assert.deepEqual(effective.freezeWindows, [
+    { startAt: now - 1_000, endAt: now + 1_000, slots: ['ai'] },
+    { startAt: now - 1_000, endAt: now +3_000 },
+    { startAt: now + 10_000, endAt: now + 20_000 },
+  ]);
+  assert.equal(effective.frozenUntil, now + 3_000);
+  assert.deepEqual(effective.sources, {
+    policyWindows: 1,
+    ruleWindows: 1,
+    managedWindows: 3,
+    enabledManagedWindows: 2,
+    archivedWindows: 4,
+    rules: 2,
+  });
+  assert.equal(effective.rules.length, 2);
+  assert.deepEqual(effective.rules[0], {
+    actions: ['updated'],
+    slots: [],
+    minMajorDelta: 1,
+    entryPatterns: ['/srv/*/index.js'],
+    fromEntryPatterns: ['/srv/*/old.js'],
+    condition: 'majorDelta >= 1',
+    quorum: 3,
+    ttlMs: 30_000,
+    freezeWindows: [{ startAt: now - 500, endAt: now + 5_000 }],
+  });
+  assert.deepEqual(effective.rules[1], {
+    actions: ['updated'],
+    slots: ['ai'],
+    quorum: 1,
+  });
+  assert.notEqual(effective.freezeWindows[1], managed[0]!.window);
+  assert.notEqual(effective.freezeWindows[1], effective.freezeWindows[2]);
+  assert.notEqual(effective.rules[0]?.freezeWindows?.[0], policy.rules[0]?.freezeWindows?.[0]);
+
+  const disabledOnly = applyExtensionReleaseGateManagedWindows(policy, [managed[1]!]);
+  assert.equal(disabledOnly, policy);
+  const merged = applyExtensionReleaseGateManagedWindows(policy, managed);
+  assert.equal(merged.freezeWindows.length, 3);
+  assert.equal(policy.freezeWindows.length, 1);
+  assert.notEqual(merged.freezeWindows[1], managed[0]!.window);
+  assert.deepEqual(merged.freezeWindows[1], managed[0]!.window);
+
+  const defaultSummary = summarizeExtensionReleaseGateRule({
+    actions: ['added'],
+    slots: [],
+    quorum: 1,
+  });
+  assert.deepEqual(defaultSummary, { actions: ['added'], slots: [], quorum: 1 });
+  for (const key of ['minMajorDelta', 'toMajorAtLeast', 'entryPatterns', 'fromEntryPatterns', 'condition', 'ttlMs', 'freezeWindows']) {
+    assert.equal(key in defaultSummary, false);
+  }
+
+  const defaults = summarizeExtensionReleaseGateEffectivePolicy(
+    parseExtensionReleaseGatePolicy({}),
+    [],
+    0,
+    now,
+  );
+  assert.equal(defaults.ttlMs, null);
+  assert.equal(defaults.remindBeforeMs, null);
+  assert.equal(defaults.frozenUntil, null);
+  assert.equal(defaults.quorum, 1);
+  assert.deepEqual(defaults.actions, ['added', 'removed', 'updated']);
+  assert.deepEqual(defaults.sources, {
+    policyWindows: 0,
+    ruleWindows: 0,
+    managedWindows: 0,
+    enabledManagedWindows: 0,
+    archivedWindows: 0,
+    rules: 0,
+  });
 });

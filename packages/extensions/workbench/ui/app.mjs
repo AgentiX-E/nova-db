@@ -1535,6 +1535,16 @@ function renderReleaseApprovals(release) {
               `${entry.id}${entry.enabled ? '' : ' (disabled)'} ${formatFreezeWindow(entry.window)}`,
           )
           .join('; ');
+  const archivedWindows = gate.archivedFreezeWindows ?? [];
+  const archiveText =
+    archivedWindows.length === 0
+      ? 'none'
+      : `${archivedWindows.length} (latest ${archivedWindows.at(-1).id})`;
+  const effectivePolicy = gate.effectivePolicy ?? null;
+  const effectiveText =
+    effectivePolicy === null
+      ? 'off'
+      : `${effectivePolicy.freezeWindows.length}w q${effectivePolicy.quorum} src ${effectivePolicy.sources.policyWindows}+${effectivePolicy.sources.ruleWindows}+${effectivePolicy.sources.enabledManagedWindows} frozen ${effectivePolicy.frozenUntil === null ? 'no' : formatDurationMs(Math.max(0, effectivePolicy.frozenUntil - Date.now()))}`;
   const retryText =
     gate.retry === null || gate.retry === undefined
       ? 'default'
@@ -1599,7 +1609,7 @@ function renderReleaseApprovals(release) {
     (gate.escalations ?? []).length === 0
       ? 'none'
       : gate.escalations.map((step) => formatDurationMs(step.beforeMs)).join(',');
-  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | remind ${remindText} | escalate ${escalationText} | freeze ${freezeText} | managed freeze ${managedText} | retry ${retryText} | signing ${signingText} | keys ${signingKeysText} | revoked ${revocationText} | tolerance ${toleranceText} | redrive ${redriveText} | broadcast ${broadcastText} | lease ${leaseText} | notify ${notifyText} | quorum-ledger ${quorumLedgerText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
+  extensionsReleaseApprovalsEl.textContent = `Policy actions ${gate.actions.join(', ')} | slots ${gate.slots.length === 0 ? 'all' : gate.slots.join(', ')} | quorum ${gate.quorum} | ttl ${gate.ttlMs === null ? 'none' : formatDurationMs(gate.ttlMs)} | remind ${remindText} | escalate ${escalationText} | freeze ${freezeText} | managed freeze ${managedText} | archive ${archiveText} | effective ${effectiveText} | retry ${retryText} | signing ${signingText} | keys ${signingKeysText} | revoked ${revocationText} | tolerance ${toleranceText} | redrive ${redriveText} | broadcast ${broadcastText} | lease ${leaseText} | notify ${notifyText} | quorum-ledger ${quorumLedgerText} | rules ${rules.length}${ruleText === '' ? '' : ` (${ruleText})`} | approvals ${approvals.length} | pending ${pending}`;
   renderExtensionTable(
     extensionsReleaseApprovalsBodyEl,
     approvals.map((approval) => {

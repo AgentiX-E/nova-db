@@ -260,6 +260,26 @@ function fakeReleaseGate(): NonNullable<ExtensionReleaseStatus['gate']> {
     notify: null,
     quorumLedger: null,
     managedFreezeWindows: [],
+    archivedFreezeWindows: [],
+    effectivePolicy: {
+      actions: ['added', 'updated'],
+      slots: ['ai'],
+      quorum: 2,
+      ttlMs: 30000,
+      remindBeforeMs: 3000,
+      escalations: [{ beforeMs: 20000 }],
+      freezeWindows: [],
+      rules: [],
+      sources: {
+        policyWindows: 0,
+        ruleWindows: 0,
+        managedWindows: 0,
+        enabledManagedWindows: 0,
+        archivedWindows: 0,
+        rules: 0,
+      },
+      frozenUntil: null,
+    },
     freezeWindows: [
       { days: [0, 6], startMinute: 0, endMinute: 1440, slots: ['ai'] },
       { days: [2], startMinute: 0, endMinute: 60, timezone: 'America/New_York' },
@@ -376,6 +396,26 @@ function fakeReleaseGateObservation(): NonNullable<
     lease: null,
     notify: null,
     quorumLedger: null,
+    archivedFreezeWindows: [],
+    effectivePolicy: {
+      actions: ['added', 'updated'],
+      slots: ['ai'],
+      quorum: 2,
+      ttlMs: 30000,
+      remindBeforeMs: 3000,
+      escalations: [{ beforeMs: 20000 }],
+      freezeWindows: [],
+      rules: [],
+      sources: {
+        policyWindows: 0,
+        ruleWindows: 0,
+        managedWindows: 0,
+        enabledManagedWindows: 0,
+        archivedWindows: 0,
+        rules: 0,
+      },
+      frozenUntil: null,
+    },
     freezeWindows: [
       {
         days: [0, 6],
@@ -1306,6 +1346,47 @@ test('observeExtensionLifecycle projects retry budgets and managed freeze window
         window: { days: [1], startMinute: 0, endMinute: 60 },
       },
     ],
+    archivedFreezeWindows: [
+      {
+        id: 'year-end',
+        label: 'Year end',
+        enabled: true,
+        createdAt: 10,
+        createdBy: 'ops',
+        updatedAt: 20,
+        updatedBy: 'sre',
+        window: { startAt: 100, endAt: 200, slots: ['ai'] },
+        archivedAt: 300,
+        archivedBy: 'sre',
+        reason: 'cleanup',
+      },
+      {
+        id: 'minimal',
+        enabled: false,
+        createdAt: 5,
+        window: { days: [1], startMinute: 0, endMinute: 60 },
+        archivedAt: 400,
+      },
+    ],
+    effectivePolicy: {
+      actions: ['updated'],
+      slots: ['ai'],
+      quorum: 2,
+      ttlMs: 30_000,
+      remindBeforeMs: 3_000,
+      escalations: [{ beforeMs: 20_000 }],
+      freezeWindows: [{ startAt: 100, endAt: 200, slots: ['ai'] }],
+      rules: [{ actions: ['updated'], slots: [], quorum: 2 }],
+      sources: {
+        policyWindows: 1,
+        ruleWindows: 0,
+        managedWindows: 2,
+        enabledManagedWindows: 1,
+        archivedWindows: 2,
+        rules: 1,
+      },
+      frozenUntil: 150,
+    },
   };
   const observation = observeExtensionLifecycle({
     lifecycle: null,
@@ -1359,6 +1440,113 @@ test('observeExtensionLifecycle projects retry budgets and managed freeze window
       },
     },
   ]);
+  assert.deepEqual(observation.releases?.gate?.archivedFreezeWindows, [
+    {
+      id: 'year-end',
+      label: 'Year end',
+      enabled: true,
+      createdAt: 10,
+      createdBy: 'ops',
+      updatedAt: 20,
+      updatedBy: 'sre',
+      window: {
+        days: null,
+        startMinute: null,
+        endMinute: null,
+        timezone: null,
+        startAt: 100,
+        endAt: 200,
+        slots: ['ai'],
+      },
+      archivedAt: 300,
+      archivedBy: 'sre',
+      reason: 'cleanup',
+    },
+    {
+      id: 'minimal',
+      label: null,
+      enabled: false,
+      createdAt: 5,
+      createdBy: null,
+      updatedAt: null,
+      updatedBy: null,
+      window: {
+        days: [1],
+        startMinute: 0,
+        endMinute: 60,
+        timezone: null,
+        startAt: null,
+        endAt: null,
+        slots: [],
+      },
+      archivedAt: 400,
+      archivedBy: null,
+      reason: null,
+    },
+  ]);
+  assert.notEqual(
+    observation.releases?.gate?.archivedFreezeWindows,
+    gate.archivedFreezeWindows,
+  );
+  assert.notEqual(
+    observation.releases?.gate?.archivedFreezeWindows?.[0],
+    gate.archivedFreezeWindows[0],
+  );
+  assert.notEqual(
+    observation.releases?.gate?.archivedFreezeWindows?.[0]?.window,
+    gate.archivedFreezeWindows[0]?.window,
+  );
+  assert.deepEqual(observation.releases?.gate?.effectivePolicy, {
+    actions: ['updated'],
+    slots: ['ai'],
+    quorum: 2,
+    ttlMs: 30_000,
+    remindBeforeMs: 3_000,
+    escalations: [{ beforeMs: 20_000 }],
+    freezeWindows: [
+      {
+        days: null,
+        startMinute: null,
+        endMinute: null,
+        timezone: null,
+        startAt: 100,
+        endAt: 200,
+        slots: ['ai'],
+      },
+    ],
+    rules: [
+      {
+        actions: ['updated'],
+        slots: [],
+        minMajorDelta: null,
+        toMajorAtLeast: null,
+        entryPatterns: [],
+        fromEntryPatterns: [],
+        condition: null,
+        quorum: 2,
+        ttlMs: null,
+        freezeWindows: [],
+      },
+    ],
+    sources: {
+      policyWindows: 1,
+      ruleWindows: 0,
+      managedWindows: 2,
+      enabledManagedWindows: 1,
+      archivedWindows: 2,
+      rules: 1,
+    },
+    frozenUntil: 150,
+  });
+  assert.notEqual(observation.releases?.gate?.effectivePolicy, gate.effectivePolicy);
+  assert.notEqual(
+    observation.releases?.gate?.effectivePolicy?.freezeWindows,
+    gate.effectivePolicy.freezeWindows,
+  );
+  assert.notEqual(
+    observation.releases?.gate?.effectivePolicy?.rules,
+    gate.effectivePolicy.rules,
+  );
 });
 
 

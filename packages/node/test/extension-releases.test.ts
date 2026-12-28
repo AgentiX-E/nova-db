@@ -323,6 +323,30 @@ interface ReleaseGateRecord {
     }[];
   } | null;
   readonly managedFreezeWindows: readonly ExtensionReleaseFreezeWindowRecord[];
+  readonly archivedFreezeWindows: readonly (ExtensionReleaseFreezeWindowRecord & {
+    readonly archivedAt: number;
+    readonly archivedBy?: string;
+    readonly reason?: string;
+  })[];
+  readonly effectivePolicy: {
+    readonly actions: readonly string[];
+    readonly slots: readonly string[];
+    readonly quorum: number;
+    readonly ttlMs: number | null;
+    readonly remindBeforeMs: number | null;
+    readonly escalations: readonly { readonly beforeMs: number }[];
+    readonly freezeWindows: readonly unknown[];
+    readonly rules: readonly ReleaseGateRuleRecord[];
+    readonly sources: {
+      readonly policyWindows: number;
+      readonly ruleWindows: number;
+      readonly managedWindows: number;
+      readonly enabledManagedWindows: number;
+      readonly archivedWindows: number;
+      readonly rules: number;
+    };
+    readonly frozenUntil: number | null;
+  };
   readonly rules: readonly ReleaseGateRuleRecord[];
   readonly approvals: readonly ReleaseGateApprovalRecord[];
 }
@@ -792,6 +816,26 @@ test('surface release options are validated before any lease or watcher exists',
     quorumLedger: null,
     freezeWindows: [],
     managedFreezeWindows: [],
+    archivedFreezeWindows: [],
+    effectivePolicy: {
+      actions: ['updated'],
+      slots: [],
+      quorum: 1,
+      ttlMs: null,
+      remindBeforeMs: null,
+      escalations: [],
+      freezeWindows: [],
+      rules: [],
+      sources: {
+        policyWindows: 0,
+        ruleWindows: 0,
+        managedWindows: 0,
+        enabledManagedWindows: 0,
+        archivedWindows: 0,
+        rules: 0,
+      },
+      frozenUntil: null,
+    },
     rules: [],
     approvals: [],
   });
@@ -818,6 +862,26 @@ test('surface release options are validated before any lease or watcher exists',
     quorumLedger: null,
     freezeWindows: [],
     managedFreezeWindows: [],
+    archivedFreezeWindows: [],
+    effectivePolicy: {
+      actions: ['added', 'removed', 'updated'],
+      slots: [],
+      quorum: 3,
+      ttlMs: null,
+      remindBeforeMs: null,
+      escalations: [],
+      freezeWindows: [],
+      rules: [],
+      sources: {
+        policyWindows: 0,
+        ruleWindows: 0,
+        managedWindows: 0,
+        enabledManagedWindows: 0,
+        archivedWindows: 0,
+        rules: 0,
+      },
+      frozenUntil: null,
+    },
     rules: [],
     approvals: [],
   });
@@ -1869,6 +1933,26 @@ test('release gate holds gated manifest changes until an approval applies them',
       quorumLedger: null,
       freezeWindows: [],
       managedFreezeWindows: [],
+    archivedFreezeWindows: [],
+    effectivePolicy: {
+      actions: ['updated'],
+      slots: ['ai'],
+      quorum: 1,
+      ttlMs: null,
+      remindBeforeMs: null,
+      escalations: [],
+      freezeWindows: [],
+      rules: [],
+      sources: {
+        policyWindows: 0,
+        ruleWindows: 0,
+        managedWindows: 0,
+        enabledManagedWindows: 0,
+        archivedWindows: 0,
+        rules: 0,
+      },
+      frozenUntil: null,
+    },
       rules: [],
       approvals: [],
     });
@@ -2269,12 +2353,13 @@ test('surface release gate keeps approvals in memory without a checkpoint file',
     writeManifest(manifest, { ai: { version: '2.0.0', entry: 'ai/2.0.0/index.js' } });
     const held = await surface.refreshReleases();
     assert.equal(held?.outcomes[0]?.action, 'failed');
+    const openedAt = tick;
     const gated = surface.releases();
     assert.ok(gated?.gate !== null);
     assert.equal(gated?.gate?.approvals.length, 1);
     const pending = gated!.gate!.approvals[0]!;
     assert.equal(pending.state, 'pending');
-    assert.equal(pending.requestedAt, tick);
+    assert.equal(pending.requestedAt, openedAt);
     assert.equal(existsSync(join(dir, EXTENSION_RELEASE_GATE_FILE)), false);
     const applied = await surface.approveReleaseGate(pending.id, { decidedBy: 'ops' });
     assert.equal(applied.state, 'applied');
@@ -5759,6 +5844,8 @@ test('release gate managed freeze windows stay bounded in memory and require a c
   });
   try {
     assert.deepEqual(withoutGate.managedReleaseFreezeWindows(), []);
+    assert.deepEqual(withoutGate.archivedReleaseFreezeWindows(), []);
+    assert.equal(withoutGate.releasePolicy(), null);
     assert.throws(
       () =>
         withoutGate.createReleaseFreezeWindow({
@@ -5812,7 +5899,14 @@ test('release gate managed freeze windows stay bounded in memory and require a c
       () => surface.deleteReleaseFreezeWindow('missing'),
       (error: unknown) => error instanceof NovaError && error.code === 'E_NOT_FOUND',
     );
-    const removed = surface.deleteReleaseFreezeWindow('w0');
+    assert.throws(
+      () => surface.deleteReleaseFreezeWindow('w1', { archivedBy: '' }),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+    const removed = surface.deleteReleaseFreezeWindow('w0', {
+      archivedBy: 'sre',
+      reason: 'cleanup',
+    });
     assert.equal(removed.id, 'w0');
     assert.equal(removed.enabled, false);
     assert.equal(
@@ -5823,6 +5917,30 @@ test('release gate managed freeze windows stay bounded in memory and require a c
       surface.managedReleaseFreezeWindows().some((entry) => entry.id === 'w0'),
       false,
     );
+    const archived = surface.archivedReleaseFreezeWindows();
+    assert.equal(archived.length, 1);
+    assert.deepEqual(archived[0], {
+      ...removed,
+      archivedAt: 5_000,
+      archivedBy: 'sre',
+      reason: 'cleanup',
+    });
+    const plainRemoved = surface.deleteReleaseFreezeWindow('w1');
+    assert.equal(plainRemoved.id, 'w1');
+    assert.equal('archivedBy' in surface.archivedReleaseFreezeWindows()[1]!, false);
+    assert.equal('reason' in surface.archivedReleaseFreezeWindows()[1]!, false);
+    const policy = surface.releasePolicy();
+    assert.ok(policy !== null);
+    assert.deepEqual(policy.sources, {
+      policyWindows: 0,
+      ruleWindows: 0,
+      managedWindows: MAX_EXTENSION_RELEASE_FREEZE_WINDOWS - 2,
+      enabledManagedWindows: MAX_EXTENSION_RELEASE_FREEZE_WINDOWS - 2,
+      archivedWindows: 2,
+      rules: 0,
+    });
+    assert.equal(policy.freezeWindows.length, MAX_EXTENSION_RELEASE_FREEZE_WINDOWS - 2);
+    assert.equal(policy.frozenUntil, null);
   } finally {
     surface.close();
   }
@@ -5925,6 +6043,12 @@ test('release gate managed freeze windows persist, share across nodes and defer 
       assert.deepEqual(removed, toggled);
       assert.deepEqual(other.managedReleaseFreezeWindows(), []);
       assert.deepEqual(surface.managedReleaseFreezeWindows(), []);
+      const archived = other.archivedReleaseFreezeWindows();
+      assert.equal(archived.length, 1);
+      assert.deepEqual(archived[0], { ...toggled, archivedAt: clock });
+      assert.deepEqual(surface.archivedReleaseFreezeWindows().map((entry) => entry.id), ['year-end']);
+      assert.equal(surface.releases()!.gate!.effectivePolicy.sources.archivedWindows, 1);
+      assert.equal(surface.releases()!.gate!.archivedFreezeWindows.length, 1);
     } finally {
       other.close();
     }
@@ -9713,6 +9837,220 @@ test('release gate quorum routes answer 404 and status stays null without a quor
       404,
       'E_NOT_FOUND',
     );
+  } finally {
+    await ts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('release gate archives deleted managed windows and exposes the aggregated policy over HTTP', async () => {
+  const harness = createPorts({ timeoutMs: 0 });
+  harness.configured.set('ai', '1.0.0');
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-extrel-freeze-archive-http-'));
+  const manifest = join(dir, 'releases.json');
+  const ts = await start({
+    ports: harness.ports,
+    dir,
+    releases: {
+      manifest,
+      gate: {
+        actions: ['updated'],
+        freezeWindows: [{ startAt: 1, endAt: 2 }],
+        rules: [
+          {
+            actions: ['updated'],
+            quorum: 2,
+            freezeWindows: [{ startAt: 1, endAt: 2 }],
+          },
+        ],
+      },
+    },
+  });
+  try {
+    const empty = resultsOf(await call(ts.base, 'GET', '/control/extensions/releases/freeze-windows/archive'))[
+      'archive'
+    ];
+    assert.deepEqual(empty, []);
+
+    const initialPolicy = resultsOf(await call(ts.base, 'GET', '/control/extensions/releases/policy'))[
+      'policy'
+    ] as Record<string, unknown>;
+    assert.deepEqual(initialPolicy, {
+      actions: ['updated'],
+      slots: [],
+      quorum: 1,
+      ttlMs: null,
+      remindBeforeMs: null,
+      escalations: [],
+      freezeWindows: [{ startAt: 1, endAt: 2 }],
+      rules: [
+        {
+          actions: ['updated'],
+          slots: [],
+          quorum: 2,
+          freezeWindows: [{ startAt: 1, endAt: 2 }],
+        },
+      ],
+      sources: {
+        policyWindows: 1,
+        ruleWindows: 1,
+        managedWindows: 0,
+        enabledManagedWindows: 0,
+        archivedWindows: 0,
+        rules: 1,
+      },
+      frozenUntil: null,
+    });
+
+    const allDay = {
+      days: [0, 1, 2, 3, 4, 5, 6],
+      startMinute: 0,
+      endMinute: 1440,
+    };
+    resultsOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/freeze-windows', {
+        id: 'all-day',
+        createdBy: 'ops',
+        window: allDay,
+      }),
+    );
+    resultsOf(
+      await call(ts.base, 'POST', '/control/extensions/releases/freeze-windows', {
+        id: 'off-peak',
+        window: { startAt: 1, endAt: 2 },
+      }),
+    );
+    const toggledResult = await call(
+      ts.base,
+      'PATCH',
+      '/control/extensions/releases/freeze-windows/off-peak',
+      { enabled: false, updatedBy: 'sre' },
+    );
+    assert.equal(
+      (resultsOf(toggledResult)['freezeWindow'] as Record<string, unknown>)['enabled'],
+      false,
+    );
+
+    const policy = resultsOf(await call(ts.base, 'GET', '/control/extensions/releases/policy'))[
+      'policy'
+    ] as Record<string, unknown>;
+    assert.equal(policy['quorum'], 1);
+    assert.deepEqual(policy['freezeWindows'], [{ startAt: 1, endAt: 2 }, allDay]);
+    assert.equal((policy['rules'] as readonly unknown[]).length, 1);
+    assert.deepEqual(policy['sources'], {
+      policyWindows: 1,
+      ruleWindows: 1,
+      managedWindows: 2,
+      enabledManagedWindows: 1,
+      archivedWindows: 0,
+      rules: 1,
+    });
+    assert.equal(typeof policy['frozenUntil'], 'number');
+    assert.ok((policy['frozenUntil'] as number) > Date.now());
+    const status = statusOf(await call(ts.base, 'GET', '/control/extensions/releases'));
+    assert.deepEqual(status.gate?.effectivePolicy, policy);
+    assert.deepEqual(status.gate?.archivedFreezeWindows, []);
+    assert.equal(status.gate?.managedFreezeWindows.length, 2);
+
+    assertProblem(
+      await call(ts.base, 'GET', '/control/extensions/releases/freeze-windows/archive?limit=1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(ts.base, 'GET', '/control/extensions/releases/policy?verbose=1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(
+        ts.base,
+        'DELETE',
+        '/control/extensions/releases/freeze-windows/all-day?limit=1',
+      ),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(
+        ts.base,
+        'DELETE',
+        '/control/extensions/releases/freeze-windows/all-day?archivedBy=',
+      ),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(ts.base, 'DELETE', '/control/extensions/releases/freeze-windows/missing?reason=x'),
+      404,
+      'E_NOT_FOUND',
+    );
+
+    const deleted = resultsOf(
+      await call(
+        ts.base,
+        'DELETE',
+        '/control/extensions/releases/freeze-windows/all-day?archivedBy=sre&reason=month%20end',
+      ),
+    );
+    assert.equal((deleted['freezeWindow'] as Record<string, unknown>)['id'], 'all-day');
+    const deletedReleases = deleted['releases'] as {
+      gate: {
+        archivedFreezeWindows: readonly Record<string, unknown>[];
+        managedFreezeWindows: readonly Record<string, unknown>[];
+      };
+    };
+    assert.equal(deletedReleases.gate.archivedFreezeWindows.length, 1);
+    const archivedAllDay = deletedReleases.gate.archivedFreezeWindows[0]!;
+    assert.equal(archivedAllDay['id'], 'all-day');
+    assert.equal(archivedAllDay['archivedBy'], 'sre');
+    assert.equal(archivedAllDay['reason'], 'month end');
+    assert.equal(typeof archivedAllDay['archivedAt'], 'number');
+    assert.deepEqual(archivedAllDay['window'], allDay);
+    assert.deepEqual(
+      deletedReleases.gate.managedFreezeWindows.map((entry) => entry['id']),
+      ['off-peak'],
+    );
+    assert.deepEqual(
+      resultsOf(await call(ts.base, 'GET', '/control/extensions/releases/freeze-windows/archive'))[
+        'archive'
+      ],
+      [archivedAllDay],
+    );
+
+    const policyAfter = resultsOf(await call(ts.base, 'GET', '/control/extensions/releases/policy'))[
+      'policy'
+    ] as Record<string, unknown>;
+    assert.deepEqual(policyAfter['freezeWindows'], [{ startAt: 1, endAt: 2 }]);
+    assert.equal(policyAfter['frozenUntil'], null);
+    assert.deepEqual(policyAfter['sources'], {
+      policyWindows: 1,
+      ruleWindows: 1,
+      managedWindows: 1,
+      enabledManagedWindows: 0,
+      archivedWindows: 1,
+      rules: 1,
+    });
+
+    resultsOf(await call(ts.base, 'DELETE', '/control/extensions/releases/freeze-windows/off-peak'));
+    const archiveAfter = resultsOf(
+      await call(ts.base, 'GET', '/control/extensions/releases/freeze-windows/archive'),
+    )['archive'] as readonly Record<string, unknown>[];
+    assert.equal(archiveAfter.length, 2);
+    assert.equal(archiveAfter[1]!['id'], 'off-peak');
+    assert.equal('archivedBy' in archiveAfter[1]!, false);
+    assert.equal('reason' in archiveAfter[1]!, false);
+    const onDisk = JSON.parse(readFileSync(join(dir, EXTENSION_RELEASE_FREEZE_WINDOWS_FILE), 'utf8')) as {
+      schema: number;
+      manifest: string;
+      windows: readonly unknown[];
+      archive: readonly unknown[];
+    };
+    assert.equal(onDisk.schema, EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA);
+    assert.equal(onDisk.manifest, manifest);
+    assert.deepEqual(onDisk.windows, []);
+    assert.deepEqual(onDisk.archive, archiveAfter);
   } finally {
     await ts.close();
     rmSync(dir, { recursive: true, force: true });

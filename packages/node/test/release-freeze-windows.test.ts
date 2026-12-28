@@ -7,10 +7,16 @@ import { ConfigError, NovaError } from '../src/errors.ts';
 import {
   EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA,
   ExtensionReleaseFreezeWindowStore,
+  MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE,
   MAX_EXTENSION_RELEASE_FREEZE_WINDOWS,
+  MIN_EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA,
+  appendExtensionReleaseFreezeWindowArchive,
+  cloneExtensionReleaseFreezeWindowArchiveRecord,
   cloneExtensionReleaseFreezeWindowRecord,
+  parseExtensionReleaseFreezeWindowArchiveBody,
   parseExtensionReleaseFreezeWindowCreateBody,
   parseExtensionReleaseFreezeWindowToggleBody,
+  type ExtensionReleaseFreezeWindowArchiveRecord,
   type ExtensionReleaseFreezeWindowRecord,
 } from '../src/http/release-freeze-windows.ts';
 
@@ -213,7 +219,7 @@ test('managed freeze window store reads tolerantly and skips malformed records',
       '[]',
       'null',
       '"text"',
-      JSON.stringify({ schema: 2, manifest, windows: [] }),
+      JSON.stringify({ schema: EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA + 1, manifest, windows: [] }),
       JSON.stringify({ schema: EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA, manifest: '/other', windows: [] }),
       JSON.stringify({ schema: EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA, manifest, windows: {} }),
     ]) {
@@ -384,6 +390,269 @@ test('managed freeze window store updates atomically and reports write failures'
     assert.equal(
       readdirSync(dir).some((name) => name.endsWith('.tmp')),
       false,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('managed freeze window archive body parser is closed and validates metadata', () => {
+  assert.deepEqual(parseExtensionReleaseFreezeWindowArchiveBody(undefined), {});
+  assert.deepEqual(parseExtensionReleaseFreezeWindowArchiveBody({}), {});
+  for (const body of [null, [], 'reason', 5]) {
+    assertValidationError(
+      () => parseExtensionReleaseFreezeWindowArchiveBody(body),
+      /archive metadata must be a JSON object/,
+    );
+  }
+  assertValidationError(
+    () => parseExtensionReleaseFreezeWindowArchiveBody({ archivedBy: 'sre', extra: true }),
+    /archive\.extra is not a supported field/,
+  );
+  for (const archivedBy of ['', 'x'.repeat(65), 5, null]) {
+    assertValidationError(
+      () => parseExtensionReleaseFreezeWindowArchiveBody({ archivedBy }),
+      /archive\.archivedBy must be a non-empty string/,
+    );
+  }
+  for (const reason of ['', 'x'.repeat(257), 5, null]) {
+    assertValidationError(
+      () => parseExtensionReleaseFreezeWindowArchiveBody({ reason }),
+      /archive\.reason must be a non-empty string/,
+    );
+  }
+  assert.deepEqual(parseExtensionReleaseFreezeWindowArchiveBody({ archivedBy: 'sre' }), {
+    archivedBy: 'sre',
+  });
+  assert.deepEqual(parseExtensionReleaseFreezeWindowArchiveBody({ reason: 'month end' }), {
+    reason: 'month end',
+  });
+  assert.deepEqual(
+    parseExtensionReleaseFreezeWindowArchiveBody({ archivedBy: 'sre', reason: 'month end' }),
+    { archivedBy: 'sre', reason: 'month end' },
+  );
+});
+
+test('managed freeze window archive reads tolerantly, prunes and clones', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-freeze-archive-'));
+  const file = join(dir, 'freeze-windows.json');
+  const store = new ExtensionReleaseFreezeWindowStore({ file });
+  const manifest = '/srv/releases.json';
+  try {
+    const legacyWindow: ExtensionReleaseFreezeWindowRecord = {
+      id: 'legacy',
+      window: { startAt: 10, endAt: 20 },
+      enabled: true,
+      createdAt: 5,
+    };
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: MIN_EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA,
+        manifest,
+        windows: [legacyWindow],
+      }),
+      'utf8',
+    );
+    assert.deepEqual(store.read(manifest), [legacyWindow]);
+    assert.deepEqual(store.readArchive(manifest), []);
+
+    for (const raw of [
+      '{',
+      '[]',
+      JSON.stringify({ schema: 0, manifest, windows: [] }),
+      JSON.stringify({ schema: EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA, manifest, windows: [] }),
+      JSON.stringify({ schema: EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA, manifest, windows: {}, archive: [] }),
+    ]) {
+      writeFileSync(file, raw, 'utf8');
+      if (raw.includes('"windows":{}')) {
+        assert.deepEqual(store.read(manifest), []);
+        assert.deepEqual(store.readArchive(manifest), []);
+      }
+    }
+
+    const base = {
+      id: 'archived',
+      window: { days: [1], startMinute: 0, endMinute: 60 },
+      enabled: true,
+      createdAt: 10,
+      archivedAt: 20,
+    };
+    const invalid: unknown[] = [
+      null,
+      'record',
+      [],
+      { ...base, extra: true },
+      { ...base, archivedAt: undefined },
+      { ...base, archivedAt: -1 },
+      { ...base, archivedAt: 1.5 },
+      { ...base, archivedAt: 9 },
+      { ...base, updatedAt: 30, archivedAt: 25 },
+      { ...base, archivedBy: '' },
+      { ...base, archivedBy: 5 },
+      { ...base, archivedBy: 'x'.repeat(65) },
+      { ...base, reason: '' },
+      { ...base, reason: 5 },
+      { ...base, reason: 'x'.repeat(257) },
+      { ...base, window: null },
+      { ...base, id: 'bad id' },
+      { ...base, enabled: 'yes' },
+    ];
+    const full: ExtensionReleaseFreezeWindowArchiveRecord = {
+      ...legacyWindow,
+      label: 'Legacy',
+      createdBy: 'ops',
+      updatedAt: 7,
+      updatedBy: 'sre',
+      archivedAt: 20,
+      archivedBy: 'sre',
+      reason: 'cleanup',
+    };
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA,
+        manifest,
+        windows: [],
+        archive: [...invalid, base, { ...base }, full],
+      }),
+      'utf8',
+    );
+    const archive = store.readArchive(manifest);
+    assert.deepEqual(archive, [base, base, full]);
+    assert.notEqual(archive[0], archive[1]);
+    assert.equal(Object.keys(archive[0]!).includes('archivedBy'), false);
+    assert.equal(Object.keys(archive[0]!).includes('reason'), false);
+
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA,
+        manifest,
+        windows: [],
+        archive: {},
+      }),
+      'utf8',
+    );
+    assert.deepEqual(store.readArchive(manifest), []);
+
+    const many = Array.from({ length: MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE + 3 }, (_, index) => ({
+      id: `a${index}`,
+      window: { startAt: index, endAt: index + 1 },
+      enabled: true,
+      createdAt: index,
+      archivedAt: index + 10,
+    }));
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA,
+        manifest,
+        windows: [],
+        archive: many,
+      }),
+      'utf8',
+    );
+    const retained = store.readArchive(manifest);
+    assert.equal(retained.length, MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE);
+    assert.equal(retained[0]?.id, 'a3');
+    assert.equal(retained.at(-1)?.id, `a${MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE + 2}`);
+
+    const cloned = cloneExtensionReleaseFreezeWindowArchiveRecord(full);
+    assert.deepEqual(cloned, full);
+    assert.notEqual(cloned, full);
+    assert.notEqual(cloned.window, full.window);
+
+    let appended = archive;
+    for (let index = 0; index < MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE + 2; index += 1) {
+      appended = appendExtensionReleaseFreezeWindowArchive(appended, {
+        id: `p${index}`,
+        window: { startAt: index, endAt: index + 1 },
+        enabled: true,
+        createdAt: 0,
+        archivedAt: 1,
+      });
+    }
+    assert.equal(appended.length, MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE);
+    assert.equal(appended[0]?.id, 'p2');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('managed freeze window store updates archive independently of windows', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-freeze-archive-update-'));
+  const file = join(dir, 'freeze-windows.json');
+  const manifest = '/srv/releases.json';
+  const store = new ExtensionReleaseFreezeWindowStore({ file });
+  const first: ExtensionReleaseFreezeWindowRecord = {
+    id: 'first',
+    window: { startAt: 100, endAt: 200 },
+    enabled: true,
+    createdAt: 100,
+  };
+  const archived: ExtensionReleaseFreezeWindowArchiveRecord = {
+    ...first,
+    archivedAt: 300,
+    reason: 'cleanup',
+  };
+  try {
+    store.update(manifest, () => ({ windows: [first], result: null }));
+    assert.deepEqual(store.readArchive(manifest), []);
+
+    const appended = store.update(manifest, (windows, archive) => {
+      assert.deepEqual(windows, [first]);
+      assert.deepEqual(archive, []);
+      return { windows: null, archive: [archived], result: 'archived' };
+    });
+    assert.equal(appended, 'archived');
+    assert.deepEqual(store.read(manifest), [first]);
+    assert.deepEqual(store.readArchive(manifest), [archived]);
+    const onDisk = JSON.parse(readFileSync(file, 'utf8')) as {
+      schema: number;
+      windows: readonly unknown[];
+      archive?: readonly unknown[];
+    };
+    assert.equal(onDisk.schema, EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA);
+    assert.deepEqual(onDisk.archive, [archived]);
+
+    const second: ExtensionReleaseFreezeWindowRecord = {
+      id: 'second',
+      window: { startAt: 1, endAt: 2 },
+      enabled: false,
+      createdAt: 1,
+    };
+    assert.equal(
+      store.update(manifest, (windows) => ({ windows: [...windows, second], result: 'grew' })),
+      'grew',
+    );
+    assert.deepEqual(store.readArchive(manifest), [archived]);
+    assert.deepEqual(store.read(manifest), [first, second]);
+
+    assert.equal(
+      store.update(manifest, (_windows, archive) => ({
+        windows: [second],
+        archive: [...archive, { ...second, archivedAt: 400, archivedBy: 'sre' }],
+        result: 'both',
+      })),
+      'both',
+    );
+    assert.deepEqual(store.read(manifest), [second]);
+    assert.deepEqual(store.readArchive(manifest), [
+      archived,
+      { ...second, archivedAt: 400, archivedBy: 'sre' },
+    ]);
+
+    const blocker = join(dir, 'blocker.txt');
+    writeFileSync(blocker, 'occupied', 'utf8');
+    const unusable = new ExtensionReleaseFreezeWindowStore({
+      file: join(blocker, 'freeze-windows.json'),
+    });
+    assert.throws(
+      () => unusable.update(manifest, () => ({ windows: null, archive: [archived], result: null })),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_EXTENSION_RELEASE_STORE_FAILED',
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

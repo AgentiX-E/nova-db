@@ -92,6 +92,7 @@ import {
   MIN_EXTENSION_RELEASE_GATE_TTL_MS,
   ExtensionReleaseGateStore,
   appendExtensionReleaseGateRecord,
+  applyExtensionReleaseGateManagedWindows,
   cloneExtensionReleaseGateFreezeWindow,
   cloneExtensionReleaseSigningKeyRevocation,
   decideExtensionReleaseGate,
@@ -115,6 +116,8 @@ import {
   replaceExtensionReleaseGateRecord,
   selectExtensionReleaseGateSigningKey,
   signExtensionReleaseGateWebhook,
+  summarizeExtensionReleaseGateEffectivePolicy,
+  summarizeExtensionReleaseGateRule,
   summarizeExtensionReleaseGateSigningKeys,
   type ExtensionReleaseGateAction,
   type ExtensionReleaseGateCallbackBody,
@@ -123,6 +126,7 @@ import {
   type ExtensionReleaseGateDecisionBody,
   type ExtensionReleaseGateDeadLetterReplayResult,
   type ExtensionReleaseGateDocument,
+  type ExtensionReleaseGateEffectivePolicy,
   type ExtensionReleaseGateLeaseSummary,
   type ExtensionReleaseGateNotifySummary,
   type ExtensionReleaseGateQuorumSummary,
@@ -158,9 +162,13 @@ import {
 import {
   ExtensionReleaseFreezeWindowStore,
   MAX_EXTENSION_RELEASE_FREEZE_WINDOWS,
+  appendExtensionReleaseFreezeWindowArchive,
+  cloneExtensionReleaseFreezeWindowArchiveRecord,
   cloneExtensionReleaseFreezeWindowRecord,
+  parseExtensionReleaseFreezeWindowArchiveBody,
   parseExtensionReleaseFreezeWindowCreateBody,
   parseExtensionReleaseFreezeWindowToggleBody,
+  type ExtensionReleaseFreezeWindowArchiveRecord,
   type ExtensionReleaseFreezeWindowRecord,
 } from './release-freeze-windows.ts';
 import {
@@ -707,6 +715,7 @@ interface ExtensionReleaseGateRuntime {
   readonly manifest: string;
   records: ExtensionReleaseGateRecord[];
   windows: ExtensionReleaseFreezeWindowRecord[];
+  archive: ExtensionReleaseFreezeWindowArchiveRecord[];
   revocations: ExtensionReleaseSigningKeyRevocation[];
 }
 
@@ -977,6 +986,7 @@ export {
   type ExtensionReleaseGateChange,
   type ExtensionReleaseGateDecisionBody,
   type ExtensionReleaseGateDocument,
+  type ExtensionReleaseGateEffectivePolicy,
   type ExtensionReleaseGateLeaseSummary,
   type ExtensionReleaseGateNotifySummary,
   type ExtensionReleaseGatePolicy,
@@ -2062,6 +2072,7 @@ export class ExtensionUpgradeSurface {
             manifest,
             records: gateStore === null ? [] : [...gateStore.read(manifest)],
             windows: windowStore === null ? [] : [...windowStore.read(manifest)],
+            archive: windowStore === null ? [] : [...windowStore.readArchive(manifest)],
             revocations: revocationStore === null ? [] : [...revocationStore.read(manifest)],
           };
     this.#release =
@@ -2374,10 +2385,11 @@ export class ExtensionUpgradeSurface {
     return config;
   }
 
-  /** Reload managed freeze windows from the shared checkpoint when configured. */
+  /** Reload managed freeze windows and their archive from the shared checkpoint when configured. */
   #syncReleaseWindows(gate: ExtensionReleaseGateRuntime): void {
     if (gate.windowStore === null) return;
     gate.windows = [...gate.windowStore.read(gate.manifest)];
+    gate.archive = [...gate.windowStore.readArchive(gate.manifest)];
   }
 
   /** Reload signing key revocations from the shared checkpoint when configured. */
@@ -2414,9 +2426,7 @@ export class ExtensionUpgradeSurface {
 
   /** Effective gate policy with enabled managed freeze windows merged in. */
   #effectiveGatePolicy(gate: ExtensionReleaseGateRuntime): ResolvedExtensionReleaseGatePolicy {
-    const managed = gate.windows.filter((record) => record.enabled).map((record) => record.window);
-    if (managed.length === 0) return gate.policy;
-    return { ...gate.policy, freezeWindows: [...gate.policy.freezeWindows, ...managed] };
+    return applyExtensionReleaseGateManagedWindows(gate.policy, gate.windows);
   }
 
   /**
@@ -2455,21 +2465,36 @@ export class ExtensionUpgradeSurface {
    */
   #windowTransaction<T>(
     gate: ExtensionReleaseGateRuntime,
-    mutate: (windows: readonly ExtensionReleaseFreezeWindowRecord[]) => {
-      readonly windows: readonly ExtensionReleaseFreezeWindowRecord[];
+    mutate: (
+      windows: readonly ExtensionReleaseFreezeWindowRecord[],
+      archive: readonly ExtensionReleaseFreezeWindowArchiveRecord[],
+    ) => {
+      readonly windows: readonly ExtensionReleaseFreezeWindowRecord[] | null;
+      readonly archive?: readonly ExtensionReleaseFreezeWindowArchiveRecord[] | null;
       readonly result: T;
     },
   ): T {
     if (gate.windowStore === null) {
-      const outcome = mutate(gate.windows);
-      gate.windows = [...outcome.windows];
+      const outcome = mutate(gate.windows, gate.archive);
+      if (outcome.windows !== null) gate.windows = [...outcome.windows];
+      if (outcome.archive !== undefined && outcome.archive !== null) {
+        gate.archive = [...outcome.archive];
+      }
       return outcome.result;
     }
-    return gate.windowStore.update(gate.manifest, (current) => {
+    return gate.windowStore.update(gate.manifest, (current, archive) => {
       gate.windows = [...current];
-      const outcome = mutate(current);
-      gate.windows = [...outcome.windows];
-      return outcome;
+      gate.archive = [...archive];
+      const outcome = mutate(current, archive);
+      if (outcome.windows !== null) gate.windows = [...outcome.windows];
+      if (outcome.archive !== undefined && outcome.archive !== null) {
+        gate.archive = [...outcome.archive];
+      }
+      return {
+        windows: outcome.windows,
+        archive: outcome.archive ?? null,
+        result: outcome.result,
+      };
     });
   }
 
@@ -2817,28 +2842,16 @@ export class ExtensionUpgradeSurface {
               managedFreezeWindows: this.#releaseGate.windows.map(
                 cloneExtensionReleaseFreezeWindowRecord,
               ),
-              rules: this.#releaseGate.policy.rules.map((rule) => ({
-                actions: [...rule.actions],
-                slots: [...rule.slots],
-                ...(rule.minMajorDelta === undefined ? {} : { minMajorDelta: rule.minMajorDelta }),
-                ...(rule.toMajorAtLeast === undefined ? {} : { toMajorAtLeast: rule.toMajorAtLeast }),
-                ...(rule.entryPatterns === undefined
-                  ? {}
-                  : { entryPatterns: [...rule.entryPatterns] }),
-                ...(rule.fromEntryPatterns === undefined
-                  ? {}
-                  : { fromEntryPatterns: [...rule.fromEntryPatterns] }),
-                ...(rule.condition === undefined ? {} : { condition: rule.condition.source }),
-                quorum: rule.quorum,
-                ...(rule.ttlMs === undefined ? {} : { ttlMs: rule.ttlMs }),
-                ...(rule.freezeWindows === undefined
-                  ? {}
-                  : {
-                      freezeWindows: rule.freezeWindows.map(
-                        cloneExtensionReleaseGateFreezeWindow,
-                      ),
-                    }),
-              })),
+              archivedFreezeWindows: this.#releaseGate.archive.map(
+                cloneExtensionReleaseFreezeWindowArchiveRecord,
+              ),
+              effectivePolicy: summarizeExtensionReleaseGateEffectivePolicy(
+                this.#releaseGate.policy,
+                this.#releaseGate.windows,
+                this.#releaseGate.archive.length,
+                this.#now(),
+              ),
+              rules: this.#releaseGate.policy.rules.map(summarizeExtensionReleaseGateRule),
               approvals: this.#releaseGate.records.map(cloneReleaseGateRecordView),
             },
     };
@@ -2853,6 +2866,34 @@ export class ExtensionUpgradeSurface {
     if (gate === null) return [];
     this.#syncReleaseWindows(gate);
     return gate.windows.map(cloneExtensionReleaseFreezeWindowRecord);
+  }
+
+  /**
+   * List archived managed release freeze windows, oldest first. Returns an
+   * empty list when no approval gate is configured for this surface.
+   */
+  archivedReleaseFreezeWindows(): readonly ExtensionReleaseFreezeWindowArchiveRecord[] {
+    const gate = this.#releaseGate;
+    if (gate === null) return [];
+    this.#syncReleaseWindows(gate);
+    return gate.archive.map(cloneExtensionReleaseFreezeWindowArchiveRecord);
+  }
+
+  /**
+   * Aggregated effective release policy across the static policy, its
+   * conditional rules and the enabled managed freeze windows, or `null` when
+   * no approval gate is configured for this surface.
+   */
+  releasePolicy(): ExtensionReleaseGateEffectivePolicy | null {
+    const gate = this.#releaseGate;
+    if (gate === null) return null;
+    this.#syncReleaseWindows(gate);
+    return summarizeExtensionReleaseGateEffectivePolicy(
+      gate.policy,
+      gate.windows,
+      gate.archive.length,
+      this.#now(),
+    );
   }
 
   /**
@@ -3005,24 +3046,41 @@ export class ExtensionUpgradeSurface {
 
   /**
    * Delete one operator-managed freeze window and return the removed record.
-   * An unknown identifier answers `E_NOT_FOUND`.
+   * The removed window is appended to the bounded archive together with the
+   * archive clock and optional actor/reason metadata; an unknown identifier
+   * answers `E_NOT_FOUND`.
    */
-  deleteReleaseFreezeWindow(windowId: string): ExtensionReleaseFreezeWindowRecord {
+  deleteReleaseFreezeWindow(
+    windowId: string,
+    body?: unknown,
+  ): ExtensionReleaseFreezeWindowRecord {
     const gate = this.#requireReleaseGate();
-    return this.#windowTransaction<ExtensionReleaseFreezeWindowRecord>(gate, (windows) => {
-      const current = windows.find((entry) => entry.id === windowId);
-      if (current === undefined) {
-        throw new NovaError(
-          'E_NOT_FOUND',
-          `extension release freeze window ${windowId} is not known`,
-          { windowId },
-        );
-      }
-      return {
-        windows: windows.filter((entry) => entry.id !== windowId),
-        result: cloneExtensionReleaseFreezeWindowRecord(current),
-      };
-    });
+    const metadata = parseExtensionReleaseFreezeWindowArchiveBody(body);
+    const now = this.#now();
+    return this.#windowTransaction<ExtensionReleaseFreezeWindowRecord>(
+      gate,
+      (windows, archive) => {
+        const current = windows.find((entry) => entry.id === windowId);
+        if (current === undefined) {
+          throw new NovaError(
+            'E_NOT_FOUND',
+            `extension release freeze window ${windowId} is not known`,
+            { windowId },
+          );
+        }
+        const archived: ExtensionReleaseFreezeWindowArchiveRecord = {
+          ...cloneExtensionReleaseFreezeWindowRecord(current),
+          archivedAt: now,
+          ...(metadata.archivedBy === undefined ? {} : { archivedBy: metadata.archivedBy }),
+          ...(metadata.reason === undefined ? {} : { reason: metadata.reason }),
+        };
+        return {
+          windows: windows.filter((entry) => entry.id !== windowId),
+          archive: appendExtensionReleaseFreezeWindowArchive(archive, archived),
+          result: cloneExtensionReleaseFreezeWindowRecord(current),
+        };
+      },
+    );
   }
 
   /**

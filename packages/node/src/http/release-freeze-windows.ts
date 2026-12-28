@@ -14,8 +14,13 @@
  * The control plane addresses a window by a caller-supplied identifier,
  * validates the window with the same parser the static policy uses, supports
  * enabling and disabling without losing the window definition, and deletes
- * windows outright. Reads are tolerant: a missing, malformed or foreign
- * checkpoint answers an empty list and malformed records are skipped.
+ * windows by archiving them. Deleting a window moves its full definition,
+ * update history, archive clock, optional actor and reason into a bounded
+ * archive stored in the same checkpoint, so recent removals stay auditable
+ * instead of disappearing. Reads are tolerant: a missing, malformed or foreign
+ * checkpoint answers an empty list and malformed records are skipped. Schema 2
+ * adds the archive array; schema 1 checkpoints remain readable with an empty
+ * archive.
  */
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -38,11 +43,20 @@ import {
 /** File inside `dataDir` holding operator-managed release freeze windows. */
 export const EXTENSION_RELEASE_FREEZE_WINDOWS_FILE = 'extension-release-freeze-windows.json';
 
-/** Checkpoint schema version written to disk. */
-export const EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA = 1;
+/** Checkpoint schema version written to disk (schema 2 adds the archive). */
+export const EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA = 2;
+
+/** Oldest checkpoint schema this store still reads. */
+export const MIN_EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA = 1;
 
 /** Newest managed freeze windows kept in memory and on disk. */
 export const MAX_EXTENSION_RELEASE_FREEZE_WINDOWS = 64;
+
+/** Newest archived freeze windows retained in memory and on disk. */
+export const MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE = 128;
+
+/** Longest reason recorded when a managed freeze window is archived. */
+export const MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE_REASON_LENGTH = 256;
 
 /** Longest managed freeze window identifier a control request may declare. */
 export const MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ID_LENGTH = 64;
@@ -92,6 +106,24 @@ export interface ExtensionReleaseFreezeWindowRecord {
   readonly updatedBy?: string;
 }
 
+/** Archived managed freeze window keeping its full definition and removal facts. */
+export interface ExtensionReleaseFreezeWindowArchiveRecord extends ExtensionReleaseFreezeWindowRecord {
+  /** Epoch ms when the window was archived. */
+  readonly archivedAt: number;
+  /** Actor that archived the window, when named by the request. */
+  readonly archivedBy?: string;
+  /** Operator-supplied archive reason, when given. */
+  readonly reason?: string;
+}
+
+/** Optional archive metadata accepted when deleting one managed freeze window. */
+export interface ExtensionReleaseFreezeWindowArchiveBody {
+  /** Actor archiving the window. */
+  readonly archivedBy?: string;
+  /** Operator-supplied archive reason. */
+  readonly reason?: string;
+}
+
 /** On-disk document persisting managed freeze windows of one manifest. */
 export interface ExtensionReleaseFreezeWindowDocument {
   readonly schema: number;
@@ -99,6 +131,8 @@ export interface ExtensionReleaseFreezeWindowDocument {
   readonly manifest: string;
   /** Managed freeze windows, oldest first. */
   readonly windows: readonly ExtensionReleaseFreezeWindowRecord[];
+  /** Archived managed freeze windows, oldest first (schema 2 and newer). */
+  readonly archive?: readonly ExtensionReleaseFreezeWindowArchiveRecord[];
 }
 
 export interface ExtensionReleaseFreezeWindowStoreOptions {
@@ -112,8 +146,10 @@ export interface ExtensionReleaseFreezeWindowStoreOptions {
 
 /** Outcome of one locked read-modify-write of the managed freeze window ledger. */
 export interface ExtensionReleaseFreezeWindowStoreUpdate<T> {
-  /** New windows, or `null` to leave the checkpoint unchanged. */
+  /** New windows, or `null` to leave the stored window list unchanged. */
   readonly windows: readonly ExtensionReleaseFreezeWindowRecord[] | null;
+  /** New archive, or `null`/omitted to leave the stored archive unchanged. */
+  readonly archive?: readonly ExtensionReleaseFreezeWindowArchiveRecord[] | null;
   /** Value returned to the caller. */
   readonly result: T;
 }
@@ -134,6 +170,8 @@ export interface ExtensionReleaseFreezeWindowToggleBody {
 
 const CREATE_BODY_KEYS = new Set(['id', 'window', 'label', 'createdBy']);
 const TOGGLE_BODY_KEYS = new Set(['enabled', 'updatedBy']);
+const ARCHIVE_BODY_KEYS = new Set(['archivedBy', 'reason']);
+const ARCHIVE_RECORD_KEYS = new Set(['archivedAt', 'archivedBy', 'reason']);
 const STORED_RECORD_KEYS = new Set([
   'id',
   'window',
@@ -175,6 +213,16 @@ function optionalActor(value: unknown, field: string): string | undefined {
   if (value === undefined) return undefined;
   if (!isNonEmptyString(value) || value.length > MAX_FREEZE_WINDOW_ACTOR_LENGTH) {
     invalid(`${field} must be a non-empty string of at most ${MAX_FREEZE_WINDOW_ACTOR_LENGTH} characters`);
+  }
+  return value;
+}
+
+function optionalReason(value: unknown, field: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (!isNonEmptyString(value) || value.length > MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE_REASON_LENGTH) {
+    invalid(
+      `${field} must be a non-empty string of at most ${MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE_REASON_LENGTH} characters`,
+    );
   }
   return value;
 }
@@ -251,6 +299,63 @@ function parseStoredFreezeWindowRecord(value: unknown): ExtensionReleaseFreezeWi
   };
 }
 
+/** Deep-clone one archived freeze window record for callers and checkpoints. */
+export function cloneExtensionReleaseFreezeWindowArchiveRecord(
+  record: ExtensionReleaseFreezeWindowArchiveRecord,
+): ExtensionReleaseFreezeWindowArchiveRecord {
+  return {
+    ...cloneExtensionReleaseFreezeWindowRecord(record),
+    archivedAt: record.archivedAt,
+    ...(record.archivedBy === undefined ? {} : { archivedBy: record.archivedBy }),
+    ...(record.reason === undefined ? {} : { reason: record.reason }),
+  };
+}
+
+function parseStoredArchiveRecord(
+  value: unknown,
+): ExtensionReleaseFreezeWindowArchiveRecord | null {
+  if (!isPlainObject(value)) return null;
+  const archivedAt = value['archivedAt'];
+  const archivedBy = value['archivedBy'];
+  const reason = value['reason'];
+  if (!isSafeNonNegativeInteger(archivedAt)) return null;
+  if (
+    archivedBy !== undefined &&
+    (!isNonEmptyString(archivedBy) || archivedBy.length > MAX_FREEZE_WINDOW_ACTOR_LENGTH)
+  ) {
+    return null;
+  }
+  if (
+    reason !== undefined &&
+    (!isNonEmptyString(reason) ||
+      reason.length > MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE_REASON_LENGTH)
+  ) {
+    return null;
+  }
+  const base: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (!ARCHIVE_RECORD_KEYS.has(key)) base[key] = entry;
+  }
+  const record = parseStoredFreezeWindowRecord(base);
+  if (record === null) return null;
+  if (archivedAt < record.createdAt) return null;
+  if (record.updatedAt !== undefined && archivedAt < record.updatedAt) return null;
+  return {
+    ...record,
+    archivedAt,
+    ...(archivedBy === undefined ? {} : { archivedBy }),
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+/** Append one archived window, keeping the newest `MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE`. */
+export function appendExtensionReleaseFreezeWindowArchive(
+  archive: readonly ExtensionReleaseFreezeWindowArchiveRecord[],
+  record: ExtensionReleaseFreezeWindowArchiveRecord,
+): ExtensionReleaseFreezeWindowArchiveRecord[] {
+  return [...archive, record].slice(-MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE);
+}
+
 /** Validate one `POST /control/extensions/releases/freeze-windows` body. */
 export function parseExtensionReleaseFreezeWindowCreateBody(
   body: unknown,
@@ -295,6 +400,23 @@ export function parseExtensionReleaseFreezeWindowToggleBody(
   return { enabled, ...(updatedBy === undefined ? {} : { updatedBy }) };
 }
 
+/** Validate optional archive metadata passed when deleting a managed window. */
+export function parseExtensionReleaseFreezeWindowArchiveBody(
+  body: unknown,
+): ExtensionReleaseFreezeWindowArchiveBody {
+  if (body === undefined) return {};
+  if (!isPlainObject(body)) invalid('archive metadata must be a JSON object');
+  for (const key of Object.keys(body)) {
+    if (!ARCHIVE_BODY_KEYS.has(key)) invalid(`archive.${key} is not a supported field`);
+  }
+  const archivedBy = optionalActor(body['archivedBy'], 'archive.archivedBy');
+  const reason = optionalReason(body['reason'], 'archive.reason');
+  return {
+    ...(archivedBy === undefined ? {} : { archivedBy }),
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
 /** Durable shared ledger of operator-managed release freeze windows. */
 export class ExtensionReleaseFreezeWindowStore {
   readonly #file: string;
@@ -323,22 +445,31 @@ export class ExtensionReleaseFreezeWindowStore {
     );
   }
 
-  /**
-   * Read managed freeze windows for one manifest path, oldest first. Returns
-   * an empty list for a missing, malformed or foreign checkpoint.
-   */
-  read(manifest: string): readonly ExtensionReleaseFreezeWindowRecord[] {
+  #readDocument(manifest: string): {
+    readonly windows: readonly ExtensionReleaseFreezeWindowRecord[];
+    readonly archive: readonly ExtensionReleaseFreezeWindowArchiveRecord[];
+  } {
+    const empty = {
+      windows: [] as readonly ExtensionReleaseFreezeWindowRecord[],
+      archive: [] as readonly ExtensionReleaseFreezeWindowArchiveRecord[],
+    };
     let parsed: unknown;
     try {
       parsed = JSON.parse(readFileSync(this.#file, 'utf8'));
     } catch {
-      return [];
+      return empty;
     }
-    if (!isPlainObject(parsed)) return [];
-    if (parsed['schema'] !== EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA) return [];
-    if (parsed['manifest'] !== manifest) return [];
+    if (!isPlainObject(parsed)) return empty;
+    const schema = parsed['schema'];
+    if (
+      schema !== MIN_EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA &&
+      schema !== EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA
+    ) {
+      return empty;
+    }
+    if (parsed['manifest'] !== manifest) return empty;
     const windows = parsed['windows'];
-    if (!Array.isArray(windows)) return [];
+    if (!Array.isArray(windows)) return empty;
     const kept: ExtensionReleaseFreezeWindowRecord[] = [];
     const seen = new Set<string>();
     for (const rawWindow of windows) {
@@ -347,22 +478,59 @@ export class ExtensionReleaseFreezeWindowStore {
       seen.add(record.id);
       kept.push(record);
     }
-    return kept
-      .slice(-MAX_EXTENSION_RELEASE_FREEZE_WINDOWS)
-      .map(cloneExtensionReleaseFreezeWindowRecord);
+    const archive: ExtensionReleaseFreezeWindowArchiveRecord[] = [];
+    const rawArchive = parsed['archive'];
+    if (Array.isArray(rawArchive)) {
+      for (const rawRecord of rawArchive) {
+        const record = parseStoredArchiveRecord(rawRecord);
+        if (record !== null) archive.push(record);
+      }
+    }
+    return {
+      windows: kept
+        .slice(-MAX_EXTENSION_RELEASE_FREEZE_WINDOWS)
+        .map(cloneExtensionReleaseFreezeWindowRecord),
+      archive: archive
+        .slice(-MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE)
+        .map(cloneExtensionReleaseFreezeWindowArchiveRecord),
+    };
   }
 
   /**
-   * Atomically replace the checkpoint with the given windows, oldest first.
-   * Returns `false` instead of throwing when the destination cannot be written.
+   * Read managed freeze windows for one manifest path, oldest first. Returns
+   * an empty list for a missing, malformed or foreign checkpoint.
    */
-  write(manifest: string, windows: readonly ExtensionReleaseFreezeWindowRecord[]): boolean {
+  read(manifest: string): readonly ExtensionReleaseFreezeWindowRecord[] {
+    return this.#readDocument(manifest).windows;
+  }
+
+  /**
+   * Read archived managed freeze windows for one manifest path, oldest first.
+   * Schema 1 checkpoints and unreadable files answer an empty archive.
+   */
+  readArchive(manifest: string): readonly ExtensionReleaseFreezeWindowArchiveRecord[] {
+    return this.#readDocument(manifest).archive;
+  }
+
+  /**
+   * Atomically replace the checkpoint with the given windows and archive, both
+   * oldest first. Returns `false` instead of throwing when the destination
+   * cannot be written.
+   */
+  write(
+    manifest: string,
+    windows: readonly ExtensionReleaseFreezeWindowRecord[],
+    archive: readonly ExtensionReleaseFreezeWindowArchiveRecord[] = [],
+  ): boolean {
     const document: ExtensionReleaseFreezeWindowDocument = {
       schema: EXTENSION_RELEASE_FREEZE_WINDOWS_SCHEMA,
       manifest,
       windows: windows
         .slice(-MAX_EXTENSION_RELEASE_FREEZE_WINDOWS)
         .map(cloneExtensionReleaseFreezeWindowRecord),
+      archive: archive
+        .slice(-MAX_EXTENSION_RELEASE_FREEZE_WINDOW_ARCHIVE)
+        .map(cloneExtensionReleaseFreezeWindowArchiveRecord),
     };
     const directory = dirname(this.#file);
     freezeWindowTemporarySequence += 1;
@@ -387,15 +555,17 @@ export class ExtensionReleaseFreezeWindowStore {
 
   /**
    * Run one read-modify-write cycle against the shared checkpoint under the
-   * cross-process ledger lock. The callback sees the latest windows any node
-   * wrote; returning `null` windows skips the write, otherwise the checkpoint
-   * is atomically replaced before the result is returned. Lock or write
-   * failures raise the retryable `E_EXTENSION_RELEASE_STORE_FAILED`.
+   * cross-process ledger lock. The callback sees the latest windows and
+   * archive any node wrote; returning `null` windows or `null`/omitted archive
+   * leaves that half unchanged, otherwise the checkpoint is atomically
+   * replaced before the result is returned. Lock or write failures raise the
+   * retryable `E_EXTENSION_RELEASE_STORE_FAILED`.
    */
   update<T>(
     manifest: string,
     mutate: (
       windows: readonly ExtensionReleaseFreezeWindowRecord[],
+      archive: readonly ExtensionReleaseFreezeWindowArchiveRecord[],
     ) => ExtensionReleaseFreezeWindowStoreUpdate<T>,
   ): T {
     return withExtensionLedgerLock(
@@ -407,13 +577,24 @@ export class ExtensionReleaseFreezeWindowStore {
         label: 'extension release freeze window ledger',
       },
       () => {
-        const outcome = mutate(this.read(manifest));
-        if (outcome.windows !== null && !this.write(manifest, outcome.windows)) {
-          throw new NovaError(
-            'E_EXTENSION_RELEASE_STORE_FAILED',
-            `extension release freeze window ledger ${this.#file} could not be written`,
-            { file: this.#file, manifest },
-          );
+        const current = this.#readDocument(manifest);
+        const outcome = mutate(current.windows, current.archive);
+        const windowsChanged = outcome.windows !== null;
+        const archiveChanged = outcome.archive !== undefined && outcome.archive !== null;
+        if (windowsChanged || archiveChanged) {
+          const nextWindows =
+            outcome.windows === null ? current.windows : outcome.windows;
+          const nextArchive =
+            outcome.archive === undefined || outcome.archive === null
+              ? current.archive
+              : outcome.archive;
+          if (!this.write(manifest, nextWindows, nextArchive)) {
+            throw new NovaError(
+              'E_EXTENSION_RELEASE_STORE_FAILED',
+              `extension release freeze window ledger ${this.#file} could not be written`,
+              { file: this.#file, manifest },
+            );
+          }
         }
         return outcome.result;
       },

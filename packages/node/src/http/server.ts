@@ -209,6 +209,7 @@ const ITEMS_QUERY_KEYS = new Set(['partitionValue', 'sortFrom', 'sortTo', 'order
 const LIST_TABLES_QUERY_KEYS = new Set(['cursor', 'limit']);
 const ITEM_QUERY_KEYS = new Set(['sortKey']);
 const NO_QUERY_KEYS: ReadonlySet<string> = new Set();
+const FREEZE_WINDOW_ARCHIVE_QUERY_KEYS: ReadonlySet<string> = new Set(['archivedBy', 'reason']);
 const VIEW_LIST_QUERY_KEYS = new Set(['cursor', 'limit']);
 const CANDIDATES_QUERY_KEYS = new Set(['cursor', 'limit']);
 const JOBS_QUERY_KEYS = new Set(['cursor', 'limit', 'state', 'kind']);
@@ -2805,6 +2806,18 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 200, results: { freezeWindows }, applied: engine.lsn };
   });
 
+  router.add('GET', '/control/extensions/releases/freeze-windows/archive', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const archive = releaseSurface().archivedReleaseFreezeWindows();
+    return { status: 200, results: { archive }, applied: engine.lsn };
+  });
+
+  router.add('GET', '/control/extensions/releases/policy', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const policy = releaseSurface().releasePolicy();
+    return { status: 200, results: { policy }, applied: engine.lsn };
+  });
+
   router.add('POST', '/control/extensions/releases/freeze-windows', (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const surface = releaseSurface();
@@ -2835,9 +2848,14 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     'DELETE',
     '/control/extensions/releases/freeze-windows/:windowId',
     (params, ctx) => {
-      checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+      checkQueryKeys(ctx.url, FREEZE_WINDOW_ARCHIVE_QUERY_KEYS);
       const surface = releaseSurface();
-      const freezeWindow = surface.deleteReleaseFreezeWindow(params.windowId!);
+      const archivedBy = ctx.url.searchParams.get('archivedBy');
+      const reason = ctx.url.searchParams.get('reason');
+      const freezeWindow = surface.deleteReleaseFreezeWindow(params.windowId!, {
+        ...(archivedBy === null ? {} : { archivedBy }),
+        ...(reason === null ? {} : { reason }),
+      });
       return {
         status: 200,
         results: { freezeWindow, releases: surface.releases() },

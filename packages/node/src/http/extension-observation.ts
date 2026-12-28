@@ -26,6 +26,8 @@ import type {
   WorkbenchExtensionReleaseApprovalObservation,
   WorkbenchExtensionReleaseDeclarationObservation,
   WorkbenchExtensionReleaseDiffObservation,
+  WorkbenchExtensionReleaseArchivedFreezeWindowObservation,
+  WorkbenchExtensionReleaseEffectivePolicyObservation,
   WorkbenchExtensionReleaseGateFreezeWindowObservation,
   WorkbenchExtensionReleaseGateLeaseObservation,
   WorkbenchExtensionReleaseGateNotifyObservation,
@@ -553,6 +555,48 @@ function projectReleaseGateRule(
   };
 }
 
+function projectArchivedFreezeWindow(
+  record: ExtensionReleaseGateSummary['archivedFreezeWindows'][number],
+): WorkbenchExtensionReleaseArchivedFreezeWindowObservation {
+  return {
+    id: record.id,
+    label: record.label ?? null,
+    enabled: record.enabled,
+    createdAt: record.createdAt,
+    createdBy: record.createdBy ?? null,
+    updatedAt: record.updatedAt ?? null,
+    updatedBy: record.updatedBy ?? null,
+    archivedAt: record.archivedAt,
+    archivedBy: record.archivedBy ?? null,
+    reason: record.reason ?? null,
+    window: projectReleaseGateFreezeWindow(record.window),
+  };
+}
+
+function projectEffectivePolicy(
+  policy: ExtensionReleaseGateSummary['effectivePolicy'],
+): WorkbenchExtensionReleaseEffectivePolicyObservation {
+  return {
+    actions: [...policy.actions],
+    slots: [...policy.slots],
+    quorum: policy.quorum,
+    ttlMs: policy.ttlMs,
+    remindBeforeMs: policy.remindBeforeMs,
+    escalations: policy.escalations.map((step) => ({ beforeMs: step.beforeMs })),
+    freezeWindows: policy.freezeWindows.map(projectReleaseGateFreezeWindow),
+    rules: policy.rules.map(projectReleaseGateRule),
+    sources: {
+      policyWindows: policy.sources.policyWindows,
+      ruleWindows: policy.sources.ruleWindows,
+      managedWindows: policy.sources.managedWindows,
+      enabledManagedWindows: policy.sources.enabledManagedWindows,
+      archivedWindows: policy.sources.archivedWindows,
+      rules: policy.sources.rules,
+    },
+    frozenUntil: policy.frozenUntil,
+  };
+}
+
 function projectReleaseGate(
   gate: ExtensionReleaseGateSummary | null,
 ): WorkbenchExtensionReleaseGateObservation | null {
@@ -650,6 +694,8 @@ function projectReleaseGate(
       updatedBy: record.updatedBy ?? null,
       window: projectReleaseGateFreezeWindow(record.window),
     })),
+    archivedFreezeWindows: gate.archivedFreezeWindows.map(projectArchivedFreezeWindow),
+    effectivePolicy: projectEffectivePolicy(gate.effectivePolicy),
     rules: gate.rules.map(projectReleaseGateRule),
     approvals: gate.approvals.map(projectReleaseApproval),
   };

@@ -765,6 +765,48 @@ export interface WorkbenchExtensionReleaseManagedFreezeWindowObservation {
   readonly window: WorkbenchExtensionReleaseGateFreezeWindowObservation;
 }
 
+/** One archived operator-managed release freeze window retained in the ledger. */
+export interface WorkbenchExtensionReleaseArchivedFreezeWindowObservation {
+  readonly id: string;
+  readonly label: string | null;
+  readonly enabled: boolean;
+  readonly createdAt: number;
+  readonly createdBy: string | null;
+  readonly updatedAt: number | null;
+  readonly updatedBy: string | null;
+  /** Epoch ms when the window was archived. */
+  readonly archivedAt: number;
+  /** Actor that archived the window, or `null` when unnamed. */
+  readonly archivedBy: string | null;
+  /** Operator-supplied archive reason, or `null` when none was given. */
+  readonly reason: string | null;
+  readonly window: WorkbenchExtensionReleaseGateFreezeWindowObservation;
+}
+
+/** Origin counts of the aggregated effective release policy. */
+export interface WorkbenchExtensionReleasePolicySourceObservation {
+  readonly policyWindows: number;
+  readonly ruleWindows: number;
+  readonly managedWindows: number;
+  readonly enabledManagedWindows: number;
+  readonly archivedWindows: number;
+  readonly rules: number;
+}
+
+/** Effective release policy aggregated across static, rule and managed sources. */
+export interface WorkbenchExtensionReleaseEffectivePolicyObservation {
+  readonly actions: readonly WorkbenchExtensionReleaseApprovalAction[];
+  readonly slots: readonly string[];
+  readonly quorum: number;
+  readonly ttlMs: number | null;
+  readonly remindBeforeMs: number | null;
+  readonly escalations: readonly WorkbenchExtensionReleaseGateEscalationObservation[];
+  readonly freezeWindows: readonly WorkbenchExtensionReleaseGateFreezeWindowObservation[];
+  readonly rules: readonly WorkbenchExtensionReleaseGateRuleObservation[];
+  readonly sources: WorkbenchExtensionReleasePolicySourceObservation;
+  readonly frozenUntil: number | null;
+}
+
 /** Automatic redrive policy for dead-lettered deliveries. */
 export interface WorkbenchExtensionReleaseGateDeadLetterRedriveObservation {
   readonly delayMs: number;
@@ -875,6 +917,10 @@ export interface WorkbenchExtensionReleaseGateObservation {
   readonly freezeWindows: readonly WorkbenchExtensionReleaseGateFreezeWindowObservation[];
   /** Operator-managed freeze windows stored in the shared control-plane ledger. */
   readonly managedFreezeWindows: readonly WorkbenchExtensionReleaseManagedFreezeWindowObservation[];
+  /** Archived managed freeze windows retained by the shared ledger, oldest first. */
+  readonly archivedFreezeWindows: readonly WorkbenchExtensionReleaseArchivedFreezeWindowObservation[];
+  /** Aggregated effective policy across static, rule and managed sources. */
+  readonly effectivePolicy: WorkbenchExtensionReleaseEffectivePolicyObservation;
   /** Conditional rules that can widen the gate or raise its quorum. */
   readonly rules: readonly WorkbenchExtensionReleaseGateRuleObservation[];
   readonly approvals: readonly WorkbenchExtensionReleaseApprovalObservation[];

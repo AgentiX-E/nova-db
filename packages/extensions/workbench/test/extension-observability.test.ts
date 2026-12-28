@@ -142,6 +142,26 @@ function sampleReleaseGate(): WorkbenchExtensionReleaseGateObservation {
     notify: null,
     quorumLedger: null,
     managedFreezeWindows: [],
+    archivedFreezeWindows: [],
+    effectivePolicy: {
+      actions: ['added', 'updated'],
+      slots: ['ai'],
+      quorum: 2,
+      ttlMs: 30000,
+      remindBeforeMs: 3000,
+      escalations: [{ beforeMs: 20000 }],
+      freezeWindows: [],
+      rules: [],
+      sources: {
+        policyWindows: 0,
+        ruleWindows: 0,
+        managedWindows: 0,
+        enabledManagedWindows: 0,
+        archivedWindows: 0,
+        rules: 0,
+      },
+      frozenUntil: null,
+    },
     freezeWindows: [
       {
         days: [0, 6],

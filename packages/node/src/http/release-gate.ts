@@ -59,7 +59,10 @@ import {
   type ReleaseGateConditionFacts,
 } from './release-gate-condition.ts';
 import type { ExtensionLedgerQuorumSummary } from './extension-ledger-quorum.ts';
-import type { ExtensionReleaseFreezeWindowRecord } from './release-freeze-windows.ts';
+import type {
+  ExtensionReleaseFreezeWindowArchiveRecord,
+  ExtensionReleaseFreezeWindowRecord,
+} from './release-freeze-windows.ts';
 
 /** File inside `dataDir` holding release manifest approval records. */
 export const EXTENSION_RELEASE_GATE_FILE = 'extension-release-gate.json';
@@ -914,6 +917,43 @@ export interface ExtensionReleaseGateQuorumVoteBody {
   readonly reason?: string;
 }
 
+/** Origin counts of the aggregated effective release policy. */
+export interface ExtensionReleasePolicySources {
+  /** Freeze windows declared statically on the policy. */
+  readonly policyWindows: number;
+  /** Freeze windows declared on conditional rules. */
+  readonly ruleWindows: number;
+  /** Operator-managed freeze windows present in the ledger. */
+  readonly managedWindows: number;
+  /** Operator-managed freeze windows currently enabled. */
+  readonly enabledManagedWindows: number;
+  /** Archived managed freeze windows retained in the ledger. */
+  readonly archivedWindows: number;
+  /** Conditional rules declared on the policy. */
+  readonly rules: number;
+}
+
+/**
+ * Effective release policy aggregated from every source: the static policy
+ * (base fields, freeze windows, conditional rules) and the enabled managed
+ * freeze windows from the shared control-plane ledger. `frozenUntil` is the
+ * latest end among policy and managed freeze windows active at the summary
+ * clock regardless of their slot scope, or `null` when none is active;
+ * rule-scoped windows are listed per rule and evaluated per change.
+ */
+export interface ExtensionReleaseGateEffectivePolicy {
+  readonly actions: readonly ExtensionReleaseGateAction[];
+  readonly slots: readonly string[];
+  readonly quorum: number;
+  readonly ttlMs: number | null;
+  readonly remindBeforeMs: number | null;
+  readonly escalations: readonly ExtensionReleaseGateEscalationStep[];
+  readonly freezeWindows: readonly ExtensionReleaseGateFreezeWindow[];
+  readonly rules: readonly ExtensionReleaseGateRuleSummary[];
+  readonly sources: ExtensionReleasePolicySources;
+  readonly frozenUntil: number | null;
+}
+
 export interface ExtensionReleaseGateSummary {
   readonly actions: readonly ExtensionReleaseGateAction[];
   readonly slots: readonly string[];
@@ -949,6 +989,10 @@ export interface ExtensionReleaseGateSummary {
   readonly quorumLedger: ExtensionReleaseGateQuorumSummary | null;
   /** Operator-managed freeze windows stored in the shared control-plane ledger. */
   readonly managedFreezeWindows: readonly ExtensionReleaseFreezeWindowRecord[];
+  /** Archived managed freeze windows retained by the shared ledger, oldest first. */
+  readonly archivedFreezeWindows: readonly ExtensionReleaseFreezeWindowArchiveRecord[];
+  /** Aggregated effective policy across static, rule and managed sources. */
+  readonly effectivePolicy: ExtensionReleaseGateEffectivePolicy;
   /** Conditional rules that can widen the gate or raise its quorum. */
   readonly rules: readonly ExtensionReleaseGateRuleSummary[];
   readonly approvals: readonly ExtensionReleaseGateRecord[];
@@ -1524,6 +1568,86 @@ export function extensionReleaseGateFrozenUntil(
     if (until === null || end > until) until = end;
   }
   return until;
+}
+
+/** Serialize one resolved conditional rule into its summary view. */
+export function summarizeExtensionReleaseGateRule(
+  rule: ResolvedExtensionReleaseGateRule,
+): ExtensionReleaseGateRuleSummary {
+  return {
+    actions: [...rule.actions],
+    slots: [...rule.slots],
+    ...(rule.minMajorDelta === undefined ? {} : { minMajorDelta: rule.minMajorDelta }),
+    ...(rule.toMajorAtLeast === undefined ? {} : { toMajorAtLeast: rule.toMajorAtLeast }),
+    ...(rule.entryPatterns === undefined ? {} : { entryPatterns: [...rule.entryPatterns] }),
+    ...(rule.fromEntryPatterns === undefined
+      ? {}
+      : { fromEntryPatterns: [...rule.fromEntryPatterns] }),
+    ...(rule.condition === undefined ? {} : { condition: rule.condition.source }),
+    quorum: rule.quorum,
+    ...(rule.ttlMs === undefined ? {} : { ttlMs: rule.ttlMs }),
+    ...(rule.freezeWindows === undefined
+      ? {}
+      : { freezeWindows: rule.freezeWindows.map(cloneExtensionReleaseGateFreezeWindow) }),
+  };
+}
+
+/**
+ * Merge the enabled managed freeze windows of the shared ledger into the
+ * static policy. Disabled managed windows and archived windows never
+ * participate. The input policy is returned unchanged when no managed window
+ * is enabled.
+ */
+export function applyExtensionReleaseGateManagedWindows(
+  policy: ResolvedExtensionReleaseGatePolicy,
+  managed: readonly {
+    readonly enabled: boolean;
+    readonly window: ExtensionReleaseGateFreezeWindow;
+  }[],
+): ResolvedExtensionReleaseGatePolicy {
+  const enabled = managed
+    .filter((record) => record.enabled)
+    .map((record) => cloneExtensionReleaseGateFreezeWindow(record.window));
+  if (enabled.length === 0) return policy;
+  return { ...policy, freezeWindows: [...policy.freezeWindows, ...enabled] };
+}
+
+/**
+ * Aggregate the static policy, its conditional rules and the shared managed
+ * freeze window ledger into one effective policy view. `archivedCount` is the
+ * number of archived managed windows retained by the ledger at `now`.
+ */
+export function summarizeExtensionReleaseGateEffectivePolicy(
+  policy: ResolvedExtensionReleaseGatePolicy,
+  managed: readonly {
+    readonly enabled: boolean;
+    readonly window: ExtensionReleaseGateFreezeWindow;
+  }[],
+  archivedCount: number,
+  now: number,
+): ExtensionReleaseGateEffectivePolicy {
+  const effective = applyExtensionReleaseGateManagedWindows(policy, managed);
+  let ruleWindows = 0;
+  for (const rule of policy.rules) ruleWindows += rule.freezeWindows?.length ?? 0;
+  return {
+    actions: [...effective.actions],
+    slots: [...effective.slots],
+    quorum: effective.quorum,
+    ttlMs: effective.ttlMs ?? null,
+    remindBeforeMs: effective.remindBeforeMs ?? null,
+    escalations: effective.escalations.map((step) => ({ beforeMs: step.beforeMs })),
+    freezeWindows: effective.freezeWindows.map(cloneExtensionReleaseGateFreezeWindow),
+    rules: effective.rules.map(summarizeExtensionReleaseGateRule),
+    sources: {
+      policyWindows: policy.freezeWindows.length,
+      ruleWindows,
+      managedWindows: managed.length,
+      enabledManagedWindows: managed.filter((record) => record.enabled).length,
+      archivedWindows: archivedCount,
+      rules: policy.rules.length,
+    },
+    frozenUntil: extensionReleaseGateFrozenUntil(effective.freezeWindows, now),
+  };
 }
 
 function parseGateRule(value: unknown, path: string): ResolvedExtensionReleaseGateRule {
