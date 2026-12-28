@@ -6710,6 +6710,81 @@ document faces over committed ontology records, with an `ontology` startup block
   diffs, the D-O3 experiment coverage gates, real-endpoint ablations and protocol E2E matrix CI gates, the
   upstream 3.3.0 live Raft assembler, RIF entailment, public G8 leaderboards and the npm release remain open.
 
+## D-N6dl corrections (multi-writer quorum ledger for release-gate decisions)
+
+- **Quorum module.** `packages/node/src/http/extension-ledger-quorum.ts` (re-exported from `index.ts`) adds a durable
+  multi-writer quorum document beside a ledger file: `EXTENSION_LEDGER_QUORUM_SCHEMA` (1),
+  `EXTENSION_LEDGER_QUORUM_SUFFIX` (`.quorum`), `MIN_EXTENSION_LEDGER_QUORUM` (2), `MAX_EXTENSION_LEDGER_QUORUM` (10),
+  `MAX_EXTENSION_LEDGER_QUORUM_WRITERS` (16), `MAX_EXTENSION_LEDGER_QUORUM_PROPOSALS` (64),
+  `MAX_EXTENSION_LEDGER_QUORUM_SUMMARY_PROPOSALS` (8), `DEFAULT_EXTENSION_LEDGER_QUORUM_TTL_MS` (300000),
+  `MIN_EXTENSION_LEDGER_QUORUM_TTL_MS` (1000), `MAX_EXTENSION_LEDGER_QUORUM_TTL_MS` (604800000),
+  `MAX_EXTENSION_LEDGER_QUORUM_PAYLOAD_LENGTH` (16384), `MAX_EXTENSION_LEDGER_QUORUM_REASON_LENGTH` (256),
+  `EXTENSION_LEDGER_QUORUM_KIND_PATTERN`, `EXTENSION_LEDGER_QUORUM_WRITER_ID_PATTERN`,
+  `EXTENSION_LEDGER_QUORUM_DECISIONS` (`approve`, `reject`) and `EXTENSION_LEDGER_QUORUM_PROPOSAL_STATES`
+  (`pending`, `committed`, `rejected`, `expired`, `stale`). `parseExtensionLedgerQuorumOption(value, path, allowFile?)`
+  validates the closed `{ writerId, quorum?, writers?, ttlMs? }` shape: `quorum` is an integer in 2..10 (default 2),
+  `writers` lists 1..16 unique writer ids and must include `writerId` (default `[writerId]`), and `ttlMs` is an integer in
+  1000..604800000 (default 300000); only the surface option may carry `file`. `readExtensionLedgerQuorum` tolerantly
+  collapses malformed, duplicate or out-of-bounds proposals and votes into a frozen empty document while keeping the highest
+  valid proposal suffix. `proposeExtensionLedgerProposal` stores
+  `{ id: q-N, kind, payload, proposer, baseRevision, createdAt, expiresAt, state: pending, votes }`, records the proposer's
+  approve vote, deduplicates an identical pending proposal (same proposer, kind, payload and base revision) and advances
+  `nextProposal`, rejecting `nextProposal` at `Number.MAX_SAFE_INTEGER`. `voteExtensionLedgerProposal` accepts one vote per
+  writer per proposal: an approve quorum first runs the optional commit hook and only then writes `committed` and bumps the
+  shared `revision` (a throwing hook writes nothing so the vote can be retried; a revision at `Number.MAX_SAFE_INTEGER` fails
+  before the hook), a reject quorum marks the proposal `rejected`, unknown proposal ids raise `E_NOT_FOUND`, non-pending
+  proposals or duplicate votes raise 409 `E_EXTENSION_RELEASE_QUORUM_STATE`, a writer outside the roster raises the same
+  state conflict, and write failures raise `E_EXTENSION_RELEASE_STORE_FAILED`. Reads and summaries normalise
+  `baseRevision < revision` to `stale` and past-deadline pending proposals to `expired`; `summarizeExtensionLedgerQuorum`
+  reports the newest eight proposals and omits payload and reason text. Every mutation runs under the shared cross-process
+  ledger lock and is persisted atomically through a sibling temporary file (0700 directory, 0600 file).
+- **Release-gate wiring, errors and routes.** `extension-upgrades.ts` accepts `quorum` in the closed release option set
+  (`extensionReleases.quorum`) and `releaseGateQuorum` on `ExtensionUpgradeSurfaceOptions`; both require `releaseGate` and
+  `releaseGateFile`, default the quorum file to `<gateFile>.quorum`, and the surface option may override `file`. With a
+  quorum configured, `approveReleaseGate` and `rejectReleaseGate` answer 409 `E_EXTENSION_RELEASE_QUORUM_REQUIRED` so
+  decisions must be proposed and voted. The instance adds `releaseQuorum()`, `proposeReleaseGateDecision(body)` (closed
+  `{ approvalId, decision, decidedBy?, reason? }`, answering `E_NOT_FOUND` for unknown approvals and
+  `E_EXTENSION_APPROVAL_STATE` for non-pending approvals) and `voteReleaseGateDecision(proposalId, body)` (closed
+  `{ decision, reason? }`). Proposals use kind `release-gate-decision` with a JSON payload of the decision body; the commit
+  hook parses that payload, re-runs the shared `#applyReleaseGateDecisionNow` path and, when the approval becomes approved,
+  awaits the shared `#finishApprovedReleaseGate` freeze-window and apply flow. Voting answers `{ proposal, approval, outcome }`
+  with `approval: null` unless the proposal committed. `releases().gate.quorumLedger` exposes
+  `ExtensionReleaseGateQuorumSummary` (`localWriterId`, `quorum`, `writers`, `ttlMs`, `revision`, counts and proposals);
+  `server.ts` forwards `extensionReleases.quorum` and serves `GET /control/extensions/releases/quorum`,
+  `POST /control/extensions/releases/quorum/proposals` and
+  `POST /control/extensions/releases/quorum/proposals/:proposalId/vote`, answering `{ quorum: null }` for the first two and
+  404 `E_NOT_FOUND` for proposal and vote routes when no ledger is configured. `errors.ts` adds the non-retryable 409
+  `E_EXTENSION_RELEASE_QUORUM_REQUIRED` and `E_EXTENSION_RELEASE_QUORUM_STATE`.
+- **Observability and Workbench.** `extension-observation.ts` deep-projects the ledger as `quorumLedger`;
+  `packages/extensions/workbench/src/observability.ts` adds `WorkbenchExtensionReleaseGateQuorumObservation`,
+  `...ProposalObservation` and `...VoteObservation`; `ui/app.mjs` renders
+  `quorum-ledger <writer> <quorum>w rev<revision> pending <n> committed <n> rejected <n> expired <n> stale <n>` (or `off`)
+  in the approvals summary.
+
+- **Tests and evidence.** New `extension-ledger-quorum.test.ts` adds 16 tests (closed option parsing and defaults; tolerant
+  document reads across 30+ malformed proposal and vote variants; capacity trimming; proposal deduplication and id
+  increments; input, roster, counter-exhaustion and write-failure matrix including a directory occupying the target path;
+  expiry and stale normalisation; commit hook result with throwing rollback and retry; revision exhaustion refusal; reject
+  quorum; summary counts, window, redaction and frozen views). `extension-releases.test.ts` grows from 101 to 105 tests
+  (quorum option shapes requiring a durable gate; three-node HTTP proposal/vote/dedup flow with 409 direct decisions, two
+  approved proposals applying 2.0.0, a rejected proposal, and a two-rejection vote leaving the approval pending; surface
+  partial sign-offs, expired-proposal voting refusal, two commits accumulating signatures, and a tampered payload failing
+  without a revision bump; 404 and null responses without a quorum ledger); `extension-observation.test.ts` asserts the deep
+  projection; Workbench and release fixture objects add `quorumLedger: null`. Full `npm run verify` exits 0 with 1649 tests
+  (1648 pass, one `psql` skip, 0 fail), 171/171 files at or above 95% on every dimension (136 at 100%;
+  `extension-ledger-quorum.ts` 99.76/99.76/100/99.58, `extension-observation.ts` 100/100/100/99.54, `extension-upgrades.ts`
+  100/100/100/99.92, `release-gate.ts`, `observability.ts` and `index.ts` are 100/100/100/100, `server.ts`
+  99.3/99.3/100/98.55); total coverage lines 99.83%, statements 99.83%, functions 99.95%, branches 99.42%;
+  `lint: 401 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`; SPARQL conformance
+  readings are unchanged (no SPARQL sources were touched; the suite runs in CI).
+
+- **Honest remaining.** Multi-writer quorum commits now gate release decisions with stale/expiry normalisation, rejection
+  quorums, commit-hook rollback and retry, shared revision fencing and HTTP/observation/Workbench exposure; window archiving
+  and policy aggregation, a distributed ledger consensus and SuperAdmin control plane, rollback/execution recovery and log
+  TTL, observation push buses with durable replay, structured manifest diffs, the D-O3 experiment coverage gates,
+  real-endpoint ablations and protocol E2E matrix CI gates, the upstream 3.3.0 live Raft assembler, RIF entailment, public
+  G8 leaderboards and the npm release remain open.
+
 ## D-N6dj corrections (cross-host ledger lease and release-gate sweep leader)
 
 - **Lease module.** `packages/node/src/http/extension-ledger-lease.ts` (re-exported from `index.ts`) adds one
