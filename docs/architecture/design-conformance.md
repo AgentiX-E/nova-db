@@ -6681,22 +6681,25 @@ document faces over committed ontology records, with an `ontology` startup block
   `releases().gate.notify` reports `ExtensionReleaseGateNotifySummary { transport, target }` or `null`,
   observations project it as `WorkbenchExtensionReleaseGateNotifyObservation`, and Workbench renders
   `notify <transport> <target>` in the approvals summary. SMTP enforces one deadline across every stage,
-  always keeps an error listener on the socket, prefers AUTH PLAIN and falls back to AUTH LOGIN, encodes
-  non-ASCII headers with RFC 2047 and reports the failing stage; HTTP fails on non-2xx status and timeouts.
+  bounds connect and STARTTLS handshakes with explicit timers rather than socket inactivity timers (so a
+  wrapped TLS socket whose handshake stalls still times out instead of hanging), always keeps an error
+  listener on the socket, prefers AUTH PLAIN and falls back to AUTH LOGIN, encodes non-ASCII headers with
+  RFC 2047 and reports the failing stage; HTTP fails on non-2xx status and timeouts.
 
 - **Tests and evidence.** New `extension-notify.test.ts` adds 20 tests with real TCP/TLS SMTP servers,
   generated certificates and real HTTP capture servers (validation and redaction matrix; renderer; callback
   binding; plain delivery with AUTH PLAIN, recipients, subject prefix and body decoding; AUTH LOGIN and
   RFC 2047; STARTTLS with CA verification and failure matrix; implicit TLS; authentication failures; envelope
-  and body rejections; timeouts; premature close; refused connections; stalled handshakes; chunked, pipelined,
-  malformed and short replies plus ECONNRESET; HTTP headers, status, connection failure and timeout;
+  and body rejections; timeouts; premature close; refused connections; stalled implicit TLS and STARTTLS
+  handshakes against a silent TCP server; chunked, pipelined, malformed and short replies plus ECONNRESET;
+  HTTP headers, status, connection failure and timeout;
   release-gate option validation, delivery of all three events, redacted `gate.notify`, id collision and retry;
   default timeout and exotic inputs). `extension-releases.test.ts` grows from 100 to 101 tests (server-level
   `notify` exposed over HTTP), observation fixtures include the summary, and Workbench fixtures are updated.
   Full `npm run verify` exits 0 with 1629 tests (1628 pass, one `psql` skip, 0 fail), 170/170 files at or above
-  95% on every dimension (137 at 100%; `extension-notify.ts`, `extension-upgrades.ts`, `release-gate.ts`,
+  95% on every dimension (138 at 100%; `extension-notify.ts`, `extension-upgrades.ts`, `release-gate.ts`,
   `extension-observation.ts`, `observability.ts` and `index.ts` are 100/100/100/100, `server.ts`
-  99.62/99.62/100/98.64); total coverage lines 99.76%, statements 99.76%, functions 99.90%, branches 99.42%;
+  99.62/99.62/100/98.64); total coverage lines 99.84%, statements 99.84%, functions 99.95%, branches 99.43%;
   `lint: 399 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`; SPARQL
   conformance readings are unchanged (no SPARQL sources were touched; the suite runs in CI).
 

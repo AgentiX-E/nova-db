@@ -796,7 +796,14 @@ function connectSmtpSocket(settings: ResolvedSmtpSettings): Promise<Socket | TLS
     // arrives after the reply reader detached can never crash the process.
     socket.on('error', () => undefined);
     const readyEvent = settings.security === 'tls' ? 'secureConnect' : 'connect';
+    // An explicit timer bounds the whole connect and TLS handshake instead of
+    // relying on socket inactivity, which can miss a stalled handshake.
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(smtpTimeoutError(settings));
+    }, settings.timeoutMs);
     const onError = (error: Error): void => {
+      clearTimeout(timer);
       socket.destroy();
       reject(
         new Error(
@@ -805,13 +812,9 @@ function connectSmtpSocket(settings: ResolvedSmtpSettings): Promise<Socket | TLS
       );
     };
     socket.once('error', onError);
-    socket.setTimeout(settings.timeoutMs, () => {
-      socket.destroy();
-      reject(smtpTimeoutError(settings));
-    });
     socket.once(readyEvent, () => {
+      clearTimeout(timer);
       socket.off('error', onError);
-      socket.setTimeout(0);
       resolve(socket);
     });
   });
@@ -825,18 +828,22 @@ function upgradeSmtpTls(settings: ResolvedSmtpSettings, socket: Socket): Promise
       ...(settings.ca === undefined ? {} : { ca: settings.ca }),
     });
     secure.on('error', () => undefined);
+    // Arm the deadline on the wrapper itself: a TLSSocket created over an
+    // existing socket does not reliably inherit the socket inactivity timer
+    // during a stalled handshake.
+    const timer = setTimeout(() => {
+      secure.destroy();
+      reject(smtpTimeoutError(settings));
+    }, settings.timeoutMs);
     const onError = (error: Error): void => {
+      clearTimeout(timer);
       secure.destroy();
       reject(new Error(`SMTP STARTTLS handshake with ${settings.host} failed: ${error.message}`));
     };
     secure.once('error', onError);
-    secure.setTimeout(settings.timeoutMs, () => {
-      secure.destroy();
-      reject(smtpTimeoutError(settings));
-    });
     secure.once('secureConnect', () => {
+      clearTimeout(timer);
       secure.off('error', onError);
-      secure.setTimeout(0);
       resolve(secure);
     });
   });

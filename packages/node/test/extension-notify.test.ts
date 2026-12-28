@@ -1201,13 +1201,13 @@ test('SMTP transport surfaces timeouts, early closes and refused connections', a
 });
 
 test('SMTP transport times out during implicit TLS and STARTTLS handshakes', async () => {
-  const plain = await startSmtp({ stallGreeting: true });
+  const silent = await startRaw(() => {});
   try {
     const tlsTransport = parseExtensionNotificationTransport(
       {
         kind: 'smtp',
         host: '127.0.0.1',
-        port: plain.port,
+        port: silent.port,
         from: 'ops@example.test',
         to: 'approvals@example.test',
         security: 'tls',
@@ -1220,7 +1220,7 @@ test('SMTP transport times out during implicit TLS and STARTTLS handshakes', asy
       /timed out after 120 ms/,
     );
   } finally {
-    await plain.close();
+    await silent.close();
   }
   const stalledTls = await startSmtp({ mode: 'starttls', stallStartTlsHandshake: true });
   try {
