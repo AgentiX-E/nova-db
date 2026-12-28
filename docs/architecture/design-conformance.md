@@ -10946,6 +10946,60 @@ document faces over committed ontology records, with an `ontology` startup block
   ablations, RIF entailment and the G8 public leaderboard, automatic product default
   back-feeding and the npm release remain open.
 
+## D-N6dw corrections (Workbench subscriber, lease and quota observation)
+
+- **Problem observed.** D-N6du and D-N6dv added named alarm subscribers, durable cursors,
+  rolling quotas and fenced consumption leases on the lifecycle surface, and the Workbench
+  extension panel observed approvals, alarms, rollouts and upgrade leases, but a subscriber's
+  cursor, lease holder and quota usage were visible only through the control HTTP routes. The
+  honest remaining list of D-N6dv named the missing Workbench subscriber panel.
+- **Implementation.** `packages/extensions/workbench/src/observability.ts` adds
+  `WorkbenchExtensionAlarmSubscriberLeaseObservation` (`owner`, `expiresAt`),
+  `WorkbenchExtensionAlarmSubscriberObservation` (`tenant`, `name`, `cursor`, `types`,
+  `createdAt`, `updatedAt`, `lease`, `leaseEpoch`) and
+  `WorkbenchExtensionAlarmSubscriberQuotaObservation` (`tenant`, `subscribers`,
+  `eventsPerMinute`, `subscriberCount`, `eventsUsed`, `windowResetAt`); extends
+  `WorkbenchExtensionObservation` and `WorkbenchExtensionOverview` with `alarmSubscribers` and
+  `alarmSubscriberQuotas`; appends both to `EXTENSION_OBSERVATION_FIELDS` so stream digests
+  and field-level deltas cover them; adds `sliceExtensionAlarmSubscribers` and
+  `sliceExtensionAlarmSubscriberQuotas`; and extends the summary with `alarmSubscribers`,
+  `leasedAlarmSubscribers` and `alarmSubscriberTenants`. Missing fields on legacy restored
+  observations project as empty instead of failing the overview.
+  `packages/node/src/http/extension-alarm-subscribers.ts` adds `quotaStatuses()` returning one
+  sorted status per tenant holding subscribers, a quota override or usage batches;
+  `extension-lifecycle.ts` exposes `approvalAlarmSubscriberQuotas()`; and
+  `extension-observation.ts` projects both lists onto the Workbench observation. The Workbench
+  page adds an Alarm subscribers table, a Subscriber quotas table and a summary line.
+- **Semantics and boundaries.** The observation stays passive and tenant-global: it never
+  evaluates lease expiry against a clock, so the digest does not churn as time passes; the
+  page marks a stored lease `[active]` or `[expired]` against the browser clock at render
+  time, and `leasedAlarmSubscribers` counts stored leases whether live or lapsed. Both lists
+  are bounded by the overview `limit` (default 50, maximum 200) after deterministic ordering
+  by tenant then name (quotas by tenant), while the summary always counts the full
+  observation. Quota rows include tenants with only an override or only active usage so a
+  quota can be inspected before the first subscriber is declared.
+- **Tests and evidence.** `packages/extensions/workbench/test/extension-observability.test.ts`
+  adds a test for slices and limits, summary counts, legacy observations without the fields,
+  and deltas carrying summary, `alarmSubscribers` and `alarmSubscriberQuotas`;
+  `packages/node/test/extension-observation.test.ts` asserts the lifecycle projection of
+  subscriber records, leases, type filters and quota rows; `extension-alarm-subscribers.test.ts`
+  covers `quotaStatuses()` across subscriber, override-only and usage-only tenants;
+  `workbench-extensions-http.test.ts` adds a real HTTP test that declares a subscriber, claims
+  and releases a lease, charges one event, verifies the observation, summary and limit before
+  and after release; `workbench-extensions-browser.test.ts` asserts the Chromium panel - render
+  of the summary, both tables, live lease state and axe accessibility. `npm run verify` exits 0
+  with 1702 tests (1701 pass, 1 `psql` skip, 0 fail), 175/175 files at or above 95 percent on
+  all four dimensions (138 files at 100 percent; `workbench/src/observability.ts`
+  100/100/100/100), lint clean across 412 modules and layout gate 11 packages with zero
+  deviations.
+- **Honest remaining.** A lease does not expire a consumer's partial read, the rolling window
+  has no token-bucket burst allowance, the watcher has no list fallback and SSE has no
+  backpressure, archive encryption, object storage and rehydration, maintenance timer jitter
+  and backoff, rollback and execution recovery with log TTL, policy templates, the SuperAdmin
+  control plane, network-level consensus and the real Raft assembler, the remaining D-O3
+  package gates, real-endpoint ablations, RIF entailment and the G8 public leaderboard,
+  automatic product default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
