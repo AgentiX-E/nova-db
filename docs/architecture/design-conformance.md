@@ -11054,6 +11054,65 @@ document faces over committed ontology records, with an `ontology` startup block
   G8 public leaderboard, automatic product default back-feeding and the npm release remain
   open.
 
+## D-N6dy corrections (Subscriber ack-wait redelivery and burst token buckets)
+
+- **Problem observed.** D-N6dv gave subscribers leases, fencing epochs and a rolling
+  event quota, but an unacknowledged page could be read repeatedly without any visibility
+  timeout or redelivery counter, so consumers could not distinguish fresh delivery from
+  replay after a crash, and the rolling sixty-second window could not burst above its
+  per-minute rate. The registry document had no durable in-flight or bucket state.
+- **Implementation.** `extension-alarm-subscribers.ts` raises
+  `EXTENSION_APPROVAL_ALARM_SUBSCRIBERS_SCHEMA` to 3 (reads schema 1, 2 and 3; schema 1
+  migrates lease-less fixed windows, schema 2 migrates rolling windows, schema 3 adds and
+  validates `inflight` and `buckets`) and adds
+  `MIN/MAX_EXTENSION_ALARM_SUBSCRIBER_ACK_WAIT_MS` (1000/600000),
+  `MIN/MAX_EXTENSION_ALARM_SUBSCRIBER_BURST_EVENTS` (1/1000000),
+  `MAX_EXTENSION_ALARM_SUBSCRIBER_INFLIGHT` (4096), the `ackWaitMs` registry option and
+  getter, and the optional `burstEvents` quota field across config parsing, quota override
+  bodies, stored overrides and quota status. A burst-capable tenant uses a persisted token
+  bucket `{tokens, updatedAt, remainder}` that starts full, refills at `eventsPerMinute`
+  with exact millisecond remainders, allows bursts up to capacity and refuses pages short
+  of tokens with `E_QUOTA_EXCEEDED` carrying `used`, `capacity`, `tokens` and
+  `retryAfterSeconds`. With `ackWaitMs`, `read` records delivered events as in-flight
+  moving entries to fresh expiry, hides live entries from later pages, redelivers lapsed
+  entries incrementing `deliveries` and reporting `redelivered`, reports hidden accepted
+  events in `inflight` and visible outstanding events in `pending`/`more`, drops in-flight
+  entries up to an acknowledged cursor, and abandons them on lease takeover, release or a
+  filter change; without `ackWaitMs` reads stay stateless peeks and report zeroed
+  counters. `quotaStatus` adds `bucket: {tokens, capacity}` and bucket-mode
+  `eventsUsed`/`windowResetAt`, `setQuota` refills with the previous quota before clamping
+  tokens to a changed capacity, switching to a non-burst quota drops the bucket, and
+  `clearQuota` clamps or removes stored buckets and stale rolling batches. The lifecycle
+  surface accepts `approvalAlarmSubscriberAckWaitMs`, the server accepts
+  `extensionAlarmSubscribers.ackWaitMs`, and `extension-observation.ts` projects optional
+  `burstEvents`/`bucketTokens` onto Workbench quota rows.
+- **Semantics and boundaries.** Refused pages charge nothing and persist no partial
+  refill, so `retryAfterSeconds` is computed from the last successful bucket state.
+  In-flight entries only track accepted, retained events above the cursor and are bounded
+  by the stream's 4096-event capacity; stale entries for evicted events are ignored on
+  read. Ack wait leases abandon in-flight state whenever the lease epoch advances
+  (takeover, expired re-claim or release) and when a subscriber's type filter changes.
+  Schema 1 and 2 documents keep their stored usage semantics until the next mutation
+  rewrites schema 3.
+- **Tests and evidence.** `packages/node/test/extension-alarm-subscribers.test.ts`
+  extends option, quota and request validation for `ackWaitMs` and `burstEvents` and adds
+  five tests: in-flight hiding, expiry redelivery and abandonment; token-bucket burst,
+  millisecond refill, remainder carry, oversized page refusal, capacity changes and rolling
+  switches; schema 3 persistence across instances; a schema 3 corruption matrix plus
+  hand-authored loading and schema 2 migration; and real HTTP routes covering in-flight
+  fields, bucket exhaustion and quota switches. `packages/node/test/extension-observation.test.ts`
+  asserts optional `burstEvents`/`bucketTokens` projection. `npm run verify` exits 0 with
+  1709 tests (1708 pass, 1 `psql` skip, 0 fail), 175/175 files at or above 95 percent on
+  all four dimensions (138 files at 100 percent; `extension-alarm-subscribers.ts`
+  100/100/100/100), lint clean across 412 modules and layout gate 11 packages with zero
+  deviations.
+- **Honest remaining.** Archive encryption/object-storage tiering/rehydration, maintenance
+  timer jitter/backoff, rollback and execution recovery with log TTL, policy templates and
+  the SuperAdmin control plane, network-level consensus and the real Raft assembler, the
+  remaining D-O3 package gates, real-endpoint ablations and protocol E2E matrix CI gates,
+  RIF entailment and the G8 public leaderboard, automatic product default back-feeding and
+  the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
