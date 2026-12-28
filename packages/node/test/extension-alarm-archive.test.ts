@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -22,15 +23,23 @@ import {
   DEFAULT_EXTENSION_ALARM_ARCHIVE_COMPRESSION,
   DEFAULT_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL,
   DEFAULT_EXTENSION_ALARM_ARCHIVE_RETENTION_MS,
+  DEFAULT_EXTENSION_ALARM_MAINTENANCE_BACKOFF_MAX_MS,
   DEFAULT_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
+  DEFAULT_EXTENSION_ALARM_MAINTENANCE_JITTER_RATIO,
   EXTENSION_ALARM_ARCHIVE_DIRECTORY,
+  EXTENSION_ALARM_ARCHIVE_ENCRYPTION_KEY_BYTES,
   EXTENSION_ALARM_ARCHIVE_SCHEMA,
   ExtensionApprovalAlarmArchive,
   ExtensionApprovalAlarmMaintainer,
   MAX_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL,
   MAX_EXTENSION_ALARM_ARCHIVE_RETENTION_MS,
+  MAX_EXTENSION_ALARM_MAINTENANCE_BACKOFF_MAX_MS,
   MAX_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
+  MAX_EXTENSION_ALARM_MAINTENANCE_JITTER_RATIO,
   MIN_EXTENSION_ALARM_ARCHIVE_GZIP_LEVEL,
+  MIN_EXTENSION_ALARM_MAINTENANCE_BACKOFF_MAX_MS,
+  MIN_EXTENSION_ALARM_MAINTENANCE_JITTER_RATIO,
+  computeExtensionAlarmMaintenanceDelayMs,
   parseExtensionApprovalAlarmArchiveQuery,
 } from '../src/http/extension-alarm-archive.ts';
 import {
@@ -473,7 +482,14 @@ test('alarm maintainer archives before pruning, bounds disk and reports failures
       );
     }
     const maintainer = new ExtensionApprovalAlarmMaintainer({ stream, archive });
-    assert.deepEqual(maintainer.status(), { intervalMs: null, lastReport: null });
+    assert.deepEqual(maintainer.status(), {
+      intervalMs: null,
+      jitterRatio: 0.2,
+      backoffMaxMs: 300_000,
+      consecutiveFailures: 0,
+      nextRunAt: null,
+      lastReport: null,
+    });
     const first = maintainer.runOnce();
     assert.equal(first.archived, 1);
     assert.equal(first.pruned, 1);
@@ -654,6 +670,7 @@ test('lifecycle surface exposes alarm archive state and maintenance on demand', 
       directory: null,
       retentionMs: null,
       compression: null,
+      encryption: null,
       segments: [],
       events: 0,
       bytes: 0,
@@ -670,6 +687,9 @@ test('lifecycle surface exposes alarm archive state and maintenance on demand', 
     for (const option of [
       { approvalAlarmArchiveRetentionMs: 5_000 },
       { approvalAlarmMaintenanceIntervalMs: 100 },
+      { approvalAlarmArchiveEncryptionKey: '00'.repeat(32) },
+      { approvalAlarmMaintenanceJitterRatio: 0.1 },
+      { approvalAlarmMaintenanceBackoffMaxMs: 1_000 },
       { approvalAlarmArchiveRetentionMs: 5_000, approvalAlarmMaintenanceIntervalMs: 100 },
     ]) {
       assert.throws(
@@ -692,6 +712,14 @@ test('lifecycle surface exposes alarm archive state and maintenance on demand', 
           approvalAlarmMaintenanceIntervalMs: 5,
         }),
       configError('extensionApprovalAlarmMaintainer.intervalMs'),
+    );
+    assert.throws(
+      () =>
+        new ExtensionLifecycleSurface(settings, join(root, 'bad-key'), {
+          approvalAlarmArchiveDirectory: join(root, 'bad-key-archive'),
+          approvalAlarmArchiveEncryptionKey: 'bad-key',
+        }),
+      configError('extensionApprovalAlarmArchive.encryptionKey'),
     );
 
     const journalFile = join(root, 'surface-journal.jsonl');
@@ -718,7 +746,15 @@ test('lifecycle surface exposes alarm archive state and maintenance on demand', 
     assert.deepEqual(initial.segments, []);
     assert.equal(initial.events, 0);
     assert.equal(initial.bytes, 0);
-    assert.deepEqual(initial.maintenance, { intervalMs: 3_600_000, lastReport: null });
+    assert.deepEqual(initial.maintenance, {
+      intervalMs: 3_600_000,
+      jitterRatio: 0.2,
+      backoffMaxMs: 300_000,
+      consecutiveFailures: 0,
+      nextRunAt: initial.maintenance?.nextRunAt,
+      lastReport: null,
+    });
+    assert.equal(typeof initial.maintenance?.nextRunAt, 'number');
     assert.deepEqual(surface.approvalAlarmArchivePage({ after: 0, limit: 10 }), {
       events: [],
       count: 0,
@@ -786,15 +822,21 @@ test('HTTP alarm archive exposes status, paged events, manual maintenance and 50
       `${base}/control/extensions/lifecycle/approvals/alarms/archive`,
     );
     assert.equal(initial.status, 200);
-    assert.deepEqual(initial.body['results'], {
-      directory: join(root, EXTENSION_ALARM_ARCHIVE_DIRECTORY),
-      retentionMs: 259_200_000,
-      compression: 'gzip',
-      segments: [],
-      events: 0,
-      bytes: 0,
-      maintenance: { intervalMs: 3_600_000, lastReport: null },
-    });
+    const initialResults = initial.body['results'] as Record<string, unknown>;
+    assert.equal(initialResults['directory'], join(root, EXTENSION_ALARM_ARCHIVE_DIRECTORY));
+    assert.equal(initialResults['retentionMs'], 259_200_000);
+    assert.equal(initialResults['compression'], 'gzip');
+    assert.equal(initialResults['encryption'], 'none');
+    assert.deepEqual(initialResults['segments'], []);
+    assert.equal(initialResults['events'], 0);
+    assert.equal(initialResults['bytes'], 0);
+    const initialMaintenance = initialResults['maintenance'] as Record<string, unknown>;
+    assert.equal(initialMaintenance['intervalMs'], 3_600_000);
+    assert.equal(initialMaintenance['jitterRatio'], 0.2);
+    assert.equal(initialMaintenance['backoffMaxMs'], 300_000);
+    assert.equal(initialMaintenance['consecutiveFailures'], 0);
+    assert.equal(typeof initialMaintenance['nextRunAt'], 'number');
+    assert.equal(initialMaintenance['lastReport'], null);
     const emptyEvents = await readJson(
       `${base}/control/extensions/lifecycle/approvals/alarms/archive/events`,
     );
@@ -917,10 +959,13 @@ test('HTTP alarm archive exposes status, paged events, manual maintenance and 50
     const body = (await response.json()) as { results: Record<string, unknown> };
     assert.equal(body.results['directory'], join(defaultsRoot, EXTENSION_ALARM_ARCHIVE_DIRECTORY));
     assert.equal(body.results['retentionMs'], DEFAULT_EXTENSION_ALARM_ARCHIVE_RETENTION_MS);
-    assert.deepEqual(body.results['maintenance'], {
-      intervalMs: DEFAULT_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
-      lastReport: null,
-    });
+    const defaultsMaintenance = body.results['maintenance'] as Record<string, unknown>;
+    assert.equal(defaultsMaintenance['intervalMs'], DEFAULT_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS);
+    assert.equal(defaultsMaintenance['jitterRatio'], 0.2);
+    assert.equal(defaultsMaintenance['backoffMaxMs'], 300_000);
+    assert.equal(defaultsMaintenance['consecutiveFailures'], 0);
+    assert.equal(typeof defaultsMaintenance['nextRunAt'], 'number');
+    assert.equal(defaultsMaintenance['lastReport'], null);
   } finally {
     await defaultsServer.close();
     rmSync(defaultsRoot, { recursive: true, force: true });
@@ -949,6 +994,7 @@ test('HTTP alarm archive exposes status, paged events, manual maintenance and 50
       directory: null,
       retentionMs: null,
       compression: null,
+      encryption: null,
       segments: [],
       events: 0,
       bytes: 0,
@@ -965,6 +1011,12 @@ test('HTTP alarm archive exposes status, paged events, manual maintenance and 50
     );
     assert.equal(run.status, 503);
     assert.equal(run.body['code'], 'E_EXTENSION_LIFECYCLE_UNAVAILABLE');
+    const rehydrate = await readJson(
+      `${disabledBase}/control/extensions/lifecycle/approvals/alarms/archive/rehydrate`,
+      { method: 'POST' },
+    );
+    assert.equal(rehydrate.status, 503);
+    assert.equal(rehydrate.body['code'], 'E_EXTENSION_LIFECYCLE_UNAVAILABLE');
   } finally {
     await disabledServer.close();
     rmSync(disabledRoot, { recursive: true, force: true });
@@ -985,6 +1037,7 @@ test('HTTP alarm archive exposes status, paged events, manual maintenance and 50
       ['/control/extensions/lifecycle/approvals/alarms/archive', 'GET'],
       ['/control/extensions/lifecycle/approvals/alarms/archive/events', 'GET'],
       ['/control/extensions/lifecycle/approvals/alarms/archive/run', 'POST'],
+      ['/control/extensions/lifecycle/approvals/alarms/archive/rehydrate', 'POST'],
     ] as const) {
       const response = await fetch(`${bareBase}${path}`, { method });
       assert.equal(response.status, 503, path);
@@ -1433,5 +1486,591 @@ test('HTTP alarm archive honors plain compression and rejects invalid gzip level
     );
   } finally {
     rmSync(invalidRoot, { recursive: true, force: true });
+  }
+});
+
+function sha256Hex(data: Buffer): string {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+test('alarm archive encrypts segments with aes-256-gcm, binds names and reports digests', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-archive-enc-'));
+  try {
+    const directory = join(root, 'encrypted');
+    const keyHex = '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
+    const keyBytes = Buffer.from(keyHex, 'hex');
+    assert.equal(EXTENSION_ALARM_ARCHIVE_ENCRYPTION_KEY_BYTES, 32);
+
+    const plain = new ExtensionApprovalAlarmArchive({ directory });
+    assert.equal(plain.encryption, 'none');
+    for (const invalid of [
+      '',
+      'abc',
+      'g'.repeat(64),
+      '0'.repeat(62),
+      123,
+      {},
+      new Uint8Array(31),
+      Buffer.alloc(33),
+    ]) {
+      assert.throws(
+        () =>
+          new ExtensionApprovalAlarmArchive({
+            directory,
+            encryptionKey: invalid as never,
+          }),
+        configError('extensionApprovalAlarmArchive.encryptionKey'),
+      );
+    }
+
+    const encrypted = new ExtensionApprovalAlarmArchive({
+      directory,
+      compression: 'gzip',
+      encryptionKey: keyHex,
+    });
+    assert.equal(encrypted.encryption, 'aes-256-gcm');
+    const appended = encrypted.append([stored(1, 1_000), stored(2, 2_000)]);
+    assert.deepEqual(appended, { file: 'alarm-archive-1-2.jsonl.gz.enc', archived: 2 });
+    const raw = readFileSync(join(directory, appended.file!));
+    assert.equal(raw.subarray(0, 4).toString('ascii'), 'NAE1');
+    assert.equal(raw.includes(Buffer.from('approval-1')), false);
+
+    const reader = new ExtensionApprovalAlarmArchive({ directory, encryptionKey: keyBytes });
+    const segment = reader.segments()[0]!;
+    assert.equal(segment.file, 'alarm-archive-1-2.jsonl.gz.enc');
+    assert.equal(segment.encrypted, true);
+    assert.equal(segment.compressed, true);
+    assert.equal(segment.bytes, raw.length);
+    assert.equal(segment.digest, sha256Hex(raw));
+    assert.deepEqual(
+      reader.query({ after: 0, limit: 10 }).events.map((event) => event.seq),
+      [1, 2],
+    );
+
+    const plainEncryptedDirectory = join(root, 'plain-enc');
+    const none = new ExtensionApprovalAlarmArchive({
+      directory: plainEncryptedDirectory,
+      encryptionKey: keyBytes,
+    });
+    const noneAppended = none.append([stored(3, 3_000)]);
+    assert.equal(noneAppended.file, 'alarm-archive-3-3.jsonl.enc');
+    assert.equal(none.segments()[0]!.compressed, false);
+    assert.equal(none.segments()[0]!.encrypted, true);
+    assert.deepEqual(
+      none.query({ after: 0, limit: 10 }).events.map((event) => event.seq),
+      [3],
+    );
+
+    const mixedDirectory = join(root, 'mixed');
+    const unkeyed = new ExtensionApprovalAlarmArchive({
+      directory: mixedDirectory,
+      compression: 'none',
+    });
+    unkeyed.append([stored(10, 10_000)]);
+    const mixedEncrypted = new ExtensionApprovalAlarmArchive({
+      directory: mixedDirectory,
+      compression: 'gzip',
+      encryptionKey: keyHex,
+    });
+    mixedEncrypted.append([stored(11, 11_000)]);
+    assert.equal(unkeyed.segments().length, 1);
+    assert.deepEqual(
+      unkeyed.query({ after: 0, limit: 10 }).events.map((event) => event.seq),
+      [10],
+    );
+    assert.deepEqual(
+      mixedEncrypted.segments().map((entry) => [entry.file, entry.encrypted]),
+      [
+        ['alarm-archive-10-10.jsonl', false],
+        ['alarm-archive-11-11.jsonl.gz.enc', true],
+      ],
+    );
+    assert.equal(
+      mixedEncrypted.segments()[0]!.digest,
+      sha256Hex(readFileSync(join(mixedDirectory, 'alarm-archive-10-10.jsonl'))),
+    );
+    assert.deepEqual(
+      mixedEncrypted.append([stored(10, 10_000), stored(11, 11_000)]),
+      { file: null, archived: 0 },
+    );
+
+    // Wrong, missing and tampered keys skip the segment; the name is bound as AAD.
+    const wrongKey = new ExtensionApprovalAlarmArchive({
+      directory,
+      encryptionKey: 'ff'.repeat(32),
+    });
+    assert.deepEqual(wrongKey.segments(), []);
+    const tampered = Buffer.from(raw);
+    tampered[tampered.length - 1] = tampered[tampered.length - 1]! ^ 0xff;
+    writeFileSync(join(directory, appended.file!), tampered);
+    assert.deepEqual(reader.segments(), []);
+    writeFileSync(join(directory, appended.file!), raw);
+    const alias = 'alarm-archive-5-6.jsonl.gz.enc';
+    writeFileSync(join(directory, alias), raw);
+    assert.deepEqual(
+      reader.segments().map((entry) => entry.file),
+      [appended.file],
+    );
+    writeFileSync(join(directory, 'alarm-archive-7-7.jsonl.enc'), Buffer.from('short'));
+    writeFileSync(
+      join(directory, 'alarm-archive-8-8.jsonl.enc'),
+      Buffer.concat([Buffer.from('XXXX'), Buffer.alloc(40)]),
+    );
+    assert.deepEqual(
+      reader.segments().map((entry) => entry.file),
+      [appended.file],
+    );
+
+    const duplicateDirectory = join(root, 'duplicate');
+    const duplicateSource = new ExtensionApprovalAlarmArchive({ directory: duplicateDirectory });
+    duplicateSource.append([stored(30, 1_000)]);
+    writeFileSync(
+      join(duplicateDirectory, 'alarm-archive-31-31.jsonl'),
+      readFileSync(join(duplicateDirectory, 'alarm-archive-30-30.jsonl')),
+    );
+    assert.equal(duplicateSource.segments().length, 2);
+    assert.deepEqual(
+      duplicateSource.query({ after: 0, limit: 10 }).events.map((event) => event.seq),
+      [30],
+    );
+
+    const timestampDirectory = join(root, 'timestamps');
+    const timestamps = new ExtensionApprovalAlarmArchive({
+      directory: timestampDirectory,
+      compression: 'none',
+    });
+    timestamps.append([stored(40, 2_000), stored(41, 1_000), stored(42, 3_000)]);
+    const timestampSegment = timestamps.segments()[0]!;
+    assert.equal(timestampSegment.oldestAt, 1_000);
+    assert.equal(timestampSegment.newestAt, 3_000);
+
+    const blockedTemporaryDirectory = join(root, 'temp-blocked');
+    mkdirSync(blockedTemporaryDirectory, { recursive: true });
+    mkdirSync(
+      join(blockedTemporaryDirectory, `alarm-archive-1-1.jsonl.${process.pid}.0.tmp`),
+    );
+    const blockedTemporary = new ExtensionApprovalAlarmArchive({
+      directory: blockedTemporaryDirectory,
+    });
+    assert.throws(() => blockedTemporary.append([stored(1, 1_000)]), archiveError);
+
+    const retentionArchive = new ExtensionApprovalAlarmArchive({
+      directory: join(root, 'prune-enc'),
+      retentionMs: 1_000,
+      now: () => 0,
+      encryptionKey: keyHex,
+    });
+    const prunedSource = retentionArchive.append([stored(20, 1_000)]);
+    assert.equal(prunedSource.file, 'alarm-archive-20-20.jsonl.enc');
+    assert.deepEqual(retentionArchive.prune(5_000), ['alarm-archive-20-20.jsonl.enc']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lifecycle surface rehydrates archived pages into the active stream idempotently', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-archive-rehydrate-'));
+  try {
+    const settings = lifecycleSettings('node-rehydrate', join(root, 'root'));
+    const directory = join(root, 'rehydrate-archive');
+    const key = 'ab'.repeat(32);
+    const now = Date.now();
+    const archive = new ExtensionApprovalAlarmArchive({
+      directory,
+      compression: 'none',
+      encryptionKey: key,
+    });
+    archive.append([stored(1, now - 4_000), stored(2, now - 3_000), stored(3, now - 2_000)]);
+    const journalFile = join(root, 'rehydrate-journal.jsonl');
+    const surface = new ExtensionLifecycleSurface(settings, join(root, 'surface'), {
+      approvalAlarmJournalFile: journalFile,
+      approvalAlarmRetentionMs: 60_000,
+      approvalAlarmArchiveDirectory: directory,
+      approvalAlarmArchiveCompression: 'none',
+      approvalAlarmArchiveEncryptionKey: key,
+      approvalAlarmArchiveRetentionMs: 60_000,
+      approvalAlarmMaintenanceJitterRatio: 0.5,
+      approvalAlarmMaintenanceBackoffMaxMs: 60_000,
+    });
+    const received: number[] = [];
+    const detach = surface.approvalAlarmStream().subscribe((event) => {
+      received.push(event.seq);
+    });
+    const status = surface.approvalAlarmArchiveStatus();
+    assert.equal(status.encryption, 'aes-256-gcm');
+    assert.equal(status.segments[0]!.encrypted, true);
+    assert.equal(status.segments[0]!.digest, archive.segments()[0]!.digest);
+    assert.equal(status.maintenance?.jitterRatio, 0.5);
+    assert.equal(status.maintenance?.backoffMaxMs, 60_000);
+    assert.equal(status.maintenance?.nextRunAt, null);
+    assert.deepEqual(surface.rehydrateApprovalAlarmArchive({ after: 0, limit: 1 }), {
+      scanned: 1,
+      rehydrated: 1,
+      more: true,
+    });
+    assert.deepEqual(received, [1]);
+    assert.deepEqual(
+      surface.approvalAlarmStream().replay().map((event) => event.seq),
+      [1],
+    );
+    assert.equal(readFileSync(journalFile, 'utf8').trim().split('\n').length, 1);
+    assert.deepEqual(surface.rehydrateApprovalAlarmArchive({ after: 0, limit: 1 }), {
+      scanned: 1,
+      rehydrated: 0,
+      more: true,
+    });
+    assert.deepEqual(surface.rehydrateApprovalAlarmArchive({ after: 1, limit: 10 }), {
+      scanned: 2,
+      rehydrated: 2,
+      more: false,
+    });
+    assert.deepEqual(
+      surface.approvalAlarmStream().replay().map((event) => event.seq),
+      [1, 2, 3],
+    );
+    assert.equal(readFileSync(journalFile, 'utf8').trim().split('\n').length, 3);
+    detach();
+    surface.close();
+
+    const bare = new ExtensionLifecycleSurface(settings, join(root, 'bare'), {});
+    assert.throws(
+      () => bare.rehydrateApprovalAlarmArchive({ after: 0, limit: 10 }),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_EXTENSION_LIFECYCLE_UNAVAILABLE',
+    );
+    bare.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('alarm maintainer computes jittered exponential backoff and recovers from failures', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-archive-jitter-'));
+  try {
+    const fixed = (value: number): (() => number) => () => value;
+    assert.equal(DEFAULT_EXTENSION_ALARM_MAINTENANCE_JITTER_RATIO, 0.2);
+    assert.equal(MIN_EXTENSION_ALARM_MAINTENANCE_JITTER_RATIO, 0);
+    assert.equal(MAX_EXTENSION_ALARM_MAINTENANCE_JITTER_RATIO, 1);
+    assert.equal(DEFAULT_EXTENSION_ALARM_MAINTENANCE_BACKOFF_MAX_MS, 300_000);
+    assert.equal(MIN_EXTENSION_ALARM_MAINTENANCE_BACKOFF_MAX_MS, 20);
+    assert.equal(
+      computeExtensionAlarmMaintenanceDelayMs({
+        intervalMs: 1_000,
+        jitterRatio: 0,
+        backoffMaxMs: 5_000,
+        consecutiveFailures: 0,
+        random: fixed(0),
+      }),
+      1_000,
+    );
+    assert.equal(
+      computeExtensionAlarmMaintenanceDelayMs({
+        intervalMs: 1_000,
+        jitterRatio: 0,
+        backoffMaxMs: 5_000,
+        consecutiveFailures: 1,
+        random: fixed(0),
+      }),
+      2_000,
+    );
+    assert.equal(
+      computeExtensionAlarmMaintenanceDelayMs({
+        intervalMs: 1_000,
+        jitterRatio: 0,
+        backoffMaxMs: 5_000,
+        consecutiveFailures: 2,
+        random: fixed(0),
+      }),
+      4_000,
+    );
+    assert.equal(
+      computeExtensionAlarmMaintenanceDelayMs({
+        intervalMs: 1_000,
+        jitterRatio: 0,
+        backoffMaxMs: 5_000,
+        consecutiveFailures: 3,
+        random: fixed(0),
+      }),
+      5_000,
+    );
+    assert.equal(
+      computeExtensionAlarmMaintenanceDelayMs({
+        intervalMs: 1_000,
+        jitterRatio: 1,
+        backoffMaxMs: 5_000,
+        consecutiveFailures: 0,
+        random: fixed(0),
+      }),
+      1,
+    );
+    assert.equal(
+      computeExtensionAlarmMaintenanceDelayMs({
+        intervalMs: 1_000,
+        jitterRatio: 1,
+        backoffMaxMs: 5_000,
+        consecutiveFailures: 0,
+        random: fixed(1),
+      }),
+      2_000,
+    );
+    assert.equal(
+      computeExtensionAlarmMaintenanceDelayMs({
+        intervalMs: MAX_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
+        jitterRatio: 1,
+        backoffMaxMs: MAX_EXTENSION_ALARM_MAINTENANCE_BACKOFF_MAX_MS,
+        consecutiveFailures: 0,
+        random: fixed(1),
+      }),
+      MAX_EXTENSION_ALARM_MAINTENANCE_INTERVAL_MS,
+    );
+    assert.equal(
+      computeExtensionAlarmMaintenanceDelayMs({
+        intervalMs: 1_000,
+        jitterRatio: 0,
+        backoffMaxMs: MIN_EXTENSION_ALARM_MAINTENANCE_BACKOFF_MAX_MS,
+        consecutiveFailures: 2,
+        random: fixed(0),
+      }),
+      1_000,
+    );
+    assert.equal(
+      computeExtensionAlarmMaintenanceDelayMs({
+        intervalMs: 20,
+        jitterRatio: 0.5,
+        backoffMaxMs: 100,
+        consecutiveFailures: 0,
+        random: fixed(0.75),
+      }),
+      25,
+    );
+
+    const stream = new ExtensionApprovalAlarmStream();
+    const realArchive = new ExtensionApprovalAlarmArchive({ directory: join(root, 'archive') });
+    for (const jitterRatio of [-0.01, 1.01, Number.NaN, Number.POSITIVE_INFINITY, '0.2']) {
+      assert.throws(
+        () =>
+          new ExtensionApprovalAlarmMaintainer({
+            stream,
+            archive: realArchive,
+            jitterRatio: jitterRatio as never,
+          }),
+        configError('extensionApprovalAlarmMaintainer.jitterRatio'),
+      );
+    }
+    for (const backoffMaxMs of [
+      MIN_EXTENSION_ALARM_MAINTENANCE_BACKOFF_MAX_MS - 1,
+      MAX_EXTENSION_ALARM_MAINTENANCE_BACKOFF_MAX_MS + 1,
+      100.5,
+      '100',
+    ]) {
+      assert.throws(
+        () =>
+          new ExtensionApprovalAlarmMaintainer({
+            stream,
+            archive: realArchive,
+            backoffMaxMs: backoffMaxMs as never,
+          }),
+        configError('extensionApprovalAlarmMaintainer.backoffMaxMs'),
+      );
+    }
+    assert.throws(
+      () =>
+        new ExtensionApprovalAlarmMaintainer({
+          stream,
+          archive: realArchive,
+          now: 1 as never,
+        }),
+      configError('extensionApprovalAlarmMaintainer.now'),
+    );
+    assert.throws(
+      () =>
+        new ExtensionApprovalAlarmMaintainer({
+          stream,
+          archive: realArchive,
+          random: 1 as never,
+        }),
+      configError('extensionApprovalAlarmMaintainer.random'),
+    );
+
+    let failing = false;
+    const fakeArchive = Object.create(
+      ExtensionApprovalAlarmArchive.prototype,
+    ) as ExtensionApprovalAlarmArchive;
+    (fakeArchive as unknown as { prune: () => readonly string[] }).prune = () => {
+      if (failing) throw new Error('prune-failed');
+      return Object.freeze([]);
+    };
+    (fakeArchive as unknown as { append: () => { file: string | null; archived: number } }).append =
+      () => ({ file: null, archived: 0 });
+    const clock = 10_000;
+    const timed = new ExtensionApprovalAlarmMaintainer({
+      stream,
+      archive: fakeArchive,
+      intervalMs: 20,
+      jitterRatio: 0,
+      backoffMaxMs: 60,
+      now: () => clock,
+      random: () => 0.5,
+    });
+    assert.equal(timed.status().nextRunAt, 10_020);
+    failing = true;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (timed.status().consecutiveFailures >= 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    let snapshot = timed.status();
+    assert.ok(snapshot.consecutiveFailures >= 2);
+    assert.equal(snapshot.lastReport?.error, 'prune-failed');
+    const expected = (failures: number): number => Math.min(60, 20 * 2 ** failures);
+    assert.equal(snapshot.nextRunAt, clock + expected(snapshot.consecutiveFailures));
+    failing = false;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (timed.status().consecutiveFailures === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    snapshot = timed.status();
+    assert.equal(snapshot.consecutiveFailures, 0);
+    assert.equal('error' in (snapshot.lastReport ?? {}), false);
+    assert.equal(snapshot.nextRunAt, clock + 20);
+    timed.dispose();
+    timed.dispose();
+    assert.equal(timed.status().nextRunAt, null);
+    const lastReport = timed.status().lastReport;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.deepEqual(timed.status().lastReport, lastReport);
+
+    const bothStream = new ExtensionApprovalAlarmStream({
+      journalFile: join(root, 'both.jsonl'),
+      retentionMs: 1_000,
+      now: () => 5_000,
+    });
+    bothStream.publish(input('alarm.enqueued', { at: 1_000 }));
+    const bothArchive = Object.create(
+      ExtensionApprovalAlarmArchive.prototype,
+    ) as ExtensionApprovalAlarmArchive;
+    (bothArchive as unknown as { append: () => never }).append = () => {
+      throw new Error('append-failed');
+    };
+    (bothArchive as unknown as { prune: () => never }).prune = () => {
+      throw 'prune-failed';
+    };
+    const both = new ExtensionApprovalAlarmMaintainer({
+      stream: bothStream,
+      archive: bothArchive,
+    });
+    const bothReport = both.runOnce();
+    assert.equal(bothReport.error, 'append-failed');
+    assert.equal(bothReport.archived, 0);
+    assert.equal(bothReport.pruned, 0);
+    assert.equal(bothStream.reclaimableEvents().length, 1);
+
+    const stringPruneArchive = Object.create(
+      ExtensionApprovalAlarmArchive.prototype,
+    ) as ExtensionApprovalAlarmArchive;
+    (stringPruneArchive as unknown as { prune: () => never }).prune = () => {
+      throw 'prune-string';
+    };
+    const stringPrune = new ExtensionApprovalAlarmMaintainer({
+      stream: new ExtensionApprovalAlarmStream(),
+      archive: stringPruneArchive,
+    });
+    assert.equal(stringPrune.runOnce().error, 'prune-string');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HTTP alarm archive exposes encryption, rehydration and maintenance backoff settings', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-alarm-archive-http-enc-'));
+  const key = 'cd'.repeat(32);
+  const now = Date.now();
+  const seeded = new ExtensionApprovalAlarmArchive({
+    directory: join(root, EXTENSION_ALARM_ARCHIVE_DIRECTORY),
+    compression: 'gzip',
+    encryptionKey: key,
+  });
+  seeded.append([stored(1, now - 2_000), stored(2, now - 1_000)]);
+  const server = createNovaServer(
+    parseUserConfig({
+      dataDir: root,
+      listen: { host: '127.0.0.1', port: 0 },
+      storage: { fsync: false },
+    }),
+    {
+      extensionLifecycle: lifecycleSettings('node-http-archive-enc', join(root, 'root')),
+      extensionAlarmArchive: {
+        retentionMs: 86_400_000,
+        intervalMs: 3_600_000,
+        encryptionKey: key,
+        jitterRatio: 0.25,
+        backoffMaxMs: 120_000,
+      },
+    },
+  );
+  const listening = await server.listen();
+  const base = `http://${listening.host}:${listening.port}`;
+  const readJson = async (
+    url: string,
+    init?: RequestInit,
+  ): Promise<{ status: number; body: Record<string, unknown> }> => {
+    const response = await fetch(url, init);
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  };
+  try {
+    const status = await readJson(
+      `${base}/control/extensions/lifecycle/approvals/alarms/archive`,
+    );
+    assert.equal(status.status, 200);
+    const results = status.body['results'] as {
+      encryption: string;
+      segments: { file: string; encrypted: boolean; digest: string }[];
+      maintenance: Record<string, unknown>;
+    };
+    assert.equal(results.encryption, 'aes-256-gcm');
+    assert.equal(results.segments.length, 1);
+    assert.equal(results.segments[0]!.file, 'alarm-archive-1-2.jsonl.gz.enc');
+    assert.equal(results.segments[0]!.encrypted, true);
+    assert.match(results.segments[0]!.digest, /^[0-9a-f]{64}$/);
+    assert.equal(results.maintenance['jitterRatio'], 0.25);
+    assert.equal(results.maintenance['backoffMaxMs'], 120_000);
+    assert.equal(typeof results.maintenance['nextRunAt'], 'number');
+
+    const first = await readJson(
+      `${base}/control/extensions/lifecycle/approvals/alarms/archive/rehydrate?after=0&limit=1`,
+      { method: 'POST' },
+    );
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.body['results'], { scanned: 1, rehydrated: 1, more: true });
+    const second = await readJson(
+      `${base}/control/extensions/lifecycle/approvals/alarms/archive/rehydrate?after=1&limit=10`,
+      { method: 'POST' },
+    );
+    assert.equal(second.status, 200);
+    assert.deepEqual(second.body['results'], { scanned: 1, rehydrated: 1, more: false });
+    const repeat = await readJson(
+      `${base}/control/extensions/lifecycle/approvals/alarms/archive/rehydrate?after=0&limit=10`,
+      { method: 'POST' },
+    );
+    assert.deepEqual(repeat.body['results'], { scanned: 2, rehydrated: 0, more: false });
+    const replay = await readJson(
+      `${base}/control/extensions/lifecycle/approvals/alarms/replay?after=0&limit=100`,
+    );
+    assert.deepEqual(
+      (replay.body['results'] as { events: ExtensionApprovalAlarmEvent[] }).events.map(
+        (event) => event.seq,
+      ),
+      [1, 2],
+    );
+    for (const query of ['unknown=1', 'limit=0', 'after=abc', 'since=20&until=10']) {
+      const refused = await readJson(
+        `${base}/control/extensions/lifecycle/approvals/alarms/archive/rehydrate?${query}`,
+        { method: 'POST' },
+      );
+      assert.equal(refused.status, 400, query);
+      assert.equal(refused.body['code'], 'E_VALIDATION_FAILED', query);
+    }
+  } finally {
+    await server.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

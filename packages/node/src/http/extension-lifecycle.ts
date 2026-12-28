@@ -98,8 +98,10 @@ import {
   ExtensionApprovalAlarmArchive,
   ExtensionApprovalAlarmMaintainer,
   type ExtensionAlarmArchiveCompression,
+  type ExtensionAlarmArchiveEncryption,
   type ExtensionApprovalAlarmArchivePage,
   type ExtensionApprovalAlarmArchiveQuery,
+  type ExtensionApprovalAlarmArchiveRehydrationResult,
   type ExtensionApprovalAlarmArchiveSegment,
   type ExtensionApprovalAlarmMaintenanceStatus,
 } from './extension-alarm-archive.ts';
@@ -788,6 +790,8 @@ export interface ExtensionApprovalAlarmArchiveStatus {
   readonly retentionMs: number | null;
   /** Segment encoding new segments are written with, or `null` without an archive. */
   readonly compression: ExtensionAlarmArchiveCompression | null;
+  /** Segment protection new segments are written with, or `null` without an archive. */
+  readonly encryption: ExtensionAlarmArchiveEncryption | null;
   /** Archive segments ordered by first sequence number. */
   readonly segments: readonly ExtensionApprovalAlarmArchiveSegment[];
   /** Total archived events across every readable segment. */
@@ -877,11 +881,27 @@ export interface ExtensionLifecycleSurfaceOptions {
    */
   readonly approvalAlarmArchiveCompressionLevel?: number;
   /**
+   * AES-256-GCM key protecting new archive segments at rest, as a 32-byte
+   * `Uint8Array` or 64 hexadecimal characters; omitted writes plain segments.
+   * Requires an archive directory.
+   */
+  readonly approvalAlarmArchiveEncryptionKey?: Uint8Array | string;
+  /**
    * Interval, in milliseconds, between background archive maintenance runs
    * (archive reclaimed events, prune the journal, drop expired segments);
    * omitted runs maintenance only on demand. Requires an archive directory.
    */
   readonly approvalAlarmMaintenanceIntervalMs?: number;
+  /**
+   * Symmetric jitter ratio in [0, 1] applied to every maintenance delay;
+   * omitted uses 0.2. Requires an archive directory.
+   */
+  readonly approvalAlarmMaintenanceJitterRatio?: number;
+  /**
+   * Ceiling in milliseconds for exponential backoff after failed maintenance
+   * runs; omitted uses 300000. Requires an archive directory.
+   */
+  readonly approvalAlarmMaintenanceBackoffMaxMs?: number;
   /**
    * File persisting named alarm subscriber cursors, tenant quota overrides
    * and quota windows across restarts and processes; omitted keeps the
@@ -1038,12 +1058,15 @@ export class ExtensionLifecycleSurface {
       (options.approvalAlarmArchiveRetentionMs !== undefined ||
         options.approvalAlarmArchiveCompression !== undefined ||
         options.approvalAlarmArchiveCompressionLevel !== undefined ||
-        options.approvalAlarmMaintenanceIntervalMs !== undefined) &&
+        options.approvalAlarmArchiveEncryptionKey !== undefined ||
+        options.approvalAlarmMaintenanceIntervalMs !== undefined ||
+        options.approvalAlarmMaintenanceJitterRatio !== undefined ||
+        options.approvalAlarmMaintenanceBackoffMaxMs !== undefined) &&
       options.approvalAlarmArchiveDirectory === undefined
     ) {
       throw new ConfigError(
         'approvalAlarmArchiveDirectory',
-        'is required when alarm archive retention, compression or maintenance is configured',
+        'is required when alarm archive encryption, retention, compression or maintenance is configured',
       );
     }
     const alarmArchive =
@@ -1060,6 +1083,9 @@ export class ExtensionLifecycleSurface {
             ...(options.approvalAlarmArchiveCompressionLevel === undefined
               ? {}
               : { compressionLevel: options.approvalAlarmArchiveCompressionLevel }),
+            ...(options.approvalAlarmArchiveEncryptionKey === undefined
+              ? {}
+              : { encryptionKey: options.approvalAlarmArchiveEncryptionKey }),
           });
     this.#approvalAlarmArchiveState =
       alarmArchive === null
@@ -1072,6 +1098,12 @@ export class ExtensionLifecycleSurface {
               ...(options.approvalAlarmMaintenanceIntervalMs === undefined
                 ? {}
                 : { intervalMs: options.approvalAlarmMaintenanceIntervalMs }),
+              ...(options.approvalAlarmMaintenanceJitterRatio === undefined
+                ? {}
+                : { jitterRatio: options.approvalAlarmMaintenanceJitterRatio }),
+              ...(options.approvalAlarmMaintenanceBackoffMaxMs === undefined
+                ? {}
+                : { backoffMaxMs: options.approvalAlarmMaintenanceBackoffMaxMs }),
             }),
           };
     this.#approvalAlarmSubscribers = new ExtensionApprovalAlarmSubscriberRegistry({
@@ -1622,6 +1654,7 @@ export class ExtensionLifecycleSurface {
         directory: null,
         retentionMs: null,
         compression: null,
+        encryption: null,
         segments: Object.freeze([]),
         events: 0,
         bytes: 0,
@@ -1639,6 +1672,7 @@ export class ExtensionLifecycleSurface {
       directory: state.archive.directory,
       retentionMs: state.archive.retentionMs,
       compression: state.archive.compression,
+      encryption: state.archive.encryption,
       segments,
       events,
       bytes,
@@ -1655,6 +1689,32 @@ export class ExtensionLifecycleSurface {
       return Object.freeze({ events: Object.freeze([]), count: 0, more: false });
     }
     return archive.query(query);
+  }
+
+  /**
+   * Rehydrate one archived page back into the active alarm stream: archived
+   * events matching the query are merged by sequence (idempotent for events
+   * still retained), newly ingested events persist to the journal and notify
+   * subscribers. Refuses with `E_EXTENSION_LIFECYCLE_UNAVAILABLE` when no
+   * archive is configured.
+   */
+  rehydrateApprovalAlarmArchive(
+    query: ExtensionApprovalAlarmArchiveQuery,
+  ): ExtensionApprovalAlarmArchiveRehydrationResult {
+    const state = this.#approvalAlarmArchiveState;
+    if (state === null) {
+      throw new NovaError(
+        'E_EXTENSION_LIFECYCLE_UNAVAILABLE',
+        'extension alarm archive is not configured',
+      );
+    }
+    const page = state.archive.query(query);
+    const fresh = this.#approvalAlarmStream.ingest(page.events);
+    return Object.freeze({
+      scanned: page.count,
+      rehydrated: fresh.length,
+      more: page.more,
+    });
   }
 
   /** Durable named alarm subscriber registry with tenant quotas. */

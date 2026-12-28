@@ -883,6 +883,15 @@ export interface ExtensionAlarmArchiveOptions {
   readonly compression?: ExtensionAlarmArchiveCompression;
   /** Gzip level (1..9) used when `compression` is `'gzip'`; defaults to 6. */
   readonly compressionLevel?: number;
+  /**
+   * AES-256-GCM key protecting new archive segments at rest, as a 32-byte
+   * `Uint8Array` or 64 hexadecimal characters; omitted writes plain segments.
+   */
+  readonly encryptionKey?: Uint8Array | string;
+  /** Symmetric jitter ratio in [0, 1] applied to maintenance delays; defaults to 0.2. */
+  readonly jitterRatio?: number;
+  /** Ceiling in milliseconds for exponential backoff after failed maintenance runs; defaults to 300000. */
+  readonly backoffMaxMs?: number;
 }
 
 type WorkbenchLifecycleRunner = (
@@ -1058,6 +1067,21 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                     : {
                         approvalAlarmArchiveCompressionLevel:
                           options.extensionAlarmArchive.compressionLevel,
+                      }),
+                  ...(options.extensionAlarmArchive?.encryptionKey === undefined
+                    ? {}
+                    : {
+                        approvalAlarmArchiveEncryptionKey:
+                          options.extensionAlarmArchive.encryptionKey,
+                      }),
+                  ...(options.extensionAlarmArchive?.jitterRatio === undefined
+                    ? {}
+                    : { approvalAlarmMaintenanceJitterRatio: options.extensionAlarmArchive.jitterRatio }),
+                  ...(options.extensionAlarmArchive?.backoffMaxMs === undefined
+                    ? {}
+                    : {
+                        approvalAlarmMaintenanceBackoffMaxMs:
+                          options.extensionAlarmArchive.backoffMaxMs,
                       }),
                   approvalAlarmMaintenanceIntervalMs:
                     options.extensionAlarmArchive?.intervalMs ??
@@ -3525,6 +3549,17 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       }
       const report = maintainer.runOnce();
       return { status: 200, results: { report }, applied: engine.lsn };
+    },
+  );
+
+  router.add(
+    'POST',
+    '/control/extensions/lifecycle/approvals/alarms/archive/rehydrate',
+    (_params, ctx) => {
+      checkQueryKeys(ctx.url, EXTENSION_ALARM_ARCHIVE_QUERY_KEYS);
+      const query = parseExtensionApprovalAlarmArchiveQuery(ctx.url);
+      const result = lifecycleOrThrow().rehydrateApprovalAlarmArchive(query);
+      return { status: 200, results: result, applied: engine.lsn };
     },
   );
 
