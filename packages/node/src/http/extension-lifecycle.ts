@@ -741,6 +741,11 @@ export interface ExtensionLifecycleSurfaceOptions {
    */
   readonly approvalAlarmOutboxFile?: string;
   /**
+   * JSON Lines journal that persists the alarm replay window across restarts;
+   * omitted keeps the alarm stream in memory only.
+   */
+  readonly approvalAlarmJournalFile?: string;
+  /**
    * File that persists rollout confirmations across restarts and shares them
    * between processes; omitted keeps the upstream in-process coordinator.
    * A custom `coordinator` in the settings always takes precedence.
@@ -834,7 +839,11 @@ export class ExtensionLifecycleSurface {
       ...(parsed.approvals === undefined ? {} : { ttlMs: parsed.approvals.ttlMs }),
       ...(options.approvalFile === undefined ? {} : { file: options.approvalFile }),
     });
-    this.#approvalAlarmStream = new ExtensionApprovalAlarmStream();
+    this.#approvalAlarmStream = new ExtensionApprovalAlarmStream(
+      options.approvalAlarmJournalFile === undefined
+        ? {}
+        : { journalFile: options.approvalAlarmJournalFile },
+    );
     this.#approvalAlarmOutbox =
       options.approvalAlarmOutboxFile === undefined
         ? null

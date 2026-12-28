@@ -130,9 +130,13 @@ import {
 } from './extension-approvals.ts';
 import { EXTENSION_APPROVAL_ALARM_OUTBOX_FILE } from './extension-alarm-outbox.ts';
 import {
+  EXTENSION_APPROVAL_ALARM_JOURNAL_FILE,
+  EXTENSION_APPROVAL_ALARM_REPLAY_QUERY_KEYS,
   EXTENSION_APPROVAL_ALARM_STREAM_QUERY_KEYS,
+  parseExtensionApprovalAlarmReplayQuery,
   parseExtensionApprovalAlarmStreamOptions,
   pipeExtensionApprovalAlarmStream,
+  replayExtensionApprovalAlarmPage,
 } from './extension-alarm-stream.ts';
 import {
   EXTENSION_APPROVAL_FILE,
@@ -928,6 +932,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             approvalFile: join(config.dataDir, EXTENSION_APPROVAL_FILE),
             approvalSweepIntervalMs: DEFAULT_EXTENSION_APPROVAL_SWEEP_INTERVAL_MS,
             approvalAlarmOutboxFile: join(config.dataDir, EXTENSION_APPROVAL_ALARM_OUTBOX_FILE),
+            approvalAlarmJournalFile: join(
+              config.dataDir,
+              EXTENSION_APPROVAL_ALARM_JOURNAL_FILE,
+            ),
             rolloutFile: join(config.dataDir, EXTENSION_ROLLOUT_FILE),
             lifecycleFile: join(config.dataDir, EXTENSION_LIFECYCLE_CHECKPOINT_FILE),
           },
@@ -3132,6 +3140,14 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         return Promise.resolve();
       },
     };
+  });
+
+  router.add('GET', '/control/extensions/lifecycle/approvals/alarms/replay', (_params, ctx) => {
+    checkQueryKeys(ctx.url, EXTENSION_APPROVAL_ALARM_REPLAY_QUERY_KEYS);
+    const surface = lifecycleOrThrow();
+    const query = parseExtensionApprovalAlarmReplayQuery(ctx.url);
+    const page = replayExtensionApprovalAlarmPage(surface.approvalAlarmStream(), query);
+    return { status: 200, results: page, applied: engine.lsn };
   });
 
   router.add('GET', '/control/extensions/lifecycle/approvals/:approvalId', (params, ctx) => {
