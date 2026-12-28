@@ -6710,6 +6710,91 @@ document faces over committed ontology records, with an `ontology` startup block
   diffs, the D-O3 experiment coverage gates, real-endpoint ablations and protocol E2E matrix CI gates, the
   upstream 3.3.0 live Raft assembler, RIF entailment, public G8 leaderboards and the npm release remain open.
 
+## D-N6dq corrections (cross-node alarm replication and shared sequence ledgers)
+
+- **Shared sequence ledger.** `packages/node/src/http/extension-alarm-sequence.ts` exports
+  `EXTENSION_APPROVAL_ALARM_SEQUENCE_SCHEMA` (1), `EXTENSION_APPROVAL_ALARM_ORIGIN_PATTERN`,
+  `ExtensionApprovalAlarmSequenceAllocator`, `ExtensionApprovalAlarmSequenceSnapshot`,
+  `ExtensionApprovalAlarmSequenceLedgerOptions` and `ExtensionApprovalAlarmSequenceLedger`: the ledger
+  validates closed options (non-empty `file`, lock budgets through `parseExtensionLedgerLockBudget`),
+  reads `{schema: 1, next, allocations}` tolerantly (any malformed, foreign-schema or inconsistent
+  document falls back to `{next: 1, allocations: {}}`), and allocates under `withExtensionLedgerLock`
+  with a read-allocate-write cycle that rejects origin values outside the origin pattern, refuses when
+  the counter is exhausted, increments the per-origin allocation with `Object.hasOwn`, writes through
+  `${file}.${pid}.${seq}.tmp` (mode `0600`) and `renameSync`, and raises the retryable
+  `E_EXTENSION_ALARM_SEQUENCE_FAILED` (HTTP 500) on I/O failure. `errors.ts` registers that code and
+  `index.ts` re-exports the new constants, classes and types.
+- **Real lock contention bug fixed.** `packages/node/src/http/extension-ledger-lock.ts` previously
+  treated any `statSync(lock)` failure after an exclusive-create `EEXIST` as a stale lock and removed
+  it. Under four real writer processes that raced precisely on release, a contender could delete a lock
+  another process had just recreated, yielding multiple holders and duplicate/regressed sequences
+  (observed final counter 18 of 100 and duplicate sequences in a standalone reproduction). The lock now
+  inspects ownership with `lstatSync(lock, { throwIfNoEntry: false })`: it reclaims the path only when
+  the entry still exists and is either a symbolic link or older than `staleBefore`, otherwise it simply
+  retries. Existing stale-lock, dangling-symlink, directory-lock and long-path tests continue to pass
+  and the four-process allocation test is stable.
+- **Origin-tagged, allocator-backed alarm stream.** `ExtensionApprovalAlarmStreamOptions` accepts
+  `origin` (validated against `EXTENSION_APPROVAL_ALARM_ORIGIN_PATTERN`, `ConfigError` otherwise),
+  `sequenceAllocator` (type-predicated, `ConfigError` when invalid and when `origin` is missing) and
+  stores one frozen `{origin, allocator}` pair or `null`; events carry an optional validated `origin`,
+  `publish()` allocates the sequence through the allocator when configured and advances the local
+  counter with `Math.max`, and a new `origin` getter exposes the node tag. `ingest(events)` validates
+  every stored event shape, sorts by sequence, ignores identical duplicates, atomically rejects any
+  conflicting event for an existing sequence with `E_VALIDATION_FAILED` without mutating the window,
+  persists fresh events to the journal, evicts expired events and notifies subscribers. `syncFromJournal`
+  now skips events already present when the window is full and drops events older than the oldest
+  retained sequence before merging, then advances the counter over the journal's `latestSeq`.
+- **Replicator.** `packages/node/src/http/extension-alarm-replication.ts` exports bounded constants
+  (`DEFAULT/MIN/MAX_EXTENSION_ALARM_REPLICATION_INTERVAL_MS` 1000/20/60000,
+  `DEFAULT/MAX_EXTENSION_ALARM_REPLICATION_MAX_PAGES` 10/100,
+  `MAX_EXTENSION_ALARM_REPLICATION_SOURCES` 16, `EXTENSION_ALARM_REPLICATION_CURSOR_SCHEMA` 1),
+  source/config/options/result/report/status interfaces and `ExtensionApprovalAlarmReplicator` with
+  closed option validation (a `stream` instance, 1..16 sources with unique ids matching the origin
+  pattern and http/https base URLs, optional string headers, bounded `intervalMs`, `limit`, `maxPages`,
+  non-empty `cursorFile`, injectable `fetch`). Each `#pullSource` pages
+  `${baseUrl}/control/extensions/lifecycle/approvals/alarms/replay?after=<cursor>&limit=<limit>` with an
+  `accept: application/json` header plus source headers, validates the response envelope, calls
+  `stream.ingest(events)`, persists cursors atomically through a temporary file and rename, treats a
+  peer `latestSeq` below the local cursor as a reset and resumes from zero, stops on `!more` or a
+  stalled cursor, records an error without advancing the cursor on failure, and keeps other sources
+  running. The timer interface is unref'd and `dispose()` stops it.
+- **Surface and HTTP wiring.** `ExtensionLifecycleSurfaceOptions` accepts
+  `approvalAlarmSequenceLedgerFile` and `approvalAlarmReplication`, constructs the ledger before the
+  stream (passing `origin: nodeId` and `sequenceAllocator`) and the replicator after it, exposes
+  `approvalAlarmSequenceLedger()`, `approvalAlarmReplicator()` and `approvalAlarmFederationStatus()`
+  (returning `{sequenceLedger: {file, next, allocations} | null, replicator: {sources, cursors,
+  lastReport} | null}`), and disposes the replicator in `close()`. `server.ts` adds
+  `ExtensionAlarmFederationOptions` (`{sequenceLedgerFile?, replication?}`) through
+  `NovaServerOptions.extensionAlarmFederation` and serves `GET
+  /control/extensions/lifecycle/approvals/alarms/replication` with no query keys (`503
+  E_EXTENSION_LIFECYCLE_UNAVAILABLE` without lifecycle settings).
+- **Tests and evidence.** `packages/node/test/extension-alarm-replication.test.ts` adds 5 real tests:
+  ledger option/lock-budget validation and tamper-resistance (damaged/foreign JSON, directory and
+  temp-path write failures, file parent, held-lock timeout and stale reclaim, counter exhaustion);
+  four real `spawn`ed writer processes each allocating 25 sequences (1..100 unique, `next=101`, 25 per
+  origin); stream origin/allocator configuration matrix, explicit origin override, shared-ledger writers
+  without collisions, custom allocator, `ingest` validation/dedup/atomic conflict rejection/window
+  trimming, journal persistence and follower `syncFromJournal` gap/conflict/full-window cases;
+  replicator closed option validation, real paged replay with URL/header assertions, cursor JSON and
+  restart resume, eight failure classes, ingest conflict, remote reset, stalled page, tolerant cursor
+  file, unwritable temp paths, multi-source isolation, timer pull and dispose, and lifecycle surface
+  exposure; and two live `createNovaServer` nodes over real HTTP sharing one sequence ledger and
+  replicating alarms, checking the merged replay, origins, ledger snapshot, cursor file, isolation of a
+  non-replicating node and the `503` without a lifecycle surface. `npm run verify` exits 0 with 1674
+  tests (1673 pass, one `psql` skip, zero fail), 173/173 source files at or above 95% in every
+  dimension (138 at 100%, `extension-alarm-replication.ts` and `extension-alarm-sequence.ts` four-way
+  100%, `extension-alarm-stream.ts` 100/99.71/100/100, `extension-lifecycle.ts` 99.69/99.69/100/99.05,
+  `server.ts` 99.32/99.32/100/98.57, `index.ts` four-way 100%), total lines 99.83%, statements 99.83%,
+  functions 99.95%, branches 99.43%, `lint: 407 modules clean`, layout gate 11 packages with zero
+  deviations; cost ¥0.
+- **Honest remaining.** Replication is pull-based polling over the replay route (no push watch or
+  event-driven peer subscription), the sequence ledger relies on POSIX advisory lock-file semantics on
+  one shared filesystem (no network quorum, Raft round or fencing token), cursors are a single-writer
+  best-effort file, and per-tenant quotas remain open. Structured manifest diffs, rollback/execution
+  recovery and log TTL, policy templates and a SuperAdmin control plane, the D-O3 experiment coverage
+  gates, real-endpoint ablations and protocol E2E matrix CI gates, the upstream 3.3.0 live Raft
+  assembler, RIF entailment, public G8 leaderboards and the npm release also remain open.
+
 ## D-N6dp corrections (bounded alarm retention, journal pruning and alarm export)
 
 - **Retention options.** `packages/node/src/http/extension-alarm-stream.ts` adds
