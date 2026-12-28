@@ -818,6 +818,20 @@ export interface NovaServerOptions {
    * `extensionLifecycle` and is ignored without it.
    */
   readonly extensionAlarmArchive?: ExtensionAlarmArchiveOptions;
+  /**
+   * Push-based alarm journal watching: the node follows its alarm journal with
+   * `fs.watch` so external writers are reflected without waiting for the poll
+   * interval. Enabled by default; `{ enabled: false }` keeps polling only.
+   */
+  readonly extensionAlarmWatch?: ExtensionAlarmWatchOptions;
+}
+
+/** Push-based alarm journal watching bounds for one server instance. */
+export interface ExtensionAlarmWatchOptions {
+  /** Set `false` to disable journal watching and keep polling only; defaults to enabled. */
+  readonly enabled?: boolean;
+  /** Debounce window coalescing journal change events, in milliseconds; defaults to 10. */
+  readonly debounceMs?: number;
 }
 
 /** Shared alarm sequencing and remote alarm replication for one node. */
@@ -987,6 +1001,14 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             ),
             approvalAlarmRetentionMs: DEFAULT_EXTENSION_APPROVAL_ALARM_RETENTION_MS,
             approvalAlarmFollowIntervalMs: DEFAULT_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS,
+            ...(options.extensionAlarmWatch?.enabled === false
+              ? {}
+              : {
+                  approvalAlarmFollowMode: 'watch' as const,
+                  ...(options.extensionAlarmWatch?.debounceMs === undefined
+                    ? {}
+                    : { approvalAlarmWatchDebounceMs: options.extensionAlarmWatch.debounceMs }),
+                }),
             ...(options.extensionAlarmArchive?.enabled === false
               ? {}
               : {

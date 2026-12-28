@@ -27,15 +27,21 @@
  * its writer, a sequence allocator (such as the lock-protected sequence
  * ledger) hands out globally unique monotonic sequences, and `ingest` merges
  * events replicated from other nodes into the retained window by sequence.
+ * Followers can either poll the journal (`followMode: 'poll'`) or watch its
+ * directory with `fs.watch` (`followMode: 'watch'`), coalescing change bursts
+ * into one debounced `syncFromJournal` so cross-process events arrive without
+ * a polling interval.
  */
 import {
   appendFileSync,
   mkdirSync,
   readFileSync,
   renameSync,
+  watch,
   writeFileSync,
+  type FSWatcher,
 } from 'node:fs';
-import { dirname } from 'node:path';
+import { basename, dirname } from 'node:path';
 import { ConfigError, NovaError } from '../errors.ts';
 import { isPlainObject } from '../envelope.ts';
 import type { ExtensionApprovalAlarmKind } from './extension-approvals.ts';
@@ -123,6 +129,22 @@ export const MIN_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS = 20;
 /** Longest journal follow interval a stream may configure, in milliseconds. */
 export const MAX_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS = 60_000;
 
+/** How a stream follows alarm events other processes append to its journal. */
+export type ExtensionApprovalAlarmFollowMode = 'poll' | 'watch';
+
+/** Default journal follow mode, used when no mode is configured. */
+export const DEFAULT_EXTENSION_APPROVAL_ALARM_FOLLOW_MODE: ExtensionApprovalAlarmFollowMode =
+  'poll';
+
+/** Default debounce window, in milliseconds, coalescing journal watch events. */
+export const DEFAULT_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS = 10;
+
+/** Shortest watch debounce window a stream may configure, in milliseconds. */
+export const MIN_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS = 1;
+
+/** Longest watch debounce window a stream may configure, in milliseconds. */
+export const MAX_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS = 1_000;
+
 /** Default maximum age of retained alarm events, in milliseconds (24 hours). */
 export const DEFAULT_EXTENSION_APPROVAL_ALARM_RETENTION_MS = 86_400_000;
 
@@ -197,6 +219,19 @@ export interface ExtensionApprovalAlarmStreamOptions {
    */
   readonly followIntervalMs?: number;
   /**
+   * How background following observes journal changes: `'poll'` reads on
+   * `followIntervalMs`, `'watch'` watches the journal directory with
+   * `fs.watch` and syncs on debounced change events. Defaults to `'poll'`;
+   * `'watch'` requires `journalFile`.
+   */
+  readonly followMode?: ExtensionApprovalAlarmFollowMode;
+  /**
+   * Debounce window, in milliseconds, that coalesces journal watch events
+   * into one `syncFromJournal`; defaults to 10 and requires `followMode:
+   * 'watch'`.
+   */
+  readonly watchDebounceMs?: number;
+  /**
    * Writer origin stamped on every event this stream publishes; must match
    * `[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}`.
    */
@@ -235,6 +270,8 @@ const STREAM_OPTION_KEYS: ReadonlySet<string> = new Set([
   'journalFile',
   'retentionMs',
   'followIntervalMs',
+  'followMode',
+  'watchDebounceMs',
   'origin',
   'sequenceAllocator',
 ]);
@@ -619,8 +656,13 @@ export class ExtensionApprovalAlarmStream {
   } | null;
   readonly #events: ExtensionApprovalAlarmEvent[] = [];
   readonly #subscribers = new Set<(event: ExtensionApprovalAlarmEvent) => void>();
+  readonly #followMode: ExtensionApprovalAlarmFollowMode;
+  readonly #watchDebounceMs: number;
   #seq = 0;
   #followTimer: ReturnType<typeof setInterval> | null = null;
+  #watcher: FSWatcher | null = null;
+  #watchTimer: ReturnType<typeof setTimeout> | null = null;
+  #watchError: string | null = null;
 
   constructor(options: ExtensionApprovalAlarmStreamOptions = {}) {
     if (!isPlainObject(options)) {
@@ -730,11 +772,107 @@ export class ExtensionApprovalAlarmStream {
       }, interval);
       this.#followTimer.unref();
     }
+    const followModeValue = options.followMode;
+    if (
+      followModeValue !== undefined &&
+      followModeValue !== 'poll' &&
+      followModeValue !== 'watch'
+    ) {
+      throw new ConfigError(
+        'extensionApprovalAlarmStream.followMode',
+        "must be 'poll' or 'watch'",
+      );
+    }
+    const followMode: ExtensionApprovalAlarmFollowMode =
+      followModeValue ?? DEFAULT_EXTENSION_APPROVAL_ALARM_FOLLOW_MODE;
+    let watchJournalFile: string | null = null;
+    if (followMode === 'watch') {
+      if (journalFile === undefined) {
+        throw new ConfigError('extensionApprovalAlarmStream.followMode', 'requires journalFile');
+      }
+      watchJournalFile = journalFile;
+    }
+    this.#followMode = followMode;
+    const debounceValue = options.watchDebounceMs;
+    if (debounceValue !== undefined && followMode !== 'watch') {
+      throw new ConfigError(
+        'extensionApprovalAlarmStream.watchDebounceMs',
+        "requires followMode 'watch'",
+      );
+    }
+    this.#watchDebounceMs =
+      debounceValue === undefined
+        ? DEFAULT_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS
+        : positiveBoundedInteger(
+            debounceValue,
+            'extensionApprovalAlarmStream.watchDebounceMs',
+            MIN_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS,
+            MAX_EXTENSION_APPROVAL_ALARM_WATCH_DEBOUNCE_MS,
+          );
+    if (watchJournalFile !== null) this.#startWatch(watchJournalFile);
   }
 
   /** Journal file backing the stream, or `null` when the stream is memory only. */
   get journalFile(): string | null {
     return this.#journal === null ? null : this.#journal.file;
+  }
+
+  /** Configured way of following journal appends, `'poll'` or `'watch'`. */
+  get followMode(): ExtensionApprovalAlarmFollowMode {
+    return this.#followMode;
+  }
+
+  /** Whether an active `fs.watch` watcher is following the journal directory. */
+  get watching(): boolean {
+    return this.#watcher !== null;
+  }
+
+  /** Why the journal watcher could not start or stopped, or `null` when healthy. */
+  get watchError(): string | null {
+    return this.#watchError;
+  }
+
+  /** Start watching the journal directory and create it when missing. */
+  #startWatch(journalFile: string): void {
+    const directory = dirname(journalFile);
+    try {
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      const name = basename(journalFile);
+      const watcher = watch(directory, { persistent: false }, (_event, changed) => {
+        if (changed !== null && changed !== name) return;
+        this.#scheduleWatch();
+      });
+      watcher.on('error', (failure) => {
+        this.#watchError = failure instanceof Error ? failure.message : String(failure);
+        this.#stopWatch();
+      });
+      this.#watcher = watcher;
+    } catch (failure) {
+      this.#watchError = failure instanceof Error ? failure.message : String(failure);
+    }
+  }
+
+  /** Coalesce a burst of journal change events into one deferred sync. */
+  #scheduleWatch(): void {
+    if (this.#watchTimer !== null) return;
+    this.#watchTimer = setTimeout(() => {
+      this.#watchTimer = null;
+      this.syncFromJournal();
+    }, this.#watchDebounceMs);
+    this.#watchTimer.unref();
+  }
+
+  /** Close the journal watcher and cancel any pending debounced sync. */
+  #stopWatch(): void {
+    if (this.#watchTimer !== null) {
+      clearTimeout(this.#watchTimer);
+      this.#watchTimer = null;
+    }
+    if (this.#watcher !== null) {
+      const watcher = this.#watcher;
+      this.#watcher = null;
+      watcher.close();
+    }
   }
 
   /** Configured retention window in milliseconds, or `null` when age is not bounded. */
@@ -940,6 +1078,7 @@ export class ExtensionApprovalAlarmStream {
       clearInterval(this.#followTimer);
       this.#followTimer = null;
     }
+    this.#stopWatch();
   }
 
   #notify(events: readonly ExtensionApprovalAlarmEvent[]): void {

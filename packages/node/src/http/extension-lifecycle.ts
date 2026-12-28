@@ -81,7 +81,10 @@ import {
   type ExtensionApprovalAlarmOutboxEntry,
   type ExtensionApprovalAlarmOutboxStats,
 } from './extension-alarm-outbox.ts';
-import { ExtensionApprovalAlarmStream } from './extension-alarm-stream.ts';
+import {
+  ExtensionApprovalAlarmStream,
+  type ExtensionApprovalAlarmFollowMode,
+} from './extension-alarm-stream.ts';
 import {
   ExtensionApprovalAlarmSequenceLedger,
   type ExtensionApprovalAlarmSequenceSnapshot,
@@ -751,6 +754,17 @@ export interface ExtensionApprovalAlarmFederationStatus {
     | null;
   /** Cross-node replicator state, or `null` when replication is disabled. */
   readonly replicator: ExtensionApprovalAlarmReplicatorStatus | null;
+  /** Journal follow state of the local alarm stream. */
+  readonly stream: {
+    /** Journal file followed, or `null` when the stream is memory only. */
+    readonly journalFile: string | null;
+    /** Configured follow mode, `'poll'` or `'watch'`. */
+    readonly followMode: ExtensionApprovalAlarmFollowMode;
+    /** Whether an `fs.watch` watcher is active on the journal directory. */
+    readonly watching: boolean;
+    /** Why watching could not start or stopped, or `null` when healthy. */
+    readonly watchError: string | null;
+  };
 }
 
 /** Observed alarm archive and background maintenance state for one surface. */
@@ -801,6 +815,17 @@ export interface ExtensionLifecycleSurfaceOptions {
    * and requires `approvalAlarmJournalFile` when set.
    */
   readonly approvalAlarmFollowIntervalMs?: number;
+  /**
+   * How background following observes the journal: `'poll'` reads on the poll
+   * interval, `'watch'` watches the journal directory with `fs.watch`; omitted
+   * keeps `'poll'`. `'watch'` requires `approvalAlarmJournalFile`.
+   */
+  readonly approvalAlarmFollowMode?: ExtensionApprovalAlarmFollowMode;
+  /**
+   * Debounce window, in milliseconds, coalescing journal watch events into one
+   * sync; omitted uses 10 and requires `approvalAlarmFollowMode: 'watch'`.
+   */
+  readonly approvalAlarmWatchDebounceMs?: number;
   /**
    * JSON sequence ledger shared by every node that appends to the alarm
    * journal; when set, published alarms take globally unique sequences from
@@ -953,6 +978,12 @@ export class ExtensionLifecycleSurface {
       ...(options.approvalAlarmFollowIntervalMs === undefined
         ? {}
         : { followIntervalMs: options.approvalAlarmFollowIntervalMs }),
+      ...(options.approvalAlarmFollowMode === undefined
+        ? {}
+        : { followMode: options.approvalAlarmFollowMode }),
+      ...(options.approvalAlarmWatchDebounceMs === undefined
+        ? {}
+        : { watchDebounceMs: options.approvalAlarmWatchDebounceMs }),
       ...(this.#approvalAlarmSequence === null
         ? {}
         : {
@@ -1504,16 +1535,23 @@ export class ExtensionLifecycleSurface {
     return this.#approvalAlarmReplicator;
   }
 
-  /** Observed alarm sequence coordination and cross-node replication state. */
+  /** Observed alarm sequence coordination, replication and follow state. */
   approvalAlarmFederationStatus(): ExtensionApprovalAlarmFederationStatus {
     const sequence = this.approvalAlarmSequenceLedger();
     const replicator = this.approvalAlarmReplicator();
+    const stream = this.#approvalAlarmStream;
     return Object.freeze({
       sequenceLedger:
         sequence === null
           ? null
           : Object.freeze({ file: sequence.file, ...sequence.snapshot() }),
       replicator: replicator === null ? null : replicator.status(),
+      stream: Object.freeze({
+        journalFile: stream.journalFile,
+        followMode: stream.followMode,
+        watching: stream.watching,
+        watchError: stream.watchError,
+      }),
     });
   }
 

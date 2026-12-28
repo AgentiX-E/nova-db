@@ -1,17 +1,24 @@
 /**
  * Cross-node replication of extension approval alarm events.
  *
- * A node that configures remote alarm sources periodically pulls each source's
- * replay page over HTTP, starting from a durable per-source cursor, and
- * merges the returned events into its local alarm stream by sequence number.
- * Replicated events reach local SSE subscribers and the replay, export and
- * retention routes exactly like locally published events.
+ * A node that configures remote alarm sources either polls each source's
+ * replay page over HTTP on an interval or streams each source's Server-Sent
+ * Events alarm feed (`mode: 'stream'`). Both transports start from a durable
+ * per-source cursor and merge returned events into the local alarm stream by
+ * sequence number. Replicated events reach local SSE subscribers and the
+ * replay, export and retention routes exactly like locally published events.
  *
  * Each source keeps its own cursor: a failed pull records the error on the
  * report and leaves the cursor untouched so the next pull retries from the
  * same page, while a source whose remote stream reports a sequence below the
  * local cursor (a reset stream) is re-read from sequence zero. Cursors persist
  * best effort to a JSON file; losing the file never blocks replication.
+ *
+ * Streaming replication reconciles through `Last-Event-ID`, reconnects after
+ * the remote stream closes or fails, resets its cursor when a peer refuses the
+ * resume marker with HTTP 409, skips malformed or non-alarm frames and records
+ * per-source connection state (connected flag, reconnects, last event and last
+ * error) for observability.
  */
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -46,6 +53,30 @@ export const MAX_EXTENSION_ALARM_REPLICATION_SOURCES = 16;
 /** Schema version written into every alarm replication cursor document. */
 export const EXTENSION_ALARM_REPLICATION_CURSOR_SCHEMA = 1;
 
+/** How a replicator receives remote alarm events. */
+export type ExtensionAlarmReplicationMode = 'poll' | 'stream';
+
+/** Default replication transport, used when no mode is configured. */
+export const DEFAULT_EXTENSION_ALARM_REPLICATION_MODE: ExtensionAlarmReplicationMode = 'poll';
+
+/** Default delay before reconnecting a dropped alarm stream, in milliseconds. */
+export const DEFAULT_EXTENSION_ALARM_REPLICATION_RETRY_MS = 250;
+
+/** Shortest reconnect delay a streaming replicator may configure, in milliseconds. */
+export const MIN_EXTENSION_ALARM_REPLICATION_RETRY_MS = 20;
+
+/** Longest reconnect delay a streaming replicator may configure, in milliseconds. */
+export const MAX_EXTENSION_ALARM_REPLICATION_RETRY_MS = 60_000;
+
+/** Alarm frames per connection requested from a remote stream. */
+export const EXTENSION_ALARM_REPLICATION_STREAM_MAX_EVENTS = 1_000;
+
+/** Remote stream timeout, in milliseconds, requested per connection. */
+export const EXTENSION_ALARM_REPLICATION_STREAM_TIMEOUT_MS = 30_000;
+
+/** Remote stream heartbeat interval, in milliseconds, requested per connection. */
+export const EXTENSION_ALARM_REPLICATION_STREAM_HEARTBEAT_MS = 15_000;
+
 /** One remote NovaDB node whose alarm stream is replicated locally. */
 export interface ExtensionApprovalAlarmReplicationSource {
   /** Stable source identifier matching `[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}`. */
@@ -68,6 +99,16 @@ export interface ExtensionApprovalAlarmReplicationConfig {
   readonly limit?: number;
   /** Replay pages read per source per round; defaults to 10 and never exceeds 100. */
   readonly maxPages?: number;
+  /**
+   * Transport: `'poll'` pulls replay pages on `intervalMs`, `'stream'`
+   * follows each source's SSE alarm feed; defaults to `'poll'`.
+   */
+  readonly mode?: ExtensionAlarmReplicationMode;
+  /**
+   * Delay before reconnecting a closed or failed stream, in milliseconds;
+   * defaults to 250 and requires `mode: 'stream'`.
+   */
+  readonly retryMs?: number;
 }
 
 /** Options for one alarm replicator; `fetch` is injectable for tests and hosts. */
@@ -101,11 +142,36 @@ export interface ExtensionApprovalAlarmReplicationReport {
   readonly sources: readonly ExtensionApprovalAlarmReplicationSourceResult[];
 }
 
+/** Live connection state of one streaming replication source. */
+export interface ExtensionApprovalAlarmReplicationConnectionStatus {
+  /** Configured source identifier. */
+  readonly sourceId: string;
+  /** Whether a stream is open and reading alarm frames right now. */
+  readonly connected: boolean;
+  /** Number of reconnection attempts made after the first connection. */
+  readonly reconnects: number;
+  /** Epoch ms of the newest event ingested from this source, or `null` before any. */
+  readonly lastEventAt: number | null;
+  /** Message of the latest stream failure, or `null` when the last read succeeded. */
+  readonly lastError: string | null;
+}
+
 /** Observed replication state: followed sources, durable cursors and last round. */
 export interface ExtensionApprovalAlarmReplicatorStatus {
   readonly sources: readonly string[];
   readonly cursors: readonly { readonly sourceId: string; readonly cursor: number }[];
+  /** Configured transport, `'poll'` or `'stream'`. */
+  readonly mode: ExtensionAlarmReplicationMode;
+  /** Per-source streaming connection state; empty in poll mode. */
+  readonly connections: readonly ExtensionApprovalAlarmReplicationConnectionStatus[];
   readonly lastReport: ExtensionApprovalAlarmReplicationReport | null;
+}
+
+interface ReplicationConnectionState {
+  connected: boolean;
+  reconnects: number;
+  lastEventAt: number | null;
+  lastError: string | null;
 }
 
 interface ReplicationPage {
@@ -122,6 +188,8 @@ const REPLICATOR_OPTION_KEYS: ReadonlySet<string> = new Set([
   'intervalMs',
   'limit',
   'maxPages',
+  'mode',
+  'retryMs',
   'fetch',
 ]);
 
@@ -253,8 +321,9 @@ function failureMessage(failure: unknown): string {
 }
 
 /**
- * Pulls replay pages from remote alarm streams and merges them into one local
- * stream, tracking a durable cursor per source.
+ * Pulls replay pages from remote alarm streams or follows their Server-Sent
+ * Events feeds, merging events into one local stream with a durable cursor
+ * per source.
  */
 export class ExtensionApprovalAlarmReplicator {
   readonly #stream: ExtensionApprovalAlarmStream;
@@ -263,10 +332,16 @@ export class ExtensionApprovalAlarmReplicator {
   readonly #intervalMs: number | null;
   readonly #limit: number;
   readonly #maxPages: number;
+  readonly #mode: ExtensionAlarmReplicationMode;
+  readonly #retryMs: number;
   readonly #fetch: typeof fetch;
   readonly #cursors = new Map<string, number>();
+  readonly #connections = new Map<string, ReplicationConnectionState>();
+  readonly #abort = new AbortController();
+  readonly #sleepTimers = new Set<() => void>();
   #lastReport: ExtensionApprovalAlarmReplicationReport | null = null;
   #timer: ReturnType<typeof setInterval> | null = null;
+  #disposed = false;
   #writeSequence = 0;
 
   constructor(options: ExtensionApprovalAlarmReplicatorOptions) {
@@ -325,13 +400,56 @@ export class ExtensionApprovalAlarmReplicator {
       1,
       MAX_EXTENSION_ALARM_REPLICATION_MAX_PAGES,
     );
+    const modeValue = options.mode;
+    if (modeValue !== undefined && modeValue !== 'poll' && modeValue !== 'stream') {
+      throw new ConfigError(
+        'extensionApprovalAlarmReplicator.mode',
+        "must be 'poll' or 'stream'",
+      );
+    }
+    const mode: ExtensionAlarmReplicationMode =
+      modeValue ?? DEFAULT_EXTENSION_ALARM_REPLICATION_MODE;
+    this.#mode = mode;
+    if (mode === 'stream' && this.#intervalMs !== null) {
+      throw new ConfigError(
+        'extensionApprovalAlarmReplicator.intervalMs',
+        "is not supported when mode is 'stream'",
+      );
+    }
+    const retryValue = options.retryMs;
+    if (retryValue !== undefined && mode !== 'stream') {
+      throw new ConfigError(
+        'extensionApprovalAlarmReplicator.retryMs',
+        "requires mode 'stream'",
+      );
+    }
+    this.#retryMs =
+      retryValue === undefined
+        ? DEFAULT_EXTENSION_ALARM_REPLICATION_RETRY_MS
+        : boundedInteger(
+            retryValue,
+            'extensionApprovalAlarmReplicator.retryMs',
+            DEFAULT_EXTENSION_ALARM_REPLICATION_RETRY_MS,
+            MIN_EXTENSION_ALARM_REPLICATION_RETRY_MS,
+            MAX_EXTENSION_ALARM_REPLICATION_RETRY_MS,
+          );
     const fetchOption = options.fetch;
     if (fetchOption !== undefined && typeof fetchOption !== 'function') {
       throw new ConfigError('extensionApprovalAlarmReplicator.fetch', 'must be a function');
     }
     this.#fetch = fetchOption ?? globalThis.fetch;
     this.#loadCursors();
-    if (this.#intervalMs !== null) {
+    if (this.#mode === 'stream') {
+      for (const source of this.#sources) {
+        this.#connections.set(source.id, {
+          connected: false,
+          reconnects: 0,
+          lastEventAt: null,
+          lastError: null,
+        });
+        void this.#runStream(source);
+      }
+    } else if (this.#intervalMs !== null) {
       this.#timer = setInterval(() => {
         void this.pullOnce();
       }, this.#intervalMs);
@@ -339,7 +457,7 @@ export class ExtensionApprovalAlarmReplicator {
     }
   }
 
-  /** Followed source ids, per-source cursors and the last replication report. */
+  /** Followed source ids, cursors, transport, stream state and last report. */
   status(): ExtensionApprovalAlarmReplicatorStatus {
     return Object.freeze({
       sources: Object.freeze(this.#sources.map((source) => source.id)),
@@ -347,6 +465,21 @@ export class ExtensionApprovalAlarmReplicator {
         this.#sources.map((source) =>
           Object.freeze({ sourceId: source.id, cursor: this.#cursors.get(source.id) ?? 0 }),
         ),
+      ),
+      mode: this.#mode,
+      connections: Object.freeze(
+        this.#mode === 'stream'
+          ? this.#sources.map((source) => {
+              const state = this.#connections.get(source.id)!;
+              return Object.freeze({
+                sourceId: source.id,
+                connected: state.connected,
+                reconnects: state.reconnects,
+                lastEventAt: state.lastEventAt,
+                lastError: state.lastError,
+              });
+            })
+          : [],
       ),
       lastReport: this.#lastReport,
     });
@@ -374,12 +507,152 @@ export class ExtensionApprovalAlarmReplicator {
     return report;
   }
 
-  /** Stop the background replication timer; `pullOnce` stays usable. */
+  /** Stop the background timer and any open alarm stream; `pullOnce` stays usable. */
   dispose(): void {
+    this.#disposed = true;
     if (this.#timer !== null) {
       clearInterval(this.#timer);
       this.#timer = null;
     }
+    this.#abort.abort();
+    for (const finish of [...this.#sleepTimers]) finish();
+    for (const state of this.#connections.values()) state.connected = false;
+  }
+
+  /** Reconnect one source's SSE stream until the replicator is disposed. */
+  async #runStream(source: ExtensionApprovalAlarmReplicationSource): Promise<void> {
+    const state = this.#connections.get(source.id)!;
+    let attempts = 0;
+    while (!this.#disposed) {
+      if (attempts > 0) state.reconnects += 1;
+      attempts += 1;
+      try {
+        await this.#consumeStream(source, state);
+      } catch (failure) {
+        if (!this.#disposed) state.lastError = failureMessage(failure);
+      } finally {
+        state.connected = false;
+      }
+      if (this.#disposed) break;
+      await this.#sleep(this.#retryMs);
+    }
+  }
+
+  /** Follow one source's SSE alarm feed until it closes, fails or disposes. */
+  async #consumeStream(
+    source: ExtensionApprovalAlarmReplicationSource,
+    state: ReplicationConnectionState,
+  ): Promise<void> {
+    const cursor = this.#cursors.get(source.id) ?? 0;
+    const headers: Record<string, string> = {
+      accept: 'text/event-stream',
+      ...source.headers,
+      'last-event-id': String(cursor),
+    };
+    const url =
+      `${source.baseUrl}/control/extensions/lifecycle/approvals/alarms/stream` +
+      `?maxEvents=${EXTENSION_ALARM_REPLICATION_STREAM_MAX_EVENTS}` +
+      `&timeoutMs=${EXTENSION_ALARM_REPLICATION_STREAM_TIMEOUT_MS}` +
+      `&heartbeatMs=${EXTENSION_ALARM_REPLICATION_STREAM_HEARTBEAT_MS}`;
+    let response: Response;
+    try {
+      response = await this.#fetch(url, { headers, signal: this.#abort.signal });
+    } catch (failure) {
+      if (this.#disposed) return;
+      throw failure;
+    }
+    if (response.status === 409) {
+      if (cursor !== 0) {
+        this.#cursors.set(source.id, 0);
+        this.#persistCursors();
+      }
+      state.lastError = 'remote alarm stream reset';
+      return;
+    }
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const body = response.body;
+    if (body === null) throw new Error('alarm stream response has no body');
+    state.connected = true;
+    state.lastError = null;
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let boundary = buffer.indexOf('\n\n');
+        while (boundary !== -1) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          this.#handleStreamFrame(source, state, frame);
+          boundary = buffer.indexOf('\n\n');
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  /** Parse one SSE frame and ingest its alarm event, advancing the cursor. */
+  #handleStreamFrame(
+    source: ExtensionApprovalAlarmReplicationSource,
+    state: ReplicationConnectionState,
+    frame: string,
+  ): void {
+    let eventName = 'message';
+    let data: string | null = null;
+    let id: number | null = null;
+    for (const rawLine of frame.split('\n')) {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (line.length === 0 || line.startsWith(':')) continue;
+      const colon = line.indexOf(':');
+      const field = colon === -1 ? line : line.slice(0, colon);
+      const value = colon === -1 ? '' : line.slice(colon + 1).replace(/^ /, '');
+      if (field === 'event') eventName = value;
+      else if (field === 'data') data = data === null ? value : `${data}\n${value}`;
+      else if (field === 'id' && /^\d+$/.test(value)) id = Number(value);
+    }
+    if (eventName !== 'alarm' || data === null) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      state.lastError = 'invalid alarm stream frame';
+      return;
+    }
+    try {
+      this.#stream.ingest([parsed as ExtensionApprovalAlarmEvent]);
+    } catch (failure) {
+      state.lastError = failureMessage(failure);
+      return;
+    }
+    const eventSeq =
+      id ?? (isPlainObject(parsed) && typeof parsed['seq'] === 'number' ? parsed['seq'] : null);
+    const cursor = this.#cursors.get(source.id) ?? 0;
+    if (eventSeq !== null && Number.isSafeInteger(eventSeq) && eventSeq > cursor) {
+      this.#cursors.set(source.id, eventSeq);
+      this.#persistCursors();
+    }
+    state.lastEventAt = Date.now();
+  }
+
+  /** Wait `ms` milliseconds, resolving early when the replicator disposes. */
+  #sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout>;
+      const finish = (): void => {
+        clearTimeout(timer);
+        this.#sleepTimers.delete(finish);
+        resolve();
+      };
+      timer = setTimeout(finish, ms);
+      timer.unref();
+      this.#sleepTimers.add(finish);
+    });
   }
 
   async #pullSource(

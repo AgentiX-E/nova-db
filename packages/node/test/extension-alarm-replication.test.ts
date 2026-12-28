@@ -31,6 +31,7 @@ import {
   MIN_EXTENSION_ALARM_REPLICATION_INTERVAL_MS,
 } from '../src/http/extension-alarm-replication.ts';
 import {
+  EXTENSION_APPROVAL_ALARM_JOURNAL_FILE,
   ExtensionApprovalAlarmStream,
   parseExtensionApprovalAlarmEvent,
   type ExtensionApprovalAlarmEvent,
@@ -687,6 +688,8 @@ test('alarm replicator validates options, pages remote replay, persists cursors 
     assert.deepEqual(minimal.status(), {
       sources: ['node-a'],
       cursors: [{ sourceId: 'node-a', cursor: 0 }],
+      mode: 'poll',
+      connections: [],
       lastReport: null,
     });
     minimal.dispose();
@@ -998,6 +1001,12 @@ test('alarm replicator validates options, pages remote replay, persists cursors 
     assert.deepEqual(bare.approvalAlarmFederationStatus(), {
       sequenceLedger: null,
       replicator: null,
+      stream: {
+        journalFile: null,
+        followMode: 'poll',
+        watching: false,
+        watchError: null,
+      },
     });
     bare.close();
     const surfaceLedger = join(root, 'surface-sequence.json');
@@ -1023,7 +1032,15 @@ test('alarm replicator validates options, pages remote replay, persists cursors 
       replicator: {
         sources: ['node-a'],
         cursors: [{ sourceId: 'node-a', cursor: 0 }],
+        mode: 'poll',
+        connections: [],
         lastReport: null,
+      },
+      stream: {
+        journalFile: null,
+        followMode: 'poll',
+        watching: false,
+        watchError: null,
       },
     });
     surface.close();
@@ -1120,6 +1137,12 @@ test('HTTP alarm federation shares sequences and replicates remote streams acros
     assert.deepEqual(initialA.results, {
       sequenceLedger: { file: sharedLedger, next: 1, allocations: {} },
       replicator: null,
+      stream: {
+        journalFile: join(dirA, EXTENSION_APPROVAL_ALARM_JOURNAL_FILE),
+        followMode: 'watch',
+        watching: true,
+        watchError: null,
+      },
     });
     const initialB = await readResults(
       `${baseB}/control/extensions/lifecycle/approvals/alarms/replication`,
@@ -1260,7 +1283,16 @@ test('HTTP alarm federation shares sequences and replicates remote streams acros
       `http://${localListening.host}:${localListening.port}/control/extensions/lifecycle/approvals/alarms/replication`,
     );
     assert.equal(localStatus.status, 200);
-    assert.deepEqual(localStatus.results, { sequenceLedger: null, replicator: null });
+    assert.deepEqual(localStatus.results, {
+      sequenceLedger: null,
+      replicator: null,
+      stream: {
+        journalFile: join(localRoot, EXTENSION_APPROVAL_ALARM_JOURNAL_FILE),
+        followMode: 'watch',
+        watching: true,
+        watchError: null,
+      },
+    });
   } finally {
     await localServer.close();
     rmSync(localRoot, { recursive: true, force: true });
