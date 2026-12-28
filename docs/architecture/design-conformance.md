@@ -6710,6 +6710,38 @@ document faces over committed ontology records, with an `ontology` startup block
   diffs, the D-O3 experiment coverage gates, real-endpoint ablations and protocol E2E matrix CI gates, the
   upstream 3.3.0 live Raft assembler, RIF entailment, public G8 leaderboards and the npm release remain open.
 
+## D-N6do corrections (cross-process alarm journal following and subscriber type filters)
+
+- **Journal snapshot.** `packages/node/src/http/extension-alarm-stream.ts` adds `ExtensionApprovalAlarmJournal.read()`: a
+  read-only tolerant snapshot of the newest valid retained events that shares the tolerant parser with `load()` but never
+  touches the append line counter. `ExtensionApprovalAlarmJournalOptions` and validation are unchanged.
+- **Following.** `ExtensionApprovalAlarmStreamOptions.followIntervalMs` (integer 20..60000 ms, constants
+  `DEFAULT/MIN/MAX_EXTENSION_APPROVAL_ALARM_FOLLOW_INTERVAL_MS` 1000/20/60000) requires `journalFile` and starts an
+  unref'd poll timer calling `syncFromJournal()`. That method ingests only events strictly above the known sequence, keeps
+  the newest `maxEvents` events, notifies subscribers with exception isolation and answers the frozen list of newly
+  ingested events (empty without a journal or when nothing changed). `publish` syncs from the journal before assigning the
+  next sequence so local publishes follow events written elsewhere; `dispose()` stops the timer idempotently.
+- **Subscriber filters.** `subscribe(listener, options?)` validates a closed `ExtensionApprovalAlarmSubscriptionOptions`
+  object: `types` must be a non-empty array of known alarm event types and narrows delivery to that subscriber only;
+  omitted options accept every type as before.
+- **Wiring and routes.** `ExtensionLifecycleSurfaceOptions.approvalAlarmFollowIntervalMs` forwards the follow option to the
+  stream, `ExtensionLifecycleSurface.close()` disposes it, and `server.ts` passes the default 1000 ms interval when it
+  constructs the lifecycle surface and calls `syncFromJournal()` before the alarm replay and SSE routes so events written
+  by another process are visible without waiting for the timer. `index.ts` re-exports the constants and subscription type.
+- **Tests and evidence.** `packages/node/test/extension-alarm-follow.test.ts` adds 5 real tests: journal snapshot with damaged
+  lines and follow option bounds/required journal, manual follower sync with subscription validation, filters, isolation,
+  bounded window, local publish catch-up and bidirectional sync, a real 20 ms timer followed by disposal, surface wiring
+  plus close disposal, and real HTTP replay/`Last-Event-ID` SSE routes syncing an external journal writer. `npm run verify`
+  exits 0 with 1665 tests (1664 pass, one `psql` skip, zero fail), 171/171 source files at or above 95% in every dimension
+  (136 at 100%, `extension-alarm-stream.ts` 100/99.55/100/100, `extension-lifecycle.ts` 99.68/99.68/100/99.03, `server.ts`
+  99.31/99.31/100/98.56), total lines 99.83%, statements 99.83%, functions 99.95%, branches 99.43%, lint 403 modules clean
+  and layout gate 11 packages with zero deviations.
+- **Honest remaining.** Followers still poll a local file (no OS watch or long-lived cross-process bus, no cross-node alarm
+  replication), multi-writer simultaneous sequence allocation is not locked across processes, and structured manifest diffs,
+  rollback/execution recovery and log TTL, policy templates and a SuperAdmin control plane, the D-O3 experiment coverage
+  gates, real-endpoint ablations and protocol E2E matrix CI gates, the upstream 3.3.0 live Raft assembler, RIF entailment,
+  public G8 leaderboards and the npm release remain open.
+
 ## D-N6dn corrections (durable approval-alarm journal and cursor replay)
 
 - **Journal ledger.** `packages/node/src/http/extension-alarm-stream.ts` adds `EXTENSION_APPROVAL_ALARM_JOURNAL_FILE`
