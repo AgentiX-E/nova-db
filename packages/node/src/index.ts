@@ -835,6 +835,21 @@ export {
   type ObjectStoreResolveRequest,
 } from './http/storage-registry.ts';
 export {
+  MAX_OBJECT_STORE_KEY_LENGTH,
+  FILE_OBJECT_STORE_PARTIAL_SUFFIX,
+  BUILTIN_OBJECT_STORE_PACKAGE,
+  BUILTIN_MEMORY_BACKEND_NAME,
+  BUILTIN_FILE_BACKEND_NAME,
+  BUILTIN_OBJECT_STORE_PRIORITY,
+  BUILTIN_OBJECT_STORE_CONFIG_EPOCH,
+  BUILTIN_OBJECT_STORE_GLOBAL_EPOCH,
+  FileObjectStoreBackend,
+  createBuiltinObjectStoreRegistrations,
+  createDefaultObjectStoreRegistry,
+  type FileObjectStoreOptions,
+  type BuiltinObjectStoreOptions,
+} from './http/storage-backends.ts';
+export {
   MIN_OBJECT_STORE_REQUEST_BUDGET,
   MAX_OBJECT_STORE_REQUEST_BUDGET,
   MAX_DERIVED_OBJECT_STORE_REQUEST_BUDGET,

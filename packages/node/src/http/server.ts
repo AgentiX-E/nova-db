@@ -49,6 +49,7 @@ import {
   validateStorageTierBackendPriority,
   type ObjectStoreResolveRequest,
 } from './storage-registry.ts';
+import { createDefaultObjectStoreRegistry } from './storage-backends.ts';
 import { StorageTierCatalog } from './storage-tiers.ts';
 import {
   STORAGE_SNAPSHOTS_FILE,
@@ -854,8 +855,9 @@ export interface NovaServerOptions {
   /**
    * Pluggable object store registry backing the `/admin/storage` control
    * routes. Registrations stay open until the first resolution freezes the
-   * registry; omitting this option creates an empty registry whose resolution
-   * answers `E_NO_BACKEND`.
+   * registry; omitting this option registers the built-in `memory` and `file`
+   * backends, while other schemes answer `E_NO_BACKEND` until an extension
+   * contributes them.
    */
   readonly objectStoreRegistry?: ObjectStoreRegistry;
   /**
@@ -1032,7 +1034,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   ) {
     throw new ConfigError('objectStoreRegistry', 'must be an ObjectStoreRegistry');
   }
-  const objectStoreRegistry = options.objectStoreRegistry ?? new ObjectStoreRegistry();
+  const objectStoreRegistry = options.objectStoreRegistry ?? createDefaultObjectStoreRegistry();
   if (options.storageTiers !== undefined && !(options.storageTiers instanceof StorageTierCatalog)) {
     throw new ConfigError('storageTiers', 'must be a StorageTierCatalog');
   }
