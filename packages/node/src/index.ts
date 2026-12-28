@@ -831,6 +831,7 @@ export {
   type ObjectStoreBackendSummary,
   type ObjectStoreResolutionReason,
   type ObjectStoreResolution,
+  type ObjectStoreResolvedTarget,
   type ObjectStoreResolveRequest,
 } from './http/storage-registry.ts';
 export {
@@ -844,6 +845,36 @@ export {
   type StorageTierDescriptor,
   type StorageTierStatus,
 } from './http/storage-tiers.ts';
+export {
+  STORAGE_SNAPSHOTS_FILE,
+  STORAGE_SNAPSHOTS_SCHEMA,
+  MAX_STORAGE_SNAPSHOTS,
+  MIN_SNAPSHOT_CHUNKS,
+  MAX_SNAPSHOT_CHUNKS,
+  MAX_SNAPSHOT_ENTRIES,
+  MAX_SNAPSHOT_DOCUMENT_BYTES,
+  DEFAULT_SNAPSHOT_ARCHIVE_RETENTION_SECONDS,
+  SNAPSHOT_DOCUMENT_FORMAT_VERSION,
+  SNAPSHOT_ID_PATTERN,
+  SnapshotCatalog,
+  assertSnapshotDocumentBytes,
+  buildSnapshotDocument,
+  formatSnapshotLocation,
+  parseSnapshotDocument,
+  parseSnapshotsCreateBody,
+  planSnapshotRestore,
+  resolveSnapshotTarget,
+  snapshotChunkKey,
+  snapshotRetentionSeconds,
+  splitSnapshotChunks,
+  type SnapshotCatalogOptions,
+  type SnapshotChunkRecord,
+  type SnapshotCreateRequest,
+  type SnapshotDescriptor,
+  type SnapshotDocument,
+  type SnapshotTableSnapshot,
+  type SnapshotTarget,
+} from './http/storage-snapshots.ts';
 export { Router, type RouteMatch, type RouteMiss } from './http/router.ts';
 export { chainDigest, nodeDurableFileSystem } from '@agentix-e/db-node/audit';
 export { createMonotonicClock } from '@agentix-e/db-node/core';

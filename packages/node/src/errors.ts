@@ -58,6 +58,17 @@ export type NovaErrorCode =
   | 'E_TIE_BROKEN'
   | 'E_DUPLICATE_BACKEND'
   | 'E_REGISTRY_FROZEN'
+  | 'E_SNAPSHOT_LSN_MISMATCH'
+  | 'E_SNAPSHOT_DEFINITION_MISMATCH'
+  | 'E_SNAPSHOT_CORRUPT'
+  | 'E_SNAPSHOT_WRITE_FAILED'
+  | 'E_SNAPSHOT_READ_FAILED'
+  | 'E_SNAPSHOT_RECYCLE_FAILED'
+  | 'E_SNAPSHOT_STATE_FAILED'
+  | 'E_SNAPSHOT_STATE_CORRUPT'
+  | 'E_SNAPSHOT_LIMIT'
+  | 'E_SNAPSHOT_TOO_LARGE'
+  | 'E_SNAPSHOT_BACKEND_UNAVAILABLE'
   | 'E_FEDERATION_FORBIDDEN'
   | 'E_FEDERATION_PROTOCOL'
   | 'E_FEDERATION_QUOTA_EXCEEDED'
@@ -362,6 +373,53 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     status: 409,
     title: 'Object store registry is frozen',
     retryable: false,
+  },
+  E_SNAPSHOT_LSN_MISMATCH: {
+    status: 409,
+    title: 'Snapshot LSN does not match the applied LSN',
+    retryable: false,
+  },
+  E_SNAPSHOT_DEFINITION_MISMATCH: {
+    status: 409,
+    title: 'Snapshot key schema does not match the table',
+    retryable: false,
+  },
+  E_SNAPSHOT_CORRUPT: { status: 409, title: 'Snapshot object is corrupt', retryable: false },
+  E_SNAPSHOT_WRITE_FAILED: {
+    status: 502,
+    title: 'Snapshot write to the object store failed',
+    retryable: true,
+  },
+  E_SNAPSHOT_READ_FAILED: {
+    status: 502,
+    title: 'Snapshot read from the object store failed',
+    retryable: true,
+  },
+  E_SNAPSHOT_RECYCLE_FAILED: {
+    status: 502,
+    title: 'Snapshot physical recycle failed',
+    retryable: true,
+  },
+  E_SNAPSHOT_STATE_FAILED: {
+    status: 500,
+    title: 'Snapshot state could not be persisted',
+    retryable: true,
+  },
+  E_SNAPSHOT_STATE_CORRUPT: {
+    status: 500,
+    title: 'Snapshot state file is corrupt',
+    retryable: false,
+  },
+  E_SNAPSHOT_LIMIT: { status: 409, title: 'Snapshot catalog is full', retryable: false },
+  E_SNAPSHOT_TOO_LARGE: {
+    status: 413,
+    title: 'Snapshot exceeds the entry or size limit',
+    retryable: false,
+  },
+  E_SNAPSHOT_BACKEND_UNAVAILABLE: {
+    status: 503,
+    title: 'Snapshot object store backend is unavailable',
+    retryable: true,
   },
   E_FEDERATION_FORBIDDEN: {
     status: 403,

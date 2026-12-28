@@ -1,4 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chainDigest } from '@agentix-e/db-node/audit';
 import { createServer } from 'node:http';
@@ -48,6 +50,21 @@ import {
   type ObjectStoreResolveRequest,
 } from './storage-registry.ts';
 import { StorageTierCatalog } from './storage-tiers.ts';
+import {
+  STORAGE_SNAPSHOTS_FILE,
+  SnapshotCatalog,
+  buildSnapshotDocument,
+  formatSnapshotLocation,
+  parseSnapshotDocument,
+  parseSnapshotsCreateBody,
+  planSnapshotRestore,
+  resolveSnapshotTarget,
+  snapshotChunkKey,
+  snapshotRetentionSeconds,
+  splitSnapshotChunks,
+  type SnapshotChunkRecord,
+  type SnapshotDescriptor,
+} from './storage-snapshots.ts';
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
   createWorkbenchGateway,
@@ -472,6 +489,12 @@ function requireObjectBody(body: unknown): Record<string, unknown> {
   return body;
 }
 
+function requireEmptyBody(body: unknown): void {
+  if (body === undefined) return;
+  const record = requireObjectBody(body);
+  rejectUnknownKeys(record, [], 'body');
+}
+
 function projectionBody(
   body: unknown,
   allowed: readonly string[],
@@ -672,6 +695,9 @@ function dataPlaneOperation(
   }
   if (pathname === '/views' || pathname.startsWith('/views/')) {
     return method === 'GET' ? 'novadb.view:read' : 'novadb.table:write';
+  }
+  if (pathname === '/snapshots' || pathname.startsWith('/snapshots/')) {
+    return method === 'GET' ? 'novadb.table:read' : 'novadb.table:write';
   }
   if (
     pathname === '/tables' ||
@@ -1080,6 +1106,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                   : { releaseGateQuorum: extensionReleases.quorum }),
               }),
         });
+  const snapshotCatalog = new SnapshotCatalog({
+    file: join(config.dataDir, STORAGE_SNAPSHOTS_FILE),
+  });
   const engine = Engine.open({
     dataDir: config.dataDir,
     fsync: config.storage.fsync,
@@ -1551,6 +1580,247 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     rejectUnknownKeys(body, ['tier', 'location'], 'body');
     const resolution = objectStoreRegistry.resolve(body as unknown as ObjectStoreResolveRequest);
     return { status: 200, results: resolution, applied: engine.lsn };
+  });
+
+  router.add('POST', '/snapshots', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const request = parseSnapshotsCreateBody(ctx.body);
+    const currentLsn = engine.lsn;
+    if (request.lsn !== currentLsn) {
+      throw new NovaError(
+        'E_SNAPSHOT_LSN_MISMATCH',
+        `requested lsn ${request.lsn} does not match applied lsn ${currentLsn}`,
+        { requested: request.lsn, applied: currentLsn },
+      );
+    }
+    const definition = engine.getTable(request.table, ctx.tenant);
+    const entries = engine.readAll(request.table, ctx.tenant);
+    const revision = engine.tableRevision(request.table, ctx.tenant);
+    const target = resolveSnapshotTarget(definition, objectStoreRegistry, storageTiers);
+    const document = buildSnapshotDocument(definition, entries, request.lsn, revision);
+    const { snapshotId, sequence } = snapshotCatalog.nextSnapshotId();
+    const location = formatSnapshotLocation(target.parsed, snapshotId);
+    const chunks = splitSnapshotChunks(Buffer.from(document, 'utf8'), request.chunks);
+    const tempDir = mkdtempSync(join(tmpdir(), 'novadb-snapshot-'));
+    const records: SnapshotChunkRecord[] = [];
+    try {
+      for (let index = 0; index < chunks.length; index += 1) {
+        const data = chunks[index]!;
+        const key = snapshotChunkKey(target.parsed, snapshotId, index);
+        const sourcePath = join(tempDir, `chunk-${index}.json`);
+        writeFileSync(sourcePath, data);
+        try {
+          await target.backend.upload(sourcePath, key);
+        } catch (error) {
+          for (const uploaded of records) {
+            try {
+              await target.backend.delete(uploaded.key);
+            } catch {
+              // Best-effort rollback of already uploaded chunks.
+            }
+          }
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new NovaError(
+            'E_SNAPSHOT_WRITE_FAILED',
+            `snapshot chunk ${index} upload failed: ${detail}`,
+            { snapshotId, chunk: index },
+          );
+        }
+        records.push(
+          Object.freeze({
+            index,
+            key,
+            bytes: data.length,
+            sha256: createHash('sha256').update(data).digest('hex'),
+          }),
+        );
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+    const descriptor: SnapshotDescriptor = Object.freeze({
+      snapshotId,
+      tenant: ctx.tenant,
+      table: definition.name,
+      lsn: request.lsn,
+      revision,
+      location,
+      backendId: target.backendId,
+      fencingToken: `${sequence}:${request.lsn}`,
+      chunks: Object.freeze(records),
+      bytes: records.reduce((total, chunk) => total + chunk.bytes, 0),
+      createdAt: snapshotCatalog.timestamp(),
+      retentionSeconds: snapshotRetentionSeconds(definition),
+    });
+    snapshotCatalog.add(descriptor);
+    return {
+      status: 200,
+      results: { snapshotId, location, applied: request.lsn },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/snapshots/:id', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const descriptor = snapshotCatalog.active(ctx.tenant, params.id!);
+    if (descriptor === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot ${params.id} not found`);
+    }
+    return { status: 200, results: descriptor, applied: engine.lsn };
+  });
+
+  router.add('POST', '/snapshots/recycle', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const due = snapshotCatalog.expired(Date.now(), ctx.tenant);
+    const recycled: string[] = [];
+    const failed: { snapshotId: string; code: string; message: string }[] = [];
+    for (const descriptor of due) {
+      const backend = objectStoreRegistry.backend(descriptor.backendId);
+      if (backend === null) {
+        failed.push({
+          snapshotId: descriptor.snapshotId,
+          code: 'E_SNAPSHOT_BACKEND_UNAVAILABLE',
+          message: `object store backend ${descriptor.backendId} is not registered`,
+        });
+        continue;
+      }
+      let failure: string | null = null;
+      for (const chunk of descriptor.chunks) {
+        try {
+          await backend.delete(chunk.key);
+        } catch (error) {
+          failure = error instanceof Error ? error.message : String(error);
+          break;
+        }
+      }
+      if (failure !== null) {
+        failed.push({
+          snapshotId: descriptor.snapshotId,
+          code: 'E_SNAPSHOT_RECYCLE_FAILED',
+          message: failure,
+        });
+        continue;
+      }
+      recycled.push(descriptor.snapshotId);
+    }
+    if (recycled.length > 0) snapshotCatalog.removeAll(recycled);
+    return { status: 200, results: { recycled, failed }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/snapshots/:id/restore', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const snapshotId = params.id!;
+    const descriptor = snapshotCatalog.active(ctx.tenant, snapshotId);
+    if (descriptor === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot ${snapshotId} not found`);
+    }
+    const backend = objectStoreRegistry.backend(descriptor.backendId);
+    if (backend === null) {
+      throw new NovaError(
+        'E_SNAPSHOT_BACKEND_UNAVAILABLE',
+        `object store backend ${descriptor.backendId} is not registered`,
+        { snapshotId, backendId: descriptor.backendId },
+      );
+    }
+    const definition = engine.getTable(descriptor.table, ctx.tenant);
+    const tempDir = mkdtempSync(join(tmpdir(), 'novadb-snapshot-restore-'));
+    let documentText: string;
+    try {
+      const pieces: Buffer[] = [];
+      for (let position = 0; position < descriptor.chunks.length; position += 1) {
+        const chunk = descriptor.chunks[position]!;
+        const targetPath = join(tempDir, `restore-${position}.json`);
+        try {
+          await backend.download(chunk.key, targetPath);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new NovaError(
+            'E_SNAPSHOT_READ_FAILED',
+            `snapshot chunk ${chunk.index} download failed: ${detail}`,
+            { snapshotId, chunk: chunk.index },
+          );
+        }
+        let data: Buffer;
+        try {
+          data = readFileSync(targetPath);
+        } catch {
+          throw new NovaError(
+            'E_SNAPSHOT_CORRUPT',
+            `snapshot chunk ${chunk.index} is missing after download`,
+            { snapshotId, chunk: chunk.index },
+          );
+        }
+        if (data.length !== chunk.bytes) {
+          throw new NovaError(
+            'E_SNAPSHOT_CORRUPT',
+            `snapshot chunk ${chunk.index} size does not match the descriptor`,
+            { snapshotId, chunk: chunk.index },
+          );
+        }
+        const digest = createHash('sha256').update(data).digest('hex');
+        if (digest !== chunk.sha256) {
+          throw new NovaError(
+            'E_SNAPSHOT_CORRUPT',
+            `snapshot chunk ${chunk.index} digest does not match the descriptor`,
+            { snapshotId, chunk: chunk.index },
+          );
+        }
+        pieces.push(data);
+      }
+      documentText = Buffer.concat(pieces).toString('utf8');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+    const document = parseSnapshotDocument(documentText);
+    if (
+      document.lsn !== descriptor.lsn ||
+      document.revision !== descriptor.revision ||
+      document.table.name !== descriptor.table
+    ) {
+      throw new NovaError(
+        'E_SNAPSHOT_CORRUPT',
+        'snapshot document identity does not match the descriptor',
+        { snapshotId },
+      );
+    }
+    if (canonicalJson(document.table.key) !== canonicalJson(definition.key)) {
+      throw new NovaError(
+        'E_SNAPSHOT_DEFINITION_MISMATCH',
+        `snapshot key schema does not match table ${descriptor.table}`,
+        { snapshotId, table: descriptor.table },
+      );
+    }
+    const current = engine.readAll(descriptor.table, ctx.tenant);
+    const mutations = planSnapshotRestore(document.entries, current);
+    let applied = engine.lsn;
+    const batchLimit = config.limits.maxBatchItems;
+    for (let offset = 0; offset < mutations.length; offset += batchLimit) {
+      const batch = mutations.slice(offset, offset + batchLimit);
+      const outcome = engine.batchWrite(
+        descriptor.table,
+        { mutations: batch, conditions: [] },
+        undefined,
+        ctx.tenant,
+      );
+      applied = outcome.applied;
+    }
+    return { status: 200, results: { applied, restoredTier: 'hot' }, applied };
+  });
+
+  router.add('DELETE', '/snapshots/:id', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const descriptor = snapshotCatalog.tombstone(ctx.tenant, params.id!);
+    if (descriptor === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot ${params.id} not found`);
+    }
+    return {
+      status: 200,
+      results: { applied: engine.lsn, physicalRecycle: false },
+      applied: engine.lsn,
+    };
   });
 
   const groundingTableExists = (tenant: string): boolean =>

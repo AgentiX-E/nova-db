@@ -92,6 +92,12 @@ export interface ObjectStoreResolution {
   readonly candidates: readonly ObjectStoreBackendSummary[];
 }
 
+/** Resolution paired with the six-method backend it selected. */
+export interface ObjectStoreResolvedTarget {
+  readonly resolution: ObjectStoreResolution;
+  readonly backend: IStorageBackend;
+}
+
 /** Request accepted by `ObjectStoreRegistry.resolve`. */
 export interface ObjectStoreResolveRequest {
   readonly tier: StorageTierId;
@@ -498,5 +504,20 @@ export class ObjectStoreRegistry {
       );
     }
     return Object.freeze({ selected: first.name, reason, candidates: Object.freeze(candidates) });
+  }
+
+  /**
+   * Resolve the backend for a tier and declarative location and return the
+   * selected six-method implementation alongside the decision. Selection is
+   * exactly `resolve`; the implementation lookup cannot miss because the
+   * registry freezes before ranking.
+   */
+  resolveTarget(
+    request: ObjectStoreResolveRequest,
+    backendPriority: readonly StorageTierBackendPriority[] = [],
+  ): ObjectStoreResolvedTarget {
+    const resolution = this.resolve(request, backendPriority);
+    const backend = this.#backends.get(resolution.selected)!.backend;
+    return Object.freeze({ resolution, backend });
   }
 }
