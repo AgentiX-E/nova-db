@@ -12012,6 +12012,62 @@ document faces over committed ontology records, with an `ontology` startup block
   D-O3 gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment and the G8
   leaderboard, automatic default back-feeding and the npm release remain open.
 
+## D-N6en corrections (snapshot operation approval gates)
+
+- **Scope.** `packages/node/src/http/storage-snapshot-approvals.ts` (new) adds constants
+  `SNAPSHOT_APPROVALS_FILE`, `SNAPSHOT_APPROVALS_SCHEMA`, `SNAPSHOT_APPROVALS_READABLE_SCHEMAS`,
+  `MAX_SNAPSHOT_APPROVALS`, `SNAPSHOT_APPROVAL_OPERATIONS`, `SNAPSHOT_APPROVAL_STATES`,
+  `SNAPSHOT_APPROVAL_PERSISTED_STATES`, `SNAPSHOT_APPROVAL_ID_PATTERN`,
+  `DEFAULT_SNAPSHOT_APPROVAL_TTL_MS`, `MIN_SNAPSHOT_APPROVAL_TTL_MS`,
+  `MAX_SNAPSHOT_APPROVAL_TTL_MS`, `SNAPSHOT_APPROVAL_DECIDE_BODY_KEYS`,
+  `SNAPSHOT_APPROVAL_REASON_MAX_LENGTH` and `SNAPSHOT_APPROVAL_LIST_STATES`, the record, failure,
+  outcome, option, settlement and query types, the `parseSnapshotApprovalDecideBody`,
+  `parseSnapshotApprovalsOptions`, `snapshotApprovalRequestDigest`, `projectSnapshotApproval`,
+  `assertSnapshotApprovalDecider` and `snapshotApprovalFailure` functions, and the
+  `SnapshotApprovalCatalog` class. `server.ts` accepts `snapshotApprovals`, extracts the existing
+  restore, delete and recycle execution into shared helpers, validates requests before gating them,
+  answers `202` with a pending approval for gated operations, and registers `GET /snapshots/approvals`,
+  `GET /snapshots/approvals/{id}`, `POST /snapshots/approvals/{id}/approve` and
+  `POST /snapshots/approvals/{id}/reject` behind a serialized in-process queue. `errors.ts` adds
+  `E_SNAPSHOT_APPROVAL_LIMIT`, `E_SNAPSHOT_APPROVAL_STATE`, `E_SNAPSHOT_APPROVAL_FORBIDDEN`,
+  `E_SNAPSHOT_APPROVAL_STORE_CORRUPT` and `E_SNAPSHOT_APPROVAL_STORE_FAILED`; `index.ts` re-exports
+  the module.
+- **Semantics and boundaries.** `snapshotApprovals.operations` selects which of `restore`, `delete`
+  and `recycle` are gated (default none). Gated `POST /snapshots/{id}/restore`, `DELETE /snapshots/{id}`
+  and `POST /snapshots/recycle` still reject malformed bodies, missing or foreign snapshots, active
+  immutability locks and out-of-range point-in-time targets before creating a request; a created
+  request answers `202` with `results.approval` and has no side effect until approved. Records
+  persist in `dataDir/snapshot-approvals.json` (schema 1, atomic `0600`, at most 128, strict
+  closed-field and state-consistency validation, SHA-256 `requestDigest` over the canonical request
+  tuple). A full catalog evicts its oldest settled or expired record before creating a new one and
+  refuses with `409 E_SNAPSHOT_APPROVAL_LIMIT` only when every record is pending; persistence
+  failures roll back the created, evicted or decided state. Approval and rejection require a pending
+  record (`409 E_SNAPSHOT_APPROVAL_STATE` with the projected state in context), enforce the optional
+  `approvers` allowlist and `forbidSelfApproval` (`403 E_SNAPSHOT_APPROVAL_FORBIDDEN`), and accept
+  only an empty body or `{ reason }` of 1..512 characters. Approval re-validates and executes the
+  original operation once inside the serialized queue, recording `completed` with the operation
+  result or `failed` with the normalized `{ code, message }` error while answering `200` with the
+  closed record; rejection records `rejected`. Expiry (`ttlMs` default 24 hours, range
+  1000..2592000000, `null` disables) is projected lazily from `expiresAt` and never rewrites stored
+  records. Approvals are local to one node's `dataDir`, the serialization queue is in-process rather
+  than cross-node, and schedules, retention, capture, lock and verify remain ungated.
+- **Tests and evidence.** `storage-snapshot-approvals.test.ts` adds 12 real unit tests and
+  `storage-snapshot-approvals-http.test.ts` adds 6 real `createNovaServer` HTTP tests;
+  `storage-snapshot-approvals.ts` and `errors.ts` sit at 100/100/100/100. `npm run verify` reports
+  **1866** tests (1865 pass, 1 `psql` skip, 0 fail), 189/189 files at or above 95 percent on all four
+  dimensions (148 at 100 percent; `server.ts` 99.49/99.49/100/98.57), total lines 99.84 / statements
+  99.84 / functions 99.95 / branches 99.37 percent, lint 453 modules clean and layout gate 11
+  packages with zero deviations.
+- **Honest remaining.** WAL segmenting and retention for point-in-time recovery, time-based recovery
+  targets with per-record timestamps, backend-level S3/GCS/Azure multipart protocols and conditional
+  PUTs, KMS envelope encryption and key rotation, zstd compression and CDC tuning benchmarks, GCS XML
+  API and service-account token exchange, Azure SAS/Entra ID, remote archive segment indexing, tier
+  migration execution and lifecycle timers, storage leases and rollback recovery, a Workbench storage
+  and approvals panel, approval expiry sweeping and cross-node decision coordination, policy
+  templates and SuperAdmin controls, network-level consensus, the remaining D-O3 gates, real-endpoint
+  ablations and protocol E2E CI gates, RIF entailment and the G8 leaderboard, automatic default
+  back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
