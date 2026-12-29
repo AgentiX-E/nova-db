@@ -12481,6 +12481,61 @@ document faces over committed ontology records, with an `ontology` startup block
   indexing and tier migration execution, the remaining D-O3 gates, real-endpoint ablations and protocol E2E CI gates,
   RIF entailment, the G8 leaderboard, automatic default back-feeding and the npm release remain open.
 
+## D-N6ex corrections (Signed inbound approval callbacks)
+
+- **Scope.** `packages/node/src/http/storage-snapshot-approvals.ts` adds
+  `SNAPSHOT_APPROVAL_CALLBACK_SECRET_MIN_LENGTH` (16), `SNAPSHOT_APPROVAL_CALLBACK_SECRET_MAX_LENGTH` (256),
+  `DEFAULT_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS` (300000), `MIN_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS` (1000),
+  `MAX_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS` (3600000), `SNAPSHOT_APPROVAL_CALLBACK_TIMESTAMP_HEADER`
+  (`x-nova-callback-timestamp`), `SNAPSHOT_APPROVAL_CALLBACK_SIGNATURE_HEADER` (`x-nova-callback-signature`),
+  `SNAPSHOT_APPROVAL_CALLBACK_TIMESTAMP_PATTERN` and `SNAPSHOT_APPROVAL_CALLBACK_SIGNATURE_PATTERN`; accepts
+  `snapshotApprovals.callback` (`{secret, maxSkewMs?}`) and exposes the resolved `callback` (`null` when absent);
+  exports `signSnapshotApprovalCallback(secret, input)` and `verifySnapshotApprovalCallback(options, input)` plus the
+  `SnapshotApprovalDecisionAction`, `SnapshotApprovalCallbackOptions`, `ResolvedSnapshotApprovalCallbackOptions`,
+  `SnapshotApprovalCallbackSignatureInput` and `SnapshotApprovalCallbackVerificationInput` types.
+  `packages/node/src/errors.ts` adds `E_SNAPSHOT_APPROVAL_CALLBACK_INVALID` and `E_SNAPSHOT_APPROVAL_CALLBACK_EXPIRED`
+  (both 401). `packages/node/src/http/server.ts` verifies the callback headers on
+  `POST /snapshots/approvals/:id/approve` and `POST /snapshots/approvals/:id/reject` before entering the approval
+  serialization, and adds `GET /snapshots/approvals/callback`. `packages/node/src/index.ts` exports the new
+  constants, functions and types; the Workbench adds `#storage-approval-callback`.
+- **Semantics and boundaries.** `snapshotApprovals.callback` is optional; when it is `null` or omitted the decision
+  routes behave exactly as before. The secret must be a string of 16..256 characters and `maxSkewMs` defaults to
+  300000 and must be an integer in [1000, 3600000]; unknown option keys are rejected. The signature is
+  `sha256=<64 lowercase hex>` HMAC-SHA256 over the canonical JSON of `{action, approvalId, principal, reason, tenant,
+  timestamp}`, so changing the action, approval identifier, tenant, principal, reason or timestamp invalidates it. A
+  missing or non-numeric timestamp (1..16 digits) or a missing or malformed signature answers
+  `401 E_SNAPSHOT_APPROVAL_CALLBACK_INVALID`; a timestamp whose absolute distance from the server clock exceeds
+  `maxSkewMs` answers `401 E_SNAPSHOT_APPROVAL_CALLBACK_EXPIRED` with `timestamp`, `now` and `maxSkewMs` context; a
+  well-formed signature that does not match the request (including one signed with a different secret) answers
+  `401 E_SNAPSHOT_APPROVAL_CALLBACK_INVALID` after a constant-time comparison. The timestamp boundary is inclusive
+  (`now - maxSkewMs` and `now + maxSkewMs` are accepted). Signature verification runs before the approval lock and
+  before any ledger lookup, so an unsigned request never reveals whether an approval exists. `GET
+  /snapshots/approvals/callback` answers `{enabled: true, maxSkewMs}` when configured and `{enabled: false,
+  maxSkewMs: null}` otherwise. `signSnapshotApprovalCallback` is a pure helper for callback senders and tests; the
+  server never signs inbound callbacks.
+- **Tests.** `storage-snapshot-approvals.test.ts` reports 26 tests (two new: the callback option matrix covering
+  defaults, the 16 and 256 character secret bounds, skew bounds, unknown keys and 8 invalid shapes;
+  `signSnapshotApprovalCallback` and `verifySnapshotApprovalCallback` covering fresh signatures at both skew
+  boundaries, 8 tampered fields, expiry in both directions, 6 malformed timestamps, 6 malformed signatures and a
+  null reason). `storage-snapshot-approvals-http.test.ts` reports 20 tests (one new: `GET
+  /snapshots/approvals/callback` enabled and disabled shapes; unsigned, missing-signature, expired, tampered-reason,
+  wrong-action and swapped-principal requests answer 401 without mutating the approval; a valid signature votes and
+  reaches quorum, the replayed signature answers 409, a signed reject settles the second approval and the snapshot
+  remains readable). `workbench-storage-browser.test.ts` reports 6 tests (extended: real `Callback verification:
+  disabled.`, mocked `Callback verification: enabled (max skew 5000 ms).` and `Callback verification: unavailable.`
+  fallback). `npm run verify` reports **1920** tests (1919 pass, 1 `psql` skip, 0 fail), 190/190 files at or above
+  95 percent on all four dimensions (149 at 100 percent; `storage-snapshot-approvals.ts` 100/100/100/100, `server.ts`
+  99.5/99.5/100/98.64), total lines 99.84 / statements 99.84 / functions 99.95 / branches 99.38 percent, lint 456
+  modules clean, layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** Delivery deadlines and ordering, priority queues, cross-node breaker, queue and claim
+  coordination, clustered or coordinated outbox ownership, ticket and chat integrations with dedicated adapters,
+  multi-level approval chains and vote weights, approver directories with OIDC/SAML/SCIM and MFA re-authentication,
+  Workbench real-time storage streaming and job timeline, schedule editing and snapshot dialogs, WAL segment
+  archiving and time-based recovery targets, protocol-level S3/GCS/Azure multipart and conditional PUTs, KMS envelope
+  encryption and rotation, zstd and CDC tuning benchmarks, remote archive segment indexing and tier migration
+  execution, the remaining D-O3 gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment, the G8
+  leaderboard, automatic default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
