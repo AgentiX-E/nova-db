@@ -12966,6 +12966,45 @@ document faces over committed ontology records, with an `ontology` startup block
   real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm publication also
   remain open.
 
+## D-N7s corrections (wildcard subject patterns for storage activity)
+
+- **Scope.** `packages/node/src/http/storage-events.ts` adds `parseStorageEventSubjectPatternFilter`, the
+  `subjectPattern` key on `STORAGE_EVENT_STREAM_QUERY_KEYS`, `STORAGE_EVENT_HISTORY_QUERY_KEYS` and
+  `STORAGE_EVENT_EXPORT_QUERY_KEYS`, `subjectPattern` on `StorageEventStreamRequest`,
+  `StorageEventHistoryRequest` and `StorageEventExportRequest`, and the optional trailing `subjectPattern`
+  argument of `StorageEventLog.recent` and `StorageEventLog.after`. `index.ts` re-exports
+  `parseStorageEventSubjectPatternFilter`. Workbench adds `#storage-activity-pattern`, a client-side linear
+  matcher, `subjectPattern` on history/export requests and a sanitized `-pattern-<segment>` export filename.
+- **Semantics and boundaries.** `subjectPattern` is absent (match every record) or 1..256 characters without
+  control characters; empty, over-long or control-character values answer 400 `E_VALIDATION_FAILED`.
+  `*` matches any run of characters including separators and `?` matches exactly one character over the
+  whole `subjectId`; the matcher is a linear two-pointer scan with no regular expression, so patterns cannot
+  backtrack. `subject` (exact) and `subjectPattern` are conjunctive with each other, `type` and `from`/`to`;
+  records with `subjectId: null` never match a pattern. The filter applies to replay, live SSE frames,
+  forward and backward history pages, NDJSON history pages and streaming exports. Token-segmented topic
+  semantics (NATS-style `*`/`>` tokens) are not implemented separately; `*` is a full-string glob. The journal
+  remains single-node, un-replicated and without a cross-process writer lock; durable job ids, a config-level
+  queue byte default, Prometheus export and measurement-side logic remain absent.
+- **Tests.** `storage-events.test.ts` reports 23 tests, adding `subjectPattern` parsing/validation,
+  `*`/`?` matching across separators, empty-value and trailing-star branches, `null` subject exclusion,
+  exact+pattern conjunction, `recent`/`after`, forward/backward history, export and SSE replay/live
+  filtering. `storage-events-http.test.ts` reports 10 tests, adding a real-server test for history, export
+  and SSE `subjectPattern` filters, exact+wildcard conjunction and 400 validation on all three endpoints.
+  `workbench-storage-activity-browser.test.ts` reports 1 real Chromium/axe test covering the pattern input,
+  `s?` filtering, sanitized pattern export filename, `missing-*` empty state and cleared pattern, with zero
+  axe violations and no page errors. `npm run verify` exits 0 with **1965** tests (1964 pass, 1 `psql` skip,
+  0 fail), 191/191 files at or above 95 percent on all four dimensions (150 at 100 percent;
+  `storage-events.ts` 100/100/100/100, `server.ts` 99.52/99.52/100/98.45), total lines 99.84 / statements
+  99.84 / functions 99.95 / branches 99.38 percent, lint 460 modules clean, layout gate 11 packages with zero
+  deviations and docs gate OK.
+- **Honest remaining.** Token-segmented topic matching (NATS-style), cross-node activity journal replication
+  with a cross-process writer lock, durable job ids and retry timelines, a config-level default for the
+  queue byte bound and Prometheus export remain open. Cross-node nonce caching, KMS/HSM key custody,
+  OIDC/SAML/SCIM directories, multi-stage approvals, ticket/IM adapters, schedule editing, WAL archiving and
+  point-in-time restore, protocol object-store multipart/conditional PUT, zstd/CDC benchmarks, the remaining
+  D-O3 gates, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
+  publication also remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
