@@ -25,9 +25,11 @@ import {
   STORAGE_EVENT_TYPES,
   StorageEventLog,
   formatStorageEventId,
+  formatStorageEventMetricsPrometheus,
   parseStorageEventExportRequest,
   parseStorageEventHistoryRequest,
   parseStorageEventId,
+  parseStorageEventMetricsFormat,
   parseStorageEventStreamRequest,
   parseStorageEventSubjectFilter,
   parseStorageEventSubjectPatternFilter,
@@ -354,6 +356,99 @@ test('storage event stream request parses bounds and resume markers', () => {
         'alarm-1',
       ),
     { code: 'E_VALIDATION_FAILED' },
+  );
+  assert.equal(
+    parseStorageEventStreamRequest(
+      new URL('http://localhost/snapshots/events'),
+      undefined,
+      { queueMaxBytes: 1024 },
+    ).queueMaxBytes,
+    1024,
+  );
+  assert.equal(
+    parseStorageEventStreamRequest(
+      new URL('http://localhost/snapshots/events?queueMaxBytes=2048'),
+      undefined,
+      { queueMaxBytes: 1024 },
+    ).queueMaxBytes,
+    2048,
+  );
+  assert.equal(
+    parseStorageEventStreamRequest(
+      new URL('http://localhost/snapshots/events?queueMaxBytes=0'),
+      undefined,
+      { queueMaxBytes: 1024 },
+    ).queueMaxBytes,
+    0,
+  );
+  for (const invalidDefault of [-1, 1, 255, MAX_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES + 1, 1.5]) {
+    assert.throws(
+      () =>
+        parseStorageEventStreamRequest(
+          new URL('http://localhost/snapshots/events'),
+          undefined,
+          { queueMaxBytes: invalidDefault },
+        ),
+      { code: 'E_VALIDATION_FAILED' },
+      String(invalidDefault),
+    );
+  }
+});
+
+test('storage activity metrics parse formats and render Prometheus text', () => {
+  assert.equal(parseStorageEventMetricsFormat(null), 'json');
+  assert.equal(parseStorageEventMetricsFormat('json'), 'json');
+  assert.equal(parseStorageEventMetricsFormat('prometheus'), 'prometheus');
+  for (const invalid of ['', 'text', 'openmetrics', 'JSON']) {
+    assert.throws(() => parseStorageEventMetricsFormat(invalid), {
+      code: 'E_VALIDATION_FAILED',
+    });
+  }
+  assert.equal(
+    formatStorageEventMetricsPrometheus({
+      activeStreams: 2,
+      openedStreams: 9,
+      maxEventsCloses: 3,
+      timeoutCloses: 2,
+      slowConsumerCloses: 1,
+      disconnectCloses: 1,
+      droppedFrames: 4,
+      droppedBytes: 512,
+    }),
+    [
+      '# HELP novadb_storage_event_streams_opened_total Streams opened since the journal was created.',
+      '# TYPE novadb_storage_event_streams_opened_total counter',
+      'novadb_storage_event_streams_opened_total 9',
+      '# HELP novadb_storage_event_streams_active Streams currently open.',
+      '# TYPE novadb_storage_event_streams_active gauge',
+      'novadb_storage_event_streams_active 2',
+      '# HELP novadb_storage_event_streams_closed_total Streams closed, partitioned by close reason.',
+      '# TYPE novadb_storage_event_streams_closed_total counter',
+      'novadb_storage_event_streams_closed_total{reason="max_events"} 3',
+      'novadb_storage_event_streams_closed_total{reason="timeout"} 2',
+      'novadb_storage_event_streams_closed_total{reason="slow_consumer"} 1',
+      'novadb_storage_event_streams_closed_total{reason="disconnect"} 1',
+      '# HELP novadb_storage_event_stream_dropped_frames_total Frames discarded because a consumer could not keep up or disconnected.',
+      '# TYPE novadb_storage_event_stream_dropped_frames_total counter',
+      'novadb_storage_event_stream_dropped_frames_total 4',
+      '# HELP novadb_storage_event_stream_dropped_bytes_total UTF-8 payload bytes discarded from streams.',
+      '# TYPE novadb_storage_event_stream_dropped_bytes_total counter',
+      'novadb_storage_event_stream_dropped_bytes_total 512',
+      '',
+    ].join('\n'),
+  );
+  assert.match(
+    formatStorageEventMetricsPrometheus({
+      activeStreams: 0,
+      openedStreams: 0,
+      maxEventsCloses: 0,
+      timeoutCloses: 0,
+      slowConsumerCloses: 0,
+      disconnectCloses: 0,
+      droppedFrames: 0,
+      droppedBytes: 0,
+    }),
+    /novadb_storage_event_streams_closed_total\{reason="slow_consumer"\} 0\n/,
   );
 });
 

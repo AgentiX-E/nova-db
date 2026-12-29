@@ -26,6 +26,7 @@ test('parseUserConfig applies documented defaults', () => {
     storageEventMaxAgeMs: 0,
     storageEventMaxBytes: 0,
     storageEventPruneIntervalMs: 0,
+    storageEventStreamQueueMaxBytes: 0,
   });
   assert.deepEqual(config.federation, {
     allow: [],
@@ -73,6 +74,7 @@ test('parseUserConfig accepts explicit values', () => {
       storageEventMaxAgeMs: 30000,
       storageEventMaxBytes: 1024,
       storageEventPruneIntervalMs: 5000,
+      storageEventStreamQueueMaxBytes: 1024,
     },
   });
   assert.equal(config.profile, 'full');
@@ -90,6 +92,7 @@ test('parseUserConfig accepts explicit values', () => {
   assert.equal(config.limits.storageEventMaxAgeMs, 30000);
   assert.equal(config.limits.storageEventMaxBytes, 1024);
   assert.equal(config.limits.storageEventPruneIntervalMs, 5000);
+  assert.equal(config.limits.storageEventStreamQueueMaxBytes, 1024);
 });
 
 test('parseUserConfig rejects an out-of-range monitor out-of-order window', () => {
@@ -134,6 +137,29 @@ test('parseUserConfig rejects invalid storage activity retention bounds', () => 
     parseUserConfig({ dataDir: '/tmp', limits: { storageEventMaxBytes: 0 } }).limits
       .storageEventMaxBytes,
     0,
+  );
+  assert.throws(
+    () => parseUserConfig({ dataDir: '/tmp', limits: { storageEventStreamQueueMaxBytes: 255 } }),
+    { message: 'limits.storageEventStreamQueueMaxBytes: must be 0 or in [256, 4194304]' },
+  );
+  assert.throws(
+    () => parseUserConfig({ dataDir: '/tmp', limits: { storageEventStreamQueueMaxBytes: 4194305 } }),
+    { message: 'limits.storageEventStreamQueueMaxBytes: must be in [0, 4194304]' },
+  );
+  assert.equal(
+    parseUserConfig({ dataDir: '/tmp', limits: { storageEventStreamQueueMaxBytes: 0 } }).limits
+      .storageEventStreamQueueMaxBytes,
+    0,
+  );
+  assert.equal(
+    parseUserConfig({ dataDir: '/tmp', limits: { storageEventStreamQueueMaxBytes: 256 } }).limits
+      .storageEventStreamQueueMaxBytes,
+    256,
+  );
+  assert.equal(
+    parseUserConfig({ dataDir: '/tmp', limits: { storageEventStreamQueueMaxBytes: 4194304 } })
+      .limits.storageEventStreamQueueMaxBytes,
+    4194304,
   );
   assert.throws(
     () => parseUserConfig({ dataDir: '/tmp', limits: { storageEventPruneIntervalMs: 999 } }),

@@ -174,16 +174,21 @@ import {
 } from './storage-uploads.ts';
 import {
   DEFAULT_STORAGE_EVENT_CAPACITY,
+  DEFAULT_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
   STORAGE_EVENT_EXPORT_QUERY_KEYS,
   STORAGE_EVENT_HISTORY_QUERY_KEYS,
+  STORAGE_EVENT_METRICS_QUERY_KEYS,
   STORAGE_EVENT_STREAM_QUERY_KEYS,
   STORAGE_EVENTS_FILE,
   StorageEventLog,
+  formatStorageEventMetricsPrometheus,
   parseStorageEventExportRequest,
   parseStorageEventHistoryRequest,
+  parseStorageEventMetricsFormat,
   parseStorageEventStreamRequest,
   pipeStorageEventExport,
   pipeStorageEventStream,
+  validateStorageEventStreamQueueMaxBytes,
 } from './storage-events.ts';
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
@@ -1021,16 +1026,19 @@ export interface NovaServerOptions {
    * `GET /snapshots/events/metrics`: per-tenant retained record count
    * (default 256, bounded to 4096), optional age bound in milliseconds
    * (`0` or omitted keeps capacity-only retention), optional global byte
-   * budget across tenants (256..1073741824, `0` disables) and optional
+   * budget across tenants (256..1073741824, `0` disables), optional
    * background sweep interval (1000..3600000 ms, `0` disables, requires a
-   * positive `maxAgeMs`). Records persist under `dataDir` in
-   * `storage-events.json` so sequences and replay windows survive restarts.
+   * positive `maxAgeMs`) and optional default byte bound for backpressured
+   * stream queues (`0` keeps only the frame-count bound, otherwise
+   * 256..4194304). Records persist under `dataDir` in `storage-events.json`
+   * so sequences and replay windows survive restarts.
    */
   readonly storageEvents?: {
     readonly capacity?: number | undefined;
     readonly maxAgeMs?: number | undefined;
     readonly maxBytes?: number | undefined;
     readonly pruneIntervalMs?: number | undefined;
+    readonly queueMaxBytes?: number | undefined;
   };
   /**
    * Scheduled archive snapshot capture and retention scheduling: optional
@@ -1307,6 +1315,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     options.storageEvents?.maxBytes ?? config.limits.storageEventMaxBytes ?? 0;
   const storageEventPruneIntervalMs =
     options.storageEvents?.pruneIntervalMs ?? config.limits.storageEventPruneIntervalMs ?? 0;
+  const storageEventStreamQueueMaxBytes = validateStorageEventStreamQueueMaxBytes(
+    options.storageEvents?.queueMaxBytes ??
+      config.limits.storageEventStreamQueueMaxBytes ??
+      DEFAULT_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
+    'storageEvents.queueMaxBytes',
+  );
   const storageEvents = new StorageEventLog({
     file: join(config.dataDir, STORAGE_EVENTS_FILE),
     now: () => new Date(snapshotNow()).toISOString(),
@@ -3221,6 +3235,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const request = parseStorageEventStreamRequest(
       ctx.url,
       headerValue(ctx.headers['last-event-id']),
+      { queueMaxBytes: storageEventStreamQueueMaxBytes },
     );
     const range =
       request.fromMs === null && request.toMs === null
@@ -3254,8 +3269,21 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   });
 
   router.add('GET', '/snapshots/events/metrics', (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    return { status: 200, results: storageEvents.metrics(), applied: engine.lsn };
+    checkQueryKeys(ctx.url, STORAGE_EVENT_METRICS_QUERY_KEYS);
+    const format = parseStorageEventMetricsFormat(ctx.url.searchParams.get('format'));
+    const metrics = storageEvents.metrics();
+    if (format === 'prometheus') {
+      return {
+        status: 200,
+        applied: engine.lsn,
+        raw: {
+          status: 200,
+          contentType: 'text/plain; version=0.0.4; charset=utf-8',
+          body: formatStorageEventMetricsPrometheus(metrics),
+        },
+      };
+    }
+    return { status: 200, results: metrics, applied: engine.lsn };
   });
 
   router.add('GET', '/snapshots/events/history', (_params, ctx) => {

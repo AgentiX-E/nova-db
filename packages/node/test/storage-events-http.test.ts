@@ -116,6 +116,7 @@ async function startServer(options: {
     maxAgeMs?: number;
     maxBytes?: number;
     pruneIntervalMs?: number;
+    queueMaxBytes?: number;
   };
 }): Promise<TestServer> {
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'novadb-storage-events-http-'));
@@ -1416,6 +1417,25 @@ test('storage activity byte budget and stream metrics over HTTP', async () => {
       400,
       'E_VALIDATION_FAILED',
     );
+    assertProblem(
+      await call(server.base, 'GET', '/snapshots/events/metrics?format=text', undefined, headers),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    const emptyPrometheus = await fetch(
+      `${server.base}/snapshots/events/metrics?format=prometheus`,
+      { headers },
+    );
+    assert.equal(emptyPrometheus.status, 200);
+    assert.equal(
+      emptyPrometheus.headers.get('content-type'),
+      'text/plain; version=0.0.4; charset=utf-8',
+    );
+    const emptyText = await emptyPrometheus.text();
+    assert.match(emptyText, /^novadb_storage_event_streams_opened_total 0\n/m);
+    assert.match(emptyText, /^novadb_storage_event_streams_active 0\n/m);
+    assert.match(emptyText, /^novadb_storage_event_streams_closed_total\{reason="timeout"\} 0\n/m);
+    assert.match(emptyText, /^novadb_storage_event_stream_dropped_bytes_total 0\n/m);
 
     const pollMetrics = async (
       predicate: (metrics: Record<string, unknown>) => boolean,
@@ -1473,6 +1493,55 @@ test('storage activity byte budget and stream metrics over HTTP', async () => {
     assert.equal(afterDisconnect['openedStreams'], 2);
     assert.equal(afterDisconnect['maxEventsCloses'], 1);
     assert.equal(afterDisconnect['droppedFrames'], 0);
+    const finalPrometheus = await fetch(
+      `${server.base}/snapshots/events/metrics?format=prometheus`,
+      { headers },
+    );
+    assert.equal(finalPrometheus.status, 200);
+    const finalText = await finalPrometheus.text();
+    assert.match(finalText, /^novadb_storage_event_streams_opened_total 2\n/m);
+    assert.match(finalText, /^novadb_storage_event_streams_active 0\n/m);
+    assert.match(
+      finalText,
+      /^novadb_storage_event_streams_closed_total\{reason="max_events"\} 1\n/m,
+    );
+    assert.match(
+      finalText,
+      /^novadb_storage_event_streams_closed_total\{reason="disconnect"\} 1\n/m,
+    );
+    assert.match(finalText, /^novadb_storage_event_stream_dropped_frames_total 0\n/m);
+  } finally {
+    await server.close();
+  }
+});
+
+test('storage event stream queue byte defaults validate and apply', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  await assert.rejects(
+    startServer({ registry, storageEvents: { queueMaxBytes: 1 } }),
+    { code: 'E_VALIDATION_FAILED' },
+  );
+  const server = await startServer({ registry, storageEvents: { queueMaxBytes: 256 } });
+  try {
+    await createTable(server.base, 'orders');
+    await seedRows(server.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const headers = { 'x-nova-tenant': 'default' };
+    assertOk(
+      await call(server.base, 'POST', '/snapshots', {
+        table: 'orders',
+        lsn: await currentLsn(server.base, 'orders'),
+        chunks: 1,
+      }),
+    );
+    const stream = await fetch(
+      `${server.base}/snapshots/events?limit=1&maxEvents=1&timeoutMs=5000`,
+      { headers },
+    );
+    assert.equal(stream.status, 200);
+    const frames = await readAllFrames(stream);
+    assert.equal(streamEvents(frames).length, 1);
+    assert.match(frames.at(-1)?.data ?? '', /"reason":"max_events"/);
   } finally {
     await server.close();
   }

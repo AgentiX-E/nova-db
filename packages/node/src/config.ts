@@ -55,13 +55,16 @@ import { deriveScramVerifier } from './pg/scram.ts';
 import { isCopyKey, isLocaleTag } from '@agentix-e/novadb-extension-workbench';
 import {
   DEFAULT_STORAGE_EVENT_CAPACITY,
+  DEFAULT_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
   MAX_STORAGE_EVENT_CAPACITY,
   MAX_STORAGE_EVENT_MAX_AGE_MS,
   MAX_STORAGE_EVENT_MAX_BYTES,
   MAX_STORAGE_EVENT_PRUNE_INTERVAL_MS,
+  MAX_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
   MIN_STORAGE_EVENT_MAX_AGE_MS,
   MIN_STORAGE_EVENT_MAX_BYTES,
   MIN_STORAGE_EVENT_PRUNE_INTERVAL_MS,
+  MIN_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
 } from './http/storage-events.ts';
 
 const TOP_LEVEL_KEYS = new Set([
@@ -245,6 +248,7 @@ const LIMITS_KEYS = new Set([
   'storageEventMaxAgeMs',
   'storageEventMaxBytes',
   'storageEventPruneIntervalMs',
+  'storageEventStreamQueueMaxBytes',
 ]);
 const PROFILES: readonly Profile[] = ['core', 'analytics', 'full'];
 
@@ -451,6 +455,7 @@ function parseLimits(value: unknown): LimitsConfig {
       storageEventMaxAgeMs: 0,
       storageEventMaxBytes: 0,
       storageEventPruneIntervalMs: 0,
+      storageEventStreamQueueMaxBytes: DEFAULT_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
     };
   }
   const raw = expectObject(value, 'limits', LIMITS_KEYS);
@@ -505,6 +510,23 @@ function parseLimits(value: unknown): LimitsConfig {
       'requires a positive limits.storageEventMaxAgeMs',
     );
   }
+  const storageEventStreamQueueMaxBytes = raw.storageEventStreamQueueMaxBytes === undefined
+    ? DEFAULT_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES
+    : expectInteger(
+        raw.storageEventStreamQueueMaxBytes,
+        'limits.storageEventStreamQueueMaxBytes',
+        0,
+        MAX_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
+      );
+  if (
+    storageEventStreamQueueMaxBytes !== 0 &&
+    storageEventStreamQueueMaxBytes < MIN_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES
+  ) {
+    throw new ConfigError(
+      'limits.storageEventStreamQueueMaxBytes',
+      `must be 0 or in [${MIN_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES}, ${MAX_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES}]`,
+    );
+  }
   const limits: LimitsConfig = {
     maxBodyBytes: raw.maxBodyBytes === undefined
       ? 1_048_576
@@ -543,6 +565,7 @@ function parseLimits(value: unknown): LimitsConfig {
     storageEventMaxAgeMs,
     storageEventMaxBytes,
     storageEventPruneIntervalMs,
+    storageEventStreamQueueMaxBytes,
   };
   if (limits.defaultPageSize > limits.maxPageSize) {
     throw new ConfigError('limits.defaultPageSize', 'must not exceed limits.maxPageSize');

@@ -152,6 +152,12 @@ export const STORAGE_EVENT_EXPORT_QUERY_KEYS: ReadonlySet<string> = new Set([
   'before',
 ]);
 
+/** Query parameters accepted by the storage activity metrics endpoint. */
+export const STORAGE_EVENT_METRICS_QUERY_KEYS: ReadonlySet<string> = new Set(['format']);
+
+/** Response formats served by the storage activity metrics endpoint. */
+export const STORAGE_EVENT_METRICS_FORMATS = Object.freeze(['json', 'prometheus'] as const);
+
 /** Number of NDJSON records written per streaming export chunk. */
 export const STORAGE_EVENT_EXPORT_BATCH_SIZE = 64;
 
@@ -190,6 +196,9 @@ export type StorageEventType = (typeof STORAGE_EVENT_TYPES)[number];
 
 /** Format of a storage activity history response. */
 export type StorageEventHistoryFormat = (typeof STORAGE_EVENT_HISTORY_FORMATS)[number];
+
+/** Format of a storage activity metrics response. */
+export type StorageEventMetricsFormat = (typeof STORAGE_EVENT_METRICS_FORMATS)[number];
 
 /** One immutable storage activity event retained for a tenant. */
 export interface StorageEvent {
@@ -276,6 +285,12 @@ export interface StorageEventTimeRange {
   readonly fromMs: number | null;
   /** Latest accepted record timestamp in epoch milliseconds, or `null`. */
   readonly toMs: number | null;
+}
+
+/** Node-level defaults applied when a stream request omits `queueMaxBytes`. */
+export interface StorageEventStreamRequestDefaults {
+  /** Default byte bound of the slow-consumer frame queue; `0` keeps only the frame limit. */
+  readonly queueMaxBytes?: number | undefined;
 }
 
 /** Options of one storage activity SSE connection. */
@@ -478,6 +493,73 @@ export function parseStorageEventSubjectPatternFilter(raw: string | null): strin
   return parseStorageEventSubjectValue(raw, 'subjectPattern');
 }
 
+/**
+ * Validate a configured default or explicit byte bound for backpressured
+ * stream queues. `0` disables the byte bound; otherwise the value must be an
+ * integer in [256, 4194304]. Invalid values raise `E_VALIDATION_FAILED`.
+ */
+export function validateStorageEventStreamQueueMaxBytes(
+  value: number,
+  label = 'queueMaxBytes',
+): number {
+  if (
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    value > MAX_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES ||
+    (value !== 0 && value < MIN_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES)
+  ) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `${label} must be 0 or an integer in [${MIN_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES}, ${MAX_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES}]`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Parse the `format` query of the storage activity metrics endpoint. Absent
+ * selects JSON; `prometheus` selects the Prometheus text exposition format
+ * (version `0.0.4`); anything else is rejected with `E_VALIDATION_FAILED`.
+ */
+export function parseStorageEventMetricsFormat(raw: string | null): StorageEventMetricsFormat {
+  if (raw === null || raw === 'json') return 'json';
+  if (raw === 'prometheus') return 'prometheus';
+  throw new NovaError(
+    'E_VALIDATION_FAILED',
+    'query format must be "json" or "prometheus"',
+  );
+}
+
+/**
+ * Render stream lifetime metrics in the Prometheus text exposition format.
+ * Metric names are stable and documented in the user manual; every close
+ * reason is always emitted so dashboards do not lose a series when its count
+ * is zero. The document ends with a newline as required by the format.
+ */
+export function formatStorageEventMetricsPrometheus(metrics: StorageEventLogMetrics): string {
+  const lines = [
+    '# HELP novadb_storage_event_streams_opened_total Streams opened since the journal was created.',
+    '# TYPE novadb_storage_event_streams_opened_total counter',
+    `novadb_storage_event_streams_opened_total ${metrics.openedStreams}`,
+    '# HELP novadb_storage_event_streams_active Streams currently open.',
+    '# TYPE novadb_storage_event_streams_active gauge',
+    `novadb_storage_event_streams_active ${metrics.activeStreams}`,
+    '# HELP novadb_storage_event_streams_closed_total Streams closed, partitioned by close reason.',
+    '# TYPE novadb_storage_event_streams_closed_total counter',
+    `novadb_storage_event_streams_closed_total{reason="max_events"} ${metrics.maxEventsCloses}`,
+    `novadb_storage_event_streams_closed_total{reason="timeout"} ${metrics.timeoutCloses}`,
+    `novadb_storage_event_streams_closed_total{reason="slow_consumer"} ${metrics.slowConsumerCloses}`,
+    `novadb_storage_event_streams_closed_total{reason="disconnect"} ${metrics.disconnectCloses}`,
+    '# HELP novadb_storage_event_stream_dropped_frames_total Frames discarded because a consumer could not keep up or disconnected.',
+    '# TYPE novadb_storage_event_stream_dropped_frames_total counter',
+    `novadb_storage_event_stream_dropped_frames_total ${metrics.droppedFrames}`,
+    '# HELP novadb_storage_event_stream_dropped_bytes_total UTF-8 payload bytes discarded from streams.',
+    '# TYPE novadb_storage_event_stream_dropped_bytes_total counter',
+    `novadb_storage_event_stream_dropped_bytes_total ${metrics.droppedBytes}`,
+  ];
+  return `${lines.join('\n')}\n`;
+}
+
 /** Linear-time wildcard match (`*` any run, `?` one character) over the whole value. */
 function storageEventSubjectMatchesPattern(pattern: string, value: string): boolean {
   let patternIndex = 0;
@@ -577,6 +659,15 @@ function storageEventMatchesFilter(
   return true;
 }
 
+function parseQueryIntegerValue(raw: string, name: string, min: number, max: number): number {
+  if (!/^[0-9]+$/.test(raw)) throw badQueryInteger(name, min, max);
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw badQueryInteger(name, min, max);
+  }
+  return value;
+}
+
 function parseQueryInteger(
   url: URL,
   name: string,
@@ -586,12 +677,7 @@ function parseQueryInteger(
 ): number {
   const raw = url.searchParams.get(name);
   if (raw === null) return fallback;
-  if (!/^[0-9]+$/.test(raw)) throw badQueryInteger(name, min, max);
-  const value = Number(raw);
-  if (!Number.isSafeInteger(value) || value < min || value > max) {
-    throw badQueryInteger(name, min, max);
-  }
-  return value;
+  return parseQueryIntegerValue(raw, name, min, max);
 }
 
 /**
@@ -609,6 +695,7 @@ function parseQueryInteger(
 export function parseStorageEventStreamRequest(
   url: URL,
   lastEventId: string | undefined,
+  defaults: StorageEventStreamRequestDefaults = {},
 ): StorageEventStreamRequest {
   const limit = parseQueryInteger(
     url,
@@ -654,13 +741,19 @@ export function parseStorageEventStreamRequest(
     1,
     MAX_STORAGE_EVENT_STREAM_QUEUE_LIMIT,
   );
-  const queueMaxBytes = parseQueryInteger(
-    url,
-    'queueMaxBytes',
-    DEFAULT_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
-    0,
-    MAX_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
+  const queueMaxBytesRaw = url.searchParams.get('queueMaxBytes');
+  const queueMaxBytesDefault = validateStorageEventStreamQueueMaxBytes(
+    defaults.queueMaxBytes ?? DEFAULT_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
+    'default queueMaxBytes',
   );
+  const queueMaxBytes = queueMaxBytesRaw === null
+    ? queueMaxBytesDefault
+    : parseQueryIntegerValue(
+        queueMaxBytesRaw,
+        'queueMaxBytes',
+        0,
+        MAX_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
+      );
   if (queueMaxBytes !== 0 && queueMaxBytes < MIN_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES) {
     throw badQueryInteger(
       'queueMaxBytes',

@@ -187,6 +187,12 @@ export interface LimitsConfig {
    * timer and positive values require a positive `storageEventMaxAgeMs`.
    */
   readonly storageEventPruneIntervalMs?: number;
+  /**
+   * Default byte bound for frames queued on a backpressured storage activity
+   * stream when a request omits `queueMaxBytes`; `0` keeps only the
+   * frame-count bound, otherwise bounded to 256..4194304.
+   */
+  readonly storageEventStreamQueueMaxBytes?: number;
 }
 
 /** Deployment-time link bus configuration: hop budget and declared channels. */
