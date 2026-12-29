@@ -72,6 +72,18 @@ export type NovaErrorCode =
   | 'E_SNAPSHOT_KEY_UNAVAILABLE'
   | 'E_SNAPSHOT_PARENT_INVALID'
   | 'E_SNAPSHOT_LOCKED'
+  | 'E_UPLOAD_UNSUPPORTED_MEDIA'
+  | 'E_UPLOAD_CHECKSUM_MISMATCH'
+  | 'E_UPLOAD_INCOMPLETE'
+  | 'E_UPLOAD_EXPIRED'
+  | 'E_UPLOAD_LIMIT'
+  | 'E_UPLOAD_STATE_FAILED'
+  | 'E_UPLOAD_STATE_CORRUPT'
+  | 'E_UPLOAD_BACKEND_UNAVAILABLE'
+  | 'E_UPLOAD_WRITE_FAILED'
+  | 'E_UPLOAD_READ_FAILED'
+  | 'E_UPLOAD_CLEANUP_FAILED'
+  | 'E_UPLOAD_TOO_LARGE'
   | 'E_FEDERATION_FORBIDDEN'
   | 'E_FEDERATION_PROTOCOL'
   | 'E_FEDERATION_QUOTA_EXCEEDED'
@@ -437,6 +449,62 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_SNAPSHOT_LOCKED: {
     status: 409,
     title: 'Snapshot is locked by an immutability window',
+    retryable: false,
+  },
+  E_UPLOAD_UNSUPPORTED_MEDIA: {
+    status: 415,
+    title: 'Multipart upload part media type is unsupported',
+    retryable: false,
+  },
+  E_UPLOAD_CHECKSUM_MISMATCH: {
+    status: 409,
+    title: 'Multipart upload checksum does not match',
+    retryable: false,
+  },
+  E_UPLOAD_INCOMPLETE: {
+    status: 409,
+    title: 'Multipart upload is missing parts',
+    retryable: false,
+  },
+  E_UPLOAD_EXPIRED: {
+    status: 410,
+    title: 'Multipart upload session has expired',
+    retryable: false,
+  },
+  E_UPLOAD_LIMIT: { status: 409, title: 'Upload catalog is full', retryable: false },
+  E_UPLOAD_STATE_FAILED: {
+    status: 500,
+    title: 'Upload state could not be persisted',
+    retryable: true,
+  },
+  E_UPLOAD_STATE_CORRUPT: {
+    status: 500,
+    title: 'Upload state file is corrupt',
+    retryable: false,
+  },
+  E_UPLOAD_BACKEND_UNAVAILABLE: {
+    status: 503,
+    title: 'Upload object store backend is unavailable',
+    retryable: true,
+  },
+  E_UPLOAD_WRITE_FAILED: {
+    status: 502,
+    title: 'Multipart upload write to the object store failed',
+    retryable: true,
+  },
+  E_UPLOAD_READ_FAILED: {
+    status: 502,
+    title: 'Multipart upload read from the object store failed',
+    retryable: true,
+  },
+  E_UPLOAD_CLEANUP_FAILED: {
+    status: 502,
+    title: 'Multipart upload staging cleanup failed',
+    retryable: true,
+  },
+  E_UPLOAD_TOO_LARGE: {
+    status: 413,
+    title: 'Multipart upload exceeds the part or object size limit',
     retryable: false,
   },
   E_FEDERATION_FORBIDDEN: {

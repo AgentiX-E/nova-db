@@ -81,6 +81,20 @@ import {
   nextSnapshotLockUntil,
   parseSnapshotLockBody,
 } from './storage-snapshot-lock.ts';
+import {
+  STORAGE_UPLOADS_FILE,
+  UploadCatalog,
+  abortUploadSession,
+  completeUploadSession,
+  createUploadSession,
+  getUploadSession,
+  listUploadSessions,
+  parseStorageUploadsOptions,
+  parseUploadPartMediaType,
+  recycleUploadSessions,
+  storeUploadPart,
+  type StorageUploadsOptions,
+} from './storage-uploads.ts';
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
   createWorkbenchGateway,
@@ -891,6 +905,13 @@ export interface NovaServerOptions {
    * without encryption.
    */
   readonly snapshotCodec?: SnapshotCodecOptions;
+  /**
+   * Multipart resumable upload sessions under `/admin/storage/uploads`:
+   * session lifetime in milliseconds (default 24 hours, bounded to 1 second
+   * through 7 days). Parts and sessions persist across restarts under
+   * `dataDir`.
+   */
+  readonly storageUploads?: StorageUploadsOptions;
   /** Optional tuning for the monitor metrics-index snapshot store. */
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
@@ -1134,8 +1155,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                   : { releaseGateQuorum: extensionReleases.quorum }),
               }),
         });
+  const storageUploads = parseStorageUploadsOptions(options.storageUploads);
   const snapshotCatalog = new SnapshotCatalog({
     file: join(config.dataDir, STORAGE_SNAPSHOTS_FILE),
+  });
+  const uploadCatalog = new UploadCatalog({
+    file: join(config.dataDir, STORAGE_UPLOADS_FILE),
   });
   const engine = Engine.open({
     dataDir: config.dataDir,
@@ -1706,6 +1731,86 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     rejectUnknownKeys(body, ['tier', 'location'], 'body');
     const resolution = objectStoreRegistry.resolve(body as unknown as ObjectStoreResolveRequest);
     return { status: 200, results: resolution, applied: engine.lsn };
+  });
+
+  router.add('POST', '/admin/storage/uploads', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const view = createUploadSession(
+      uploadCatalog,
+      objectStoreRegistry,
+      ctx.tenant,
+      ctx.body,
+      storageUploads.sessionTtlMs,
+    );
+    return { status: 200, results: view, applied: engine.lsn };
+  });
+
+  router.add('GET', '/admin/storage/uploads', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      results: { uploads: listUploadSessions(uploadCatalog, ctx.tenant) },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/admin/storage/uploads/recycle', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const outcome = await recycleUploadSessions(uploadCatalog, objectStoreRegistry, ctx.tenant);
+    return { status: 200, results: outcome, applied: engine.lsn };
+  });
+
+  router.add('GET', '/admin/storage/uploads/:id', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      results: getUploadSession(uploadCatalog, ctx.tenant, params.id!),
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('PUT', '/admin/storage/uploads/:id/parts/:part', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    parseUploadPartMediaType(headerValue(ctx.headers['content-type']));
+    const outcome = await storeUploadPart(
+      uploadCatalog,
+      objectStoreRegistry,
+      ctx.tenant,
+      params.id!,
+      params.part,
+      ctx.body,
+      ctx.headers['x-nova-part-sha256'],
+    );
+    return {
+      status: 200,
+      results: { ...outcome.view, stored: outcome.stored },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/admin/storage/uploads/:id/complete', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const outcome = await completeUploadSession(
+      uploadCatalog,
+      objectStoreRegistry,
+      ctx.tenant,
+      params.id!,
+    );
+    return { status: 200, results: outcome, applied: engine.lsn };
+  });
+
+  router.add('DELETE', '/admin/storage/uploads/:id', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const outcome = await abortUploadSession(
+      uploadCatalog,
+      objectStoreRegistry,
+      ctx.tenant,
+      params.id!,
+    );
+    return { status: 200, results: outcome, applied: engine.lsn };
   });
 
   router.add('POST', '/snapshots', async (_params, ctx) => {
