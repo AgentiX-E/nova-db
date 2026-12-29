@@ -106,6 +106,8 @@ import {
 import {
   MAX_SNAPSHOT_APPROVALS,
   SNAPSHOT_APPROVALS_FILE,
+  SNAPSHOT_APPROVAL_CALLBACK_SIGNATURE_HEADER,
+  SNAPSHOT_APPROVAL_CALLBACK_TIMESTAMP_HEADER,
   SNAPSHOT_APPROVAL_ID_PATTERN,
   SNAPSHOT_APPROVAL_LIST_STATES,
   SNAPSHOT_APPROVAL_OPERATIONS,
@@ -116,8 +118,11 @@ import {
   parseSnapshotApprovalDecideBody,
   parseSnapshotApprovalsOptions,
   snapshotApprovalFailure,
+  verifySnapshotApprovalCallback,
   type ResolvedSnapshotApprovalNotifyOptions,
   type ResolvedSnapshotApprovalOutboxOptions,
+  type SnapshotApprovalDecisionAction,
+  type SnapshotApprovalDecisionBody,
   type SnapshotApprovalNotification,
   type SnapshotApprovalNotifyEvent,
   type SnapshotApprovalOperation,
@@ -1857,6 +1862,25 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     );
     return run;
   };
+  const requireSnapshotApprovalCallback = (
+    action: SnapshotApprovalDecisionAction,
+    approvalId: string,
+    ctx: RequestContext,
+    body: SnapshotApprovalDecisionBody,
+  ): void => {
+    const callback = snapshotApprovals.callback;
+    if (callback === null) return;
+    verifySnapshotApprovalCallback(callback, {
+      action,
+      approvalId,
+      tenant: ctx.tenant,
+      principal: ctx.principal,
+      reason: body.reason,
+      timestamp: headerValue(ctx.headers[SNAPSHOT_APPROVAL_CALLBACK_TIMESTAMP_HEADER]) ?? null,
+      signature: headerValue(ctx.headers[SNAPSHOT_APPROVAL_CALLBACK_SIGNATURE_HEADER]) ?? null,
+      nowMs: snapshotNow(),
+    });
+  };
   const EMPTY_APPROVAL_OUTBOX_FLUSH: SnapshotApprovalOutboxFlushResult = Object.freeze({
     attempted: 0,
     delivered: 0,
@@ -2872,6 +2896,19 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     };
   });
 
+  router.add('GET', '/snapshots/approvals/callback', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const callback = snapshotApprovals.callback;
+    return {
+      status: 200,
+      results:
+        callback === null
+          ? { enabled: false, maxSkewMs: null }
+          : { enabled: true, maxSkewMs: callback.maxSkewMs },
+      applied: engine.lsn,
+    };
+  });
+
   router.add('GET', '/snapshots/approvals/:id', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const approvalId = params.id!;
@@ -2888,6 +2925,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const body = parseSnapshotApprovalDecideBody(ctx.body);
     const approvalId = params.id!;
+    requireSnapshotApprovalCallback('approve', approvalId, ctx, body);
     const outcome = await serializeSnapshotApproval(async () => {
       const record = requireDecidableSnapshotApproval(ctx.tenant, approvalId, ctx.principal);
       if (record.votes.some((vote) => vote.principal === ctx.principal)) {
@@ -2945,6 +2983,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const body = parseSnapshotApprovalDecideBody(ctx.body);
     const approvalId = params.id!;
+    requireSnapshotApprovalCallback('reject', approvalId, ctx, body);
     const outcome = await serializeSnapshotApproval(() => {
       requireDecidableSnapshotApproval(ctx.tenant, approvalId, ctx.principal);
       const approval = approvalCatalog.decide({

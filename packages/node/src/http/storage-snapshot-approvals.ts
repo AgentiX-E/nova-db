@@ -55,7 +55,7 @@
  * unreadable file fails construction instead of silently forgetting which
  * operations were approved.
  */
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { canonicalJson, isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError } from '../errors.ts';
@@ -184,6 +184,33 @@ export const MIN_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS = 1_000;
 
 /** Largest accepted claim lease duration in milliseconds. */
 export const MAX_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS = 3_600_000;
+
+/** Smallest accepted inbound callback signing secret length. */
+export const SNAPSHOT_APPROVAL_CALLBACK_SECRET_MIN_LENGTH = 16;
+
+/** Largest accepted inbound callback signing secret length. */
+export const SNAPSHOT_APPROVAL_CALLBACK_SECRET_MAX_LENGTH = 256;
+
+/** Default accepted clock skew for signed inbound callback timestamps. */
+export const DEFAULT_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS = 300_000;
+
+/** Smallest accepted inbound callback clock skew in milliseconds. */
+export const MIN_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS = 1_000;
+
+/** Largest accepted inbound callback clock skew in milliseconds. */
+export const MAX_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS = 3_600_000;
+
+/** Header carrying the epoch-millisecond timestamp of a signed callback. */
+export const SNAPSHOT_APPROVAL_CALLBACK_TIMESTAMP_HEADER = 'x-nova-callback-timestamp';
+
+/** Header carrying the HMAC-SHA256 signature of a signed callback. */
+export const SNAPSHOT_APPROVAL_CALLBACK_SIGNATURE_HEADER = 'x-nova-callback-signature';
+
+/** Accepted format of a signed callback timestamp string. */
+export const SNAPSHOT_APPROVAL_CALLBACK_TIMESTAMP_PATTERN = /^[0-9]{1,16}$/;
+
+/** Accepted format of a signed callback signature header value. */
+export const SNAPSHOT_APPROVAL_CALLBACK_SIGNATURE_PATTERN = /^sha256=[0-9a-f]{64}$/;
 
 export const SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER = 'x-nova-event';
 
@@ -343,6 +370,45 @@ const MAX_ACTOR_LENGTH = 256;
 const MAX_CODE_LENGTH = 128;
 const MAX_MESSAGE_LENGTH = 1024;
 const DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+
+/** Decision action accepted by the approve and reject routes. */
+export type SnapshotApprovalDecisionAction = 'approve' | 'reject';
+
+/** Shared secret and skew window for signed inbound approval callbacks. */
+export interface SnapshotApprovalCallbackOptions {
+  /** HMAC-SHA256 secret shared with systems that call the decision routes. */
+  readonly secret: string;
+  /** Accepted clock skew between the signed timestamp and server time, in milliseconds. */
+  readonly maxSkewMs?: number;
+}
+
+/** Validated inbound callback options with defaults resolved. */
+export interface ResolvedSnapshotApprovalCallbackOptions {
+  readonly secret: string;
+  readonly maxSkewMs: number;
+}
+
+/** Canonical fields covered by an inbound approval callback signature. */
+export interface SnapshotApprovalCallbackSignatureInput {
+  readonly action: SnapshotApprovalDecisionAction;
+  readonly approvalId: string;
+  readonly tenant: string;
+  readonly principal: string;
+  readonly reason: string | null;
+  readonly timestamp: string;
+}
+
+/** Input accepted when verifying a signed inbound approval callback. */
+export interface SnapshotApprovalCallbackVerificationInput {
+  readonly action: SnapshotApprovalDecisionAction;
+  readonly approvalId: string;
+  readonly tenant: string;
+  readonly principal: string;
+  readonly reason: string | null;
+  readonly timestamp: string | null;
+  readonly signature: string | null;
+  readonly nowMs: number;
+}
 
 /** Operation that requires human approval. */
 export type SnapshotApprovalOperation = 'restore' | 'delete' | 'recycle';
@@ -534,6 +600,8 @@ export interface SnapshotApprovalsOptions {
   readonly notify?: SnapshotApprovalNotifyOptions | null;
   /** Durable retry and dead-letter policy for the configured webhook. */
   readonly outbox?: SnapshotApprovalOutboxOptions | null;
+  /** Require signed callback headers on approve and reject requests. */
+  readonly callback?: SnapshotApprovalCallbackOptions | null;
   /** Clock returning epoch milliseconds, injectable for deterministic tests. */
   readonly now?: () => number;
 }
@@ -548,6 +616,7 @@ export interface ResolvedSnapshotApprovalsOptions {
   readonly remindBeforeMs: number | null;
   readonly notify: ResolvedSnapshotApprovalNotifyOptions | null;
   readonly outbox: ResolvedSnapshotApprovalOutboxOptions | null;
+  readonly callback: ResolvedSnapshotApprovalCallbackOptions | null;
   readonly nowMs: () => number;
 }
 
@@ -1450,6 +1519,7 @@ export function parseSnapshotApprovalsOptions(value: unknown): ResolvedSnapshotA
       remindBeforeMs: null,
       notify: null,
       outbox: null,
+      callback: null,
       nowMs: () => Date.now(),
     });
   }
@@ -1463,6 +1533,7 @@ export function parseSnapshotApprovalsOptions(value: unknown): ResolvedSnapshotA
     'remindBeforeMs',
     'notify',
     'outbox',
+    'callback',
     'now',
   ];
   for (const key of Object.keys(value)) {
@@ -1589,6 +1660,7 @@ export function parseSnapshotApprovalsOptions(value: unknown): ResolvedSnapshotA
   }
   const notify = parseSnapshotApprovalNotifyOptions(value['notify']);
   const outbox = parseSnapshotApprovalOutboxOptions(value['outbox'], notify);
+  const callback = parseSnapshotApprovalCallbackOptions(value['callback']);
   return Object.freeze({
     operations,
     ttlMs,
@@ -1598,8 +1670,118 @@ export function parseSnapshotApprovalsOptions(value: unknown): ResolvedSnapshotA
     remindBeforeMs,
     notify,
     outbox,
+    callback,
     nowMs,
   });
+}
+
+function parseSnapshotApprovalCallbackOptions(
+  raw: unknown,
+): ResolvedSnapshotApprovalCallbackOptions | null {
+  if (raw === undefined || raw === null) return null;
+  if (!isPlainObject(raw)) {
+    throw new ConfigError('snapshotApprovals.callback', 'must be an object or null');
+  }
+  for (const key of Object.keys(raw)) {
+    if (key !== 'secret' && key !== 'maxSkewMs') {
+      throw new ConfigError('snapshotApprovals.callback', `option ${key} is not supported`);
+    }
+  }
+  const secret = raw['secret'];
+  if (
+    typeof secret !== 'string' ||
+    secret.length < SNAPSHOT_APPROVAL_CALLBACK_SECRET_MIN_LENGTH ||
+    secret.length > SNAPSHOT_APPROVAL_CALLBACK_SECRET_MAX_LENGTH
+  ) {
+    throw new ConfigError(
+      'snapshotApprovals.callback.secret',
+      `must be a string of ${SNAPSHOT_APPROVAL_CALLBACK_SECRET_MIN_LENGTH}..${SNAPSHOT_APPROVAL_CALLBACK_SECRET_MAX_LENGTH} characters`,
+    );
+  }
+  let maxSkewMs = DEFAULT_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS;
+  const rawMaxSkew = raw['maxSkewMs'];
+  if (rawMaxSkew !== undefined) {
+    if (
+      !isIntegerInRange(
+        rawMaxSkew,
+        MIN_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS,
+        MAX_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS,
+      )
+    ) {
+      throw new ConfigError(
+        'snapshotApprovals.callback.maxSkewMs',
+        `must be an integer in [${MIN_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS}, ${MAX_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS}]`,
+      );
+    }
+    maxSkewMs = rawMaxSkew;
+  }
+  return Object.freeze({ secret, maxSkewMs });
+}
+
+/** Build the canonical HMAC-SHA256 signature for a signed approval callback. */
+export function signSnapshotApprovalCallback(
+  secret: string,
+  input: SnapshotApprovalCallbackSignatureInput,
+): string {
+  const payload = canonicalJson({
+    action: input.action,
+    approvalId: input.approvalId,
+    principal: input.principal,
+    reason: input.reason,
+    tenant: input.tenant,
+    timestamp: input.timestamp,
+  });
+  return `sha256=${createHmac('sha256', secret).update(payload, 'utf8').digest('hex')}`;
+}
+
+/** Verify timestamp freshness and signature of a signed inbound approval callback. */
+export function verifySnapshotApprovalCallback(
+  options: ResolvedSnapshotApprovalCallbackOptions,
+  input: SnapshotApprovalCallbackVerificationInput,
+): void {
+  if (
+    input.timestamp === null ||
+    !SNAPSHOT_APPROVAL_CALLBACK_TIMESTAMP_PATTERN.test(input.timestamp)
+  ) {
+    throw new NovaError(
+      'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID',
+      `signed approval callback requires a numeric ${SNAPSHOT_APPROVAL_CALLBACK_TIMESTAMP_HEADER} header`,
+    );
+  }
+  const timestamp = input.timestamp;
+  const timestampMs = Number(timestamp);
+  if (Math.abs(input.nowMs - timestampMs) > options.maxSkewMs) {
+    throw new NovaError(
+      'E_SNAPSHOT_APPROVAL_CALLBACK_EXPIRED',
+      `signed approval callback timestamp is outside the ${options.maxSkewMs} ms window`,
+      { timestamp, now: input.nowMs, maxSkewMs: options.maxSkewMs },
+    );
+  }
+  if (
+    input.signature === null ||
+    !SNAPSHOT_APPROVAL_CALLBACK_SIGNATURE_PATTERN.test(input.signature)
+  ) {
+    throw new NovaError(
+      'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID',
+      `signed approval callback requires a sha256=<hex> ${SNAPSHOT_APPROVAL_CALLBACK_SIGNATURE_HEADER} header`,
+    );
+  }
+  const expected = signSnapshotApprovalCallback(options.secret, {
+    action: input.action,
+    approvalId: input.approvalId,
+    tenant: input.tenant,
+    principal: input.principal,
+    reason: input.reason,
+    timestamp,
+  });
+  const provided = Buffer.from(input.signature, 'utf8');
+  const canonical = Buffer.from(expected, 'utf8');
+  if (provided.length !== canonical.length || !timingSafeEqual(provided, canonical)) {
+    throw new NovaError(
+      'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID',
+      'signed approval callback signature does not match the request',
+    );
+  }
 }
 
 /** Stable SHA-256 digest binding an approval to its exact request parameters. */

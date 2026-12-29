@@ -7,15 +7,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ConfigError, NovaError } from '../src/errors.ts';
 import {
+  DEFAULT_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS,
   DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
   DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT,
   DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
   DEFAULT_SNAPSHOT_APPROVAL_QUORUM,
   DEFAULT_SNAPSHOT_APPROVAL_TTL_MS,
+  MAX_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS,
   MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
   MAX_SNAPSHOT_APPROVAL_NOTIFY_ENDPOINTS,
   MAX_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT,
   MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+  MIN_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS,
   MIN_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT,
   MAX_SNAPSHOT_APPROVAL_QUORUM,
   MAX_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS,
@@ -26,6 +29,10 @@ import {
   MIN_SNAPSHOT_APPROVAL_TTL_MS,
   SNAPSHOT_APPROVALS_FILE,
   SNAPSHOT_APPROVALS_SCHEMA,
+  SNAPSHOT_APPROVAL_CALLBACK_SECRET_MAX_LENGTH,
+  SNAPSHOT_APPROVAL_CALLBACK_SECRET_MIN_LENGTH,
+  SNAPSHOT_APPROVAL_CALLBACK_SIGNATURE_PATTERN,
+  SNAPSHOT_APPROVAL_CALLBACK_TIMESTAMP_PATTERN,
   SNAPSHOT_APPROVAL_SEARCH_MAX_LENGTH,
   SNAPSHOT_APPROVAL_NOTIFY_DELIVERY_HEADER,
   SNAPSHOT_APPROVAL_NOTIFY_ENDPOINT_ID_PATTERN,
@@ -39,9 +46,13 @@ import {
   parseSnapshotApprovalDecideBody,
   parseSnapshotApprovalsOptions,
   projectSnapshotApproval,
+  signSnapshotApprovalCallback,
   snapshotApprovalFailure,
   snapshotApprovalRequestDigest,
+  verifySnapshotApprovalCallback,
   type ResolvedSnapshotApprovalNotifyOptions,
+  type SnapshotApprovalCallbackOptions,
+  type SnapshotApprovalCallbackVerificationInput,
   type SnapshotApprovalDecideInput,
   type SnapshotApprovalNotifyEvent,
   type SnapshotApprovalRecord,
@@ -2621,4 +2632,188 @@ test('dispatchSnapshotApprovalNotification fans out to subscribed endpoints', as
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test('parseSnapshotApprovalsOptions resolves signed inbound callback options', () => {
+  const defaults = parseSnapshotApprovalsOptions(undefined);
+  assert.equal(defaults.callback, null);
+  assert.equal(parseSnapshotApprovalsOptions({ callback: null }).callback, null);
+  const minimalSecret = 's'.repeat(SNAPSHOT_APPROVAL_CALLBACK_SECRET_MIN_LENGTH);
+  assert.deepEqual(
+    parseSnapshotApprovalsOptions({ callback: { secret: minimalSecret } }).callback,
+    { secret: minimalSecret, maxSkewMs: DEFAULT_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS },
+  );
+  const maxSecret = 'k'.repeat(SNAPSHOT_APPROVAL_CALLBACK_SECRET_MAX_LENGTH);
+  assert.deepEqual(
+    parseSnapshotApprovalsOptions({
+      callback: { secret: maxSecret, maxSkewMs: MAX_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS },
+    }).callback,
+    { secret: maxSecret, maxSkewMs: MAX_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS },
+  );
+  assert.equal(
+    parseSnapshotApprovalsOptions({
+      callback: {
+        secret: maxSecret,
+        maxSkewMs: MIN_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS,
+      },
+    }).callback?.maxSkewMs,
+    MIN_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS,
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: 'secret' as unknown as SnapshotApprovalCallbackOptions,
+      }),
+    'snapshotApprovals.callback',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: {
+          secret: minimalSecret,
+          extra: true,
+        } as unknown as SnapshotApprovalCallbackOptions,
+      }),
+    'snapshotApprovals.callback',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: {} as unknown as SnapshotApprovalCallbackOptions,
+      }),
+    'snapshotApprovals.callback.secret',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: { secret: 's'.repeat(SNAPSHOT_APPROVAL_CALLBACK_SECRET_MIN_LENGTH - 1) },
+      }),
+    'snapshotApprovals.callback.secret',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: { secret: 's'.repeat(SNAPSHOT_APPROVAL_CALLBACK_SECRET_MAX_LENGTH + 1) },
+      }),
+    'snapshotApprovals.callback.secret',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: { secret: 42 as unknown as string },
+      }),
+    'snapshotApprovals.callback.secret',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: {
+          secret: minimalSecret,
+          maxSkewMs: MIN_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS - 1,
+        },
+      }),
+    'snapshotApprovals.callback.maxSkewMs',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: {
+          secret: minimalSecret,
+          maxSkewMs: MAX_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS + 1,
+        },
+      }),
+    'snapshotApprovals.callback.maxSkewMs',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: { secret: minimalSecret, maxSkewMs: 1_000.5 },
+      }),
+    'snapshotApprovals.callback.maxSkewMs',
+  );
+});
+
+test('signSnapshotApprovalCallback binds action tenant principal reason and timestamp', () => {
+  const options = { secret: 'callback-secret-0001', maxSkewMs: 5_000 };
+  const base = {
+    action: 'approve' as const,
+    approvalId: 'a1',
+    tenant: 'acme',
+    principal: 'ops@acme',
+    reason: 'checked',
+    timestamp: String(BASE_MS),
+  };
+  const signature = signSnapshotApprovalCallback(options.secret, base);
+  assert.match(signature, SNAPSHOT_APPROVAL_CALLBACK_SIGNATURE_PATTERN);
+  assert.match(base.timestamp, SNAPSHOT_APPROVAL_CALLBACK_TIMESTAMP_PATTERN);
+  const verify = (overrides: Partial<SnapshotApprovalCallbackVerificationInput> = {}): void => {
+    verifySnapshotApprovalCallback(options, {
+      ...base,
+      signature,
+      nowMs: BASE_MS,
+      ...overrides,
+    });
+  };
+  verify();
+  verify({ nowMs: BASE_MS + options.maxSkewMs });
+  verify({ nowMs: BASE_MS - options.maxSkewMs });
+  const tampered: Array<Partial<SnapshotApprovalCallbackVerificationInput>> = [
+    { action: 'reject' },
+    { approvalId: 'a2' },
+    { tenant: 'other' },
+    { principal: 'lead@acme' },
+    { reason: 'tampered' },
+    { timestamp: String(BASE_MS + 1) },
+    { signature: `sha256=${'0'.repeat(64)}` },
+    { signature: signSnapshotApprovalCallback('other-secret-0001', base) },
+  ];
+  for (const override of tampered) {
+    const error = expectSyncError(() => verify(override), 'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID', 401);
+    assert.match(error.message, /signature does not match/);
+  }
+  const expiredFuture = expectSyncError(
+    () => verify({ nowMs: BASE_MS + options.maxSkewMs + 1 }),
+    'E_SNAPSHOT_APPROVAL_CALLBACK_EXPIRED',
+    401,
+  );
+  assert.match(expiredFuture.message, /outside the 5000 ms window/);
+  assert.deepEqual(expiredFuture.context, {
+    timestamp: base.timestamp,
+    now: BASE_MS + options.maxSkewMs + 1,
+    maxSkewMs: options.maxSkewMs,
+  });
+  expectSyncError(
+    () => verify({ nowMs: BASE_MS - options.maxSkewMs - 1 }),
+    'E_SNAPSHOT_APPROVAL_CALLBACK_EXPIRED',
+    401,
+  );
+  const invalidTimestamps: Array<string | null> = [null, '', 'abc', '-1', '1.5', '1'.repeat(17)];
+  for (const timestamp of invalidTimestamps) {
+    expectSyncError(
+      () => verify({ timestamp }),
+      'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID',
+      401,
+    );
+  }
+  const invalidSignatures: Array<string | null> = [
+    null,
+    '',
+    'deadbeef',
+    `sha256=${'A'.repeat(64)}`,
+    `sha256=${'a'.repeat(63)}`,
+    `md5=${'a'.repeat(64)}`,
+  ];
+  for (const badSignature of invalidSignatures) {
+    expectSyncError(
+      () => verify({ signature: badSignature }),
+      'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID',
+      401,
+    );
+  }
+  const noReason = { ...base, reason: null };
+  verifySnapshotApprovalCallback(options, {
+    ...noReason,
+    signature: signSnapshotApprovalCallback(options.secret, noReason),
+    nowMs: BASE_MS,
+  });
 });

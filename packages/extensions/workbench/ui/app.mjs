@@ -29,6 +29,7 @@ const storageApprovalOperationEl = document.querySelector('#storage-approval-ope
 const storageApprovalSearchEl = document.querySelector('#storage-approval-search');
 const storageApprovalSweepEl = document.querySelector('#storage-approval-sweep');
 const storageApprovalOlderEl = document.querySelector('#storage-approval-older');
+const storageApprovalCallbackEl = document.querySelector('#storage-approval-callback');
 const storageOutboxEl = document.querySelector('#storage-outbox');
 const storageOutboxStateEl = document.querySelector('#storage-outbox-state');
 const storageOutboxFlushEl = document.querySelector('#storage-outbox-flush');
@@ -2062,6 +2063,16 @@ function storageOutboxConcurrencyLabel(concurrency) {
   return `Concurrency: ${parts.join(' | ')}`;
 }
 
+function storageApprovalCallbackLabel(callback) {
+  if (callback === null || typeof callback !== 'object') {
+    return 'Callback verification: unavailable.';
+  }
+  if (callback.enabled === true) {
+    return `Callback verification: enabled (max skew ${callback.maxSkewMs} ms).`;
+  }
+  return 'Callback verification: disabled.';
+}
+
 function storageOutboxMetricsLabel(metrics) {
   if (metrics === null || typeof metrics !== 'object') return 'Metrics: unavailable.';
   let text = `Metrics: ${metrics.pending} pending, ${metrics.due} due, ${metrics.inFlight} in flight, ${metrics.delivered} delivered, ${metrics.dead} dead`;
@@ -2210,6 +2221,9 @@ function renderStorage(results) {
   storageOutboxMetricsEl.textContent = storageOutboxMetricsLabel(
     results.outboxMetrics ?? null,
   );
+  storageApprovalCallbackEl.textContent = storageApprovalCallbackLabel(
+    results.approvalCallback ?? null,
+  );
 }
 
 async function readStorageResults(tenant) {
@@ -2224,6 +2238,7 @@ async function readStorageResults(tenant) {
     fetch(`/snapshots/approvals/outbox?${outboxQuery.toString()}`, { headers }),
     fetch('/snapshots/approvals/outbox/scheduler', { headers }),
     fetch('/snapshots/approvals/outbox/metrics', { headers }),
+    fetch('/snapshots/approvals/callback', { headers }),
   ]);
   const payloads = await Promise.all(
     responses.map(async (response) => {
@@ -2242,6 +2257,7 @@ async function readStorageResults(tenant) {
     deliveriesNextBefore: payloads[4].nextBefore ?? null,
     outboxScheduler: payloads[5] ?? null,
     outboxMetrics: payloads[6] ?? null,
+    approvalCallback: payloads[7] ?? null,
   };
 }
 

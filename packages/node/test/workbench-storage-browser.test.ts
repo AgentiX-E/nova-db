@@ -1106,6 +1106,10 @@ test('workbench storage approval deliveries display automatic flush scheduler st
       await page.locator('#storage-outbox-concurrency').textContent(),
       'Concurrency: default 0/4',
     );
+    assert.equal(
+      await page.locator('#storage-approval-callback').textContent(),
+      'Callback verification: disabled.',
+    );
     assert.match(
       (await page.locator('#storage-outbox').textContent()) ?? '',
       /d1 \| requested \| a1 \| pending \| attempts 1/,
@@ -1187,6 +1191,13 @@ test('workbench storage approval deliveries display automatic flush scheduler st
         }),
       });
     });
+    await page.route('**/snapshots/approvals/callback', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 'OK', results: { enabled: true, maxSkewMs: 5000 } }),
+      });
+    });
     await page.click('#storage-refresh');
     await page.waitForSelector('#storage-status[data-state="ready"]');
     assert.match(
@@ -1205,8 +1216,19 @@ test('workbench storage approval deliveries display automatic flush scheduler st
       await page.locator('#storage-outbox-metrics').textContent(),
       'Metrics: 2 pending, 1 due, 1 in flight, 2 delivered, 1 dead | latency avg 300 ms (min 120, max 480) | oldest pending 900 ms',
     );
+    assert.equal(
+      await page.locator('#storage-approval-callback').textContent(),
+      'Callback verification: enabled (max skew 5000 ms).',
+    );
 
     await page.route('**/snapshots/approvals/outbox/metrics', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 'OK', results: null }),
+      });
+    });
+    await page.route('**/snapshots/approvals/callback', async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -1218,6 +1240,10 @@ test('workbench storage approval deliveries display automatic flush scheduler st
     assert.equal(
       await page.locator('#storage-outbox-metrics').textContent(),
       'Metrics: unavailable.',
+    );
+    assert.equal(
+      await page.locator('#storage-approval-callback').textContent(),
+      'Callback verification: unavailable.',
     );
     await page.unroute('**/snapshots/approvals/outbox/metrics');
 

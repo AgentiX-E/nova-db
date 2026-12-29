@@ -14,7 +14,11 @@ import {
   ObjectStoreRegistry,
   type ObjectStoreBackendRegistration,
 } from '../src/http/storage-registry.ts';
-import { SNAPSHOT_APPROVALS_FILE, type SnapshotApprovalsOptions } from '../src/http/storage-snapshot-approvals.ts';
+import {
+  SNAPSHOT_APPROVALS_FILE,
+  signSnapshotApprovalCallback,
+  type SnapshotApprovalsOptions,
+} from '../src/http/storage-snapshot-approvals.ts';
 import {
   SNAPSHOT_APPROVAL_OUTBOX_FILE,
   type SnapshotApprovalOutboxEntry,
@@ -2328,5 +2332,177 @@ test('snapshot approval webhook delivery stays off the approval lock and enforce
   } finally {
     await started.close();
     await hook.close();
+  }
+});
+
+test('snapshot approval decisions require signed callbacks when configured', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const secret = 'callback-shared-secret-01';
+  const maxSkewMs = 5_000;
+  let clockMs = BASE_MS;
+  const clock = (): number => clockMs;
+  const started = await startServer({
+    registry,
+    clock,
+    approvals: {
+      operations: ['delete'],
+      ttlMs: null,
+      approvers: ['ops@acme', 'lead@acme'],
+      requiredApprovals: 2,
+      callback: { secret, maxSkewMs },
+      now: clock,
+    },
+  });
+  const signHeaders = (
+    action: 'approve' | 'reject',
+    approvalId: string,
+    principal: string,
+    reason: string | null,
+    timestamp: number,
+  ): Record<string, string> => ({
+    'x-nova-principal': principal,
+    'x-nova-callback-timestamp': String(timestamp),
+    'x-nova-callback-signature': signSnapshotApprovalCallback(secret, {
+      action,
+      approvalId,
+      tenant: 'default',
+      principal,
+      reason,
+      timestamp: String(timestamp),
+    }),
+  });
+  try {
+    const callback = await call(started.base, 'GET', '/snapshots/approvals/callback');
+    assertOk(callback);
+    assert.deepEqual(resultsOf(callback), { enabled: true, maxSkewMs });
+
+    await createTable(started.base, 'orders');
+    const l1 = await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    assertOk(
+      await call(started.base, 'POST', '/snapshots', { table: 'orders', lsn: l1, chunks: 1 }),
+    );
+    const gated = await call(started.base, 'DELETE', '/snapshots/s1');
+    assertOk(gated, 202);
+    assert.equal(approvalOf(gated)['approvalId'], 'a1');
+
+    const unsigned = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'ok' },
+      { 'x-nova-principal': 'ops@acme' },
+    );
+    assertProblem(unsigned, 401, 'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID');
+
+    const missingSignature = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'ok' },
+      {
+        'x-nova-principal': 'ops@acme',
+        'x-nova-callback-timestamp': String(clockMs),
+      },
+    );
+    assertProblem(missingSignature, 401, 'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID');
+
+    const expired = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'ok' },
+      signHeaders('approve', 'a1', 'ops@acme', 'ok', clockMs - maxSkewMs - 1),
+    );
+    assertProblem(expired, 401, 'E_SNAPSHOT_APPROVAL_CALLBACK_EXPIRED');
+
+    const tampered = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'changed' },
+      signHeaders('approve', 'a1', 'ops@acme', 'ok', clockMs),
+    );
+    assertProblem(tampered, 401, 'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID');
+
+    const wrongAction = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'ok' },
+      signHeaders('reject', 'a1', 'ops@acme', 'ok', clockMs),
+    );
+    assertProblem(wrongAction, 401, 'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID');
+
+    const opsSigned = signHeaders('approve', 'a1', 'ops@acme', 'ok', clockMs);
+    const swapped = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'ok' },
+      { ...opsSigned, 'x-nova-principal': 'lead@acme' },
+    );
+    assertProblem(swapped, 401, 'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID');
+
+    const first = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'ok' },
+      signHeaders('approve', 'a1', 'ops@acme', 'ok', clockMs - maxSkewMs),
+    );
+    assertOk(first);
+    const partial = approvalOf(first);
+    assert.equal(partial['state'], 'pending');
+    assert.equal((partial['votes'] as unknown[]).length, 1);
+
+    const replay = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'ok' },
+      signHeaders('approve', 'a1', 'ops@acme', 'ok', clockMs - maxSkewMs),
+    );
+    assertProblem(replay, 409, 'E_SNAPSHOT_APPROVAL_STATE');
+
+    const second = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'second' },
+      signHeaders('approve', 'a1', 'lead@acme', 'second', clockMs),
+    );
+    assertOk(second);
+    assert.equal(approvalOf(second)['state'], 'completed');
+    assertProblem(await call(started.base, 'GET', '/snapshots/s1'), 404, 'E_NOT_FOUND');
+
+    const l2 = await seedRows(started.base, 'orders', [{ pk: 'b', value: { n: 2 } }]);
+    assertOk(
+      await call(started.base, 'POST', '/snapshots', { table: 'orders', lsn: l2, chunks: 1 }),
+    );
+    const gated2 = await call(started.base, 'DELETE', '/snapshots/s2');
+    assertOk(gated2, 202);
+    assert.equal(approvalOf(gated2)['approvalId'], 'a2');
+    const rejected = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a2/reject',
+      { reason: 'no' },
+      signHeaders('reject', 'a2', 'ops@acme', 'no', clockMs + maxSkewMs),
+    );
+    assertOk(rejected);
+    assert.equal(approvalOf(rejected)['state'], 'rejected');
+    assertOk(await call(started.base, 'GET', '/snapshots/s2'));
+
+    const open = await startServer({ registry, clock });
+    try {
+      const status = await call(open.base, 'GET', '/snapshots/approvals/callback');
+      assertOk(status);
+      assert.deepEqual(resultsOf(status), { enabled: false, maxSkewMs: null });
+    } finally {
+      await open.close();
+    }
+  } finally {
+    await started.close();
   }
 });

@@ -79,6 +79,8 @@ export type NovaErrorCode =
   | 'E_SNAPSHOT_APPROVAL_LIMIT'
   | 'E_SNAPSHOT_APPROVAL_STATE'
   | 'E_SNAPSHOT_APPROVAL_FORBIDDEN'
+  | 'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID'
+  | 'E_SNAPSHOT_APPROVAL_CALLBACK_EXPIRED'
   | 'E_SNAPSHOT_APPROVAL_STORE_CORRUPT'
   | 'E_SNAPSHOT_APPROVAL_STORE_FAILED'
   | 'E_SNAPSHOT_APPROVAL_OUTBOX_STATE'
@@ -496,6 +498,16 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_SNAPSHOT_APPROVAL_FORBIDDEN: {
     status: 403,
     title: 'Actor is not allowed to decide this snapshot approval',
+    retryable: false,
+  },
+  E_SNAPSHOT_APPROVAL_CALLBACK_INVALID: {
+    status: 401,
+    title: 'Snapshot approval callback signature is invalid',
+    retryable: false,
+  },
+  E_SNAPSHOT_APPROVAL_CALLBACK_EXPIRED: {
+    status: 401,
+    title: 'Snapshot approval callback timestamp is outside the accepted window',
     retryable: false,
   },
   E_SNAPSHOT_APPROVAL_STORE_CORRUPT: {
