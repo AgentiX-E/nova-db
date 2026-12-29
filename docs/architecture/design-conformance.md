@@ -12068,6 +12068,46 @@ document faces over committed ontology records, with an `ontology` startup block
   ablations and protocol E2E CI gates, RIF entailment and the G8 leaderboard, automatic default
   back-feeding and the npm release remain open.
 
+## D-N6eo corrections (Workbench storage and approval panel)
+
+- **Scope.** `packages/extensions/workbench/ui/index.html` adds a Storage section before Extensions with a refresh
+  button, status line, alert region, summary line, active snapshots table, retention schedules table, storage
+  backends table and operation approvals list plus optional reason and approver principal inputs.
+  `packages/extensions/workbench/ui/app.mjs` loads `/snapshots`, `/snapshots/schedules`,
+  `/snapshots/approvals?limit=50` and `/admin/storage/backends` with `x-nova-tenant` on page start and on refresh,
+  renders the four views, and wires per-approval Approve and Reject buttons to
+  `POST /snapshots/approvals/{id}/approve` or `/reject` with `{ reason? }` and an optional `x-nova-principal` header.
+  `packages/extensions/workbench/ui/style.css` gives the new approvals list the same spacing as the extension
+  approvals list. `packages/node/test/workbench-storage-browser.test.ts` (new) adds one real Chromium browser test.
+- **Semantics and boundaries.** The panel is tenant-scoped through the existing Tenant field and reads the public
+  REST surfaces rather than a new gateway observation slice, so no server or package API changed. Active snapshots are
+  the non-tombstoned descriptors returned by `GET /snapshots`; schedules come from `GET /snapshots/schedules`;
+  approvals are the most recent 50 records ordered by identifier and include every state (`pending`, `completed`,
+  `failed`, `rejected`, `expired`), showing requester, expiry, decider, reason and normalized error. Only pending
+  records expose Approve and Reject actions; approved deletes execute through the node's serialized approval queue and
+  remove the snapshot from the active table after the panel reloads, rejected deletes leave it active, and failures
+  such as an actor outside the configured allowlist surface `code: detail` in the alert region while the previous
+  rows remain visible. The panel does not create snapshots, schedules, locks or retention policies, does not restore
+  snapshots, has no approval pagination or state filter beyond the 50-record window, streams no live updates and
+  remains English-only; native nodes without the Workbench UI are unaffected.
+- **Tests and evidence.** `workbench-storage-browser.test.ts` exercises the populated panel, axe with zero
+  violations, allowlist refusal on a direct Approve click (`E_SNAPSHOT_APPROVAL_FORBIDDEN`), approval with a
+  reviewer principal and reason completing a gated delete and clearing the active table, rejection preserving the
+  snapshot, tenant isolation between the default and `other` tenants, no horizontal overflow at 420 pixels and a
+  routed 500 error surface. `npm run verify` reports **1867** tests (1866 pass, 1 `psql` skip, 0 fail), 189/189 files
+  at or above 95 percent on all four dimensions (148 at 100 percent; `storage-snapshot-approvals.ts` 100/100/100/100,
+  `errors.ts` 100/100/100/100, `server.ts` 99.49/99.49/100/98.57), total lines 99.84 / statements 99.84 / functions
+  99.95 / branches 99.37 percent, lint 454 modules clean and layout gate 11 packages with zero deviations.
+- **Honest remaining.** WAL segmenting and retention for point-in-time recovery, time-based recovery targets with
+  per-record timestamps, backend-level S3/GCS/Azure multipart protocols and conditional PUTs, KMS envelope encryption
+  and key rotation, zstd compression and CDC tuning benchmarks, GCS XML API and service-account token exchange, Azure
+  SAS/Entra ID, remote archive segment indexing, tier migration execution and lifecycle timers, storage leases and
+  rollback recovery, Workbench controls for capture, restore, schedules, locks and retention plus approval filters
+  and live streaming, approval expiry sweeping and cross-node decision coordination, multi-approver policy UX,
+  external notification and ticket integration, policy templates and SuperAdmin controls, network-level consensus,
+  the remaining D-O3 gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment and the G8 leaderboard,
+  automatic default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
