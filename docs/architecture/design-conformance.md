@@ -12600,6 +12600,70 @@ document faces over committed ontology records, with an `ontology` startup block
   execution, the remaining D-O3 gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment, the
   G8 leaderboard, automatic default back-feeding and the npm release remain open.
 
+## D-N6ez corrections (Rotated approval callback keys and nonce replay protection)
+
+- **Scope.** `packages/node/src/http/storage-snapshot-approvals.ts` adds
+  `SNAPSHOT_APPROVAL_CALLBACK_KEY_ID_HEADER` (`x-nova-callback-key-id`),
+  `SNAPSHOT_APPROVAL_CALLBACK_NONCE_HEADER` (`x-nova-callback-nonce`),
+  `SNAPSHOT_APPROVAL_CALLBACK_KEY_ID_PATTERN` (`[A-Za-z0-9._-]{1,64}`),
+  `SNAPSHOT_APPROVAL_CALLBACK_NONCE_PATTERN` (`[A-Za-z0-9._-]{8,128}`),
+  `MAX_SNAPSHOT_APPROVAL_CALLBACK_PREVIOUS_KEYS` (8),
+  `MIN_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS` (1000),
+  `MAX_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS` (86400000) and
+  `MAX_SNAPSHOT_APPROVAL_CALLBACK_NONCE_CACHE` (10000); extends
+  `snapshotApprovals.callback` with `keyId`, `previousKeys` and `nonceTtlMs` and resolves them into
+  `ResolvedSnapshotApprovalCallbackOptions`; adds `SnapshotApprovalCallbackPreviousKey`,
+  `SnapshotApprovalCallbackPolicy` and the `SnapshotApprovalCallbackVerifier` class; extends
+  `SnapshotApprovalCallbackSignatureInput` and `SnapshotApprovalCallbackVerificationInput` with optional
+  `keyId` and `nonce`. `packages/node/src/errors.ts` adds `E_SNAPSHOT_APPROVAL_CALLBACK_REPLAYED` (409).
+  `packages/node/src/http/server.ts` routes decision callbacks through a verifier instance and extends
+  `GET /snapshots/approvals/callback`. `packages/node/src/index.ts` exports the new constants, class and
+  types, and the Workbench extends `#storage-approval-callback`.
+- **Semantics and boundaries.** `keyId` is optional and must match `[A-Za-z0-9._-]{1,64}`. `previousKeys` is an
+  array of at most 8 plain `{keyId, secret}` objects with unique key ids that differ from the primary `keyId`
+  and secrets of 16..256 characters. `nonceTtlMs` is `null` or an integer in [1000, 86400000]. The canonical
+  signature payload adds `keyId` and `nonce` only when supplied, so signatures produced by older senders over
+  `{action, approvalId, principal, reason, tenant, timestamp}` remain valid against the primary secret. A
+  supplied key id resolves to the primary secret when it matches `keyId` or to a previous key; a malformed or
+  unrecognised id answers `401 E_SNAPSHOT_APPROVAL_CALLBACK_INVALID` without consulting the approval ledger. With
+  `nonceTtlMs` set, the nonce header is required, must match `[A-Za-z0-9._-]{8,128}` and is bound into the
+  signature; a malformed nonce is rejected even when replay protection is disabled. After the signature check,
+  the verifier consumes the nonce in a bounded map keyed by key id and nonce: expired entries are pruned on each
+  verification, the earliest-expiring entry is evicted when the map holds 10000 entries, and a replay inside
+  the window answers `409 E_SNAPSHOT_APPROVAL_CALLBACK_REPLAYED` with `{nonce}` or `{nonce, keyId}` context.
+  Nonces become reusable once `nonceTtlMs` has elapsed; consumption happens during verification, before the
+  approval state is examined, and the cache is per process rather than shared across a cluster.
+  `GET /snapshots/approvals/callback` returns `{enabled: true, maxSkewMs, keyId, previousKeyIds, nonceTtlMs}`
+  when configured and `{enabled: false, maxSkewMs: null, keyId: null, previousKeyIds: [], nonceTtlMs: null}`
+  otherwise. The Workbench keeps `Callback verification: disabled.` and the plain enabled label when no
+  rotation or nonce option is set, and otherwise appends ` | key <id>`, ` | previous keys <ids>` and
+  ` | nonce ttl <ms> ms` segments inside the parentheses.
+- **Tests.** `storage-snapshot-approvals.test.ts` reports 28 tests (two new: the rotation option matrix and the
+  verifier suite covering policy projection, old-key migration, replay with and without a key id, reuse after
+  the nonce TTL, missing and malformed nonces, unknown and malformed key ids, omitted key id or nonce in the
+  signature, nonce validation without replay protection and cache eviction at capacity).
+  `storage-snapshot-approvals-http.test.ts` reports 22 tests (one new: the extended policy route shape, missing
+  and malformed nonces, unknown key id, wrong secret, a legacy-key approval, replay answering 409, a primary-key
+  rejection, replay of the rejection and reuse after the TTL reaching `409 E_SNAPSHOT_APPROVAL_STATE`).
+  `workbench-storage-browser.test.ts` reports 6 tests (the mocked policy now renders
+  `Callback verification: enabled (max skew 5000 ms | key k2 | previous keys k1 | nonce ttl 60000 ms).`).
+  `packages/cluster/test/cluster-transport.test.ts` widens only the closed-port request deadline from 1000 ms to
+  5000 ms while keeping the `E_CONNECT_FAILED` assertion so event-loop saturation during the full parallel suite
+  cannot turn the connect assertion into a timeout. `npm run verify` reports **1930** tests (1929 pass, 1 `psql`
+  skip, 0 fail), 190/190 files at or above 95 percent on all four dimensions (149 at 100 percent;
+  `storage-snapshot-approvals.ts` 100/100/100/100, `server.ts` 99.5/99.5/100/98.65), total lines 99.84 /
+  statements 99.84 / functions 99.95 / branches 99.38 percent, lint 456 modules clean, layout gate 11 packages
+  with zero deviations and docs gate OK.
+- **Honest remaining.** Cluster-wide nonce sharing and cross-node outbox coordination, key material rotation
+  automation and signing-key HSM/KMS integration, managed identity or OIDC/SAML/SCIM approver directories with
+  MFA re-authentication, multi-level approval chains with vote weights, ticket and chat integrations with
+  dedicated adapters, Workbench real-time storage streaming and job timeline, schedule editing and snapshot
+  dialogs, WAL segment archiving and time-based recovery targets, protocol-level object-store multipart and
+  conditional PUTs, KMS envelope encryption and rotation, zstd and CDC tuning benchmarks, remote archive
+  segment indexing and tier migration execution, the remaining D-O3 gates, real-endpoint ablations and protocol
+  E2E CI gates, RIF entailment, the G8 leaderboard, automatic default back-feeding and the npm release remain
+  open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
