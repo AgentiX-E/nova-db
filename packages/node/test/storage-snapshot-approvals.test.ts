@@ -12,6 +12,7 @@ import {
   DEFAULT_SNAPSHOT_APPROVAL_QUORUM,
   DEFAULT_SNAPSHOT_APPROVAL_TTL_MS,
   MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
+  MAX_SNAPSHOT_APPROVAL_NOTIFY_ENDPOINTS,
   MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
   MAX_SNAPSHOT_APPROVAL_QUORUM,
   MAX_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS,
@@ -24,6 +25,8 @@ import {
   SNAPSHOT_APPROVALS_SCHEMA,
   SNAPSHOT_APPROVAL_SEARCH_MAX_LENGTH,
   SNAPSHOT_APPROVAL_NOTIFY_DELIVERY_HEADER,
+  SNAPSHOT_APPROVAL_NOTIFY_ENDPOINT_ID_PATTERN,
+  SNAPSHOT_APPROVAL_NOTIFY_EVENTS,
   SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER,
   SNAPSHOT_APPROVAL_NOTIFY_SIGNATURE_HEADER,
   SNAPSHOT_APPROVAL_NOTIFY_SECRET_MAX_LENGTH,
@@ -45,6 +48,29 @@ import {
 
 const BASE_MS = Date.parse('2026-12-29T00:00:00.000Z');
 const BASE_ISO = new Date(BASE_MS).toISOString();
+
+function notifyOptions(
+  url: string,
+  secret: string | null,
+  timeoutMs: number,
+  maxAttempts: number,
+): ResolvedSnapshotApprovalNotifyOptions {
+  return Object.freeze({
+    url,
+    secret,
+    timeoutMs,
+    maxAttempts,
+    endpoints: Object.freeze([
+      Object.freeze({
+        id: 'default',
+        url,
+        secret,
+        timeoutMs,
+        events: SNAPSHOT_APPROVAL_NOTIFY_EVENTS,
+      }),
+    ]),
+  });
+}
 
 function iso(offsetMs: number): string {
   return new Date(BASE_MS + offsetMs).toISOString();
@@ -271,21 +297,22 @@ test('parseSnapshotApprovalsOptions resolves quorum and webhook options', () => 
     },
   });
   assert.equal(resolved.requiredApprovals, 2);
-  assert.deepEqual(resolved.notify, {
-    url: 'http://127.0.0.1:9/hook',
-    secret: 'shared-secret',
-    timeoutMs: MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
-    maxAttempts: 1,
-  });
+  assert.deepEqual(
+    resolved.notify,
+    notifyOptions('http://127.0.0.1:9/hook', 'shared-secret', MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS, 1),
+  );
   const minimal = parseSnapshotApprovalsOptions({
     notify: { url: 'https://hooks.example.com/approvals' },
   });
-  assert.deepEqual(minimal.notify, {
-    url: 'https://hooks.example.com/approvals',
-    secret: null,
-    timeoutMs: DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
-    maxAttempts: DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
-  });
+  assert.deepEqual(
+    minimal.notify,
+    notifyOptions(
+      'https://hooks.example.com/approvals',
+      null,
+      DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+      DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
+    ),
+  );
   assert.deepEqual(
     parseSnapshotApprovalsOptions({ notify: null }).notify,
     null,
@@ -299,12 +326,12 @@ test('parseSnapshotApprovalsOptions resolves quorum and webhook options', () => 
         maxAttempts: MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
       },
     }).notify,
-    {
-      url: 'https://hooks.example.com/a',
-      secret: null,
-      timeoutMs: MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
-      maxAttempts: MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
-    },
+    notifyOptions(
+      'https://hooks.example.com/a',
+      null,
+      MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+      MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
+    ),
   );
   assert.equal(
     parseSnapshotApprovalsOptions({ requiredApprovals: MAX_SNAPSHOT_APPROVAL_QUORUM }).requiredApprovals,
@@ -728,12 +755,7 @@ test('dispatchSnapshotApprovalNotification signs canonical payloads and retries 
     );
 
     const secret = 'shared-secret';
-    const notify: ResolvedSnapshotApprovalNotifyOptions = {
-      url,
-      secret,
-      timeoutMs: 1_000,
-      maxAttempts: 2,
-    };
+    const notify = notifyOptions(url, secret, 1_000, 2);
     const event: SnapshotApprovalNotifyEvent = 'requested';
     const delivered = await dispatchSnapshotApprovalNotification(notify, event, record);
     assert.deepEqual(delivered, {
@@ -771,7 +793,7 @@ test('dispatchSnapshotApprovalNotification signs canonical payloads and retries 
       res.writeHead(201).end('created');
     };
     const retried = await dispatchSnapshotApprovalNotification(
-      { url, secret: null, timeoutMs: 1_000, maxAttempts: 4 },
+      notifyOptions(url, null, 1_000, 4),
       'voted',
       record,
     );
@@ -797,7 +819,7 @@ test('dispatchSnapshotApprovalNotification signs canonical payloads and retries 
       res.writeHead(502).end('bad gateway');
     };
     const failed = await dispatchSnapshotApprovalNotification(
-      { url, secret, timeoutMs: 1_000, maxAttempts: 2 },
+      notifyOptions(url, secret, 1_000, 2),
       'failed',
       record,
     );
@@ -816,7 +838,7 @@ test('dispatchSnapshotApprovalNotification signs canonical payloads and retries 
       }, 250);
     };
     const timedOut = await dispatchSnapshotApprovalNotification(
-      { url, secret: null, timeoutMs: MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS, maxAttempts: 1 },
+      notifyOptions(url, null, MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS, 1),
       'completed',
       record,
     );
@@ -829,12 +851,7 @@ test('dispatchSnapshotApprovalNotification signs canonical payloads and retries 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
   const refused = await dispatchSnapshotApprovalNotification(
-    {
-      url: 'http://127.0.0.1:1/approvals',
-      secret: null,
-      timeoutMs: 200,
-      maxAttempts: 1,
-    },
+    notifyOptions('http://127.0.0.1:1/approvals', null, 200, 1),
     'rejected',
     record,
   );
@@ -2301,4 +2318,214 @@ test('snapshot approval ledgers read schema 3 expiry and reminder fields', () =>
       ]),
     ),
   );
+});
+
+test('parseSnapshotApprovalsOptions routes events across multiple webhook endpoints', () => {
+  const parsed = parseSnapshotApprovalsOptions({
+    notify: {
+      timeoutMs: 500,
+      maxAttempts: 2,
+      endpoints: [
+        {
+          id: 'ops',
+          url: 'https://ops.example.com/hook',
+          secret: 'ops-secret',
+          events: ['requested', 'completed'],
+        },
+        { id: 'audit', url: 'https://audit.example.com/hook', timeoutMs: 750 },
+      ],
+    },
+  });
+  assert.deepEqual(parsed.notify, {
+    url: 'https://ops.example.com/hook',
+    secret: 'ops-secret',
+    timeoutMs: 500,
+    maxAttempts: 2,
+    endpoints: [
+      {
+        id: 'ops',
+        url: 'https://ops.example.com/hook',
+        secret: 'ops-secret',
+        timeoutMs: 500,
+        events: ['requested', 'completed'],
+      },
+      {
+        id: 'audit',
+        url: 'https://audit.example.com/hook',
+        secret: null,
+        timeoutMs: 750,
+        events: SNAPSHOT_APPROVAL_NOTIFY_EVENTS,
+      },
+    ],
+  });
+  assert.match('ops', SNAPSHOT_APPROVAL_NOTIFY_ENDPOINT_ID_PATTERN);
+  const single = parseSnapshotApprovalsOptions({
+    notify: { url: 'https://one.example.com/hook' },
+  });
+  assert.deepEqual(single.notify?.endpoints, [
+    {
+      id: 'default',
+      url: 'https://one.example.com/hook',
+      secret: null,
+      timeoutMs: DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+      events: SNAPSHOT_APPROVAL_NOTIFY_EVENTS,
+    },
+  ]);
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        notify: {
+          url: 'https://x.example.com/hook',
+          endpoints: [{ id: 'ops', url: 'https://ops.example.com/hook' }],
+        },
+      }),
+    'snapshotApprovals.notify.endpoints',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        notify: {
+          secret: 'shared-secret',
+          endpoints: [{ id: 'ops', url: 'https://ops.example.com/hook' }],
+        },
+      }),
+    'snapshotApprovals.notify.endpoints',
+  );
+  const badEndpoints: [string, unknown, string][] = [
+    ['not array', { id: 'ops', url: 'https://ops.example.com/hook' }, 'snapshotApprovals.notify.endpoints'],
+    ['empty', [], 'snapshotApprovals.notify.endpoints'],
+    [
+      'too many',
+      Array.from({ length: MAX_SNAPSHOT_APPROVAL_NOTIFY_ENDPOINTS + 1 }, (_, index) => ({
+        id: `e${String(index)}`,
+        url: 'https://ops.example.com/hook',
+      })),
+      'snapshotApprovals.notify.endpoints',
+    ],
+    ['entry not object', ['ops'], 'snapshotApprovals.notify.endpoints'],
+    [
+      'unknown key',
+      [{ id: 'ops', url: 'https://ops.example.com/hook', retries: 1 }],
+      'snapshotApprovals.notify.endpoints',
+    ],
+    ['bad id', [{ id: 'Ops', url: 'https://ops.example.com/hook' }], 'snapshotApprovals.notify.endpoints'],
+    [
+      'duplicate id',
+      [
+        { id: 'ops', url: 'https://a.example.com/hook' },
+        { id: 'ops', url: 'https://b.example.com/hook' },
+      ],
+      'snapshotApprovals.notify.endpoints',
+    ],
+    ['bad url', [{ id: 'ops', url: 'ftp://ops.example.com/hook' }], 'snapshotApprovals.notify.endpoints.url'],
+    [
+      'bad secret',
+      [{ id: 'ops', url: 'https://ops.example.com/hook', secret: 7 }],
+      'snapshotApprovals.notify.endpoints.secret',
+    ],
+    [
+      'bad timeout',
+      [{ id: 'ops', url: 'https://ops.example.com/hook', timeoutMs: 1 }],
+      'snapshotApprovals.notify.endpoints.timeoutMs',
+    ],
+    [
+      'events not array',
+      [{ id: 'ops', url: 'https://ops.example.com/hook', events: 'requested' }],
+      'snapshotApprovals.notify.endpoints.events',
+    ],
+    [
+      'empty events',
+      [{ id: 'ops', url: 'https://ops.example.com/hook', events: [] }],
+      'snapshotApprovals.notify.endpoints.events',
+    ],
+    [
+      'unknown event',
+      [{ id: 'ops', url: 'https://ops.example.com/hook', events: ['deleted'] }],
+      'snapshotApprovals.notify.endpoints.events',
+    ],
+    [
+      'duplicate event',
+      [{ id: 'ops', url: 'https://ops.example.com/hook', events: ['requested', 'requested'] }],
+      'snapshotApprovals.notify.endpoints.events',
+    ],
+  ];
+  for (const [label, endpoints, path] of badEndpoints) {
+    const error = expectConfigError(
+      () => parseSnapshotApprovalsOptions({ notify: { endpoints } }),
+      path,
+    );
+    assert.ok(error.message.length > 0, label);
+  }
+});
+
+test('dispatchSnapshotApprovalNotification fans out to subscribed endpoints', async () => {
+  const received: string[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      received.push(req.url ?? '');
+      res.writeHead(200).end('ok');
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address !== null && typeof address === 'object');
+  const base = `http://127.0.0.1:${String(address.port)}`;
+  const notify = Object.freeze({
+    url: `${base}/ops`,
+    secret: null,
+    timeoutMs: 1_000,
+    maxAttempts: 1,
+    endpoints: Object.freeze([
+      Object.freeze({
+        id: 'ops',
+        url: `${base}/ops`,
+        secret: null,
+        timeoutMs: 1_000,
+        events: Object.freeze(['requested'] as const),
+      }),
+      Object.freeze({
+        id: 'audit',
+        url: `${base}/audit`,
+        secret: null,
+        timeoutMs: 1_000,
+        events: SNAPSHOT_APPROVAL_NOTIFY_EVENTS,
+      }),
+    ]),
+  });
+  try {
+    const catalog = new SnapshotApprovalCatalog({ nowMs: () => BASE_MS });
+    const record = catalog.create(createInput());
+    const delivered = await dispatchSnapshotApprovalNotification(notify, 'requested', record);
+    assert.equal(delivered?.delivered, true);
+    assert.equal(delivered?.event, 'requested');
+    assert.deepEqual(received, ['/ops', '/audit']);
+    received.length = 0;
+    const matched = await dispatchSnapshotApprovalNotification(notify, 'failed', record);
+    assert.equal(matched?.delivered, true);
+    assert.deepEqual(received, ['/audit']);
+    received.length = 0;
+    const none = await dispatchSnapshotApprovalNotification(
+      Object.freeze({
+        ...notify,
+        endpoints: Object.freeze([
+          Object.freeze({
+            id: 'ops',
+            url: `${base}/ops`,
+            secret: null,
+            timeoutMs: 1_000,
+            events: Object.freeze(['completed'] as const),
+          }),
+        ]),
+      }),
+      'requested',
+      record,
+    );
+    assert.equal(none, null);
+    assert.deepEqual(received, []);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

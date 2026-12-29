@@ -1699,6 +1699,7 @@ test('snapshot approval outbox endpoints stay inert without the outbox policy', 
       lastRunAt: null,
       lastResult: null,
       lastError: null,
+      breakers: [],
     });
   } finally {
     await inline.close();
@@ -1904,5 +1905,99 @@ test('snapshot approval outbox auto flush records scheduler errors and keeps app
     await started.closeKeep();
     await hook.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('snapshot approval outbox routes multiple webhook endpoints and exposes breakers', async () => {
+  const healthy = await startWebhook(200);
+  const flaky = await startFlakyWebhook(500);
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  let clockMs = BASE_MS;
+  const clock = (): number => clockMs;
+  const started = await startServer({
+    registry,
+    clock,
+    approvals: {
+      operations: ['recycle'],
+      notify: {
+        timeoutMs: 2_000,
+        maxAttempts: 1,
+        endpoints: [
+          { id: 'audit', url: healthy.url, events: ['requested'] },
+          { id: 'ops', url: flaky.url },
+        ],
+      },
+      outbox: {
+        maxAttempts: 4,
+        retryBaseMs: 100,
+        retryMaxDelayMs: 500,
+        breakerFailureThreshold: 1,
+        breakerCooldownMs: 5_000,
+      },
+      now: clock,
+    },
+  });
+  try {
+    const gated = await call(started.base, 'POST', '/snapshots/recycle', {});
+    assertOk(gated, 202);
+    assert.equal(asRecord(resultsOf(gated)['notification'])['delivered'], true);
+    assert.equal(healthy.received.length, 1);
+    assert.equal(flaky.received.length, 1);
+    const listed = await call(started.base, 'GET', '/snapshots/approvals/outbox');
+    assertOk(listed);
+    const deliveries = outboxDeliveriesOf(listed);
+    assert.deepEqual(
+      deliveries.map((entry) => entry.endpointId),
+      ['audit', 'ops'],
+    );
+    assert.equal(deliveries[0]!.state, 'delivered');
+    assert.equal(deliveries[1]!.state, 'pending');
+
+    const scheduler = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+    assertOk(scheduler);
+    assert.deepEqual(resultsOf(scheduler)['breakers'], [
+      { endpointId: 'audit', consecutiveFailures: 0, openUntil: null, blocked: false },
+      {
+        endpointId: 'ops',
+        consecutiveFailures: 1,
+        openUntil: new Date(BASE_MS + 5_000).toISOString(),
+        blocked: true,
+      },
+    ]);
+    clockMs = BASE_MS + 100;
+    const blockedFlush = await call(started.base, 'POST', '/snapshots/approvals/outbox/flush', {});
+    assertOk(blockedFlush);
+    assert.deepEqual(resultsOf(blockedFlush), { attempted: 0, delivered: 0, retried: 0, dead: 0 });
+    assert.equal(flaky.received.length, 1);
+
+    clockMs = BASE_MS + 5_000;
+    const probe = await call(started.base, 'POST', '/snapshots/approvals/outbox/flush', {});
+    assertOk(probe);
+    assert.deepEqual(resultsOf(probe), { attempted: 1, delivered: 0, retried: 1, dead: 0 });
+    assert.equal(flaky.received.length, 2);
+    const reopened = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+    const reopenedBreakers = resultsOf(reopened)['breakers'] as Record<string, unknown>[];
+    assert.equal(reopenedBreakers[1]!['consecutiveFailures'], 2);
+    assert.equal(reopenedBreakers[1]!['blocked'], true);
+    assert.equal(reopenedBreakers[1]!['openUntil'], new Date(BASE_MS + 10_000).toISOString());
+
+    flaky.setStatus(200);
+    clockMs = BASE_MS + 10_000;
+    const recovered = await call(started.base, 'POST', '/snapshots/approvals/outbox/flush', {});
+    assertOk(recovered);
+    assert.deepEqual(resultsOf(recovered), { attempted: 1, delivered: 1, retried: 0, dead: 0 });
+    const closed = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+    const closedBreakers = resultsOf(closed)['breakers'] as Record<string, unknown>[];
+    assert.deepEqual(closedBreakers[1], {
+      endpointId: 'ops',
+      consecutiveFailures: 0,
+      openUntil: null,
+      blocked: false,
+    });
+  } finally {
+    await started.close();
+    await healthy.close();
+    await flaky.close();
   }
 });

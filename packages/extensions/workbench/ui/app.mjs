@@ -34,6 +34,7 @@ const storageOutboxStateEl = document.querySelector('#storage-outbox-state');
 const storageOutboxFlushEl = document.querySelector('#storage-outbox-flush');
 const storageOutboxOlderEl = document.querySelector('#storage-outbox-older');
 const storageOutboxSchedulerEl = document.querySelector('#storage-outbox-scheduler');
+const storageOutboxBreakersEl = document.querySelector('#storage-outbox-breakers');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
 const extensionsRefreshEl = document.querySelector('#extensions-refresh');
@@ -2035,6 +2036,21 @@ function storageOutboxSchedulerLabel(scheduler) {
   return text;
 }
 
+function storageOutboxBreakersLabel(breakers) {
+  if (!Array.isArray(breakers)) return 'Breakers: unavailable.';
+  if (breakers.length === 0) return 'Breakers: none.';
+  const parts = breakers.map((breaker) => {
+    if (breaker.blocked === true) {
+      return `${breaker.endpointId}: open until ${String(breaker.openUntil)} (${breaker.consecutiveFailures} consecutive failures)`;
+    }
+    if (breaker.consecutiveFailures > 0) {
+      return `${breaker.endpointId}: closed (${breaker.consecutiveFailures} consecutive failures)`;
+    }
+    return `${breaker.endpointId}: healthy`;
+  });
+  return `Breakers: ${parts.join(' | ')}`;
+}
+
 function snapshotDeliveryLabel(delivery) {
   let text = `${delivery.deliveryId} | ${delivery.event} | ${delivery.approvalId} | ${delivery.state} | attempts ${delivery.attempts}`;
   if (delivery.nextAttemptAt !== null) text += ` | next ${delivery.nextAttemptAt}`;
@@ -2162,6 +2178,9 @@ function renderStorage(results) {
   renderStorageDeliveries(deliveries);
   updateStorageDeliveriesOlder();
   storageOutboxSchedulerEl.textContent = storageOutboxSchedulerLabel(results.outboxScheduler ?? null);
+  storageOutboxBreakersEl.textContent = storageOutboxBreakersLabel(
+    results.outboxScheduler?.breakers ?? null,
+  );
 }
 
 async function readStorageResults(tenant) {

@@ -139,6 +139,33 @@ export const MIN_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS = 50;
 /** Largest accepted automatic outbox flush interval in milliseconds. */
 export const MAX_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS = 3_600_000;
 
+/** Largest accepted number of webhook endpoints receiving approval events. */
+export const MAX_SNAPSHOT_APPROVAL_NOTIFY_ENDPOINTS = 8;
+
+/** Identifier assigned to a single-endpoint webhook configuration. */
+export const DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ENDPOINT_ID = 'default';
+
+/** Endpoint identifiers are lowercase slugs beginning with a letter. */
+export const SNAPSHOT_APPROVAL_NOTIFY_ENDPOINT_ID_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+
+/** Default consecutive endpoint failures that open its circuit breaker. */
+export const DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_THRESHOLD = 3;
+
+/** Smallest accepted circuit-breaker failure threshold. */
+export const MIN_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_THRESHOLD = 1;
+
+/** Largest accepted circuit-breaker failure threshold. */
+export const MAX_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_THRESHOLD = 10;
+
+/** Default circuit-breaker cooldown in milliseconds. */
+export const DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_COOLDOWN_MS = 30_000;
+
+/** Smallest accepted circuit-breaker cooldown in milliseconds. */
+export const MIN_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_COOLDOWN_MS = 100;
+
+/** Largest accepted circuit-breaker cooldown in milliseconds. */
+export const MAX_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_COOLDOWN_MS = 3_600_000;
+
 /** Header carrying the approval event name. */
 export const SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER = 'x-nova-event';
 
@@ -261,6 +288,14 @@ const NOTIFY_KEYS: readonly string[] = Object.freeze([
   'secret',
   'timeoutMs',
   'maxAttempts',
+  'endpoints',
+]);
+const NOTIFY_ENDPOINT_KEYS: readonly string[] = Object.freeze([
+  'id',
+  'url',
+  'secret',
+  'events',
+  'timeoutMs',
 ]);
 const OUTBOX_KEYS: readonly string[] = Object.freeze([
   'maxAttempts',
@@ -268,6 +303,8 @@ const OUTBOX_KEYS: readonly string[] = Object.freeze([
   'retryMaxDelayMs',
   'autoFlushMs',
   'retryJitterPercent',
+  'breakerFailureThreshold',
+  'breakerCooldownMs',
 ]);
 const STATE_KEYS: readonly string[] = Object.freeze(['schema', 'nextSequence', 'approvals']);
 const FAILURE_KEYS: readonly string[] = Object.freeze(['code', 'message']);
@@ -356,16 +393,41 @@ export interface SnapshotApprovalRecord {
   readonly remindedAt: string | null;
 }
 
+/** One webhook endpoint receiving a subset of approval lifecycle events. */
+export interface SnapshotApprovalNotifyEndpointOptions {
+  /** Stable lowercase slug identifying the endpoint. */
+  readonly id: string;
+  /** HTTP or HTTPS endpoint that receives canonical JSON event payloads. */
+  readonly url: string;
+  /** Optional HMAC-SHA256 signing secret for `x-nova-signature`. */
+  readonly secret?: string | null;
+  /** Approval events routed to this endpoint; omitted routes every event. */
+  readonly events?: readonly SnapshotApprovalNotifyEvent[];
+  /** Per-attempt timeout in milliseconds; defaults to the notify timeout. */
+  readonly timeoutMs?: number;
+}
+
+/** Validated webhook endpoint with defaults resolved. */
+export interface ResolvedSnapshotApprovalNotifyEndpoint {
+  readonly id: string;
+  readonly url: string;
+  readonly secret: string | null;
+  readonly timeoutMs: number;
+  readonly events: readonly SnapshotApprovalNotifyEvent[];
+}
+
 /** Signed webhook options for approval lifecycle notifications. */
 export interface SnapshotApprovalNotifyOptions {
   /** HTTP or HTTPS endpoint that receives canonical JSON event payloads. */
-  readonly url: string;
+  readonly url?: string;
   /** Optional HMAC-SHA256 signing secret for `x-nova-signature`. */
   readonly secret?: string | null;
   /** Per-attempt timeout in milliseconds. */
   readonly timeoutMs?: number;
   /** Total delivery attempts before giving up. */
   readonly maxAttempts?: number;
+  /** Event-routed webhook endpoints; replaces `url` and `secret`. */
+  readonly endpoints?: readonly SnapshotApprovalNotifyEndpointOptions[];
 }
 
 /** Validated webhook options with defaults resolved. */
@@ -374,6 +436,7 @@ export interface ResolvedSnapshotApprovalNotifyOptions {
   readonly secret: string | null;
   readonly timeoutMs: number;
   readonly maxAttempts: number;
+  readonly endpoints: readonly ResolvedSnapshotApprovalNotifyEndpoint[];
 }
 
 /** Approval events mirrored to a configured webhook. */
@@ -406,6 +469,10 @@ export interface SnapshotApprovalOutboxOptions {
   readonly autoFlushMs?: number | null;
   /** Percentage of the computed retry delay added as random jitter (0 disables jitter). */
   readonly retryJitterPercent?: number;
+  /** Consecutive failed attempts of one endpoint that open its circuit breaker. */
+  readonly breakerFailureThreshold?: number;
+  /** Time an open endpoint circuit breaker stays open before probing, in milliseconds. */
+  readonly breakerCooldownMs?: number;
 }
 
 /** Validated outbox policy with defaults resolved. */
@@ -415,6 +482,8 @@ export interface ResolvedSnapshotApprovalOutboxOptions {
   readonly retryMaxDelayMs: number;
   readonly autoFlushMs: number | null;
   readonly retryJitterPercent: number;
+  readonly breakerFailureThreshold: number;
+  readonly breakerCooldownMs: number;
 }
 
 /** Approval options accepted by `createNovaServer`. */
@@ -973,6 +1042,95 @@ export function parseSnapshotApprovalDecideBody(body: unknown): SnapshotApproval
   return Object.freeze({ reason });
 }
 
+function parseNotifyUrl(raw: unknown, path: string): string {
+  let protocol = '';
+  if (typeof raw === 'string' && raw.length > 0) {
+    try {
+      protocol = new URL(raw).protocol;
+    } catch {
+      protocol = '';
+    }
+  }
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    throw new ConfigError(path, 'must be an http or https URL');
+  }
+  return raw as string;
+}
+
+function parseNotifySecret(raw: unknown, path: string): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (!isBoundedString(raw, SNAPSHOT_APPROVAL_NOTIFY_SECRET_MAX_LENGTH)) {
+    throw new ConfigError(path, 'must be null or a non-empty bounded string');
+  }
+  return raw;
+}
+
+function parseNotifyTimeoutMs(raw: unknown, path: string, fallback: number): number {
+  if (raw === undefined) return fallback;
+  if (
+    !isIntegerInRange(
+      raw,
+      MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+      MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+    )
+  ) {
+    throw new ConfigError(
+      path,
+      `must be an integer in [${MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS}, ${MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS}]`,
+    );
+  }
+  return raw;
+}
+
+function parseNotifyEndpointEvents(raw: unknown, path: string): readonly SnapshotApprovalNotifyEvent[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new ConfigError(path, 'must be a non-empty array of approval events');
+  }
+  const events: SnapshotApprovalNotifyEvent[] = [];
+  for (const entry of raw) {
+    if (
+      typeof entry !== 'string' ||
+      !(SNAPSHOT_APPROVAL_NOTIFY_EVENTS as readonly string[]).includes(entry)
+    ) {
+      throw new ConfigError(path, 'entries must be supported approval events');
+    }
+    if (events.includes(entry as SnapshotApprovalNotifyEvent)) {
+      throw new ConfigError(path, 'entries must not repeat an approval event');
+    }
+    events.push(entry as SnapshotApprovalNotifyEvent);
+  }
+  return Object.freeze(events);
+}
+
+function parseNotifyEndpoint(
+  raw: unknown,
+  defaultTimeoutMs: number,
+  seen: Set<string>,
+): ResolvedSnapshotApprovalNotifyEndpoint {
+  const path = 'snapshotApprovals.notify.endpoints';
+  if (!isPlainObject(raw)) throw new ConfigError(path, 'entries must be objects');
+  for (const key of Object.keys(raw)) {
+    if (!NOTIFY_ENDPOINT_KEYS.includes(key)) {
+      throw new ConfigError(path, `option ${key} is not supported`);
+    }
+  }
+  const id = raw['id'];
+  if (typeof id !== 'string' || !SNAPSHOT_APPROVAL_NOTIFY_ENDPOINT_ID_PATTERN.test(id)) {
+    throw new ConfigError(path, 'endpoint id must be a lowercase slug starting with a letter');
+  }
+  if (seen.has(id)) throw new ConfigError(path, `endpoint id ${id} is duplicated`);
+  seen.add(id);
+  const url = parseNotifyUrl(raw['url'], `${path}.url`);
+  const secret = parseNotifySecret(raw['secret'], `${path}.secret`);
+  const timeoutMs = parseNotifyTimeoutMs(raw['timeoutMs'], `${path}.timeoutMs`, defaultTimeoutMs);
+  const rawEvents = raw['events'];
+  const events =
+    rawEvents === undefined
+      ? SNAPSHOT_APPROVAL_NOTIFY_EVENTS
+      : parseNotifyEndpointEvents(rawEvents, `${path}.events`);
+  return Object.freeze({ id, url, secret, timeoutMs, events });
+}
+
 function parseSnapshotApprovalNotifyOptions(
   raw: unknown,
 ): ResolvedSnapshotApprovalNotifyOptions | null {
@@ -983,49 +1141,11 @@ function parseSnapshotApprovalNotifyOptions(
       throw new ConfigError('snapshotApprovals.notify', `option ${key} is not supported`);
     }
   }
-  const rawUrl = raw['url'];
-  let protocol = '';
-  if (typeof rawUrl === 'string' && rawUrl.length > 0) {
-    try {
-      protocol = new URL(rawUrl).protocol;
-    } catch {
-      protocol = '';
-    }
-  }
-  if (protocol !== 'http:' && protocol !== 'https:') {
-    throw new ConfigError(
-      'snapshotApprovals.notify.url',
-      'must be an http or https URL',
-    );
-  }
-  let secret: string | null = null;
-  const rawSecret = raw['secret'];
-  if (rawSecret !== undefined && rawSecret !== null) {
-    if (!isBoundedString(rawSecret, SNAPSHOT_APPROVAL_NOTIFY_SECRET_MAX_LENGTH)) {
-      throw new ConfigError(
-        'snapshotApprovals.notify.secret',
-        'must be null or a non-empty bounded string',
-      );
-    }
-    secret = rawSecret;
-  }
-  let timeoutMs = DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS;
-  const rawTimeout = raw['timeoutMs'];
-  if (rawTimeout !== undefined) {
-    if (
-      !isIntegerInRange(
-        rawTimeout,
-        MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
-        MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
-      )
-    ) {
-      throw new ConfigError(
-        'snapshotApprovals.notify.timeoutMs',
-        `must be an integer in [${MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS}, ${MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS}]`,
-      );
-    }
-    timeoutMs = rawTimeout;
-  }
+  const timeoutMs = parseNotifyTimeoutMs(
+    raw['timeoutMs'],
+    'snapshotApprovals.notify.timeoutMs',
+    DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+  );
   let maxAttempts = DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS;
   const rawAttempts = raw['maxAttempts'];
   if (rawAttempts !== undefined) {
@@ -1037,7 +1157,57 @@ function parseSnapshotApprovalNotifyOptions(
     }
     maxAttempts = rawAttempts;
   }
-  return Object.freeze({ url: rawUrl as string, secret, timeoutMs, maxAttempts });
+  const rawEndpoints = raw['endpoints'];
+  if (rawEndpoints !== undefined) {
+    if (raw['url'] !== undefined) {
+      throw new ConfigError(
+        'snapshotApprovals.notify.endpoints',
+        'must not be combined with snapshotApprovals.notify.url',
+      );
+    }
+    if (raw['secret'] !== undefined) {
+      throw new ConfigError(
+        'snapshotApprovals.notify.endpoints',
+        'must not be combined with snapshotApprovals.notify.secret',
+      );
+    }
+    if (
+      !Array.isArray(rawEndpoints) ||
+      rawEndpoints.length === 0 ||
+      rawEndpoints.length > MAX_SNAPSHOT_APPROVAL_NOTIFY_ENDPOINTS
+    ) {
+      throw new ConfigError(
+        'snapshotApprovals.notify.endpoints',
+        `must be an array of 1 to ${MAX_SNAPSHOT_APPROVAL_NOTIFY_ENDPOINTS} endpoints`,
+      );
+    }
+    const seen = new Set<string>();
+    const endpoints = rawEndpoints.map((entry) => parseNotifyEndpoint(entry, timeoutMs, seen));
+    const first = endpoints[0]!;
+    return Object.freeze({
+      url: first.url,
+      secret: first.secret,
+      timeoutMs: first.timeoutMs,
+      maxAttempts,
+      endpoints: Object.freeze(endpoints),
+    });
+  }
+  const url = parseNotifyUrl(raw['url'], 'snapshotApprovals.notify.url');
+  const secret = parseNotifySecret(raw['secret'], 'snapshotApprovals.notify.secret');
+  const endpoint: ResolvedSnapshotApprovalNotifyEndpoint = Object.freeze({
+    id: DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ENDPOINT_ID,
+    url,
+    secret,
+    timeoutMs,
+    events: SNAPSHOT_APPROVAL_NOTIFY_EVENTS,
+  });
+  return Object.freeze({
+    url,
+    secret,
+    timeoutMs,
+    maxAttempts,
+    endpoints: Object.freeze([endpoint]),
+  });
 }
 
 /** Validate the durable outbox policy; requires a configured webhook. */
@@ -1143,12 +1313,48 @@ function parseSnapshotApprovalOutboxOptions(
     }
     retryJitterPercent = rawJitter;
   }
+  let breakerFailureThreshold = DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_THRESHOLD;
+  const rawThreshold = raw['breakerFailureThreshold'];
+  if (rawThreshold !== undefined) {
+    if (
+      !isIntegerInRange(
+        rawThreshold,
+        MIN_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_THRESHOLD,
+        MAX_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_THRESHOLD,
+      )
+    ) {
+      throw new ConfigError(
+        'snapshotApprovals.outbox.breakerFailureThreshold',
+        `must be an integer in [${MIN_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_THRESHOLD}, ${MAX_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_THRESHOLD}]`,
+      );
+    }
+    breakerFailureThreshold = rawThreshold;
+  }
+  let breakerCooldownMs = DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_COOLDOWN_MS;
+  const rawCooldown = raw['breakerCooldownMs'];
+  if (rawCooldown !== undefined) {
+    if (
+      !isIntegerInRange(
+        rawCooldown,
+        MIN_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_COOLDOWN_MS,
+        MAX_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_COOLDOWN_MS,
+      )
+    ) {
+      throw new ConfigError(
+        'snapshotApprovals.outbox.breakerCooldownMs',
+        `must be an integer in [${MIN_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_COOLDOWN_MS}, ${MAX_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_COOLDOWN_MS}]`,
+      );
+    }
+    breakerCooldownMs = rawCooldown;
+  }
   return Object.freeze({
     maxAttempts,
     retryBaseMs,
     retryMaxDelayMs,
     autoFlushMs,
     retryJitterPercent,
+    breakerFailureThreshold,
+    breakerCooldownMs,
   });
 }
 
@@ -1874,41 +2080,35 @@ export function buildSnapshotApprovalWebhookPayload(
   });
 }
 
-/**
- * Deliver one approval lifecycle event to the configured webhook. The body is
- * canonical JSON, each attempt repeats the same delivery digest and optional
- * HMAC-SHA256 signature, and failures after the configured attempts resolve to
- * an undelivered notification instead of throwing.
- */
-export async function dispatchSnapshotApprovalNotification(
-  notify: ResolvedSnapshotApprovalNotifyOptions | null,
+async function sendSnapshotApprovalNotificationToEndpoint(
+  endpoint: ResolvedSnapshotApprovalNotifyEndpoint,
+  maxAttempts: number,
   event: SnapshotApprovalNotifyEvent,
-  record: SnapshotApprovalRecord,
-): Promise<SnapshotApprovalNotification | null> {
-  if (notify === null) return null;
-  const { body, digest } = buildSnapshotApprovalWebhookPayload(event, record);
+  body: string,
+  digest: string,
+): Promise<SnapshotApprovalNotification> {
   const headers: Record<string, string> = {
     'content-type': 'application/json',
     [SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER]: event,
     [SNAPSHOT_APPROVAL_NOTIFY_DELIVERY_HEADER]: digest,
   };
-  if (notify.secret !== null) {
+  if (endpoint.secret !== null) {
     headers[SNAPSHOT_APPROVAL_NOTIFY_SIGNATURE_HEADER] = `sha256=${createHmac(
       'sha256',
-      notify.secret,
+      endpoint.secret,
     )
       .update(body, 'utf8')
       .digest('hex')}`;
   }
   let status: number | null = null;
   let error: string | null = null;
-  for (let attempt = 1; attempt <= notify.maxAttempts; attempt += 1) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     status = null;
     error = null;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), notify.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), endpoint.timeoutMs);
     try {
-      const response = await fetch(notify.url, {
+      const response = await fetch(endpoint.url, {
         method: 'POST',
         headers,
         body,
@@ -1929,8 +2129,39 @@ export async function dispatchSnapshotApprovalNotification(
   return Object.freeze({
     event,
     delivered: false,
-    attempts: notify.maxAttempts,
+    attempts: maxAttempts,
     status,
     error,
   });
+}
+
+/**
+ * Deliver one approval lifecycle event to every subscribed webhook endpoint.
+ * The body is canonical JSON, each attempt repeats the same delivery digest
+ * and optional HMAC-SHA256 signature, and failures after the configured
+ * attempts resolve to an undelivered notification instead of throwing. The
+ * returned notification reflects the first subscribed endpoint, or `null`
+ * when no endpoint subscribes to the event.
+ */
+export async function dispatchSnapshotApprovalNotification(
+  notify: ResolvedSnapshotApprovalNotifyOptions | null,
+  event: SnapshotApprovalNotifyEvent,
+  record: SnapshotApprovalRecord,
+): Promise<SnapshotApprovalNotification | null> {
+  if (notify === null) return null;
+  const { body, digest } = buildSnapshotApprovalWebhookPayload(event, record);
+  const matched = notify.endpoints.filter((endpoint) => endpoint.events.includes(event));
+  if (matched.length === 0) return null;
+  let first: SnapshotApprovalNotification | null = null;
+  for (const endpoint of matched) {
+    const notification = await sendSnapshotApprovalNotificationToEndpoint(
+      endpoint,
+      notify.maxAttempts,
+      event,
+      body,
+      digest,
+    );
+    if (first === null) first = notification;
+  }
+  return first;
 }

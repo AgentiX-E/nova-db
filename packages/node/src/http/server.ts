@@ -133,10 +133,11 @@ import {
   SNAPSHOT_APPROVAL_OUTBOX_ID_PATTERN,
   SNAPSHOT_APPROVAL_OUTBOX_LIST_STATES,
   SnapshotApprovalOutbox,
-  deliverSnapshotApprovalEvent,
+  deliverSnapshotApprovalEventToEndpoints,
   flushDueSnapshotApprovalOutbox,
   flushSnapshotApprovalOutbox,
   replaySnapshotApprovalOutboxDelivery,
+  type SnapshotApprovalOutboxEndpointState,
   type SnapshotApprovalOutboxFlushResult,
   type SnapshotApprovalOutboxListState,
   type SnapshotApprovalOutboxQuery,
@@ -1747,14 +1748,14 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       return dispatchSnapshotApprovalNotification(snapshotApprovals.notify, event, record);
     }
     try {
-      const delivered = await deliverSnapshotApprovalEvent(
+      const delivered = await deliverSnapshotApprovalEventToEndpoints(
         approvalOutbox,
         snapshotApprovals.notify,
         snapshotApprovals.outbox,
         event,
         record,
       );
-      return delivered.notification;
+      return delivered[0]?.notification ?? null;
     } catch (thrown) {
       // Outbox bookkeeping must never change a recorded approval outcome.
       const failure = snapshotApprovalFailure(thrown);
@@ -1808,12 +1809,21 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   let approvalOutboxSchedulerLastRunAt: string | null = null;
   let approvalOutboxSchedulerLastResult: SnapshotApprovalOutboxFlushResult | null = null;
   let approvalOutboxSchedulerLastError: string | null = null;
+  const approvalOutboxBreakerStatus = (): readonly SnapshotApprovalOutboxEndpointState[] =>
+    approvalOutboxRuntime === null
+      ? Object.freeze([])
+      : Object.freeze(
+          approvalOutboxRuntime.notify.endpoints.map((endpoint) =>
+            approvalOutboxRuntime.outbox.endpointState(endpoint.id),
+          ),
+        );
   const approvalOutboxSchedulerStatus = (): {
     readonly autoFlushMs: number | null;
     readonly runs: number;
     readonly lastRunAt: string | null;
     readonly lastResult: SnapshotApprovalOutboxFlushResult | null;
     readonly lastError: string | null;
+    readonly breakers: readonly SnapshotApprovalOutboxEndpointState[];
   } =>
     Object.freeze({
       autoFlushMs:
@@ -1822,6 +1832,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       lastRunAt: approvalOutboxSchedulerLastRunAt,
       lastResult: approvalOutboxSchedulerLastResult,
       lastError: approvalOutboxSchedulerLastError,
+      breakers: approvalOutboxBreakerStatus(),
     });
   const runScheduledApprovalOutboxFlush = async (
     runtime: NonNullable<typeof approvalOutboxRuntime>,

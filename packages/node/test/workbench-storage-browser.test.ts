@@ -1090,6 +1090,10 @@ test('workbench storage approval deliveries display automatic flush scheduler st
       (await page.locator('#storage-outbox-scheduler').textContent()) ?? '',
       /^Auto flush: every 50 ms \| runs \d+/,
     );
+    assert.equal(
+      await page.locator('#storage-outbox-breakers').textContent(),
+      'Breakers: default: closed (1 consecutive failures)',
+    );
     assert.match(
       (await page.locator('#storage-outbox').textContent()) ?? '',
       /d1 \| requested \| a1 \| pending \| attempts 1/,
@@ -1134,6 +1138,16 @@ test('workbench storage approval deliveries display automatic flush scheduler st
             lastRunAt: '2026-12-29T00:00:00.000Z',
             lastResult: { attempted: 1, delivered: 1, retried: 0, dead: 0 },
             lastError: 'persist failed',
+            breakers: [
+              { endpointId: 'audit', consecutiveFailures: 0, openUntil: null, blocked: false },
+              { endpointId: 'ops', consecutiveFailures: 2, openUntil: null, blocked: false },
+              {
+                endpointId: 'legacy',
+                consecutiveFailures: 4,
+                openUntil: '2026-12-29T00:00:05.000Z',
+                blocked: true,
+              },
+            ],
           },
         }),
       });
@@ -1143,6 +1157,10 @@ test('workbench storage approval deliveries display automatic flush scheduler st
     assert.match(
       (await page.locator('#storage-outbox-scheduler').textContent()) ?? '',
       /runs 3 \| last 2026-12-29T00:00:00\.000Z \| 1 delivered, 0 retried, 0 dead \| error persist failed$/,
+    );
+    assert.equal(
+      await page.locator('#storage-outbox-breakers').textContent(),
+      'Breakers: audit: healthy | ops: closed (2 consecutive failures) | legacy: open until 2026-12-29T00:00:05.000Z (4 consecutive failures)',
     );
 
     await page.route('**/snapshots/approvals/outbox/scheduler', async (route) => {
