@@ -14,6 +14,10 @@ import {
   DEFAULT_SNAPSHOT_APPROVAL_QUORUM,
   DEFAULT_SNAPSHOT_APPROVAL_TTL_MS,
   MAX_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS,
+  MAX_SNAPSHOT_APPROVAL_CALLBACK_NONCE_CACHE,
+  MAX_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS,
+  MAX_SNAPSHOT_APPROVAL_CALLBACK_PREVIOUS_KEYS,
+  MIN_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS,
   MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
   MAX_SNAPSHOT_APPROVAL_NOTIFY_ENDPOINTS,
   MAX_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT,
@@ -41,6 +45,7 @@ import {
   SNAPSHOT_APPROVAL_NOTIFY_SIGNATURE_HEADER,
   SNAPSHOT_APPROVAL_NOTIFY_SECRET_MAX_LENGTH,
   SnapshotApprovalCatalog,
+  SnapshotApprovalCallbackVerifier,
   assertSnapshotApprovalDecider,
   dispatchSnapshotApprovalNotification,
   parseSnapshotApprovalDecideBody,
@@ -50,6 +55,7 @@ import {
   snapshotApprovalFailure,
   snapshotApprovalRequestDigest,
   verifySnapshotApprovalCallback,
+  type ResolvedSnapshotApprovalCallbackOptions,
   type ResolvedSnapshotApprovalNotifyOptions,
   type SnapshotApprovalCallbackOptions,
   type SnapshotApprovalCallbackVerificationInput,
@@ -2641,14 +2647,26 @@ test('parseSnapshotApprovalsOptions resolves signed inbound callback options', (
   const minimalSecret = 's'.repeat(SNAPSHOT_APPROVAL_CALLBACK_SECRET_MIN_LENGTH);
   assert.deepEqual(
     parseSnapshotApprovalsOptions({ callback: { secret: minimalSecret } }).callback,
-    { secret: minimalSecret, maxSkewMs: DEFAULT_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS },
+    {
+      secret: minimalSecret,
+      keyId: null,
+      previousKeys: [],
+      maxSkewMs: DEFAULT_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS,
+      nonceTtlMs: null,
+    },
   );
   const maxSecret = 'k'.repeat(SNAPSHOT_APPROVAL_CALLBACK_SECRET_MAX_LENGTH);
   assert.deepEqual(
     parseSnapshotApprovalsOptions({
       callback: { secret: maxSecret, maxSkewMs: MAX_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS },
     }).callback,
-    { secret: maxSecret, maxSkewMs: MAX_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS },
+    {
+      secret: maxSecret,
+      keyId: null,
+      previousKeys: [],
+      maxSkewMs: MAX_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS,
+      nonceTtlMs: null,
+    },
   );
   assert.equal(
     parseSnapshotApprovalsOptions({
@@ -2734,7 +2752,13 @@ test('parseSnapshotApprovalsOptions resolves signed inbound callback options', (
 });
 
 test('signSnapshotApprovalCallback binds action tenant principal reason and timestamp', () => {
-  const options = { secret: 'callback-secret-0001', maxSkewMs: 5_000 };
+  const options = {
+    secret: 'callback-secret-0001',
+    keyId: null,
+    previousKeys: [],
+    maxSkewMs: 5_000,
+    nonceTtlMs: null,
+  };
   const base = {
     action: 'approve' as const,
     approvalId: 'a1',
@@ -2816,4 +2840,380 @@ test('signSnapshotApprovalCallback binds action tenant principal reason and time
     signature: signSnapshotApprovalCallback(options.secret, noReason),
     nowMs: BASE_MS,
   });
+});
+
+test('parseSnapshotApprovalsOptions resolves callback rotation keys and nonce window', () => {
+  const primarySecret = 'callback-primary-secret-01';
+  const previousSecret = 'callback-previous-secret-1';
+  const resolved = parseSnapshotApprovalsOptions({
+    callback: {
+      secret: primarySecret,
+      keyId: 'primary-2026',
+      previousKeys: [{ keyId: 'legacy-2025', secret: previousSecret }],
+      nonceTtlMs: 60_000,
+    },
+  }).callback;
+  assert.deepEqual(resolved, {
+    secret: primarySecret,
+    keyId: 'primary-2026',
+    previousKeys: [{ keyId: 'legacy-2025', secret: previousSecret }],
+    maxSkewMs: DEFAULT_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS,
+    nonceTtlMs: 60_000,
+  });
+  assert.ok(Object.isFrozen(resolved));
+  assert.ok(Object.isFrozen(resolved?.previousKeys));
+  assert.ok(Object.isFrozen(resolved?.previousKeys[0]));
+  assert.equal(
+    parseSnapshotApprovalsOptions({
+      callback: { secret: primarySecret, nonceTtlMs: MIN_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS },
+    }).callback?.nonceTtlMs,
+    MIN_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS,
+  );
+  assert.equal(
+    parseSnapshotApprovalsOptions({
+      callback: { secret: primarySecret, nonceTtlMs: MAX_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS },
+    }).callback?.nonceTtlMs,
+    MAX_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS,
+  );
+  assert.equal(
+    parseSnapshotApprovalsOptions({
+      callback: { secret: primarySecret, nonceTtlMs: null },
+    }).callback?.nonceTtlMs,
+    null,
+  );
+  const maxPrevious = Array.from(
+    { length: MAX_SNAPSHOT_APPROVAL_CALLBACK_PREVIOUS_KEYS },
+    (_, index) => ({ keyId: `old-${index}`, secret: `previous-secret-${String(index).padStart(2, '0')}` }),
+  );
+  assert.equal(
+    parseSnapshotApprovalsOptions({ callback: { secret: primarySecret, previousKeys: maxPrevious } })
+      .callback?.previousKeys.length,
+    MAX_SNAPSHOT_APPROVAL_CALLBACK_PREVIOUS_KEYS,
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: { secret: primarySecret, keyId: 'bad key' },
+      }),
+    'snapshotApprovals.callback.keyId',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: { secret: primarySecret, keyId: 'k'.repeat(65) },
+      }),
+    'snapshotApprovals.callback.keyId',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: { secret: primarySecret, keyId: 7 as unknown as string },
+      }),
+    'snapshotApprovals.callback.keyId',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: { secret: primarySecret, previousKeys: 'old' as unknown as [] },
+      }),
+    'snapshotApprovals.callback.previousKeys',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: {
+          secret: primarySecret,
+          previousKeys: [...maxPrevious, { keyId: 'extra', secret: previousSecret }],
+        },
+      }),
+    'snapshotApprovals.callback.previousKeys',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: {
+          secret: primarySecret,
+          previousKeys: ['old'] as unknown as [],
+        },
+      }),
+    'snapshotApprovals.callback.previousKeys[0]',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: {
+          secret: primarySecret,
+          previousKeys: [{ keyId: 'old', secret: previousSecret, extra: true } as unknown as {
+            keyId: string;
+            secret: string;
+          }],
+        },
+      }),
+    'snapshotApprovals.callback.previousKeys[0]',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: {
+          secret: primarySecret,
+          previousKeys: [{ keyId: 'bad id', secret: previousSecret }],
+        },
+      }),
+    'snapshotApprovals.callback.previousKeys[0].keyId',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: {
+          secret: primarySecret,
+          previousKeys: [{ keyId: 'same', secret: previousSecret }, { keyId: 'same', secret: previousSecret }],
+        },
+      }),
+    'snapshotApprovals.callback.previousKeys[1].keyId',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: {
+          secret: primarySecret,
+          keyId: 'current',
+          previousKeys: [{ keyId: 'current', secret: previousSecret }],
+        },
+      }),
+    'snapshotApprovals.callback.previousKeys[0].keyId',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: {
+          secret: primarySecret,
+          previousKeys: [{ keyId: 'old', secret: 'short' }],
+        },
+      }),
+    'snapshotApprovals.callback.previousKeys[0].secret',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: {
+          secret: primarySecret,
+          previousKeys: [{ keyId: 'old', secret: 's'.repeat(SNAPSHOT_APPROVAL_CALLBACK_SECRET_MAX_LENGTH + 1) }],
+        },
+      }),
+    'snapshotApprovals.callback.previousKeys[0].secret',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: {
+          secret: primarySecret,
+          nonceTtlMs: MIN_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS - 1,
+        },
+      }),
+    'snapshotApprovals.callback.nonceTtlMs',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: {
+          secret: primarySecret,
+          nonceTtlMs: MAX_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS + 1,
+        },
+      }),
+    'snapshotApprovals.callback.nonceTtlMs',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        callback: { secret: primarySecret, nonceTtlMs: 1_000.5 },
+      }),
+    'snapshotApprovals.callback.nonceTtlMs',
+  );
+});
+
+test('SnapshotApprovalCallbackVerifier rotates keys and rejects replayed nonces', () => {
+  const primarySecret = 'callback-primary-secret-01';
+  const previousSecret = 'callback-previous-secret-1';
+  const options: ResolvedSnapshotApprovalCallbackOptions = Object.freeze({
+    secret: primarySecret,
+    keyId: 'k2',
+    previousKeys: Object.freeze([Object.freeze({ keyId: 'k1', secret: previousSecret })]),
+    maxSkewMs: 5_000,
+    nonceTtlMs: 1_000,
+  });
+  const verifier = new SnapshotApprovalCallbackVerifier(options);
+  const policy = verifier.policy();
+  assert.deepEqual(policy, {
+    enabled: true,
+    maxSkewMs: 5_000,
+    keyId: 'k2',
+    previousKeyIds: ['k1'],
+    nonceTtlMs: 1_000,
+  });
+  assert.ok(Object.isFrozen(policy));
+  assert.ok(Object.isFrozen(policy.previousKeyIds));
+
+  const base = {
+    action: 'approve' as const,
+    approvalId: 'a1',
+    tenant: 'acme',
+    principal: 'ops@acme',
+    reason: 'checked',
+    timestamp: String(BASE_MS),
+  };
+  const signed = (
+    secret: string,
+    keyId: string | null,
+    nonce: string | null,
+  ): { keyId: string | null; nonce: string | null; signature: string } => ({
+    keyId,
+    nonce,
+    signature: signSnapshotApprovalCallback(secret, { ...base, keyId, nonce }),
+  });
+  const legacy = signed(previousSecret, 'k1', 'nonce-00000001');
+  verifier.verify({ ...base, ...legacy, nowMs: BASE_MS });
+  const replay = expectSyncError(
+    () => verifier.verify({ ...base, ...legacy, nowMs: BASE_MS + 1 }),
+    'E_SNAPSHOT_APPROVAL_CALLBACK_REPLAYED',
+    409,
+  );
+  assert.match(replay.message, /nonce nonce-00000001 was already used/);
+  assert.deepEqual(replay.context, { nonce: 'nonce-00000001', keyId: 'k1' });
+
+  // Same nonce under another key id is tracked separately.
+  const primary = signed(primarySecret, 'k2', 'nonce-00000001');
+  verifier.verify({ ...base, ...primary, nowMs: BASE_MS + 2 });
+
+  // Nonce entries expire after their window; a fresh timestamp may reuse them.
+  const later = BASE_MS + 1_001;
+  verifier.verify({
+    ...base,
+    timestamp: String(later),
+    signature: signSnapshotApprovalCallback(previousSecret, {
+      ...base,
+      timestamp: String(later),
+      keyId: 'k1',
+      nonce: 'nonce-00000001',
+    }),
+    keyId: 'k1',
+    nonce: 'nonce-00000001',
+    nowMs: later,
+  });
+
+  expectSyncError(
+    () =>
+      verifier.verify({
+        ...base,
+        signature: signSnapshotApprovalCallback(primarySecret, { ...base, nonce: null }),
+        nonce: null,
+        nowMs: BASE_MS,
+      }),
+    'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID',
+    401,
+  );
+  const unknownKey = signed(previousSecret, 'k9', 'nonce-00000002');
+  const unknownError = expectSyncError(
+    () => verifier.verify({ ...base, ...unknownKey, nowMs: BASE_MS }),
+    'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID',
+    401,
+  );
+  assert.match(unknownError.message, /key id k9 is not recognised/);
+  assert.deepEqual(unknownError.context, { keyId: 'k9' });
+  for (const keyId of ['bad key', 'k'.repeat(65)]) {
+    const malformedKey = signed(previousSecret, keyId, 'nonce-00000003');
+    const malformedKeyError = expectSyncError(
+      () => verifier.verify({ ...base, ...malformedKey, nowMs: BASE_MS }),
+      'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID',
+      401,
+    );
+    assert.match(malformedKeyError.message, /malformed x-nova-callback-key-id/);
+  }
+  for (const nonce of ['short', 'bad nonce!', 'n'.repeat(129)]) {
+    const malformedNonce = signed(primarySecret, 'k2', nonce);
+    const malformedNonceError = expectSyncError(
+      () => verifier.verify({ ...base, ...malformedNonce, nowMs: BASE_MS }),
+      'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID',
+      401,
+    );
+    assert.match(malformedNonceError.message, /malformed x-nova-callback-nonce/);
+  }
+  // A signature computed without the key id or nonce does not match headers that carry them.
+  const unsignedKey = {
+    keyId: 'k2',
+    nonce: 'nonce-00000004',
+    signature: signSnapshotApprovalCallback(primarySecret, base),
+  };
+  const mismatch = expectSyncError(
+    () => verifier.verify({ ...base, ...unsignedKey, nowMs: BASE_MS }),
+    'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID',
+    401,
+  );
+  assert.match(mismatch.message, /signature does not match/);
+
+  // Without nonce protection, a malformed nonce is still rejected when supplied.
+  const open = new SnapshotApprovalCallbackVerifier({
+    secret: primarySecret,
+    keyId: null,
+    previousKeys: [],
+    maxSkewMs: 5_000,
+    nonceTtlMs: null,
+  });
+  open.verify({
+    ...base,
+    keyId: null,
+    nonce: null,
+    signature: signSnapshotApprovalCallback(primarySecret, base),
+    nowMs: BASE_MS,
+  });
+  expectSyncError(
+    () =>
+      open.verify({
+        ...base,
+        keyId: null,
+        nonce: 'short',
+        signature: signSnapshotApprovalCallback(primarySecret, { ...base, nonce: 'short' }),
+        nowMs: BASE_MS,
+      }),
+    'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID',
+    401,
+  );
+
+  // The cache is bounded: the earliest-expiring entry is evicted at capacity.
+  const bounded = new SnapshotApprovalCallbackVerifier({
+    secret: primarySecret,
+    keyId: null,
+    previousKeys: [],
+    maxSkewMs: 86_400_000,
+    nonceTtlMs: 86_400_000,
+  });
+  for (let index = 0; index <= MAX_SNAPSHOT_APPROVAL_CALLBACK_NONCE_CACHE; index += 1) {
+    const nonce = `nonce-${String(index).padStart(8, '0')}`;
+    bounded.verify({
+      ...base,
+      keyId: null,
+      nonce,
+      signature: signSnapshotApprovalCallback(primarySecret, { ...base, nonce }),
+      nowMs: BASE_MS,
+    });
+  }
+  bounded.verify({
+    ...base,
+    keyId: null,
+    nonce: 'nonce-00000000',
+    signature: signSnapshotApprovalCallback(primarySecret, { ...base, nonce: 'nonce-00000000' }),
+    nowMs: BASE_MS,
+  });
+  const replayedWithoutKeyId = expectSyncError(
+    () =>
+      bounded.verify({
+        ...base,
+        keyId: null,
+        nonce: 'nonce-00000002',
+        signature: signSnapshotApprovalCallback(primarySecret, { ...base, nonce: 'nonce-00000002' }),
+        nowMs: BASE_MS,
+      }),
+    'E_SNAPSHOT_APPROVAL_CALLBACK_REPLAYED',
+    409,
+  );
+  assert.deepEqual(replayedWithoutKeyId.context, { nonce: 'nonce-00000002' });
 });

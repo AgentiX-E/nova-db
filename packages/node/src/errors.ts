@@ -81,6 +81,7 @@ export type NovaErrorCode =
   | 'E_SNAPSHOT_APPROVAL_FORBIDDEN'
   | 'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID'
   | 'E_SNAPSHOT_APPROVAL_CALLBACK_EXPIRED'
+  | 'E_SNAPSHOT_APPROVAL_CALLBACK_REPLAYED'
   | 'E_SNAPSHOT_APPROVAL_STORE_CORRUPT'
   | 'E_SNAPSHOT_APPROVAL_STORE_FAILED'
   | 'E_SNAPSHOT_APPROVAL_OUTBOX_STATE'
@@ -508,6 +509,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_SNAPSHOT_APPROVAL_CALLBACK_EXPIRED: {
     status: 401,
     title: 'Snapshot approval callback timestamp is outside the accepted window',
+    retryable: false,
+  },
+  E_SNAPSHOT_APPROVAL_CALLBACK_REPLAYED: {
+    status: 409,
+    title: 'Snapshot approval callback nonce was already used',
     retryable: false,
   },
   E_SNAPSHOT_APPROVAL_STORE_CORRUPT: {

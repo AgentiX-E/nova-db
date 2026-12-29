@@ -228,6 +228,30 @@ export const SNAPSHOT_APPROVAL_CALLBACK_TIMESTAMP_PATTERN = /^[0-9]{1,16}$/;
 /** Accepted format of a signed callback signature header value. */
 export const SNAPSHOT_APPROVAL_CALLBACK_SIGNATURE_PATTERN = /^sha256=[0-9a-f]{64}$/;
 
+/** Header carrying the rotation key id of a signed callback. */
+export const SNAPSHOT_APPROVAL_CALLBACK_KEY_ID_HEADER = 'x-nova-callback-key-id';
+
+/** Header carrying the single-use nonce of a signed callback. */
+export const SNAPSHOT_APPROVAL_CALLBACK_NONCE_HEADER = 'x-nova-callback-nonce';
+
+/** Accepted format of a signed callback key id. */
+export const SNAPSHOT_APPROVAL_CALLBACK_KEY_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+/** Accepted format of a signed callback nonce. */
+export const SNAPSHOT_APPROVAL_CALLBACK_NONCE_PATTERN = /^[A-Za-z0-9._-]{8,128}$/;
+
+/** Largest accepted number of rotated-out callback keys. */
+export const MAX_SNAPSHOT_APPROVAL_CALLBACK_PREVIOUS_KEYS = 8;
+
+/** Smallest accepted callback nonce replay window in milliseconds. */
+export const MIN_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS = 1_000;
+
+/** Largest accepted callback nonce replay window in milliseconds. */
+export const MAX_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS = 86_400_000;
+
+/** Largest number of consumed callback nonces retained by one verifier. */
+export const MAX_SNAPSHOT_APPROVAL_CALLBACK_NONCE_CACHE = 10_000;
+
 export const SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER = 'x-nova-event';
 
 /** Header carrying the stable delivery digest of one event payload. */
@@ -392,18 +416,44 @@ const DIGEST_PATTERN = /^[0-9a-f]{64}$/;
 /** Decision action accepted by the approve and reject routes. */
 export type SnapshotApprovalDecisionAction = 'approve' | 'reject';
 
-/** Shared secret and skew window for signed inbound approval callbacks. */
+/** Rotated-out signing key still accepted while callers migrate. */
+export interface SnapshotApprovalCallbackPreviousKey {
+  /** Identifier carried by callers that still sign with this key. */
+  readonly keyId: string;
+  /** HMAC-SHA256 secret shared with those callers. */
+  readonly secret: string;
+}
+
+/** Shared secret, rotation keys and skew window for signed inbound approval callbacks. */
 export interface SnapshotApprovalCallbackOptions {
   /** HMAC-SHA256 secret shared with systems that call the decision routes. */
   readonly secret: string;
+  /** Optional identifier of the primary signing key. */
+  readonly keyId?: string | null;
+  /** Rotated-out signing keys still accepted during the migration window. */
+  readonly previousKeys?: readonly SnapshotApprovalCallbackPreviousKey[];
   /** Accepted clock skew between the signed timestamp and server time, in milliseconds. */
   readonly maxSkewMs?: number;
+  /** Replay window for single-use callback nonces; `null` disables nonce replay protection. */
+  readonly nonceTtlMs?: number | null;
 }
 
 /** Validated inbound callback options with defaults resolved. */
 export interface ResolvedSnapshotApprovalCallbackOptions {
   readonly secret: string;
+  readonly keyId: string | null;
+  readonly previousKeys: readonly SnapshotApprovalCallbackPreviousKey[];
   readonly maxSkewMs: number;
+  readonly nonceTtlMs: number | null;
+}
+
+/** Public view of the active inbound callback verification policy. */
+export interface SnapshotApprovalCallbackPolicy {
+  readonly enabled: true;
+  readonly maxSkewMs: number;
+  readonly keyId: string | null;
+  readonly previousKeyIds: readonly string[];
+  readonly nonceTtlMs: number | null;
 }
 
 /** Canonical fields covered by an inbound approval callback signature. */
@@ -414,6 +464,10 @@ export interface SnapshotApprovalCallbackSignatureInput {
   readonly principal: string;
   readonly reason: string | null;
   readonly timestamp: string;
+  /** Signing key id; omitted from the canonical payload when null or absent. */
+  readonly keyId?: string | null;
+  /** Single-use nonce; omitted from the canonical payload when null or absent. */
+  readonly nonce?: string | null;
 }
 
 /** Input accepted when verifying a signed inbound approval callback. */
@@ -425,6 +479,10 @@ export interface SnapshotApprovalCallbackVerificationInput {
   readonly reason: string | null;
   readonly timestamp: string | null;
   readonly signature: string | null;
+  /** Rotation key id header value, when supplied. */
+  readonly keyId?: string | null;
+  /** Single-use nonce header value, when supplied. */
+  readonly nonce?: string | null;
   readonly nowMs: number;
 }
 
@@ -1774,7 +1832,13 @@ function parseSnapshotApprovalCallbackOptions(
     throw new ConfigError('snapshotApprovals.callback', 'must be an object or null');
   }
   for (const key of Object.keys(raw)) {
-    if (key !== 'secret' && key !== 'maxSkewMs') {
+    if (
+      key !== 'secret' &&
+      key !== 'keyId' &&
+      key !== 'previousKeys' &&
+      key !== 'maxSkewMs' &&
+      key !== 'nonceTtlMs'
+    ) {
       throw new ConfigError('snapshotApprovals.callback', `option ${key} is not supported`);
     }
   }
@@ -1788,6 +1852,69 @@ function parseSnapshotApprovalCallbackOptions(
       'snapshotApprovals.callback.secret',
       `must be a string of ${SNAPSHOT_APPROVAL_CALLBACK_SECRET_MIN_LENGTH}..${SNAPSHOT_APPROVAL_CALLBACK_SECRET_MAX_LENGTH} characters`,
     );
+  }
+  let keyId: string | null = null;
+  const rawKeyId = raw['keyId'];
+  if (rawKeyId !== undefined && rawKeyId !== null) {
+    if (
+      typeof rawKeyId !== 'string' ||
+      !SNAPSHOT_APPROVAL_CALLBACK_KEY_ID_PATTERN.test(rawKeyId)
+    ) {
+      throw new ConfigError(
+        'snapshotApprovals.callback.keyId',
+        'must match [A-Za-z0-9._-]{1,64}',
+      );
+    }
+    keyId = rawKeyId;
+  }
+  const previousKeys: SnapshotApprovalCallbackPreviousKey[] = [];
+  const rawPrevious = raw['previousKeys'];
+  if (rawPrevious !== undefined) {
+    if (!Array.isArray(rawPrevious)) {
+      throw new ConfigError('snapshotApprovals.callback.previousKeys', 'must be an array');
+    }
+    if (rawPrevious.length > MAX_SNAPSHOT_APPROVAL_CALLBACK_PREVIOUS_KEYS) {
+      throw new ConfigError(
+        'snapshotApprovals.callback.previousKeys',
+        `must contain at most ${MAX_SNAPSHOT_APPROVAL_CALLBACK_PREVIOUS_KEYS} keys`,
+      );
+    }
+    const seen = new Set<string>();
+    for (let index = 0; index < rawPrevious.length; index += 1) {
+      const entry: unknown = rawPrevious[index];
+      const path = `snapshotApprovals.callback.previousKeys[${index}]`;
+      if (!isPlainObject(entry)) {
+        throw new ConfigError(path, 'must be an object');
+      }
+      for (const key of Object.keys(entry)) {
+        if (key !== 'keyId' && key !== 'secret') {
+          throw new ConfigError(path, `option ${key} is not supported`);
+        }
+      }
+      const entryKeyId = entry['keyId'];
+      if (
+        typeof entryKeyId !== 'string' ||
+        !SNAPSHOT_APPROVAL_CALLBACK_KEY_ID_PATTERN.test(entryKeyId)
+      ) {
+        throw new ConfigError(`${path}.keyId`, 'must match [A-Za-z0-9._-]{1,64}');
+      }
+      if (seen.has(entryKeyId) || entryKeyId === keyId) {
+        throw new ConfigError(`${path}.keyId`, 'must be unique across callback keys');
+      }
+      const entrySecret = entry['secret'];
+      if (
+        typeof entrySecret !== 'string' ||
+        entrySecret.length < SNAPSHOT_APPROVAL_CALLBACK_SECRET_MIN_LENGTH ||
+        entrySecret.length > SNAPSHOT_APPROVAL_CALLBACK_SECRET_MAX_LENGTH
+      ) {
+        throw new ConfigError(
+          `${path}.secret`,
+          `must be a string of ${SNAPSHOT_APPROVAL_CALLBACK_SECRET_MIN_LENGTH}..${SNAPSHOT_APPROVAL_CALLBACK_SECRET_MAX_LENGTH} characters`,
+        );
+      }
+      seen.add(entryKeyId);
+      previousKeys.push(Object.freeze({ keyId: entryKeyId, secret: entrySecret }));
+    }
   }
   let maxSkewMs = DEFAULT_SNAPSHOT_APPROVAL_CALLBACK_MAX_SKEW_MS;
   const rawMaxSkew = raw['maxSkewMs'];
@@ -1806,7 +1933,52 @@ function parseSnapshotApprovalCallbackOptions(
     }
     maxSkewMs = rawMaxSkew;
   }
-  return Object.freeze({ secret, maxSkewMs });
+  let nonceTtlMs: number | null = null;
+  const rawNonceTtl = raw['nonceTtlMs'];
+  if (rawNonceTtl !== undefined && rawNonceTtl !== null) {
+    if (
+      !isIntegerInRange(
+        rawNonceTtl,
+        MIN_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS,
+        MAX_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS,
+      )
+    ) {
+      throw new ConfigError(
+        'snapshotApprovals.callback.nonceTtlMs',
+        `must be null or an integer in [${MIN_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS}, ${MAX_SNAPSHOT_APPROVAL_CALLBACK_NONCE_TTL_MS}]`,
+      );
+    }
+    nonceTtlMs = rawNonceTtl;
+  }
+  return Object.freeze({
+    secret,
+    keyId,
+    previousKeys: Object.freeze(previousKeys),
+    maxSkewMs,
+    nonceTtlMs,
+  });
+}
+
+/** Resolve the signing secret selected by an optional callback key id. */
+function resolveSnapshotApprovalCallbackSecret(
+  options: ResolvedSnapshotApprovalCallbackOptions,
+  keyId: string | null,
+): string {
+  if (keyId === null) return options.secret;
+  if (!SNAPSHOT_APPROVAL_CALLBACK_KEY_ID_PATTERN.test(keyId)) {
+    throw new NovaError(
+      'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID',
+      `signed approval callback has a malformed ${SNAPSHOT_APPROVAL_CALLBACK_KEY_ID_HEADER} header`,
+    );
+  }
+  if (options.keyId === keyId) return options.secret;
+  const previous = options.previousKeys.find((entry) => entry.keyId === keyId);
+  if (previous !== undefined) return previous.secret;
+  throw new NovaError(
+    'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID',
+    `signed approval callback key id ${keyId} is not recognised`,
+    { keyId },
+  );
 }
 
 /** Build the canonical HMAC-SHA256 signature for a signed approval callback. */
@@ -1814,7 +1986,11 @@ export function signSnapshotApprovalCallback(
   secret: string,
   input: SnapshotApprovalCallbackSignatureInput,
 ): string {
+  const keyId = input.keyId ?? null;
+  const nonce = input.nonce ?? null;
   const payload = canonicalJson({
+    ...(keyId === null ? {} : { keyId }),
+    ...(nonce === null ? {} : { nonce }),
     action: input.action,
     approvalId: input.approvalId,
     principal: input.principal,
@@ -1825,7 +2001,7 @@ export function signSnapshotApprovalCallback(
   return `sha256=${createHmac('sha256', secret).update(payload, 'utf8').digest('hex')}`;
 }
 
-/** Verify timestamp freshness and signature of a signed inbound approval callback. */
+/** Verify timestamp freshness, key selection and signature of a signed inbound approval callback. */
 export function verifySnapshotApprovalCallback(
   options: ResolvedSnapshotApprovalCallbackOptions,
   input: SnapshotApprovalCallbackVerificationInput,
@@ -1848,6 +2024,20 @@ export function verifySnapshotApprovalCallback(
       { timestamp, now: input.nowMs, maxSkewMs: options.maxSkewMs },
     );
   }
+  const keyId = input.keyId ?? null;
+  const nonce = input.nonce ?? null;
+  if (options.nonceTtlMs !== null && nonce === null) {
+    throw new NovaError(
+      'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID',
+      `signed approval callback requires a ${SNAPSHOT_APPROVAL_CALLBACK_NONCE_HEADER} header when nonce replay protection is enabled`,
+    );
+  }
+  if (nonce !== null && !SNAPSHOT_APPROVAL_CALLBACK_NONCE_PATTERN.test(nonce)) {
+    throw new NovaError(
+      'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID',
+      `signed approval callback has a malformed ${SNAPSHOT_APPROVAL_CALLBACK_NONCE_HEADER} header`,
+    );
+  }
   if (
     input.signature === null ||
     !SNAPSHOT_APPROVAL_CALLBACK_SIGNATURE_PATTERN.test(input.signature)
@@ -1857,13 +2047,16 @@ export function verifySnapshotApprovalCallback(
       `signed approval callback requires a sha256=<hex> ${SNAPSHOT_APPROVAL_CALLBACK_SIGNATURE_HEADER} header`,
     );
   }
-  const expected = signSnapshotApprovalCallback(options.secret, {
+  const secret = resolveSnapshotApprovalCallbackSecret(options, keyId);
+  const expected = signSnapshotApprovalCallback(secret, {
     action: input.action,
     approvalId: input.approvalId,
     tenant: input.tenant,
     principal: input.principal,
     reason: input.reason,
     timestamp,
+    keyId,
+    nonce,
   });
   const provided = Buffer.from(input.signature, 'utf8');
   const canonical = Buffer.from(expected, 'utf8');
@@ -1875,7 +2068,62 @@ export function verifySnapshotApprovalCallback(
   }
 }
 
-/** Stable SHA-256 digest binding an approval to its exact request parameters. */
+/**
+ * Stateful inbound callback guard: verifies signatures against the primary or
+ * rotated-out keys and consumes single-use nonces when replay protection is on.
+ */
+export class SnapshotApprovalCallbackVerifier {
+  readonly #options: ResolvedSnapshotApprovalCallbackOptions;
+  readonly #nonces = new Map<string, number>();
+
+  constructor(options: ResolvedSnapshotApprovalCallbackOptions) {
+    this.#options = options;
+  }
+
+  /** Public policy projection served by the callback status route. */
+  policy(): SnapshotApprovalCallbackPolicy {
+    return Object.freeze({
+      enabled: true,
+      maxSkewMs: this.#options.maxSkewMs,
+      keyId: this.#options.keyId,
+      previousKeyIds: Object.freeze(this.#options.previousKeys.map((entry) => entry.keyId)),
+      nonceTtlMs: this.#options.nonceTtlMs,
+    });
+  }
+
+  /** Verify the callback and consume its nonce when replay protection is enabled. */
+  verify(input: SnapshotApprovalCallbackVerificationInput): void {
+    verifySnapshotApprovalCallback(this.#options, input);
+    const ttlMs = this.#options.nonceTtlMs;
+    if (ttlMs === null) return;
+    const nonce = input.nonce as string;
+    for (const [key, expiresAt] of this.#nonces) {
+      if (expiresAt <= input.nowMs) this.#nonces.delete(key);
+    }
+    const keyId = input.keyId ?? null;
+    const cacheKey = `${keyId ?? ''}\u0000${nonce}`;
+    if (this.#nonces.has(cacheKey)) {
+      throw new NovaError(
+        'E_SNAPSHOT_APPROVAL_CALLBACK_REPLAYED',
+        `signed approval callback nonce ${nonce} was already used`,
+        keyId === null ? { nonce } : { nonce, keyId },
+      );
+    }
+    if (this.#nonces.size >= MAX_SNAPSHOT_APPROVAL_CALLBACK_NONCE_CACHE) {
+      let oldestKey = '';
+      let oldestExpiry = Number.POSITIVE_INFINITY;
+      for (const [key, expiresAt] of this.#nonces) {
+        if (expiresAt < oldestExpiry) {
+          oldestExpiry = expiresAt;
+          oldestKey = key;
+        }
+      }
+      this.#nonces.delete(oldestKey);
+    }
+    this.#nonces.set(cacheKey, input.nowMs + ttlMs);
+  }
+}
+
 export function snapshotApprovalRequestDigest(
   operation: SnapshotApprovalOperation,
   tenant: string,

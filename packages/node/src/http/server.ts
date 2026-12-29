@@ -106,6 +106,8 @@ import {
 import {
   MAX_SNAPSHOT_APPROVALS,
   SNAPSHOT_APPROVALS_FILE,
+  SNAPSHOT_APPROVAL_CALLBACK_KEY_ID_HEADER,
+  SNAPSHOT_APPROVAL_CALLBACK_NONCE_HEADER,
   SNAPSHOT_APPROVAL_CALLBACK_SIGNATURE_HEADER,
   SNAPSHOT_APPROVAL_CALLBACK_TIMESTAMP_HEADER,
   SNAPSHOT_APPROVAL_ID_PATTERN,
@@ -114,12 +116,12 @@ import {
   SNAPSHOT_APPROVAL_OUTBOX_PRIORITIES,
   SNAPSHOT_APPROVAL_SEARCH_MAX_LENGTH,
   SnapshotApprovalCatalog,
+  SnapshotApprovalCallbackVerifier,
   assertSnapshotApprovalDecider,
   dispatchSnapshotApprovalNotification,
   parseSnapshotApprovalDecideBody,
   parseSnapshotApprovalsOptions,
   snapshotApprovalFailure,
-  verifySnapshotApprovalCallback,
   type ResolvedSnapshotApprovalNotifyOptions,
   type ResolvedSnapshotApprovalOutboxOptions,
   type SnapshotApprovalDecisionAction,
@@ -1865,20 +1867,26 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     );
     return run;
   };
+  const snapshotApprovalCallbackVerifier =
+    snapshotApprovals.callback === null
+      ? null
+      : new SnapshotApprovalCallbackVerifier(snapshotApprovals.callback);
   const requireSnapshotApprovalCallback = (
     action: SnapshotApprovalDecisionAction,
     approvalId: string,
     ctx: RequestContext,
     body: SnapshotApprovalDecisionBody,
   ): void => {
-    const callback = snapshotApprovals.callback;
-    if (callback === null) return;
-    verifySnapshotApprovalCallback(callback, {
+    const verifier = snapshotApprovalCallbackVerifier;
+    if (verifier === null) return;
+    verifier.verify({
       action,
       approvalId,
       tenant: ctx.tenant,
       principal: ctx.principal,
       reason: body.reason,
+      keyId: headerValue(ctx.headers[SNAPSHOT_APPROVAL_CALLBACK_KEY_ID_HEADER]) ?? null,
+      nonce: headerValue(ctx.headers[SNAPSHOT_APPROVAL_CALLBACK_NONCE_HEADER]) ?? null,
       timestamp: headerValue(ctx.headers[SNAPSHOT_APPROVAL_CALLBACK_TIMESTAMP_HEADER]) ?? null,
       signature: headerValue(ctx.headers[SNAPSHOT_APPROVAL_CALLBACK_SIGNATURE_HEADER]) ?? null,
       nowMs: snapshotNow(),
@@ -2929,13 +2937,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
 
   router.add('GET', '/snapshots/approvals/callback', (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const callback = snapshotApprovals.callback;
+    const verifier = snapshotApprovalCallbackVerifier;
     return {
       status: 200,
       results:
-        callback === null
-          ? { enabled: false, maxSkewMs: null }
-          : { enabled: true, maxSkewMs: callback.maxSkewMs },
+        verifier === null
+          ? { enabled: false, maxSkewMs: null, keyId: null, previousKeyIds: [], nonceTtlMs: null }
+          : verifier.policy(),
       applied: engine.lsn,
     };
   });

@@ -1200,7 +1200,16 @@ test('workbench storage approval deliveries display automatic flush scheduler st
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ code: 'OK', results: { enabled: true, maxSkewMs: 5000 } }),
+        body: JSON.stringify({
+          code: 'OK',
+          results: {
+            enabled: true,
+            maxSkewMs: 5000,
+            keyId: 'k2',
+            previousKeyIds: ['k1'],
+            nonceTtlMs: 60000,
+          },
+        }),
       });
     });
     await page.route('**/snapshots/approvals/outbox/policy', async (route) => {
@@ -1279,7 +1288,7 @@ test('workbench storage approval deliveries display automatic flush scheduler st
     );
     assert.equal(
       await page.locator('#storage-approval-callback').textContent(),
-      'Callback verification: enabled (max skew 5000 ms).',
+      'Callback verification: enabled (max skew 5000 ms | key k2 | previous keys k1 | nonce ttl 60000 ms).',
     );
     assert.equal(
       await page.locator('#storage-outbox-policy').textContent(),

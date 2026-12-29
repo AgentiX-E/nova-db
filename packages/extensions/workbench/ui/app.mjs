@@ -2069,7 +2069,15 @@ function storageApprovalCallbackLabel(callback) {
     return 'Callback verification: unavailable.';
   }
   if (callback.enabled === true) {
-    return `Callback verification: enabled (max skew ${callback.maxSkewMs} ms).`;
+    const extras = [];
+    if (typeof callback.keyId === 'string') extras.push(`key ${callback.keyId}`);
+    const previous = Array.isArray(callback.previousKeyIds) ? callback.previousKeyIds : [];
+    if (previous.length > 0) extras.push(`previous keys ${previous.join(', ')}`);
+    if (typeof callback.nonceTtlMs === 'number') {
+      extras.push(`nonce ttl ${callback.nonceTtlMs} ms`);
+    }
+    const suffix = extras.length === 0 ? '' : ` | ${extras.join(' | ')}`;
+    return `Callback verification: enabled (max skew ${callback.maxSkewMs} ms${suffix}).`;
   }
   return 'Callback verification: disabled.';
 }

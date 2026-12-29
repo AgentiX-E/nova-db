@@ -2399,7 +2399,13 @@ test('snapshot approval decisions require signed callbacks when configured', asy
   try {
     const callback = await call(started.base, 'GET', '/snapshots/approvals/callback');
     assertOk(callback);
-    assert.deepEqual(resultsOf(callback), { enabled: true, maxSkewMs });
+    assert.deepEqual(resultsOf(callback), {
+      enabled: true,
+      maxSkewMs,
+      keyId: null,
+      previousKeyIds: [],
+      nonceTtlMs: null,
+    });
 
     await createTable(started.base, 'orders');
     const l1 = await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
@@ -2522,7 +2528,13 @@ test('snapshot approval decisions require signed callbacks when configured', asy
     try {
       const status = await call(open.base, 'GET', '/snapshots/approvals/callback');
       assertOk(status);
-      assert.deepEqual(resultsOf(status), { enabled: false, maxSkewMs: null });
+      assert.deepEqual(resultsOf(status), {
+        enabled: false,
+        maxSkewMs: null,
+        keyId: null,
+        previousKeyIds: [],
+        nonceTtlMs: null,
+      });
     } finally {
       await open.close();
     }
@@ -2674,5 +2686,186 @@ test('snapshot approval outbox applies event priorities and delivery expiry', as
   } finally {
     await started.close();
     await hook.close();
+  }
+});
+
+test('snapshot approval callbacks rotate keys and reject replayed nonces', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const primarySecret = 'callback-primary-secret-01';
+  const previousSecret = 'callback-previous-secret-1';
+  let clockMs = BASE_MS;
+  const clock = (): number => clockMs;
+  const started = await startServer({
+    registry,
+    clock,
+    approvals: {
+      operations: ['delete'],
+      ttlMs: null,
+      approvers: ['ops@acme'],
+      callback: {
+        secret: primarySecret,
+        keyId: 'k2',
+        previousKeys: [{ keyId: 'k1', secret: previousSecret }],
+        maxSkewMs: 5_000,
+        nonceTtlMs: 60_000,
+      },
+      now: clock,
+    },
+  });
+  const signHeaders = (
+    action: 'approve' | 'reject',
+    approvalId: string,
+    principal: string,
+    reason: string | null,
+    keyId: string | null,
+    nonce: string | null,
+    secret: string,
+    at = clockMs,
+  ): Record<string, string> => ({
+    'x-nova-principal': principal,
+    ...(keyId === null ? {} : { 'x-nova-callback-key-id': keyId }),
+    ...(nonce === null ? {} : { 'x-nova-callback-nonce': nonce }),
+    'x-nova-callback-timestamp': String(at),
+    'x-nova-callback-signature': signSnapshotApprovalCallback(secret, {
+      action,
+      approvalId,
+      tenant: 'default',
+      principal,
+      reason,
+      timestamp: String(at),
+      keyId,
+      nonce,
+    }),
+  });
+  try {
+    const callback = await call(started.base, 'GET', '/snapshots/approvals/callback');
+    assertOk(callback);
+    assert.deepEqual(resultsOf(callback), {
+      enabled: true,
+      maxSkewMs: 5_000,
+      keyId: 'k2',
+      previousKeyIds: ['k1'],
+      nonceTtlMs: 60_000,
+    });
+    await createTable(started.base, 'orders');
+    const l1 = await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    assertOk(
+      await call(started.base, 'POST', '/snapshots', { table: 'orders', lsn: l1, chunks: 1 }),
+    );
+    const first = await call(started.base, 'DELETE', '/snapshots/s1');
+    assertOk(first, 202);
+    assert.equal(approvalOf(first)['approvalId'], 'a1');
+
+    const missingNonce = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'ok' },
+      signHeaders('approve', 'a1', 'ops@acme', 'ok', 'k2', null, primarySecret),
+    );
+    assertProblem(missingNonce, 401, 'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID');
+
+    const malformedNonce = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'ok' },
+      signHeaders('approve', 'a1', 'ops@acme', 'ok', 'k2', 'short', primarySecret),
+    );
+    assertProblem(malformedNonce, 401, 'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID');
+
+    const unknownKey = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'ok' },
+      signHeaders('approve', 'a1', 'ops@acme', 'ok', 'k9', 'nonce-unknown-01', previousSecret),
+    );
+    assertProblem(unknownKey, 401, 'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID');
+
+    const wrongSecret = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'ok' },
+      signHeaders('approve', 'a1', 'ops@acme', 'ok', 'k2', 'nonce-wrong-0001', previousSecret),
+    );
+    assertProblem(wrongSecret, 401, 'E_SNAPSHOT_APPROVAL_CALLBACK_INVALID');
+
+    const previousKeyHeaders = signHeaders(
+      'approve',
+      'a1',
+      'ops@acme',
+      'ok',
+      'k1',
+      'nonce-old-00001',
+      previousSecret,
+    );
+    const approved = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'ok' },
+      previousKeyHeaders,
+    );
+    assertOk(approved);
+    assert.equal(approvalOf(approved)['state'], 'completed');
+    const replayedApprove = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'ok' },
+      previousKeyHeaders,
+    );
+    assertProblem(replayedApprove, 409, 'E_SNAPSHOT_APPROVAL_CALLBACK_REPLAYED');
+
+    const l2 = await seedRows(started.base, 'orders', [{ pk: 'b', value: { n: 2 } }]);
+    assertOk(
+      await call(started.base, 'POST', '/snapshots', { table: 'orders', lsn: l2, chunks: 1 }),
+    );
+    const second = await call(started.base, 'DELETE', '/snapshots/s2');
+    assertOk(second, 202);
+    assert.equal(approvalOf(second)['approvalId'], 'a2');
+    const rejectHeaders = signHeaders(
+      'reject',
+      'a2',
+      'ops@acme',
+      'nope',
+      'k2',
+      'nonce-new-00002',
+      primarySecret,
+    );
+    const rejected = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a2/reject',
+      { reason: 'nope' },
+      rejectHeaders,
+    );
+    assertOk(rejected);
+    assert.equal(approvalOf(rejected)['state'], 'rejected');
+    const replayedReject = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a2/reject',
+      { reason: 'nope' },
+      rejectHeaders,
+    );
+    assertProblem(replayedReject, 409, 'E_SNAPSHOT_APPROVAL_CALLBACK_REPLAYED');
+
+    // After the nonce window passes, the same nonce is accepted again and the
+    // request reaches the approval state check instead of the replay guard.
+    clockMs += 60_001;
+    const expiredNonceReuse = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a2/reject',
+      { reason: 'nope' },
+      signHeaders('reject', 'a2', 'ops@acme', 'nope', 'k2', 'nonce-new-00002', primarySecret),
+    );
+    assertProblem(expiredNonceReuse, 409, 'E_SNAPSHOT_APPROVAL_STATE');
+  } finally {
+    await started.close();
   }
 });

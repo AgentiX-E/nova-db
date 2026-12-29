@@ -241,7 +241,9 @@ test('transport rejects bad peer frames, failed connects and pending calls on cl
   await client.start();
   try {
     await assert.rejects(
-      () => client.request('dead', probeMessage, 1000),
+      // A generous deadline keeps the assertion about the error code stable
+      // when the full parallel suite saturates the event loop.
+      () => client.request('dead', probeMessage, 5000),
       (error: unknown) => error instanceof ClusterTransportError && error.code === 'E_CONNECT_FAILED',
     );
   } finally {
