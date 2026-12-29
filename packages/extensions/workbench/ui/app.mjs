@@ -25,6 +25,10 @@ const storageActionIntervalEl = document.querySelector('#storage-action-interval
 const storageActionKeepLastEl = document.querySelector('#storage-action-keep-last');
 const storageActionMaxAgeEl = document.querySelector('#storage-action-max-age-seconds');
 const storageApprovalStateEl = document.querySelector('#storage-approval-state');
+const storageApprovalOperationEl = document.querySelector('#storage-approval-operation');
+const storageApprovalSearchEl = document.querySelector('#storage-approval-search');
+const storageApprovalSweepEl = document.querySelector('#storage-approval-sweep');
+const storageApprovalOlderEl = document.querySelector('#storage-approval-older');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
 const extensionsRefreshEl = document.querySelector('#extensions-refresh');
@@ -1983,6 +1987,25 @@ function snapshotApprovalLabel(approval) {
   return text;
 }
 
+const STORAGE_APPROVAL_PAGE_SIZE = 50;
+let storageApprovals = [];
+let storageApprovalsNextBefore = null;
+
+function storageApprovalQuery() {
+  const params = new URLSearchParams();
+  params.set('state', storageApprovalStateEl.value);
+  params.set('limit', String(STORAGE_APPROVAL_PAGE_SIZE));
+  const operation = storageApprovalOperationEl.value;
+  if (operation !== 'all') params.set('operation', operation);
+  const search = storageApprovalSearchEl.value.trim();
+  if (search.length > 0) params.set('q', search);
+  return params;
+}
+
+function updateStorageApprovalsOlder() {
+  storageApprovalOlderEl.disabled = storageApprovalsNextBefore === null;
+}
+
 function renderStorageApprovals(approvals) {
   if (approvals.length === 0) {
     const item = document.createElement('li');
@@ -2019,6 +2042,8 @@ function renderStorageApprovals(approvals) {
 
 function renderStorage(results) {
   const { snapshots, schedules, approvals, backends } = results;
+  storageApprovals = approvals;
+  storageApprovalsNextBefore = results.nextBefore ?? null;
   const totalBytes = snapshots.reduce((sum, snapshot) => sum + snapshot.bytes, 0);
   const pendingApprovals = approvals.filter((approval) => approval.state === 'pending').length;
   storageSummaryEl.textContent = `Snapshots ${snapshots.length} (${totalBytes} bytes) | schedules ${schedules.length} | approvals ${pendingApprovals} pending of ${approvals.length} | backends ${backends.length}`;
@@ -2064,18 +2089,16 @@ function renderStorage(results) {
     4,
   );
   renderStorageApprovals(approvals);
+  updateStorageApprovalsOlder();
 }
 
 async function readStorageResults(tenant) {
   const headers = { 'x-nova-tenant': tenant };
-  const approvalState = storageApprovalStateEl.value;
+  const approvalQuery = storageApprovalQuery();
   const responses = await Promise.all([
     fetch('/snapshots', { headers }),
     fetch('/snapshots/schedules', { headers }),
-    fetch(
-      `/snapshots/approvals?state=${encodeURIComponent(approvalState)}&limit=50`,
-      { headers },
-    ),
+    fetch(`/snapshots/approvals?${approvalQuery.toString()}`, { headers }),
     fetch('/admin/storage/backends', { headers }),
   ]);
   const payloads = await Promise.all(
@@ -2089,6 +2112,7 @@ async function readStorageResults(tenant) {
     snapshots: payloads[0].snapshots ?? [],
     schedules: payloads[1].schedules ?? [],
     approvals: payloads[2].approvals ?? [],
+    nextBefore: payloads[2].nextBefore ?? null,
     backends: payloads[3].backends ?? [],
   };
 }
@@ -2145,6 +2169,66 @@ async function decideSnapshotApproval(approvalId, decision) {
   } catch (error) {
     storageStatusEl.dataset.state = 'error';
     storageStatusEl.textContent = 'Storage approval failed.';
+    storageErrorEl.hidden = false;
+    storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function loadOlderStorageApprovals() {
+  const before = storageApprovalsNextBefore;
+  if (before === null) return;
+  storageErrorEl.hidden = true;
+  storageErrorEl.textContent = '';
+  storageStatusEl.dataset.state = 'loading';
+  storageStatusEl.textContent = 'Loading older approvals...';
+  try {
+    const tenant = tenantEl.value.trim() || 'default';
+    const params = storageApprovalQuery();
+    params.set('before', before);
+    const response = await fetch(`/snapshots/approvals?${params.toString()}`, {
+      headers: { 'x-nova-tenant': tenant },
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    const older = body.results?.approvals ?? [];
+    storageApprovals = [...older, ...storageApprovals];
+    storageApprovalsNextBefore = body.results?.nextBefore ?? null;
+    renderStorageApprovals(storageApprovals);
+    updateStorageApprovalsOlder();
+    storageStatusEl.dataset.state = 'ready';
+    storageStatusEl.textContent = `Loaded ${older.length} older approvals (${storageApprovals.length} shown).`;
+  } catch (error) {
+    storageStatusEl.dataset.state = 'error';
+    storageStatusEl.textContent = 'Storage approval page failed.';
+    storageErrorEl.hidden = false;
+    storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function sweepSnapshotApprovals() {
+  storageErrorEl.hidden = true;
+  storageErrorEl.textContent = '';
+  storageStatusEl.dataset.state = 'loading';
+  storageStatusEl.textContent = 'Sweeping snapshot approvals...';
+  try {
+    const tenant = tenantEl.value.trim() || 'default';
+    const response = await fetch('/snapshots/approvals/sweep', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-nova-tenant': tenant },
+      body: JSON.stringify({}),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    const expired = body.results?.expired ?? [];
+    const reminders = body.results?.reminders ?? [];
+    const refreshed = await loadStorage();
+    if (refreshed) {
+      storageStatusEl.dataset.state = 'ready';
+      storageStatusEl.textContent = `Approval sweep completed: ${expired.length} expired, ${reminders.length} reminded.`;
+    }
+  } catch (error) {
+    storageStatusEl.dataset.state = 'error';
+    storageStatusEl.textContent = 'Storage approval sweep failed.';
     storageErrorEl.hidden = false;
     storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
   }
@@ -2661,6 +2745,18 @@ storageRefreshEl.addEventListener('click', loadStorage);
 storageActionFormEl.addEventListener('submit', runStorageAction);
 storageApprovalStateEl.addEventListener('change', () => {
   void loadStorage();
+});
+storageApprovalOperationEl.addEventListener('change', () => {
+  void loadStorage();
+});
+storageApprovalSearchEl.addEventListener('change', () => {
+  void loadStorage();
+});
+storageApprovalSweepEl.addEventListener('click', () => {
+  void sweepSnapshotApprovals();
+});
+storageApprovalOlderEl.addEventListener('click', () => {
+  void loadOlderStorageApprovals();
 });
 storageApprovalsEl.addEventListener('click', (event) => {
   const target = event.target;

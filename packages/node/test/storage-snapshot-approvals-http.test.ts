@@ -1116,3 +1116,221 @@ test('snapshot approval quorum votes survive restarts', async () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('snapshot approval sweep expires pending requests reminds once and mirrors events', async () => {
+  const hook = await startWebhook(200);
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  let clockMs = BASE_MS;
+  const clock = (): number => clockMs;
+  const started = await startServer({
+    registry,
+    clock,
+    approvals: {
+      operations: ['recycle'],
+      ttlMs: 10_000,
+      remindBeforeMs: 4_000,
+      notify: { url: hook.url, timeoutMs: 2_000, maxAttempts: 1 },
+      now: clock,
+    },
+  });
+  try {
+    const requested = await call(started.base, 'POST', '/snapshots/recycle', {});
+    assertOk(requested, 202);
+    assert.equal(approvalOf(requested)['approvalId'], 'a1');
+    await createTenant(started.base, 'other');
+    const other = await call(started.base, 'POST', '/snapshots/recycle', {}, {
+      'x-nova-tenant': 'other',
+    });
+    assertOk(other, 202);
+    assert.equal(approvalOf(other)['approvalId'], 'a2');
+    assert.equal(hook.received.length, 2);
+
+    clockMs = BASE_MS + 6_000;
+    const sweep = await call(started.base, 'POST', '/snapshots/approvals/sweep', {});
+    assertOk(sweep);
+    const swept = resultsOf(sweep);
+    assert.deepEqual(swept['expired'], []);
+    assert.deepEqual(swept['reminders'], ['a1']);
+    const reminderNotification = asRecord((swept['notifications'] as unknown[])[0]);
+    assert.equal(reminderNotification['event'], 'reminder');
+    assert.equal(reminderNotification['delivered'], true);
+    assert.equal(reminderNotification['status'], 200);
+    assert.equal(hook.received.length, 3);
+    const reminderHook = hook.received[2]!;
+    assert.equal(reminderHook.headers['x-nova-event'], 'reminder');
+    const reminderBody = asRecord(JSON.parse(reminderHook.body) as unknown);
+    assert.equal(reminderBody['event'], 'reminder');
+    const reminderApproval = asRecord(reminderBody['approval']);
+    assert.equal(reminderApproval['approvalId'], 'a1');
+    assert.equal(reminderApproval['remindedAt'], new Date(BASE_MS + 6_000).toISOString());
+
+    const again = await call(started.base, 'POST', '/snapshots/approvals/sweep', {});
+    assertOk(again);
+    assert.deepEqual(resultsOf(again)['expired'], []);
+    assert.deepEqual(resultsOf(again)['reminders'], []);
+    assert.deepEqual(resultsOf(again)['notifications'], []);
+
+    const listed = await call(started.base, 'GET', '/snapshots/approvals?state=pending');
+    assertOk(listed);
+    const pendingList = resultsOf(listed)['approvals'] as Array<Record<string, unknown>>;
+    assert.deepEqual(pendingList.map((record) => record['approvalId']), ['a1']);
+    assert.equal(pendingList[0]?.['remindedAt'], new Date(BASE_MS + 6_000).toISOString());
+
+    clockMs = BASE_MS + 10_000;
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/approvals/a1/approve', {}),
+      409,
+      'E_SNAPSHOT_APPROVAL_STATE',
+    );
+    const expiredSweep = await call(started.base, 'POST', '/snapshots/approvals/sweep', {});
+    assertOk(expiredSweep);
+    assert.deepEqual(resultsOf(expiredSweep)['expired'], ['a1']);
+    assert.deepEqual(resultsOf(expiredSweep)['reminders'], []);
+    const expiredNotification = asRecord((resultsOf(expiredSweep)['notifications'] as unknown[])[0]);
+    assert.equal(expiredNotification['event'], 'expired');
+    assert.equal(expiredNotification['delivered'], true);
+    const after = await call(started.base, 'GET', '/snapshots/approvals/a1');
+    assertOk(after);
+    assert.equal(approvalOf(after)['state'], 'expired');
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/approvals/a1/reject', {}),
+      409,
+      'E_SNAPSHOT_APPROVAL_STATE',
+    );
+
+    const otherSweep = await call(started.base, 'POST', '/snapshots/approvals/sweep', {}, {
+      'x-nova-tenant': 'other',
+    });
+    assertOk(otherSweep);
+    assert.deepEqual(resultsOf(otherSweep)['expired'], ['a2']);
+    const otherRecord = await call(started.base, 'GET', '/snapshots/approvals/a2', undefined, {
+      'x-nova-tenant': 'other',
+    });
+    assertOk(otherRecord);
+    assert.equal(approvalOf(otherRecord)['state'], 'expired');
+
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/approvals/sweep?dry=1', {}),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/approvals/sweep', { dry: true }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+  } finally {
+    await started.close();
+    await hook.close();
+  }
+});
+
+test('snapshot approval listing supports operation search and cursor pagination', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const started = await startServer({
+    registry,
+    approvals: {
+      operations: ['delete', 'recycle'],
+      ttlMs: null,
+      now: () => BASE_MS,
+    },
+  });
+  try {
+    await createTable(started.base, 'orders');
+    const lsn = await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const captured = await call(started.base, 'POST', '/snapshots', {
+      table: 'orders',
+      lsn,
+      chunks: 1,
+    });
+    assertOk(captured);
+    const deleted = await call(started.base, 'DELETE', '/snapshots/s1', undefined, {
+      'x-nova-principal': 'alice@acme',
+    });
+    assertOk(deleted, 202);
+    assert.equal(approvalOf(deleted)['approvalId'], 'a1');
+    for (const principal of ['bob@acme', 'carol@acme', 'bob@acme']) {
+      const recycled = await call(
+        started.base,
+        'POST',
+        '/snapshots/recycle',
+        {},
+        { 'x-nova-principal': principal },
+      );
+      assertOk(recycled, 202);
+    }
+    const rejected = await call(started.base, 'POST', '/snapshots/approvals/a4/reject', {
+      reason: 'Rotate keys first',
+    });
+    assertOk(rejected);
+    assert.equal(approvalOf(rejected)['state'], 'rejected');
+
+    const idsOf = (result: HttpResult): string[] =>
+      (resultsOf(result)['approvals'] as Array<Record<string, unknown>>).map((record) =>
+        String(record['approvalId']),
+      );
+
+    const byOperation = await call(started.base, 'GET', '/snapshots/approvals?operation=delete');
+    assertOk(byOperation);
+    assert.deepEqual(idsOf(byOperation), ['a1']);
+    assert.equal(resultsOf(byOperation)['nextBefore'], null);
+
+    const byReason = await call(started.base, 'GET', '/snapshots/approvals?q=ROTATE');
+    assertOk(byReason);
+    assert.deepEqual(idsOf(byReason), ['a4']);
+    const byRequester = await call(started.base, 'GET', '/snapshots/approvals?q=bob%40acme');
+    assertOk(byRequester);
+    assert.deepEqual(idsOf(byRequester), ['a2', 'a4']);
+
+    const firstPage = await call(started.base, 'GET', '/snapshots/approvals?limit=2');
+    assertOk(firstPage);
+    assert.deepEqual(idsOf(firstPage), ['a3', 'a4']);
+    assert.equal(resultsOf(firstPage)['nextBefore'], 'a3');
+    const olderPage = await call(
+      started.base,
+      'GET',
+      '/snapshots/approvals?limit=2&before=a3',
+    );
+    assertOk(olderPage);
+    assert.deepEqual(idsOf(olderPage), ['a1', 'a2']);
+    assert.equal(resultsOf(olderPage)['nextBefore'], null);
+    const combined = await call(
+      started.base,
+      'GET',
+      '/snapshots/approvals?operation=delete&limit=1&q=alice',
+    );
+    assertOk(combined);
+    assert.deepEqual(idsOf(combined), ['a1']);
+    assert.equal(resultsOf(combined)['nextBefore'], null);
+
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/approvals?operation=bogus'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/approvals?q='),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'GET', `/snapshots/approvals?q=${'x'.repeat(129)}`),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/approvals?before=x1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/approvals?cursor=a1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+  } finally {
+    await started.close();
+  }
+});

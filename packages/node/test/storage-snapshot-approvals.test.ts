@@ -14,12 +14,15 @@ import {
   MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
   MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
   MAX_SNAPSHOT_APPROVAL_QUORUM,
+  MAX_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS,
   MAX_SNAPSHOT_APPROVAL_TTL_MS,
   MAX_SNAPSHOT_APPROVALS,
   MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+  MIN_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS,
   MIN_SNAPSHOT_APPROVAL_TTL_MS,
   SNAPSHOT_APPROVALS_FILE,
   SNAPSHOT_APPROVALS_SCHEMA,
+  SNAPSHOT_APPROVAL_SEARCH_MAX_LENGTH,
   SNAPSHOT_APPROVAL_NOTIFY_DELIVERY_HEADER,
   SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER,
   SNAPSHOT_APPROVAL_NOTIFY_SIGNATURE_HEADER,
@@ -908,6 +911,7 @@ test('assertSnapshotApprovalDecider enforces allowlist and self-approval rules',
     result: null,
     requiredApprovals: DEFAULT_SNAPSHOT_APPROVAL_QUORUM,
     votes: [],
+    remindedAt: null,
   };
   const open = parseSnapshotApprovalsOptions(undefined);
   assert.doesNotThrow(() => assertSnapshotApprovalDecider(record, 'anyone@acme', open));
@@ -1365,7 +1369,7 @@ test('SnapshotApprovalCatalog rejects corrupt ledgers across the validation matr
   corruptDoc([], 'array document');
   corruptDoc('x', 'string document');
   corruptDoc({ ...validDoc([validRecord()]), extra: 1 }, 'unknown state key');
-  corruptDoc({ ...validDoc([validRecord()]), schema: 3 }, 'unsupported schema');
+  corruptDoc({ ...validDoc([validRecord()]), schema: 4 }, 'unsupported schema');
   corruptDoc({ ...validDoc([validRecord()]), schema: '1' }, 'string schema');
   corruptDoc(
     { ...validDocV2([validRecordV2()], 2), approvals: [{ ...validRecordV2(), requiredApprovals: undefined }] },
@@ -1941,4 +1945,360 @@ test('snapshotApprovalFailure normalizes errors and strings', () => {
   });
   assert.deepEqual(snapshotApprovalFailure('weird'), { code: 'E_INTERNAL', message: 'weird' });
   assert.deepEqual(snapshotApprovalFailure(7), { code: 'E_INTERNAL', message: '7' });
+});
+
+test('parseSnapshotApprovalsOptions validates the reminder lead time', () => {
+  assert.equal(parseSnapshotApprovalsOptions(undefined).remindBeforeMs, null);
+  assert.equal(parseSnapshotApprovalsOptions({}).remindBeforeMs, null);
+  assert.equal(
+    parseSnapshotApprovalsOptions({ ttlMs: 60_000, remindBeforeMs: 30_000 }).remindBeforeMs,
+    30_000,
+  );
+  assert.equal(
+    parseSnapshotApprovalsOptions({ ttlMs: 60_000, remindBeforeMs: null }).remindBeforeMs,
+    null,
+  );
+  assert.equal(
+    parseSnapshotApprovalsOptions({
+      ttlMs: MIN_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS,
+      remindBeforeMs: MIN_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS,
+    }).remindBeforeMs,
+    MIN_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS,
+  );
+  assert.equal(
+    parseSnapshotApprovalsOptions({
+      ttlMs: MAX_SNAPSHOT_APPROVAL_TTL_MS,
+      remindBeforeMs: MAX_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS,
+    }).remindBeforeMs,
+    MAX_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS,
+  );
+  for (const bad of [
+    MIN_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS - 1,
+    MAX_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS + 1,
+    1.5,
+    '5000',
+    true,
+  ]) {
+    expectConfigError(
+      () =>
+        parseSnapshotApprovalsOptions({
+          ttlMs: MAX_SNAPSHOT_APPROVAL_TTL_MS,
+          remindBeforeMs: bad as unknown as number,
+        }),
+      'snapshotApprovals.remindBeforeMs',
+    );
+  }
+  expectConfigError(
+    () => parseSnapshotApprovalsOptions({ ttlMs: null, remindBeforeMs: 5_000 }),
+    'snapshotApprovals.remindBeforeMs',
+  );
+  expectConfigError(
+    () => parseSnapshotApprovalsOptions({ ttlMs: 10_000, remindBeforeMs: 20_000 }),
+    'snapshotApprovals.remindBeforeMs',
+  );
+});
+
+test('SnapshotApprovalCatalog sweeps expiry and stamps reminders once per tenant', () => {
+  expectConfigError(
+    () => new SnapshotApprovalCatalog({ reminderLeadMs: MIN_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS - 1 }),
+    'snapshotApprovalCatalog.reminderLeadMs',
+  );
+  expectConfigError(
+    () => new SnapshotApprovalCatalog({ reminderLeadMs: MAX_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS + 1 }),
+    'snapshotApprovalCatalog.reminderLeadMs',
+  );
+  expectConfigError(
+    () => new SnapshotApprovalCatalog({ reminderLeadMs: '5000' as unknown as number }),
+    'snapshotApprovalCatalog.reminderLeadMs',
+  );
+  let clockMs = BASE_MS;
+  const root = mkdtempSync(join(tmpdir(), 'novadb-approvals-sweep-'));
+  try {
+    const file = join(root, SNAPSHOT_APPROVALS_FILE);
+    const catalog = new SnapshotApprovalCatalog({
+      file,
+      nowMs: () => clockMs,
+      reminderLeadMs: 5_000,
+    });
+    const request = catalog.create(createInput({ ttlMs: 10_000 }));
+    catalog.create(createInput({ tenant: 'other', ttlMs: 10_000 }));
+    catalog.create(createInput({ tenant: 'other', ttlMs: null }));
+    assert.equal(request.remindedAt, null);
+    assert.equal(SNAPSHOT_APPROVALS_SCHEMA, 3);
+
+    clockMs = BASE_MS + 4_999;
+    assert.deepEqual(catalog.sweep('acme').reminders, []);
+    assert.equal(catalog.get('acme', 'a1')?.remindedAt, null);
+
+    clockMs = BASE_MS + 5_000;
+    const reminded = catalog.sweep('acme');
+    assert.deepEqual(reminded.expired, []);
+    assert.deepEqual(reminded.reminders.map((record) => record.approvalId), ['a1']);
+    assert.equal(reminded.reminders[0]?.remindedAt, iso(5_000));
+    assert.equal(catalog.get('acme', 'a1')?.remindedAt, iso(5_000));
+    assert.equal(catalog.get('other', 'a2')?.remindedAt, null);
+    const secondSweep = catalog.sweep('acme');
+    assert.deepEqual(secondSweep.expired, []);
+    assert.deepEqual(secondSweep.reminders, []);
+
+    clockMs = BASE_MS + 9_999;
+    assert.deepEqual(catalog.sweep('acme').expired, []);
+
+    clockMs = BASE_MS + 10_000;
+    const expired = catalog.sweep('acme');
+    assert.deepEqual(expired.reminders, []);
+    assert.deepEqual(expired.expired.map((record) => record.approvalId), ['a1']);
+    assert.equal(expired.expired[0]?.state, 'expired');
+    assert.equal(catalog.get('acme', 'a1')?.state, 'expired');
+    expectSyncError(
+      () =>
+        catalog.decide({
+          tenant: 'acme',
+          approvalId: 'a1',
+          actor: 'ops@acme',
+          reason: null,
+          settlement: { decision: 'reject' },
+        }),
+      'E_SNAPSHOT_APPROVAL_STATE',
+      409,
+    );
+    assert.equal(catalog.get('other', 'a2')?.remindedAt, null);
+    assert.deepEqual(
+      catalog.sweep('other').expired.map((record) => record.approvalId),
+      ['a2'],
+    );
+    assert.deepEqual(catalog.sweep('other').reminders, []);
+
+    const reloaded = new SnapshotApprovalCatalog({ file });
+    assert.equal(reloaded.get('acme', 'a1')?.state, 'expired');
+    assert.equal(reloaded.get('acme', 'a1')?.remindedAt, iso(5_000));
+    assert.equal(reloaded.get('other', 'a2')?.state, 'expired');
+    assert.equal(reloaded.get('other', 'a3')?.state, 'pending');
+    assert.equal(reloaded.get('other', 'a3')?.remindedAt, null);
+
+    expectSyncError(() => catalog.sweep(''), 'E_VALIDATION_FAILED', 400);
+    expectSyncError(() => catalog.sweep('x'.repeat(65)), 'E_VALIDATION_FAILED', 400);
+    let brokenClock = true;
+    const flaky = new SnapshotApprovalCatalog({
+      nowMs: () => (brokenClock ? BASE_MS : Number.NaN),
+    });
+    flaky.create(createInput({ ttlMs: 1_000 }));
+    brokenClock = false;
+    expectSyncError(() => flaky.sweep('acme'), 'E_VALIDATION_FAILED', 400);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SnapshotApprovalCatalog rolls back sweep transitions when persistence fails', () => {
+  let clockMs = BASE_MS;
+  const root = mkdtempSync(join(tmpdir(), 'novadb-approvals-sweep-rollback-'));
+  const file = join(root, SNAPSHOT_APPROVALS_FILE);
+  const catalog = new SnapshotApprovalCatalog({ file, nowMs: () => clockMs, reminderLeadMs: 5_000 });
+  catalog.create(createInput({ ttlMs: 10_000 }));
+  rmSync(root, { recursive: true, force: true });
+  clockMs = BASE_MS + 6_000;
+  expectSyncError(() => catalog.sweep('acme'), 'E_SNAPSHOT_APPROVAL_STORE_FAILED', 500);
+  assert.equal(catalog.get('acme', 'a1')?.remindedAt, null);
+  assert.equal(catalog.get('acme', 'a1')?.state, 'pending');
+  clockMs = BASE_MS + 10_000;
+  expectSyncError(() => catalog.sweep('acme'), 'E_SNAPSHOT_APPROVAL_STORE_FAILED', 500);
+  clockMs = BASE_MS + 5_000;
+  assert.equal(catalog.get('acme', 'a1')?.state, 'pending');
+});
+
+test('SnapshotApprovalCatalog pages filters and searches approvals', () => {
+  const catalog = new SnapshotApprovalCatalog({ nowMs: () => BASE_MS });
+  catalog.create(
+    createInput({ operation: 'recycle', snapshotId: null, targetLsn: null, requestedBy: 'root@platform' }),
+  );
+  catalog.create(
+    createInput({ operation: 'delete', snapshotId: 's7', targetLsn: null, requestedBy: 'dev@platform' }),
+  );
+  catalog.create(
+    createInput({ operation: 'restore', snapshotId: 's9', targetLsn: 250, requestedBy: 'dev@platform' }),
+  );
+  catalog.create(createInput({ tenant: 'other', snapshotId: 's7' }));
+  catalog.create(
+    createInput({ operation: 'delete', snapshotId: 's7', targetLsn: null, requestedBy: 'dev@platform' }),
+  );
+  catalog.decide({
+    tenant: 'acme',
+    approvalId: 'a3',
+    actor: 'lead@acme',
+    reason: 'too risky',
+    settlement: { decision: 'reject' },
+  });
+
+  assert.deepEqual(
+    catalog.page('acme', { operation: 'delete' }).approvals.map((record) => record.approvalId),
+    ['a2', 'a5'],
+  );
+  assert.equal(catalog.page('acme', { operation: 'delete' }).nextBefore, null);
+  assert.deepEqual(
+    catalog.page('acme', { operation: 'restore' }).approvals.map((record) => record.approvalId),
+    ['a3'],
+  );
+  assert.deepEqual(
+    catalog.page('acme', { q: 'S9' }).approvals.map((record) => record.approvalId),
+    ['a3'],
+  );
+  assert.deepEqual(
+    catalog.page('acme', { q: 'DEV@' }).approvals.map((record) => record.approvalId),
+    ['a2', 'a3', 'a5'],
+  );
+  assert.deepEqual(
+    catalog.page('acme', { q: 'recycle' }).approvals.map((record) => record.approvalId),
+    ['a1'],
+  );
+  assert.deepEqual(
+    catalog.page('acme', { q: 'risky' }).approvals.map((record) => record.approvalId),
+    ['a3'],
+  );
+  assert.deepEqual(
+    catalog.page('acme', { q: 'lead@' }).approvals.map((record) => record.approvalId),
+    ['a3'],
+  );
+  assert.deepEqual(
+    catalog.page('acme', { q: 'missing' }).approvals,
+    [],
+  );
+  assert.deepEqual(
+    catalog.page('other', { q: 'dev@' }).approvals,
+    [],
+  );
+
+  const quorumCatalog = new SnapshotApprovalCatalog({ requiredApprovals: 2, nowMs: () => BASE_MS });
+  quorumCatalog.create(createInput({ ttlMs: 60_000 }));
+  quorumCatalog.vote({
+    tenant: 'acme',
+    approvalId: 'a1',
+    actor: 'ops@acme',
+    reason: 'oncall ack',
+  });
+  assert.deepEqual(
+    quorumCatalog.page('acme', { q: 'ONCALL' }).approvals.map((record) => record.approvalId),
+    ['a1'],
+  );
+
+  const newest = catalog.page('acme', { limit: 2 });
+  assert.deepEqual(newest.approvals.map((record) => record.approvalId), ['a3', 'a5']);
+  assert.equal(newest.nextBefore, 'a3');
+  const older = catalog.page('acme', { limit: 2, before: 'a3' });
+  assert.deepEqual(older.approvals.map((record) => record.approvalId), ['a1', 'a2']);
+  assert.equal(older.nextBefore, null);
+  const single = catalog.page('acme', { limit: 1 });
+  assert.deepEqual(single.approvals.map((record) => record.approvalId), ['a5']);
+  assert.equal(single.nextBefore, 'a5');
+  const nextSingle = catalog.page('acme', { limit: 1, before: 'a5' });
+  assert.deepEqual(nextSingle.approvals.map((record) => record.approvalId), ['a3']);
+  assert.equal(nextSingle.nextBefore, 'a3');
+  assert.deepEqual(catalog.page('acme', { before: 'a1' }).approvals, []);
+  assert.equal(catalog.page('acme', { operation: 'delete', limit: 1 }).nextBefore, 'a5');
+  assert.deepEqual(
+    catalog.list('acme').map((record) => record.approvalId),
+    ['a1', 'a2', 'a3', 'a5'],
+  );
+  assert.deepEqual(
+    catalog.list('acme', { limit: 1 }).map((record) => record.approvalId),
+    ['a5'],
+  );
+
+  expectSyncError(() => catalog.page(''), 'E_VALIDATION_FAILED', 400);
+  expectSyncError(
+    () => catalog.page('x'.repeat(65)),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectSyncError(
+    () => catalog.page('acme', { state: 'bogus' as unknown as 'pending' }),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectSyncError(
+    () => catalog.page('acme', { operation: 'bogus' as unknown as 'restore' }),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectSyncError(() => catalog.page('acme', { limit: 0 }), 'E_VALIDATION_FAILED', 400);
+  expectSyncError(
+    () => catalog.page('acme', { limit: MAX_SNAPSHOT_APPROVALS + 1 }),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectSyncError(() => catalog.page('acme', { q: '' }), 'E_VALIDATION_FAILED', 400);
+  expectSyncError(
+    () => catalog.page('acme', { q: 'x'.repeat(SNAPSHOT_APPROVAL_SEARCH_MAX_LENGTH + 1) }),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectSyncError(() => catalog.page('acme', { before: 'x1' }), 'E_VALIDATION_FAILED', 400);
+});
+
+test('snapshot approval ledgers read schema 3 expiry and reminder fields', () => {
+  const record = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+    ...validRecordV2(),
+    remindedAt: null,
+    ...overrides,
+  });
+  const doc = (records: unknown[], nextSequence = 2): Record<string, unknown> => ({
+    schema: 3,
+    nextSequence,
+    approvals: records,
+  });
+  corruptDoc(doc([validRecordV2()]), 'v3 record missing remindedAt');
+  corruptDoc(doc([{ ...record(), extra: 1 }]), 'v3 unknown record key');
+  corruptDoc(doc([{ ...record(), remindedAt: undefined }]), 'v3 undefined remindedAt');
+  corruptDoc(doc([record({ remindedAt: 'nope' })]), 'v3 invalid remindedAt');
+  corruptDoc(doc([record({ remindedAt: 5 })]), 'v3 numeric remindedAt');
+  corruptDoc(doc([record({ remindedAt: iso(-1) })]), 'v3 remindedAt before createdAt');
+  corruptDoc(doc([record({ expiresAt: null, remindedAt: BASE_ISO })]), 'v3 remindedAt without expiresAt');
+  corruptDoc(doc([record({ remindedAt: iso(86_400_001) })]), 'v3 remindedAt after expiresAt');
+  corruptDoc(doc([record({ state: 'expired', expiresAt: null })]), 'v3 expired without expiresAt');
+  corruptDoc(doc([record({ state: 'expired', decidedAt: BASE_ISO })]), 'v3 expired with decidedAt');
+  corruptDoc(doc([record({ state: 'expired', decidedBy: 'ops@acme' })]), 'v3 expired with decidedBy');
+  corruptDoc(doc([record({ state: 'expired', reason: 'late' })]), 'v3 expired with reason');
+  corruptDoc(
+    doc([record({ state: 'expired', error: { code: 'X', message: 'm' } })]),
+    'v3 expired with error',
+  );
+  corruptDoc(doc([record({ state: 'expired', result: restoreResult() })]), 'v3 expired with result');
+  corruptDoc(
+    doc([
+      record({
+        state: 'expired',
+        requiredApprovals: 2,
+        votes: [validVote(), validVote({ principal: 'lead@acme' })],
+      }),
+    ]),
+    'v3 expired at quorum',
+  );
+  corruptDoc(
+    validDocV2([
+      validRecordV2({
+        state: 'expired',
+        decidedAt: null,
+        decidedBy: null,
+      }),
+    ]),
+    'v2 persisted expired',
+  );
+  corruptDoc(
+    validDocV2([{ ...validRecordV2(), remindedAt: null }]),
+    'v2 remindedAt key',
+  );
+  expectValidDoc(fileOf(doc([record({ remindedAt: iso(5_000) })])));
+  expectValidDoc(fileOf(doc([record({ state: 'expired' })])));
+  expectValidDoc(
+    fileOf(
+      doc([
+        record({
+          state: 'expired',
+          requiredApprovals: 2,
+          votes: [validVote()],
+          remindedAt: iso(5_000),
+        }),
+      ]),
+    ),
+  );
 });

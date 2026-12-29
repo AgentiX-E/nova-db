@@ -145,6 +145,21 @@
           </select>
         </div>
         <div class="field">
+          <label for="storage-approval-operation">Approval operation</label>
+          <select id="storage-approval-operation">
+            <option value="all">all</option>
+            <option value="restore">restore</option>
+            <option value="delete">delete</option>
+            <option value="recycle">recycle</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="storage-approval-search">Search approvals</label>
+          <input id="storage-approval-search" type="text" maxlength="128" spellcheck="false" placeholder="snapshot, requester, reason">
+        </div>
+        <button id="storage-approval-sweep" type="button">Sweep approvals</button>
+        <button id="storage-approval-older" type="button" disabled>Load older approvals</button>
+        <div class="field">
           <label for="storage-approval-reason">Decision reason (optional)</label>
           <input id="storage-approval-reason" type="text" maxlength="512" spellcheck="false">
         </div>

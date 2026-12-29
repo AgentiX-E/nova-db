@@ -26,10 +26,19 @@
  * settles immediately regardless of the votes already cast.
  *
  * A deployment can also register a signed webhook to mirror approval events
- * (`requested`, `voted`, `completed`, `failed`, `rejected`) into ticketing or
- * paging systems. Each delivery carries canonical JSON, a SHA-256 delivery
- * digest and an optional HMAC-SHA256 signature over the body; delivery is
- * best-effort with bounded attempts and never changes the recorded outcome.
+ * (`requested`, `voted`, `completed`, `failed`, `rejected`, `reminder`,
+ * `expired`) into ticketing or paging systems. Each delivery carries canonical
+ * JSON, a SHA-256 delivery digest and an optional HMAC-SHA256 signature over
+ * the body; delivery is best-effort with bounded attempts and never changes
+ * the recorded outcome.
+ *
+ * Expiry is derived lazily for readers, and `sweep` makes it durable: a sweep
+ * stamps every pending record of one tenant that is past `expiresAt` as
+ * `expired` in a single atomic write so capacity and audit history reflect the
+ * outcome without waiting for a reader. When `remindBeforeMs` is configured,
+ * the same sweep marks pending records that enter the reminder window once
+ * (`remindedAt`) so callers can page approvers before the change window
+ * closes. Both transitions are returned so the caller can mirror them.
  *
  * The ledger keeps insertion order by identifier sequence. When it reaches
  * its record cap the oldest already-settled or expired record is evicted; a
@@ -51,10 +60,10 @@ import { SNAPSHOT_ID_PATTERN } from './storage-snapshots.ts';
 export const SNAPSHOT_APPROVALS_FILE = 'snapshot-approvals.json';
 
 /** Schema version written to the approval ledger document. */
-export const SNAPSHOT_APPROVALS_SCHEMA = 2;
+export const SNAPSHOT_APPROVALS_SCHEMA = 3;
 
 /** Schema versions accepted when loading an existing approval ledger. */
-export const SNAPSHOT_APPROVALS_READABLE_SCHEMAS = Object.freeze([1, 2] as const);
+export const SNAPSHOT_APPROVALS_READABLE_SCHEMAS = Object.freeze([1, 2, 3] as const);
 
 /** Upper bound on approval records kept in one ledger. */
 export const MAX_SNAPSHOT_APPROVALS = 128;
@@ -102,6 +111,8 @@ export const SNAPSHOT_APPROVAL_NOTIFY_EVENTS = Object.freeze([
   'completed',
   'failed',
   'rejected',
+  'reminder',
+  'expired',
 ] as const);
 
 /** Operations that can require human approval before execution. */
@@ -120,13 +131,22 @@ export const SNAPSHOT_APPROVAL_STATES = Object.freeze([
   'expired',
 ] as const);
 
-/** States stored in the ledger document (`expired` is always derived). */
+/** States stored in the ledger document. */
 export const SNAPSHOT_APPROVAL_PERSISTED_STATES = Object.freeze([
   'pending',
   'completed',
   'failed',
   'rejected',
+  'expired',
 ] as const);
+
+/** Persisted states of schema 1 and schema 2 ledgers (`expired` was derived). */
+const LEGACY_PERSISTED_STATES: readonly string[] = Object.freeze([
+  'pending',
+  'completed',
+  'failed',
+  'rejected',
+]);
 
 /** Approval identifiers are sequential `a<number>` values. */
 export const SNAPSHOT_APPROVAL_ID_PATTERN = /^a[1-9][0-9]{0,11}$/;
@@ -145,6 +165,15 @@ export const SNAPSHOT_APPROVAL_DECIDE_BODY_KEYS = Object.freeze(['reason'] as co
 
 /** Largest accepted decision reason length. */
 export const SNAPSHOT_APPROVAL_REASON_MAX_LENGTH = 512;
+
+/** Smallest accepted reminder lead time in milliseconds. */
+export const MIN_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS = 1_000;
+
+/** Largest accepted reminder lead time in milliseconds (7 days). */
+export const MAX_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS = 604_800_000;
+
+/** Largest accepted approval search term length. */
+export const SNAPSHOT_APPROVAL_SEARCH_MAX_LENGTH = 128;
 
 /** State filters accepted by the approval listing route. */
 export const SNAPSHOT_APPROVAL_LIST_STATES = Object.freeze([
@@ -173,10 +202,14 @@ const LEGACY_RECORD_KEYS: readonly string[] = Object.freeze([
   'error',
   'result',
 ]);
-const RECORD_KEYS: readonly string[] = Object.freeze([
+const RECORD_KEYS_V2: readonly string[] = Object.freeze([
   ...LEGACY_RECORD_KEYS,
   'requiredApprovals',
   'votes',
+]);
+const RECORD_KEYS: readonly string[] = Object.freeze([
+  ...RECORD_KEYS_V2,
+  'remindedAt',
 ]);
 const VOTE_KEYS: readonly string[] = Object.freeze(['principal', 'reason', 'decidedAt']);
 const NOTIFY_KEYS: readonly string[] = Object.freeze([
@@ -269,6 +302,7 @@ export interface SnapshotApprovalRecord {
   readonly result: SnapshotApprovalOutcome | null;
   readonly requiredApprovals: number;
   readonly votes: readonly SnapshotApprovalVote[];
+  readonly remindedAt: string | null;
 }
 
 /** Signed webhook options for approval lifecycle notifications. */
@@ -315,6 +349,8 @@ export interface SnapshotApprovalsOptions {
   readonly forbidSelfApproval?: boolean;
   /** Distinct approvals required to execute a gated operation. */
   readonly requiredApprovals?: number;
+  /** Lead time before expiry at which a pending approval is reminded once, or `null` to disable reminders. */
+  readonly remindBeforeMs?: number | null;
   /** Optional webhook mirrored for approval lifecycle events. */
   readonly notify?: SnapshotApprovalNotifyOptions | null;
   /** Clock returning epoch milliseconds, injectable for deterministic tests. */
@@ -328,6 +364,7 @@ export interface ResolvedSnapshotApprovalsOptions {
   readonly approvers: ReadonlySet<string> | null;
   readonly forbidSelfApproval: boolean;
   readonly requiredApprovals: number;
+  readonly remindBeforeMs: number | null;
   readonly notify: ResolvedSnapshotApprovalNotifyOptions | null;
   readonly nowMs: () => number;
 }
@@ -340,6 +377,8 @@ export interface SnapshotApprovalCatalogOptions {
   readonly nowMs?: () => number;
   /** Distinct approvals required before an approval can settle. */
   readonly requiredApprovals?: number;
+  /** Lead time before expiry at which a pending approval is reminded once. */
+  readonly reminderLeadMs?: number | null;
 }
 
 /** Validated `POST /snapshots/approvals/:id/{approve,reject}` request body. */
@@ -384,6 +423,25 @@ export interface SnapshotApprovalVoteInput {
 export interface SnapshotApprovalListQuery {
   readonly state?: SnapshotApprovalState | 'all';
   readonly limit?: number;
+}
+
+/** Filter and cursor accepted by `SnapshotApprovalCatalog.page`. */
+export interface SnapshotApprovalPageQuery extends SnapshotApprovalListQuery {
+  readonly operation?: SnapshotApprovalOperation;
+  readonly q?: string;
+  readonly before?: string;
+}
+
+/** One page of approvals in identifier order plus the cursor for older records. */
+export interface SnapshotApprovalPage {
+  readonly approvals: readonly SnapshotApprovalRecord[];
+  readonly nextBefore: string | null;
+}
+
+/** Pending approvals transitioned by one tenant-scoped sweep. */
+export interface SnapshotApprovalSweepResult {
+  readonly expired: readonly SnapshotApprovalRecord[];
+  readonly reminders: readonly SnapshotApprovalRecord[];
 }
 
 interface ParsedApprovalState {
@@ -606,8 +664,10 @@ function parsePersistedRecord(
 ): SnapshotApprovalRecord {
   const path = `approvals[${position}]`;
   if (!isPlainObject(raw)) stateCorrupt(`${path} must be an object`);
-  rejectUnknownFields(raw, schema === 1 ? LEGACY_RECORD_KEYS : RECORD_KEYS, path, stateCorrupt);
-  requireAllFields(raw, schema === 1 ? LEGACY_RECORD_KEYS : RECORD_KEYS, path, stateCorrupt);
+  const recordKeys =
+    schema === 1 ? LEGACY_RECORD_KEYS : schema === 2 ? RECORD_KEYS_V2 : RECORD_KEYS;
+  rejectUnknownFields(raw, recordKeys, path, stateCorrupt);
+  requireAllFields(raw, recordKeys, path, stateCorrupt);
   const approvalId = raw['approvalId'];
   if (
     typeof approvalId !== 'string' ||
@@ -641,9 +701,11 @@ function parsePersistedRecord(
     stateCorrupt(`${path}.requestedBy must be a non-empty string`);
   }
   const state = raw['state'];
+  const persistedStates =
+    schema >= 3 ? SNAPSHOT_APPROVAL_PERSISTED_STATES : LEGACY_PERSISTED_STATES;
   if (
     typeof state !== 'string' ||
-    !(SNAPSHOT_APPROVAL_PERSISTED_STATES as readonly string[]).includes(state)
+    !(persistedStates as readonly string[]).includes(state)
   ) {
     stateCorrupt(`${path}.state is not a supported state`);
   }
@@ -692,17 +754,27 @@ function parsePersistedRecord(
     if (error === null || result !== null) {
       stateCorrupt(`${path} failed approval requires an error and no result`);
     }
-  } else {
+  } else if (state === 'rejected') {
     if (decidedAt === null || decidedBy === null) {
       stateCorrupt(`${path} rejected approval requires a decider`);
     }
     if (error !== null || result !== null) {
       stateCorrupt(`${path} rejected approval must not carry a result`);
     }
+  } else {
+    if (expiresAt === null) {
+      stateCorrupt(`${path} expired approval requires expiresAt`);
+    }
+    if (decidedAt !== null || decidedBy !== null || reason !== null) {
+      stateCorrupt(`${path} expired approval must not carry a decision`);
+    }
+    if (error !== null || result !== null) {
+      stateCorrupt(`${path} expired approval must not carry a result`);
+    }
   }
   let requiredApprovals = DEFAULT_SNAPSHOT_APPROVAL_QUORUM;
   let votes: readonly SnapshotApprovalVote[] = [];
-  if (schema === 2) {
+  if (schema >= 2) {
     const rawRequired = raw['requiredApprovals'];
     if (!isIntegerInRange(rawRequired, 1, MAX_SNAPSHOT_APPROVAL_QUORUM)) {
       stateCorrupt(
@@ -722,8 +794,27 @@ function parsePersistedRecord(
       Object.freeze({ principal: decidedBy!, reason, decidedAt: decidedAt! }),
     ]);
   }
-  if (state === 'pending' && votes.length >= requiredApprovals) {
-    stateCorrupt(`${path} pending approval must be below its quorum`);
+  let remindedAt: string | null = null;
+  if (schema >= 3) {
+    const rawReminded = raw['remindedAt'];
+    if (rawReminded !== null) {
+      if (!isIsoTimestamp(rawReminded)) {
+        stateCorrupt(`${path}.remindedAt must be an ISO timestamp or null`);
+      }
+      if (Date.parse(rawReminded) < Date.parse(createdAt)) {
+        stateCorrupt(`${path}.remindedAt must be at or after createdAt`);
+      }
+      if (expiresAt === null) stateCorrupt(`${path}.remindedAt requires expiresAt`);
+      if (Date.parse(rawReminded) > Date.parse(expiresAt)) {
+        stateCorrupt(`${path}.remindedAt must not exceed expiresAt`);
+      }
+      remindedAt = rawReminded;
+    }
+  }
+  if (state === 'pending' || state === 'expired') {
+    if (votes.length >= requiredApprovals) {
+      stateCorrupt(`${path} ${state} approval must be below its quorum`);
+    }
   }
   if ((state === 'completed' || state === 'failed') && votes.length !== requiredApprovals) {
     stateCorrupt(`${path} ${state} approval requires a full quorum of votes`);
@@ -746,6 +837,7 @@ function parsePersistedRecord(
     result,
     requiredApprovals,
     votes,
+    remindedAt,
   });
 }
 
@@ -874,12 +966,22 @@ export function parseSnapshotApprovalsOptions(value: unknown): ResolvedSnapshotA
       approvers: null,
       forbidSelfApproval: false,
       requiredApprovals: DEFAULT_SNAPSHOT_APPROVAL_QUORUM,
+      remindBeforeMs: null,
       notify: null,
       nowMs: () => Date.now(),
     });
   }
   if (!isPlainObject(value)) throw new ConfigError('snapshotApprovals', 'must be an object');
-  const allowed = ['operations', 'ttlMs', 'approvers', 'forbidSelfApproval', 'requiredApprovals', 'notify', 'now'];
+  const allowed = [
+    'operations',
+    'ttlMs',
+    'approvers',
+    'forbidSelfApproval',
+    'requiredApprovals',
+    'remindBeforeMs',
+    'notify',
+    'now',
+  ];
   for (const key of Object.keys(value)) {
     if (!allowed.includes(key)) {
       throw new ConfigError('snapshotApprovals', `option ${key} is not supported`);
@@ -973,6 +1075,35 @@ export function parseSnapshotApprovalsOptions(value: unknown): ResolvedSnapshotA
       'must not exceed the approver allowlist size',
     );
   }
+  let remindBeforeMs: number | null = null;
+  const rawRemindBefore = value['remindBeforeMs'];
+  if (rawRemindBefore !== undefined && rawRemindBefore !== null) {
+    if (
+      !isIntegerInRange(
+        rawRemindBefore,
+        MIN_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS,
+        MAX_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS,
+      )
+    ) {
+      throw new ConfigError(
+        'snapshotApprovals.remindBeforeMs',
+        `must be null or an integer in [${MIN_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS}, ${MAX_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS}]`,
+      );
+    }
+    if (ttlMs === null) {
+      throw new ConfigError(
+        'snapshotApprovals.remindBeforeMs',
+        'requires a bounded snapshotApprovals.ttlMs',
+      );
+    }
+    if (rawRemindBefore > ttlMs) {
+      throw new ConfigError(
+        'snapshotApprovals.remindBeforeMs',
+        'must not exceed snapshotApprovals.ttlMs',
+      );
+    }
+    remindBeforeMs = rawRemindBefore;
+  }
   const notify = parseSnapshotApprovalNotifyOptions(value['notify']);
   return Object.freeze({
     operations,
@@ -980,6 +1111,7 @@ export function parseSnapshotApprovalsOptions(value: unknown): ResolvedSnapshotA
     approvers,
     forbidSelfApproval,
     requiredApprovals,
+    remindBeforeMs,
     notify,
     nowMs,
   });
@@ -1030,6 +1162,19 @@ export function assertSnapshotApprovalDecider(
   }
 }
 
+function matchesApprovalSearch(record: SnapshotApprovalRecord, needle: string): boolean {
+  const fields: (string | null)[] = [
+    record.approvalId,
+    record.operation,
+    record.snapshotId,
+    record.requestedBy,
+    record.decidedBy,
+    record.reason,
+  ];
+  for (const vote of record.votes) fields.push(vote.principal, vote.reason);
+  return fields.some((field) => field !== null && field.toLowerCase().includes(needle));
+}
+
 function assertSnapshotVoteAllowed(record: SnapshotApprovalRecord, actor: string): void {
   if (record.votes.some((vote) => vote.principal === actor)) {
     throw new NovaError(
@@ -1049,6 +1194,7 @@ export class SnapshotApprovalCatalog {
   readonly #file: string | null;
   readonly #nowMs: () => number;
   readonly #requiredApprovals: number;
+  readonly #reminderLeadMs: number | null;
   #nextSequence = 1;
 
   constructor(options: SnapshotApprovalCatalogOptions = {}) {
@@ -1062,6 +1208,21 @@ export class SnapshotApprovalCatalog {
       );
     }
     this.#requiredApprovals = requiredApprovals;
+    const reminderLeadMs = options.reminderLeadMs ?? null;
+    if (
+      reminderLeadMs !== null &&
+      !isIntegerInRange(
+        reminderLeadMs,
+        MIN_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS,
+        MAX_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS,
+      )
+    ) {
+      throw new ConfigError(
+        'snapshotApprovalCatalog.reminderLeadMs',
+        `must be null or an integer in [${MIN_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS}, ${MAX_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS}]`,
+      );
+    }
+    this.#reminderLeadMs = reminderLeadMs;
     if (this.#file !== null) this.#load(this.#file);
   }
 
@@ -1128,6 +1289,7 @@ export class SnapshotApprovalCatalog {
       result: null,
       requiredApprovals: this.#requiredApprovals,
       votes: Object.freeze([]),
+      remindedAt: null,
     });
     this.#approvals.set(approvalId, record);
     try {
@@ -1146,20 +1308,66 @@ export class SnapshotApprovalCatalog {
     tenant: string,
     query: SnapshotApprovalListQuery = {},
   ): readonly SnapshotApprovalRecord[] {
+    return this.page(tenant, query).approvals;
+  }
+
+  /**
+   * One page of approvals of one tenant in ascending identifier order,
+   * filtered by state, operation and a case-insensitive substring search over
+   * the approval identifier, operation, snapshot, requester, decider, reason
+   * and the approver votes. `limit` keeps the most recent N matched records,
+   * `before` (an approval identifier) only considers older records, and
+   * `nextBefore` is the cursor for the next older page or `null` when the
+   * returned page reaches the oldest match.
+   */
+  page(tenant: string, query: SnapshotApprovalPageQuery = {}): SnapshotApprovalPage {
+    if (!isBoundedString(tenant, MAX_TENANT_LENGTH)) {
+      invalid('approval tenant must be a non-empty string');
+    }
     const state = query.state ?? 'all';
     if (!(SNAPSHOT_APPROVAL_LIST_STATES as readonly string[]).includes(state)) {
       invalid(`approval state filter ${String(state)} is not supported`);
+    }
+    const operation = query.operation;
+    if (
+      operation !== undefined &&
+      !(SNAPSHOT_APPROVAL_OPERATIONS as readonly string[]).includes(operation)
+    ) {
+      invalid(`approval operation filter ${String(operation)} is not supported`);
     }
     const limit = query.limit;
     if (limit !== undefined && !isIntegerInRange(limit, 1, MAX_SNAPSHOT_APPROVALS)) {
       invalid(`approval list limit must be an integer in [1, ${MAX_SNAPSHOT_APPROVALS}]`);
     }
+    const search = query.q;
+    if (
+      search !== undefined &&
+      !isBoundedString(search, SNAPSHOT_APPROVAL_SEARCH_MAX_LENGTH)
+    ) {
+      invalid(
+        `approval search must be a non-empty string of at most ${SNAPSHOT_APPROVAL_SEARCH_MAX_LENGTH} characters`,
+      );
+    }
+    const needle = search === undefined ? null : search.toLowerCase();
+    const before = query.before;
+    let beforeSequence: number | null = null;
+    if (before !== undefined) {
+      if (!SNAPSHOT_APPROVAL_ID_PATTERN.test(before)) {
+        invalid('approval before cursor must be an approval identifier');
+      }
+      beforeSequence = Number(before.slice(1));
+    }
     const nowMs = this.#nowMs();
     const records: SnapshotApprovalRecord[] = [];
     for (const record of this.#approvals.values()) {
       if (record.tenant !== tenant) continue;
+      if (beforeSequence !== null && Number(record.approvalId.slice(1)) >= beforeSequence) {
+        continue;
+      }
+      if (operation !== undefined && record.operation !== operation) continue;
       const projected = projectSnapshotApproval(record, nowMs);
       if (state !== 'all' && projected.state !== state) continue;
+      if (needle !== null && !matchesApprovalSearch(projected, needle)) continue;
       records.push(projected);
     }
     records.sort(
@@ -1167,7 +1375,73 @@ export class SnapshotApprovalCatalog {
         Number(left.approvalId.slice(1)) - Number(right.approvalId.slice(1)),
     );
     const sliced = limit === undefined ? records : records.slice(Math.max(0, records.length - limit));
-    return Object.freeze(sliced);
+    const nextBefore =
+      sliced.length > 0 && sliced.length < records.length ? sliced[0]!.approvalId : null;
+    return Object.freeze({ approvals: Object.freeze(sliced), nextBefore });
+  }
+
+  /**
+   * Make expiry durable for one tenant: every pending approval past
+   * `expiresAt` becomes `expired`, and pending approvals that entered the
+   * configured reminder lead window are stamped with `remindedAt` once. Both
+   * transitions share one atomic write; nothing changes and nothing is written
+   * when no record transitions.
+   */
+  sweep(tenant: string): SnapshotApprovalSweepResult {
+    if (!isBoundedString(tenant, MAX_TENANT_LENGTH)) {
+      invalid('approval tenant must be a non-empty string');
+    }
+    const nowMs = this.#nowMs();
+    if (!Number.isFinite(nowMs)) invalid('approval clock must be a finite millisecond value');
+    const ordered = [...this.#approvals.values()]
+      .filter((record) => record.tenant === tenant)
+      .sort(
+        (left, right) =>
+          Number(left.approvalId.slice(1)) - Number(right.approvalId.slice(1)),
+      );
+    const previous: SnapshotApprovalRecord[] = [];
+    const expired: SnapshotApprovalRecord[] = [];
+    const reminders: SnapshotApprovalRecord[] = [];
+    for (const record of ordered) {
+      if (record.state !== 'pending' || record.expiresAt === null) continue;
+      const expiresMs = Date.parse(record.expiresAt);
+      if (expiresMs <= nowMs) {
+        const next: SnapshotApprovalRecord = Object.freeze({ ...record, state: 'expired' });
+        previous.push(record);
+        expired.push(next);
+        this.#approvals.set(record.approvalId, next);
+        continue;
+      }
+      if (
+        this.#reminderLeadMs !== null &&
+        record.remindedAt === null &&
+        expiresMs - nowMs <= this.#reminderLeadMs
+      ) {
+        const next: SnapshotApprovalRecord = Object.freeze({
+          ...record,
+          remindedAt: new Date(nowMs).toISOString(),
+        });
+        previous.push(record);
+        reminders.push(next);
+        this.#approvals.set(record.approvalId, next);
+      }
+    }
+    if (expired.length === 0 && reminders.length === 0) {
+      return Object.freeze({
+        expired: Object.freeze([]),
+        reminders: Object.freeze([]),
+      });
+    }
+    try {
+      this.#persist();
+    } catch (thrown) {
+      for (const record of previous) this.#approvals.set(record.approvalId, record);
+      throw thrown;
+    }
+    return Object.freeze({
+      expired: Object.freeze(expired),
+      reminders: Object.freeze(reminders),
+    });
   }
 
   /** One approval visible to `tenant`, or `null`. */

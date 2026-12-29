@@ -106,18 +106,21 @@ import {
 import {
   MAX_SNAPSHOT_APPROVALS,
   SNAPSHOT_APPROVALS_FILE,
+  SNAPSHOT_APPROVAL_ID_PATTERN,
   SNAPSHOT_APPROVAL_LIST_STATES,
+  SNAPSHOT_APPROVAL_OPERATIONS,
+  SNAPSHOT_APPROVAL_SEARCH_MAX_LENGTH,
   SnapshotApprovalCatalog,
   assertSnapshotApprovalDecider,
   dispatchSnapshotApprovalNotification,
   parseSnapshotApprovalDecideBody,
   parseSnapshotApprovalsOptions,
   snapshotApprovalFailure,
-  type SnapshotApprovalListQuery,
   type SnapshotApprovalNotification,
   type SnapshotApprovalNotifyEvent,
   type SnapshotApprovalOperation,
   type SnapshotApprovalOutcome,
+  type SnapshotApprovalPageQuery,
   type SnapshotApprovalRecord,
   type SnapshotApprovalSettlement,
   type SnapshotApprovalState,
@@ -337,7 +340,13 @@ const ITEMS_QUERY_KEYS = new Set(['partitionValue', 'sortFrom', 'sortTo', 'order
 const LIST_TABLES_QUERY_KEYS = new Set(['cursor', 'limit']);
 const ITEM_QUERY_KEYS = new Set(['sortKey']);
 const NO_QUERY_KEYS: ReadonlySet<string> = new Set();
-const SNAPSHOT_APPROVAL_LIST_QUERY_KEYS: ReadonlySet<string> = new Set(['state', 'limit']);
+const SNAPSHOT_APPROVAL_LIST_QUERY_KEYS: ReadonlySet<string> = new Set([
+  'state',
+  'limit',
+  'operation',
+  'q',
+  'before',
+]);
 const FREEZE_WINDOW_ARCHIVE_QUERY_KEYS: ReadonlySet<string> = new Set(['archivedBy', 'reason']);
 const VIEW_LIST_QUERY_KEYS = new Set(['cursor', 'limit']);
 const CANDIDATES_QUERY_KEYS = new Set(['cursor', 'limit']);
@@ -1233,6 +1242,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     file: join(config.dataDir, SNAPSHOT_APPROVALS_FILE),
     nowMs: snapshotApprovals.nowMs,
     requiredApprovals: snapshotApprovals.requiredApprovals,
+    reminderLeadMs: snapshotApprovals.remindBeforeMs,
   });
   const uploadCatalog = new UploadCatalog({
     file: join(config.dataDir, STORAGE_UPLOADS_FILE),
@@ -1761,7 +1771,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     }
     return executeSnapshotRecycle(tenant);
   };
-  const parseSnapshotApprovalListQuery = (url: URL): SnapshotApprovalListQuery => {
+  const parseSnapshotApprovalListQuery = (url: URL): SnapshotApprovalPageQuery => {
     const state = url.searchParams.get('state');
     if (
       state !== null &&
@@ -1789,9 +1799,33 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       }
       limit = value;
     }
+    const operation = url.searchParams.get('operation');
+    if (
+      operation !== null &&
+      !(SNAPSHOT_APPROVAL_OPERATIONS as readonly string[]).includes(operation)
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `query operation must be one of ${SNAPSHOT_APPROVAL_OPERATIONS.join(', ')}`,
+      );
+    }
+    const q = url.searchParams.get('q');
+    if (q !== null && (q.length === 0 || q.length > SNAPSHOT_APPROVAL_SEARCH_MAX_LENGTH)) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `query q must be a non-empty string of at most ${SNAPSHOT_APPROVAL_SEARCH_MAX_LENGTH} characters`,
+      );
+    }
+    const before = url.searchParams.get('before');
+    if (before !== null && !SNAPSHOT_APPROVAL_ID_PATTERN.test(before)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'query before must be an approval identifier');
+    }
     return {
       ...(state === null ? {} : { state: state as SnapshotApprovalState | 'all' }),
       ...(limit === undefined ? {} : { limit }),
+      ...(operation === null ? {} : { operation: operation as SnapshotApprovalOperation }),
+      ...(q === null ? {} : { q }),
+      ...(before === null ? {} : { before }),
     };
   };
   const extensionLifecycle =
@@ -2468,9 +2502,32 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     checkQueryKeys(ctx.url, SNAPSHOT_APPROVAL_LIST_QUERY_KEYS);
     void params;
     const query = parseSnapshotApprovalListQuery(ctx.url);
+    const page = approvalCatalog.page(ctx.tenant, query);
     return {
       status: 200,
-      results: { approvals: approvalCatalog.list(ctx.tenant, query) },
+      results: { approvals: page.approvals, nextBefore: page.nextBefore },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/snapshots/approvals/sweep', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const swept = await serializeSnapshotApproval(() => approvalCatalog.sweep(ctx.tenant));
+    const notifications: (SnapshotApprovalNotification | null)[] = [];
+    for (const record of swept.expired) {
+      notifications.push(await notifySnapshotApproval('expired', record));
+    }
+    for (const record of swept.reminders) {
+      notifications.push(await notifySnapshotApproval('reminder', record));
+    }
+    return {
+      status: 200,
+      results: {
+        expired: swept.expired.map((record) => record.approvalId),
+        reminders: swept.reminders.map((record) => record.approvalId),
+        notifications,
+      },
       applied: engine.lsn,
     };
   });

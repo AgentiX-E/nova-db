@@ -684,3 +684,157 @@ test('workbench storage approvals show quorum progress and settle on the second 
     await ts.close();
   }
 });
+
+test('workbench storage approvals search filter paginate and sweep', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  let clockMs = Date.now();
+  const clock = (): number => clockMs;
+  const ts = await startServer({
+    registry,
+    approvals: {
+      operations: ['delete', 'recycle'],
+      ttlMs: 60_000,
+      remindBeforeMs: 30_000,
+      now: clock,
+    },
+  });
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    await createTable(ts.base, 'default');
+    const seeded = await call(ts.base, 'POST', '/tables/orders/items', {
+      items: [{ op: 'PUT', key: { partitionKey: 'a' }, value: { n: 1 } }],
+    });
+    assert.equal(seeded.status, 200, JSON.stringify(seeded.json));
+    const snapshotId = await createSnapshot(ts.base, 'default');
+    const deleted = await call(ts.base, 'DELETE', `/snapshots/${snapshotId}`);
+    assert.equal(deleted.status, 202, JSON.stringify(deleted.json));
+    for (let index = 0; index < 52; index += 1) {
+      const recycled = await call(ts.base, 'POST', '/snapshots/recycle', {});
+      assert.equal(recycled.status, 202, JSON.stringify(recycled.json));
+    }
+
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('#storage-status[data-state="ready"]');
+    await page.waitForSelector('#storage-approvals li');
+    const runAxe = await attachAxe(page);
+    const approvalsText = async (): Promise<string> =>
+      (await page.locator('#storage-approvals').textContent()) ?? '';
+    const olderDisabled = (): Promise<boolean> => page.locator('#storage-approval-older').isDisabled();
+
+    const firstPage = await approvalsText();
+    assert.match(firstPage, /a53 \| recycle/);
+    assert.match(firstPage, /a4 \| recycle/);
+    assert.ok(!firstPage.includes('a3 | recycle'));
+    assert.equal(await olderDisabled(), false);
+
+    await page.fill('#storage-approval-search', snapshotId);
+    await page.locator('#storage-approval-search').blur();
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const list = scope.document.querySelector('#storage-approvals')?.textContent ?? '';
+      return list.includes('delete') && !list.includes('a53 |');
+    });
+    assert.match(await approvalsText(), /a1 \| delete/);
+    assert.equal(await olderDisabled(), true);
+
+    await page.fill('#storage-approval-search', '');
+    await page.locator('#storage-approval-search').blur();
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const list = scope.document.querySelector('#storage-approvals')?.textContent ?? '';
+      return list.includes('a53 |');
+    });
+
+    await page.selectOption('#storage-approval-operation', 'delete');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const list = scope.document.querySelector('#storage-approvals')?.textContent ?? '';
+      return list.includes('a1 | delete') && !list.includes('a53 |');
+    });
+    assert.equal(await olderDisabled(), true);
+
+    await page.selectOption('#storage-approval-operation', 'all');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const list = scope.document.querySelector('#storage-approvals')?.textContent ?? '';
+      return list.includes('a53 |');
+    });
+    await page.click('#storage-approval-older');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null; dataset?: { state?: string } } | null;
+        };
+      };
+      const status = scope.document.querySelector('#storage-status');
+      return status?.dataset?.state === 'ready' && status?.textContent === 'Loaded 3 older approvals (53 shown).';
+    });
+    const allText = await approvalsText();
+    assert.match(allText, /a1 \| delete/);
+    assert.match(allText, /a53 \| recycle/);
+    assert.equal(await olderDisabled(), true);
+
+    clockMs += 35_000;
+    await page.click('#storage-approval-sweep');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-status')?.textContent ===
+        'Approval sweep completed: 0 expired, 53 reminded.'
+      );
+    });
+    const reminded = await call(ts.base, 'GET', '/snapshots/approvals/a53');
+    const remindedRecord = resultsOf(reminded)['approval'] as Record<string, unknown>;
+    assert.equal(remindedRecord['remindedAt'], new Date(clockMs).toISOString());
+    assert.equal(remindedRecord['state'], 'pending');
+
+    clockMs += 60_000;
+    await page.click('#storage-approval-sweep');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-status')?.textContent ===
+        'Approval sweep completed: 53 expired, 0 reminded.'
+      );
+    });
+    assert.match(await approvalsText(), /a53 \| recycle tenant snapshots \| expired/);
+    assert.equal(await olderDisabled(), false);
+
+    await page.setViewportSize({ width: 420, height: 900 });
+    const mobileScrollWidth = await page.evaluate(() => {
+      const scope = globalThis as unknown as {
+        document: { documentElement: { scrollWidth: number } };
+      };
+      return scope.document.documentElement.scrollWidth;
+    });
+    assert.ok(mobileScrollWidth <= 420, `storage panel overflows the 420px viewport: ${mobileScrollWidth}`);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await ts.close();
+  }
+});
