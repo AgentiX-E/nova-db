@@ -39,6 +39,9 @@ const storageOutboxBreakersEl = document.querySelector('#storage-outbox-breakers
 const storageOutboxConcurrencyEl = document.querySelector('#storage-outbox-concurrency');
 const storageOutboxPolicyEl = document.querySelector('#storage-outbox-policy');
 const storageOutboxMetricsEl = document.querySelector('#storage-outbox-metrics');
+const storageLiveEl = document.querySelector('#storage-live');
+const storageLiveStatusEl = document.querySelector('#storage-live-status');
+const storageActivityEl = document.querySelector('#storage-activity');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
 const extensionsRefreshEl = document.querySelector('#extensions-refresh');
@@ -2311,6 +2314,7 @@ async function loadStorage() {
     renderStorage(results);
     storageStatusEl.dataset.state = 'ready';
     storageStatusEl.textContent = `Storage observed: ${results.snapshots.length} active snapshots, ${results.schedules.length} schedules, ${results.approvals.length} approvals, ${results.deliveries.length} deliveries.`;
+    ensureStorageLive();
     return true;
   } catch (error) {
     storageStatusEl.dataset.state = 'error';
@@ -2319,6 +2323,184 @@ async function loadStorage() {
     storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
     return false;
   }
+}
+
+const STORAGE_ACTIVITY_LIMIT = 50;
+let storageActivity = [];
+let storageLiveEnabled = true;
+let storageLiveAbort = null;
+let storageLiveTenant = null;
+let storageLiveLastEventId = null;
+let storageLiveRefreshTimer = null;
+
+function storageActivityLabel(event) {
+  const subject =
+    typeof event.subjectId === 'string' && event.subjectId.length > 0
+      ? ` [${event.subjectId}]`
+      : '';
+  return `${event.at} | ${event.type}${subject} | ${event.summary}`;
+}
+
+function renderStorageActivity() {
+  if (storageActivity.length === 0) {
+    const item = document.createElement('li');
+    item.textContent = 'No storage activity.';
+    storageActivityEl.replaceChildren(item);
+    return;
+  }
+  storageActivityEl.replaceChildren(
+    ...storageActivity.map((event) => {
+      const item = document.createElement('li');
+      item.dataset.storageEventId = event.eventId;
+      item.textContent = storageActivityLabel(event);
+      return item;
+    }),
+  );
+}
+
+function recordStorageActivity(event) {
+  if (
+    event === null ||
+    typeof event !== 'object' ||
+    typeof event.eventId !== 'string' ||
+    typeof event.sequence !== 'number'
+  ) {
+    return;
+  }
+  storageActivity = [event, ...storageActivity].slice(0, STORAGE_ACTIVITY_LIMIT);
+  storageLiveLastEventId = event.eventId;
+  renderStorageActivity();
+  if (storageLiveRefreshTimer !== null) clearTimeout(storageLiveRefreshTimer);
+  storageLiveRefreshTimer = setTimeout(() => {
+    storageLiveRefreshTimer = null;
+    void refreshStorageFromActivity();
+  }, 120);
+}
+
+async function refreshStorageFromActivity() {
+  try {
+    const results = await readStorageResults(tenantEl.value.trim() || 'default');
+    renderStorage(results);
+  } catch {
+    // Live refreshes stay silent; the explicit Refresh button reports failures.
+  }
+}
+
+function handleStorageActivityFrame(frame) {
+  let eventName = 'message';
+  let data = '';
+  for (const line of frame.split('\n')) {
+    if (line.startsWith('event:')) eventName = line.slice(6).trim();
+    else if (line.startsWith('data:')) data += line.slice(5).trim();
+  }
+  if (data.length === 0 || eventName !== 'storage') return;
+  try {
+    recordStorageActivity(JSON.parse(data));
+  } catch {
+    // Malformed frames are dropped instead of replacing the timeline.
+  }
+}
+
+function setStorageLivePressed(active) {
+  storageLiveEl.setAttribute('aria-pressed', active ? 'true' : 'false');
+  storageLiveEl.textContent = active ? 'Pause activity' : 'Live activity';
+}
+
+function stopStorageLive() {
+  const controller = storageLiveAbort;
+  storageLiveAbort = null;
+  if (controller !== null) controller.abort();
+  setStorageLivePressed(false);
+  storageLiveStatusEl.dataset.state = 'idle';
+  storageLiveStatusEl.textContent = 'Activity stream: paused.';
+}
+
+async function startStorageLive() {
+  const tenant = tenantEl.value.trim() || 'default';
+  if (storageLiveAbort !== null && storageLiveTenant === tenant) return;
+  if (storageLiveAbort !== null) storageLiveAbort.abort();
+  if (storageLiveTenant !== tenant) {
+    storageLiveLastEventId = null;
+    if (storageActivity.length > 0) {
+      storageActivity = [];
+      renderStorageActivity();
+    }
+  }
+  storageLiveTenant = tenant;
+  const controller = new AbortController();
+  storageLiveAbort = controller;
+  setStorageLivePressed(true);
+  storageLiveStatusEl.dataset.state = 'loading';
+  storageLiveStatusEl.textContent = `Activity stream: connecting to ${tenant}...`;
+  try {
+    while (!controller.signal.aborted) {
+      const headers = { 'x-nova-tenant': tenant };
+      if (storageLiveLastEventId !== null) headers['last-event-id'] = storageLiveLastEventId;
+      const response = await fetch('/snapshots/events?limit=50&maxEvents=500', {
+        headers,
+        signal: controller.signal,
+      });
+      if (!response.ok || response.body === null) {
+        let detail = `activity stream failed with HTTP ${response.status}`;
+        try {
+          const payload = await response.json();
+          if (payload && typeof payload === 'object' && typeof payload.code === 'string') {
+            detail = `${payload.code}: ${payload.detail ?? payload.title ?? ''}`.trim();
+          }
+        } catch {
+          // Keep the HTTP status when the refusal has no JSON envelope.
+        }
+        throw new Error(detail);
+      }
+      storageLiveStatusEl.dataset.state = 'ready';
+      storageLiveStatusEl.textContent = `Activity stream: live for tenant ${tenant}.`;
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        let index = buffer.indexOf('\n\n');
+        while (index >= 0) {
+          const frame = buffer.slice(0, index);
+          buffer = buffer.slice(index + 2);
+          if (frame.length > 0) handleStorageActivityFrame(frame);
+          index = buffer.indexOf('\n\n');
+        }
+      }
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      storageLiveLastEventId = null;
+      storageLiveStatusEl.dataset.state = 'error';
+      storageLiveStatusEl.textContent = 'Activity stream failed.';
+      storageErrorEl.hidden = false;
+      storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
+    }
+  } finally {
+    if (storageLiveAbort === controller) {
+      storageLiveAbort = null;
+      setStorageLivePressed(false);
+    }
+  }
+}
+
+function ensureStorageLive() {
+  if (!storageLiveEnabled) return;
+  const tenant = tenantEl.value.trim() || 'default';
+  if (storageLiveAbort !== null && storageLiveTenant === tenant) return;
+  void startStorageLive();
+}
+
+function toggleStorageLive() {
+  if (storageLiveEnabled) {
+    storageLiveEnabled = false;
+    stopStorageLive();
+    return;
+  }
+  storageLiveEnabled = true;
+  void startStorageLive();
 }
 
 async function decideSnapshotApproval(approvalId, decision) {
@@ -3016,6 +3198,7 @@ layoutFormEl.addEventListener('submit', runLayout);
 viewFormEl.addEventListener('submit', runView);
 extensionsRefreshEl.addEventListener('click', loadExtensions);
 storageRefreshEl.addEventListener('click', loadStorage);
+storageLiveEl.addEventListener('click', toggleStorageLive);
 storageActionFormEl.addEventListener('submit', runStorageAction);
 storageApprovalStateEl.addEventListener('change', () => {
   void loadStorage();
@@ -3129,5 +3312,6 @@ loadManifest()
     showError(error instanceof Error ? error.message : String(error));
   });
 
+renderStorageActivity();
 void loadStorage();
 void loadExtensions();

@@ -172,6 +172,12 @@ import {
   storeUploadPart,
   type StorageUploadsOptions,
 } from './storage-uploads.ts';
+import {
+  STORAGE_EVENT_STREAM_QUERY_KEYS,
+  StorageEventLog,
+  parseStorageEventStreamRequest,
+  pipeStorageEventStream,
+} from './storage-events.ts';
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
   createWorkbenchGateway,
@@ -1267,6 +1273,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const snapshotSchedules = parseSnapshotSchedulesOptions(options.snapshotSchedules);
   const snapshotApprovals = parseSnapshotApprovalsOptions(options.snapshotApprovals);
   const snapshotNow = snapshotSchedules.nowMs;
+  const storageEvents = new StorageEventLog({
+    now: () => new Date(snapshotNow()).toISOString(),
+  });
   const snapshotCatalog = new SnapshotCatalog({
     file: join(config.dataDir, STORAGE_SNAPSHOTS_FILE),
     now: () => new Date(snapshotNow()).toISOString(),
@@ -1512,6 +1521,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       retentionSeconds: snapshotRetentionSeconds(definition),
     });
     snapshotCatalog.add(descriptor);
+    storageEvents.record({
+      type: 'snapshot.created',
+      tenant,
+      subjectId: snapshotId,
+      summary: `Snapshot ${snapshotId} captured for table ${definition.name} at LSN ${request.lsn} (${descriptor.chunks.length} chunks, ${descriptor.bytes} bytes)`,
+    });
     return {
       snapshotId,
       location,
@@ -1565,6 +1580,15 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     );
     if (updated === null) return null;
     const status: 'captured' | 'failed' = failure === null ? 'captured' : 'failed';
+    storageEvents.record({
+      type: 'schedule.ran',
+      tenant: schedule.tenant,
+      subjectId: schedule.scheduleId,
+      summary:
+        failure === null
+          ? `Schedule ${schedule.scheduleId} captured snapshot ${snapshotId} for table ${schedule.table}`
+          : `Schedule ${schedule.scheduleId} failed for table ${schedule.table}: ${failure.code}: ${failure.message}`,
+    });
     return Object.freeze({
       scheduleId: schedule.scheduleId,
       table: schedule.table,
@@ -1671,6 +1695,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       );
       applied = outcome.applied;
     }
+    storageEvents.record({
+      type: 'snapshot.restored',
+      tenant,
+      subjectId: snapshotId,
+      summary: `Snapshot ${snapshotId} restored to LSN ${targetLsn} (${mutations.length} mutations, ${replayedRecords} replayed records)`,
+    });
     return { applied, restoredTier: 'hot', targetLsn, replayedRecords };
   };
   const executeSnapshotDelete = (
@@ -1679,6 +1709,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   ): { readonly applied: number; readonly physicalRecycle: false } => {
     assertSnapshotDeletable(tenant, snapshotId);
     snapshotCatalog.tombstone(tenant, snapshotId);
+    storageEvents.record({
+      type: 'snapshot.deleted',
+      tenant,
+      subjectId: snapshotId,
+      summary: `Snapshot ${snapshotId} deleted`,
+    });
     return { applied: engine.lsn, physicalRecycle: false };
   };
   const executeSnapshotRecycle = async (
@@ -1754,6 +1790,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       recycled.push(descriptor.snapshotId);
     }
     if (recycled.length > 0) snapshotCatalog.removeAll(recycled);
+    storageEvents.record({
+      type: 'snapshot.recycled',
+      tenant,
+      summary: `Snapshot recycle recycled ${recycled.length} snapshot(s) with ${failed.length} failure(s)`,
+    });
     return { recycled, failed };
   };
   type SnapshotApprovalNotifyPlan =
@@ -1855,6 +1896,14 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       targetLsn,
       requestedBy: principal,
       ttlMs: snapshotApprovals.ttlMs,
+    });
+    const subject = snapshotId === null ? 'tenant snapshots' : `snapshot ${snapshotId}`;
+    const target = targetLsn === null ? '' : ` at LSN ${targetLsn}`;
+    storageEvents.record({
+      type: 'approval.requested',
+      tenant,
+      subjectId: approval.approvalId,
+      summary: `Approval ${approval.approvalId} requested by ${principal} for ${operation} ${subject}${target}`,
     });
     return { approval, plan: planSnapshotApprovalNotify('requested', approval) };
   };
@@ -2602,6 +2651,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       ctx.body,
       storageUploads.sessionTtlMs,
     );
+    storageEvents.record({
+      type: 'upload.created',
+      tenant: ctx.tenant,
+      subjectId: view.uploadId,
+      summary: `Upload ${view.uploadId} created for ${view.backendId}:${view.key}`,
+    });
     return { status: 200, results: view, applied: engine.lsn };
   });
 
@@ -2618,6 +2673,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     requireEmptyBody(ctx.body);
     const outcome = await recycleUploadSessions(uploadCatalog, objectStoreRegistry, ctx.tenant);
+    storageEvents.record({
+      type: 'upload.recycled',
+      tenant: ctx.tenant,
+      summary: `Upload recycle recycled ${outcome.recycled.length} session(s) with ${outcome.failed.length} failure(s)`,
+    });
     return { status: 200, results: outcome, applied: engine.lsn };
   });
 
@@ -2658,6 +2718,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       ctx.tenant,
       params.id!,
     );
+    storageEvents.record({
+      type: 'upload.completed',
+      tenant: ctx.tenant,
+      subjectId: outcome.uploadId,
+      summary: `Upload ${outcome.uploadId} completed (${outcome.parts} parts, ${outcome.bytes} bytes)`,
+    });
     return { status: 200, results: outcome, applied: engine.lsn };
   });
 
@@ -2670,6 +2736,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       ctx.tenant,
       params.id!,
     );
+    storageEvents.record({
+      type: 'upload.aborted',
+      tenant: ctx.tenant,
+      subjectId: outcome.uploadId,
+      summary: `Upload ${outcome.uploadId} aborted (${outcome.removedParts} parts removed)`,
+    });
     return { status: 200, results: outcome, applied: engine.lsn };
   });
 
@@ -2701,6 +2773,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       request.policy,
       snapshotNow(),
     );
+    storageEvents.record({
+      type: 'retention.applied',
+      tenant: ctx.tenant,
+      subjectId: request.table,
+      summary: `Retention applied to table ${request.table}: ${result.deleted.length} deleted, ${result.skippedLocked.length} locked skipped`,
+    });
     return {
       status: 200,
       results: {
@@ -2734,6 +2812,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       lastError: null,
     });
     scheduleCatalog.add(schedule);
+    storageEvents.record({
+      type: 'schedule.created',
+      tenant: ctx.tenant,
+      subjectId: scheduleId,
+      summary: `Schedule ${scheduleId} created for table ${request.table} every ${request.intervalSeconds} s`,
+    });
     return { status: 200, results: schedule, applied: engine.lsn };
   });
 
@@ -2752,6 +2836,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     void params;
     requireEmptyBody(ctx.body);
     const runs = await executeDueSnapshotSchedules(ctx.tenant);
+    storageEvents.record({
+      type: 'schedule.ticked',
+      tenant: ctx.tenant,
+      summary: `Schedule tick ran ${runs.length} due schedule(s)`,
+    });
     return { status: 200, results: { runs }, applied: engine.lsn };
   });
 
@@ -2773,6 +2862,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     if (removed === null) {
       throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
     }
+    storageEvents.record({
+      type: 'schedule.deleted',
+      tenant: ctx.tenant,
+      subjectId: scheduleId,
+      summary: `Schedule ${scheduleId} deleted for table ${removed.table}`,
+    });
     return {
       status: 200,
       results: { scheduleId, deleted: true },
@@ -2825,6 +2920,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     for (const plan of swept.plans) {
       notifications.push(await runSnapshotApprovalNotify(plan));
     }
+    storageEvents.record({
+      type: 'approval.swept',
+      tenant: ctx.tenant,
+      summary: `Approval sweep expired ${swept.result.expired.length} and reminded ${swept.result.reminders.length}`,
+    });
     return {
       status: 200,
       results: {
@@ -2903,6 +3003,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       approvalOutboxRuntime.policy,
       ctx.tenant,
     );
+    storageEvents.record({
+      type: 'outbox.flushed',
+      tenant: ctx.tenant,
+      summary: `Outbox flush attempted ${flushed.attempted}: ${flushed.delivered} delivered, ${flushed.retried} retried, ${flushed.dead} dead`,
+    });
     return { status: 200, results: flushed, applied: engine.lsn };
   });
 
@@ -2928,6 +3033,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       ctx.tenant,
       deliveryId,
     );
+    storageEvents.record({
+      type: 'outbox.replayed',
+      tenant: ctx.tenant,
+      subjectId: deliveryId,
+      summary: `Outbox delivery ${deliveryId} replayed (${replayed.delivery.state})`,
+    });
     return {
       status: 200,
       results: { delivery: replayed.delivery, notification: replayed.notification },
@@ -3011,6 +3122,19 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       };
     });
     const notification = await runSnapshotApprovalNotify(outcome.plan);
+    const decisionState = outcome.record.state;
+    const decisionType =
+      decisionState === 'pending'
+        ? 'approval.voted'
+        : decisionState === 'completed'
+          ? 'approval.approved'
+          : 'approval.failed';
+    storageEvents.record({
+      type: decisionType,
+      tenant: ctx.tenant,
+      subjectId: approvalId,
+      summary: `Approval ${approvalId} decided by ${ctx.principal}: ${decisionState}`,
+    });
     return {
       status: 200,
       results: { approval: outcome.record, notification },
@@ -3038,10 +3162,35 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       };
     });
     const notification = await runSnapshotApprovalNotify(outcome.plan);
+    storageEvents.record({
+      type: 'approval.rejected',
+      tenant: ctx.tenant,
+      subjectId: approvalId,
+      summary: `Approval ${approvalId} rejected by ${ctx.principal}`,
+    });
     return {
       status: 200,
       results: { approval: outcome.approval, notification },
       applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/snapshots/events', (_params, ctx) => {
+    checkQueryKeys(ctx.url, STORAGE_EVENT_STREAM_QUERY_KEYS);
+    const request = parseStorageEventStreamRequest(
+      ctx.url,
+      headerValue(ctx.headers['last-event-id']),
+    );
+    const initial =
+      request.lastSequence === null
+        ? storageEvents.recent(ctx.tenant, request.limit)
+        : storageEvents.after(ctx.tenant, request.lastSequence);
+    return {
+      status: 200,
+      applied: engine.lsn,
+      stream: async (res) => {
+        pipeStorageEventStream(storageEvents, ctx.tenant, request, initial, res);
+      },
     };
   });
 
@@ -3081,6 +3230,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       throw new NovaError('E_NOT_FOUND', `snapshot ${snapshotId} not found`);
     }
     const { document } = await loadSnapshotDocument(descriptor, ctx.tenant);
+    storageEvents.record({
+      type: 'snapshot.verified',
+      tenant: ctx.tenant,
+      subjectId: snapshotId,
+      summary: `Snapshot ${snapshotId} verified (${document.entries.length} entries)`,
+    });
     return {
       status: 200,
       results: {
@@ -3112,6 +3267,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     if (updated === null) {
       throw new NovaError('E_NOT_FOUND', `snapshot ${snapshotId} not found`);
     }
+    storageEvents.record({
+      type: 'snapshot.locked',
+      tenant: ctx.tenant,
+      subjectId: snapshotId,
+      summary: `Snapshot ${snapshotId} lock ${outcome.extended ? 'extended' : 'set'} until ${updated.lockedUntil}`,
+    });
     return {
       status: 200,
       results: {

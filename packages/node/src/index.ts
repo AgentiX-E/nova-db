@@ -1270,5 +1270,33 @@ export {
   type UploadSessionView,
   type UploadSizeLimits,
 } from './http/storage-uploads.ts';
+export {
+  DEFAULT_STORAGE_EVENT_CAPACITY,
+  DEFAULT_STORAGE_EVENT_HEARTBEAT_MS,
+  DEFAULT_STORAGE_EVENT_MAX_EVENTS,
+  DEFAULT_STORAGE_EVENT_REPLAY_LIMIT,
+  MAX_STORAGE_EVENT_CAPACITY,
+  MAX_STORAGE_EVENT_HEARTBEAT_MS,
+  MAX_STORAGE_EVENT_MAX_EVENTS,
+  MAX_STORAGE_EVENT_REPLAY_LIMIT,
+  MAX_STORAGE_EVENT_TIMEOUT_MS,
+  MIN_STORAGE_EVENT_HEARTBEAT_MS,
+  MIN_STORAGE_EVENT_TIMEOUT_MS,
+  STORAGE_EVENT_ID_PATTERN,
+  STORAGE_EVENT_ID_PREFIX,
+  STORAGE_EVENT_STREAM_QUERY_KEYS,
+  STORAGE_EVENT_TYPES,
+  StorageEventLog,
+  formatStorageEventId,
+  parseStorageEventId,
+  parseStorageEventStreamRequest,
+  pipeStorageEventStream,
+  type StorageEvent,
+  type StorageEventLogOptions,
+  type StorageEventRecordInput,
+  type StorageEventStreamRequest,
+  type StorageEventStreamResponse,
+  type StorageEventType,
+} from './http/storage-events.ts';
 export { chainDigest, nodeDurableFileSystem } from '@agentix-e/db-node/audit';
 export { createMonotonicClock } from '@agentix-e/db-node/core';
