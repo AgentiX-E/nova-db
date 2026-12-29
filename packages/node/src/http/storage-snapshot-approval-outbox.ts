@@ -22,10 +22,14 @@
  * Every delivery attempt first claims its delivery (`claim`) so overlapping
  * flushes, replays and immediate notifications never send the same pending
  * delivery twice, and a stale flush snapshot cannot re-send an entry whose
- * retry moved into the future. Claims are process-local and released when the
- * attempt settles. `metrics(tenant)` summarizes delivery counts, due backlog,
- * in-flight attempts, delivery latency and the oldest pending age for one
- * tenant at the current clock instant.
+ * retry moved into the future. Claims are process-local, expire after
+ * `claimLeaseMs` so an abandoned attempt cannot block a delivery forever, and
+ * are limited per endpoint by the configured `maxConcurrent` budget. Claims
+ * are released when the attempt settles. `metrics(tenant)` summarizes delivery
+ * counts, due backlog, in-flight attempts, delivery latency and the oldest
+ * pending age for one tenant at the current clock instant, and
+ * `inFlightForEndpoint(endpointId)` reports the active claim count of one
+ * endpoint.
  */
 import { createHmac } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -33,6 +37,10 @@ import { canonicalJson, isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
 import {
   DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ENDPOINT_ID,
+  DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS,
+  MAX_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT,
+  MAX_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS,
+  MIN_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS,
   SNAPSHOT_APPROVAL_ID_PATTERN,
   SNAPSHOT_APPROVAL_NOTIFY_DELIVERY_HEADER,
   SNAPSHOT_APPROVAL_NOTIFY_ENDPOINT_ID_PATTERN,
@@ -132,6 +140,8 @@ export interface SnapshotApprovalOutboxCatalogOptions {
   readonly nowMs?: () => number;
   /** Random source in `[0, 1)` used for retry jitter; defaults to `Math.random`. */
   readonly random?: () => number;
+  /** Lease duration of an in-flight claim in milliseconds; defaults to one minute. */
+  readonly claimLeaseMs?: number;
 }
 
 /** Input for queueing one approval event. */
@@ -180,6 +190,19 @@ export interface SnapshotApprovalOutboxFlushResult {
 export interface SnapshotApprovalOutboxReplayResult {
   readonly delivery: SnapshotApprovalOutboxEntry;
   readonly notification: SnapshotApprovalNotification;
+}
+
+/** Persisted approval event queued for one endpoint before its first attempt. */
+export interface SnapshotApprovalOutboxQueuedDelivery {
+  readonly entry: SnapshotApprovalOutboxEntry;
+  readonly endpointId: string;
+}
+
+/** Concurrency view of one webhook endpoint at one instant. */
+export interface SnapshotApprovalOutboxEndpointConcurrency {
+  readonly endpointId: string;
+  readonly maxConcurrent: number;
+  readonly inFlight: number;
 }
 
 /** Persisted circuit-breaker state of one webhook endpoint. */
@@ -576,16 +599,30 @@ function notificationFor(
 export class SnapshotApprovalOutbox {
   readonly #entries: Map<string, SnapshotApprovalOutboxEntry> = new Map();
   readonly #breakers: Map<string, SnapshotApprovalOutboxBreaker> = new Map();
-  readonly #inFlight: Set<string> = new Set();
+  readonly #inFlight: Map<string, number> = new Map();
   readonly #file: string | null;
   readonly #clock: () => number;
   readonly #random: () => number;
+  readonly #claimLeaseMs: number;
   #nextSequence: number = 1;
 
   constructor(options: SnapshotApprovalOutboxCatalogOptions = {}) {
     this.#file = options.file ?? null;
     this.#clock = options.nowMs ?? (() => Date.now());
     this.#random = options.random ?? Math.random;
+    const claimLeaseMs = options.claimLeaseMs ?? DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS;
+    if (
+      !isIntegerInRange(
+        claimLeaseMs,
+        MIN_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS,
+        MAX_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS,
+      )
+    ) {
+      invalid(
+        `outbox claimLeaseMs must be an integer in [${MIN_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS}, ${MAX_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS}]`,
+      );
+    }
+    this.#claimLeaseMs = claimLeaseMs;
     if (this.#file !== null && existsSync(this.#file)) this.#load(this.#file);
   }
 
@@ -903,22 +940,43 @@ export class SnapshotApprovalOutbox {
   /**
    * Reserve a due pending delivery for one in-flight attempt and return its
    * current entry. Answers `null` when the delivery does not exist for the
-   * tenant, is not pending, is already in flight or its `nextAttemptAt` lies
-   * in the future, so overlapping flushes and stale due snapshots skip it
-   * instead of sending the same delivery twice.
+   * tenant, is not pending, is already in flight, its `nextAttemptAt` lies in
+   * the future, or the endpoint already holds `maxConcurrent` active claims,
+   * so overlapping flushes and stale due snapshots skip it instead of sending
+   * the same delivery twice. The claim expires after `claimLeaseMs`.
    */
-  claim(tenant: string, deliveryId: string): SnapshotApprovalOutboxEntry | null {
+  claim(
+    tenant: string,
+    deliveryId: string,
+    maxConcurrent?: number,
+  ): SnapshotApprovalOutboxEntry | null {
     if (!isBoundedString(tenant, MAX_TENANT_LENGTH)) {
       invalid('outbox tenant must be a non-empty string');
     }
     if (!isDeliveryId(deliveryId)) {
       invalid('outbox deliveryId must be a delivery identifier');
     }
+    if (
+      maxConcurrent !== undefined &&
+      !isIntegerInRange(maxConcurrent, 1, MAX_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT)
+    ) {
+      invalid(
+        `outbox maxConcurrent must be an integer in [1, ${MAX_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT}]`,
+      );
+    }
+    const nowMs = this.#nowMs();
+    this.#pruneInFlight(nowMs);
     const entry = this.#entries.get(deliveryId);
     if (entry === undefined || entry.tenant !== tenant) return null;
     if (entry.state !== 'pending' || this.#inFlight.has(deliveryId)) return null;
-    if (Date.parse(entry.nextAttemptAt as string) > this.#nowMs()) return null;
-    this.#inFlight.add(deliveryId);
+    if (Date.parse(entry.nextAttemptAt as string) > nowMs) return null;
+    if (
+      maxConcurrent !== undefined &&
+      this.#activeClaimsForEndpoint(entry.endpointId) >= maxConcurrent
+    ) {
+      return null;
+    }
+    this.#inFlight.set(deliveryId, nowMs + this.#claimLeaseMs);
     return entry;
   }
 
@@ -932,11 +990,24 @@ export class SnapshotApprovalOutbox {
 
   /** Identifiers of deliveries currently claimed for an in-flight attempt, in identifier order. */
   inFlight(): readonly string[] {
+    this.#pruneInFlight(this.#nowMs());
     return Object.freeze(
-      [...this.#inFlight].sort(
+      [...this.#inFlight.keys()].sort(
         (left, right) => Number(left.slice(1)) - Number(right.slice(1)),
       ),
     );
+  }
+
+  /** Active in-flight claims of one endpoint at the current clock instant. */
+  inFlightForEndpoint(endpointId: string): number {
+    if (
+      typeof endpointId !== 'string' ||
+      !SNAPSHOT_APPROVAL_NOTIFY_ENDPOINT_ID_PATTERN.test(endpointId)
+    ) {
+      invalid('outbox endpointId must be an endpoint identifier');
+    }
+    this.#pruneInFlight(this.#nowMs());
+    return this.#activeClaimsForEndpoint(endpointId);
   }
 
   /**
@@ -948,6 +1019,7 @@ export class SnapshotApprovalOutbox {
       invalid('outbox tenant must be a non-empty string');
     }
     const nowMs = this.#nowMs();
+    this.#pruneInFlight(nowMs);
     let pending = 0;
     let delivered = 0;
     let dead = 0;
@@ -1028,6 +1100,21 @@ export class SnapshotApprovalOutbox {
       invalid('outbox random source must return a number in [0, 1)');
     }
     return sample;
+  }
+
+  #pruneInFlight(nowMs: number): void {
+    for (const [deliveryId, expiresAtMs] of this.#inFlight) {
+      if (expiresAtMs <= nowMs) this.#inFlight.delete(deliveryId);
+    }
+  }
+
+  #activeClaimsForEndpoint(endpointId: string): number {
+    let active = 0;
+    for (const deliveryId of this.#inFlight.keys()) {
+      const entry = this.#entries.get(deliveryId);
+      if (entry !== undefined && entry.endpointId === endpointId) active += 1;
+    }
+    return active;
   }
 
   #requireEntry(tenant: string, deliveryId: string): SnapshotApprovalOutboxEntry {
@@ -1150,27 +1237,91 @@ export async function sendSnapshotApprovalWebhook(
   return outcome;
 }
 
-async function deliverSnapshotApprovalEventToEndpoint(
+/**
+ * Persist one delivery for every endpoint subscribed to `event` without
+ * sending anything. Deliveries follow endpoint declaration order; an event
+ * that no endpoint subscribes to queues nothing.
+ */
+export function enqueueSnapshotApprovalEventToEndpoints(
   outbox: SnapshotApprovalOutbox,
-  endpoint: ResolvedSnapshotApprovalNotifyEndpoint,
-  policy: ResolvedSnapshotApprovalOutboxOptions,
+  notify: ResolvedSnapshotApprovalNotifyOptions,
   event: SnapshotApprovalNotifyEvent,
   record: SnapshotApprovalRecord,
-): Promise<SnapshotApprovalOutboxDeliveryResult> {
+): readonly SnapshotApprovalOutboxQueuedDelivery[] {
+  const subscribed = notify.endpoints.filter((endpoint) => endpoint.events.includes(event));
+  if (subscribed.length === 0) return Object.freeze([]);
   const payload = buildSnapshotApprovalWebhookPayload(event, record);
-  const enqueued = outbox.enqueue({
-    tenant: record.tenant,
-    approvalId: record.approvalId,
+  const queued: SnapshotApprovalOutboxQueuedDelivery[] = [];
+  for (const endpoint of subscribed) {
+    const entry = outbox.enqueue({
+      tenant: record.tenant,
+      approvalId: record.approvalId,
+      event,
+      digest: payload.digest,
+      body: payload.body,
+      endpointId: endpoint.id,
+    });
+    queued.push(Object.freeze({ entry, endpointId: endpoint.id }));
+  }
+  return Object.freeze(queued);
+}
+
+function unclaimedNotification(
+  event: SnapshotApprovalNotifyEvent,
+  deliveryId: string,
+  endpoint: ResolvedSnapshotApprovalNotifyEndpoint,
+  busy: boolean,
+): SnapshotApprovalNotification {
+  return Object.freeze({
     event,
-    digest: payload.digest,
-    body: payload.body,
-    endpointId: endpoint.id,
+    delivered: false,
+    attempts: 0,
+    status: null,
+    error: busy
+      ? `delivery ${deliveryId} is already in flight`
+      : `endpoint ${endpoint.id} concurrency limit reached`,
   });
+}
+
+/**
+ * Run one delivery attempt for a queued or pending delivery against the
+ * endpoint it was queued for. An open circuit breaker, an endpoint at its
+ * concurrency limit or a delivery already in flight keeps the entry pending
+ * without spending an attempt. The claim is always released after the
+ * attempt settles.
+ */
+export async function attemptSnapshotApprovalDelivery(
+  outbox: SnapshotApprovalOutbox,
+  notify: ResolvedSnapshotApprovalNotifyOptions,
+  policy: ResolvedSnapshotApprovalOutboxOptions,
+  tenant: string,
+  deliveryId: string,
+): Promise<SnapshotApprovalOutboxDeliveryResult> {
+  if (!isBoundedString(tenant, MAX_TENANT_LENGTH)) {
+    invalid('outbox tenant must be a non-empty string');
+  }
+  if (!isDeliveryId(deliveryId)) {
+    invalid('outbox deliveryId must be a delivery identifier');
+  }
+  const entry = outbox.get(tenant, deliveryId);
+  if (entry === null) {
+    throw new NovaError('E_NOT_FOUND', `snapshot approval delivery ${deliveryId} not found`, {
+      deliveryId,
+    });
+  }
+  const endpoint = notify.endpoints.find((candidate) => candidate.id === entry.endpointId);
+  if (endpoint === undefined) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `snapshot approval endpoint ${entry.endpointId} is not configured`,
+      { endpointId: entry.endpointId },
+    );
+  }
   if (outbox.isBlocked(endpoint.id)) {
     return Object.freeze({
-      entry: enqueued,
+      entry,
       notification: Object.freeze({
-        event,
+        event: entry.event,
         delivered: false,
         attempts: 0,
         status: null,
@@ -1178,26 +1329,57 @@ async function deliverSnapshotApprovalEventToEndpoint(
       }),
     });
   }
-  outbox.claim(record.tenant, enqueued.deliveryId);
+  const claimed = outbox.claim(tenant, deliveryId, endpoint.maxConcurrent);
+  if (claimed === null) {
+    return Object.freeze({
+      entry,
+      notification: unclaimedNotification(
+        entry.event,
+        deliveryId,
+        endpoint,
+        outbox.inFlight().includes(deliveryId),
+      ),
+    });
+  }
   try {
     const attempt = await sendSnapshotApprovalWebhook(
       endpoint,
-      event,
-      payload.digest,
-      payload.body,
+      entry.event,
+      entry.digest,
+      entry.body,
     );
-    const entry = outbox.recordAttempt({
-      tenant: record.tenant,
-      deliveryId: enqueued.deliveryId,
+    const settled = outbox.recordAttempt({
+      tenant,
+      deliveryId,
       ok: attempt.ok,
       status: attempt.status,
       error: attempt.error,
       policy,
     });
-    return Object.freeze({ entry, notification: notificationFor(event, attempt) });
+    return Object.freeze({ entry: settled, notification: notificationFor(entry.event, attempt) });
   } finally {
-    outbox.release(enqueued.deliveryId);
+    outbox.release(deliveryId);
   }
+}
+
+async function deliverSnapshotApprovalEventToEndpoint(
+  outbox: SnapshotApprovalOutbox,
+  notify: ResolvedSnapshotApprovalNotifyOptions,
+  policy: ResolvedSnapshotApprovalOutboxOptions,
+  endpoint: ResolvedSnapshotApprovalNotifyEndpoint,
+  event: SnapshotApprovalNotifyEvent,
+  record: SnapshotApprovalRecord,
+): Promise<SnapshotApprovalOutboxDeliveryResult> {
+  const payload = buildSnapshotApprovalWebhookPayload(event, record);
+  const entry = outbox.enqueue({
+    tenant: record.tenant,
+    approvalId: record.approvalId,
+    event,
+    digest: payload.digest,
+    body: payload.body,
+    endpointId: endpoint.id,
+  });
+  return attemptSnapshotApprovalDelivery(outbox, notify, policy, record.tenant, entry.deliveryId);
 }
 
 /**
@@ -1215,8 +1397,9 @@ export async function deliverSnapshotApprovalEvent(
 ): Promise<SnapshotApprovalOutboxDeliveryResult> {
   return deliverSnapshotApprovalEventToEndpoint(
     outbox,
-    notify.endpoints[0]!,
+    notify,
     policy,
+    notify.endpoints[0]!,
     event,
     record,
   );
@@ -1225,9 +1408,10 @@ export async function deliverSnapshotApprovalEvent(
 /**
  * Queue one approval event for every endpoint subscribed to it, persist each
  * delivery and run its first attempt. Endpoints with an open circuit breaker
- * keep their delivery pending without spending an attempt. Results follow the
- * endpoint declaration order; an event that no endpoint subscribes to queues
- * nothing and returns an empty list.
+ * keep their delivery pending without spending an attempt, and endpoints at
+ * their concurrency limit keep it pending for a later flush. Results follow
+ * the endpoint declaration order; an event that no endpoint subscribes to
+ * queues nothing and returns an empty list.
  */
 export async function deliverSnapshotApprovalEventToEndpoints(
   outbox: SnapshotApprovalOutbox,
@@ -1236,11 +1420,17 @@ export async function deliverSnapshotApprovalEventToEndpoints(
   event: SnapshotApprovalNotifyEvent,
   record: SnapshotApprovalRecord,
 ): Promise<readonly SnapshotApprovalOutboxDeliveryResult[]> {
-  const matched = notify.endpoints.filter((endpoint) => endpoint.events.includes(event));
+  const queued = enqueueSnapshotApprovalEventToEndpoints(outbox, notify, event, record);
   const results: SnapshotApprovalOutboxDeliveryResult[] = [];
-  for (const endpoint of matched) {
+  for (const delivery of queued) {
     results.push(
-      await deliverSnapshotApprovalEventToEndpoint(outbox, endpoint, policy, event, record),
+      await attemptSnapshotApprovalDelivery(
+        outbox,
+        notify,
+        policy,
+        delivery.entry.tenant,
+        delivery.entry.deliveryId,
+      ),
     );
   }
   return Object.freeze(results);
@@ -1260,7 +1450,7 @@ async function flushSnapshotApprovalEntries(
       (candidateEndpoint) => candidateEndpoint.id === candidate.endpointId,
     );
     if (endpoint === undefined || outbox.isBlocked(candidate.endpointId)) continue;
-    const entry = outbox.claim(candidate.tenant, candidate.deliveryId);
+    const entry = outbox.claim(candidate.tenant, candidate.deliveryId, endpoint.maxConcurrent);
     if (entry === null) continue;
     try {
       const attempt = await sendSnapshotApprovalWebhook(
@@ -1295,8 +1485,9 @@ async function flushSnapshotApprovalEntries(
 /**
  * Attempt every due pending delivery of one tenant once and report the counts.
  * Entries whose `nextAttemptAt` is still in the future, whose endpoint was
- * removed from the configuration, or whose endpoint circuit breaker is open
- * are left untouched and not counted as attempted.
+ * removed from the configuration, whose endpoint circuit breaker is open or
+ * whose endpoint already holds its concurrency limit of active claims are left
+ * untouched and not counted as attempted.
  */
 export async function flushSnapshotApprovalOutbox(
   outbox: SnapshotApprovalOutbox,
@@ -1321,7 +1512,9 @@ export async function flushDueSnapshotApprovalOutbox(
 
 /**
  * Re-arm a settled delivery and run its next delivery attempt immediately with
- * the persisted body and digest against the endpoint it was queued for.
+ * the persisted body and digest against the endpoint it was queued for. The
+ * immediate attempt follows the same circuit-breaker and concurrency rules as
+ * any other delivery, so a busy endpoint leaves the re-armed delivery pending.
  */
 export async function replaySnapshotApprovalOutboxDelivery(
   outbox: SnapshotApprovalOutbox,
@@ -1335,30 +1528,15 @@ export async function replaySnapshotApprovalOutboxDelivery(
     deliveryId,
     notify.endpoints.map((endpoint) => endpoint.id),
   );
-  const endpoint = notify.endpoints.find(
-    (candidate) => candidate.id === replayed.endpointId,
-  )!;
-  outbox.claim(tenant, deliveryId);
-  try {
-    const attempt = await sendSnapshotApprovalWebhook(
-      endpoint,
-      replayed.event,
-      replayed.digest,
-      replayed.body,
-    );
-    const delivery = outbox.recordAttempt({
-      tenant,
-      deliveryId,
-      ok: attempt.ok,
-      status: attempt.status,
-      error: attempt.error,
-      policy,
-    });
-    return Object.freeze({
-      delivery,
-      notification: notificationFor(replayed.event, attempt),
-    });
-  } finally {
-    outbox.release(deliveryId);
-  }
+  const attempted = await attemptSnapshotApprovalDelivery(
+    outbox,
+    notify,
+    policy,
+    tenant,
+    replayed.deliveryId,
+  );
+  return Object.freeze({
+    delivery: attempted.entry,
+    notification: attempted.notification,
+  });
 }

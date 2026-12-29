@@ -1739,6 +1739,7 @@ test('snapshot approval outbox endpoints stay inert without the outbox policy', 
       lastResult: null,
       lastError: null,
       breakers: [],
+      concurrency: [],
     });
     const metrics = await call(inline.base, 'GET', '/snapshots/approvals/outbox/metrics');
     assertOk(metrics);
@@ -1984,7 +1985,7 @@ test('snapshot approval outbox routes multiple webhook endpoints and exposes bre
         retryBaseMs: 100,
         retryMaxDelayMs: 500,
         breakerFailureThreshold: 1,
-        breakerCooldownMs: 5_000,
+        breakerCooldownMs: 5_000, claimLeaseMs: 60_000,
       },
       now: clock,
     },
@@ -2015,6 +2016,10 @@ test('snapshot approval outbox routes multiple webhook endpoints and exposes bre
         openUntil: new Date(BASE_MS + 5_000).toISOString(),
         blocked: true,
       },
+    ]);
+    assert.deepEqual(resultsOf(scheduler)['concurrency'], [
+      { endpointId: 'audit', maxConcurrent: 4, inFlight: 0 },
+      { endpointId: 'ops', maxConcurrent: 4, inFlight: 0 },
     ]);
     clockMs = BASE_MS + 100;
     const blockedFlush = await call(started.base, 'POST', '/snapshots/approvals/outbox/flush', {});
@@ -2157,6 +2162,169 @@ test('snapshot approval outbox serializes scheduled flushes and exposes delivery
       400,
       'E_VALIDATION_FAILED',
     );
+  } finally {
+    await started.close();
+    await hook.close();
+  }
+});
+
+
+test('snapshot approval webhook delivery stays off the approval lock and enforces endpoint concurrency', async () => {
+  const hook = await startGatedWebhook();
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  let clockMs = BASE_MS;
+  const clock = (): number => clockMs;
+  const started = await startServer({
+    registry,
+    clock,
+    approvals: {
+      operations: ['recycle'],
+      notify: {
+        timeoutMs: 2_000,
+        maxAttempts: 1,
+        endpoints: [{ id: 'ops', url: hook.url, maxConcurrent: 1 }],
+      },
+      outbox: {
+        maxAttempts: 3,
+        retryBaseMs: 100,
+        retryMaxDelayMs: 500,
+        autoFlushMs: 50,
+        retryJitterPercent: 0,
+      },
+      now: clock,
+    },
+  });
+  try {
+    const gatedPromise = call(started.base, 'POST', '/snapshots/recycle', {});
+    await waitFor(() => hook.count() === 1);
+    const held = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+    assertOk(held);
+    assert.deepEqual(resultsOf(held)['inFlight'], ['d1']);
+    assert.deepEqual(resultsOf(held)['concurrency'], [
+      { endpointId: 'ops', maxConcurrent: 1, inFlight: 1 },
+    ]);
+
+    // A second approval decision resolves while the first webhook is still
+    // gated: the ledger lock is released before the network attempt, and the
+    // busy endpoint defers the second delivery instead of sending it.
+    const second = await call(started.base, 'POST', '/snapshots/recycle', {});
+    assertOk(second, 202);
+    assert.equal(asRecord(resultsOf(second)['approval'])['approvalId'], 'a2');
+    assert.deepEqual(resultsOf(second)['notification'], {
+      event: 'requested',
+      delivered: false,
+      attempts: 0,
+      status: null,
+      error: 'endpoint ops concurrency limit reached',
+    });
+    assert.equal(hook.count(), 1);
+
+    // A reject decision also proceeds while the endpoint is saturated.
+    const rejected = await call(started.base, 'POST', '/snapshots/approvals/a2/reject', {
+      reason: 'redundant',
+    });
+    assertOk(rejected);
+    assert.equal(asRecord(resultsOf(rejected)['approval'])['state'], 'rejected');
+    assert.deepEqual(resultsOf(rejected)['notification'], {
+      event: 'rejected',
+      delivered: false,
+      attempts: 0,
+      status: null,
+      error: 'endpoint ops concurrency limit reached',
+    });
+    assert.equal(hook.count(), 1);
+
+    // Scheduled ticks skip the claimed delivery and the saturated endpoint.
+    await waitFor(async () => {
+      const polled = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+      return (resultsOf(polled)['runs'] as number) >= 1;
+    });
+    const saturated = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+    assertOk(saturated);
+    assert.equal(resultsOf(saturated)['running'], false);
+    assert.deepEqual(resultsOf(saturated)['concurrency'], [
+      { endpointId: 'ops', maxConcurrent: 1, inFlight: 1 },
+    ]);
+    assert.equal(hook.count(), 1);
+    const pending = await call(started.base, 'GET', '/snapshots/approvals/outbox');
+    assertOk(pending);
+    assert.deepEqual(
+      outboxDeliveriesOf(pending).map((entry) => [entry.deliveryId, entry.state]),
+      [
+        ['d1', 'pending'],
+        ['d2', 'pending'],
+        ['d3', 'pending'],
+      ],
+    );
+    const metrics = await call(started.base, 'GET', '/snapshots/approvals/outbox/metrics');
+    assertOk(metrics);
+    assert.deepEqual(resultsOf(metrics), {
+      total: 3,
+      pending: 3,
+      delivered: 0,
+      dead: 0,
+      due: 3,
+      inFlight: 1,
+      latency: null,
+      oldestPendingAgeMs: 0,
+    });
+
+    hook.respond(500);
+    const first = await gatedPromise;
+    assertOk(first, 202);
+    assert.equal(asRecord(resultsOf(first)['notification'])['delivered'], false);
+    assert.equal(asRecord(resultsOf(first)['notification'])['attempts'], 1);
+    const retried = await call(started.base, 'GET', '/snapshots/approvals/outbox');
+    assertOk(retried);
+    assert.equal(outboxDeliveriesOf(retried)[0]!.nextAttemptAt, new Date(BASE_MS + 100).toISOString());
+
+    // Once the slot frees up the scheduled flush delivers d1, d2 and d3 in
+    // delivery order, one gated attempt at a time.
+    clockMs = BASE_MS + 100;
+    for (let index = 0; index < 3; index += 1) {
+      await waitFor(() => hook.count() === 2 + index);
+      if (index === 0) {
+        const running = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+        assertOk(running);
+        assert.equal(resultsOf(running)['running'], true);
+        assert.deepEqual(resultsOf(running)['inFlight'], ['d1']);
+      }
+      hook.respond(200);
+    }
+    await waitFor(async () => {
+      const polled = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+      const state = resultsOf(polled);
+      return state['running'] === false && Array.isArray(state['inFlight']) && state['inFlight'].length === 0;
+    });
+    const settled = await call(started.base, 'GET', '/snapshots/approvals/outbox');
+    assertOk(settled);
+    assert.deepEqual(
+      outboxDeliveriesOf(settled).map((entry) => [entry.deliveryId, entry.state, entry.attempts]),
+      [
+        ['d1', 'delivered', 2],
+        ['d2', 'delivered', 1],
+        ['d3', 'delivered', 1],
+      ],
+    );
+    const done = await call(started.base, 'GET', '/snapshots/approvals/outbox/metrics');
+    assertOk(done);
+    assert.deepEqual(resultsOf(done), {
+      total: 3,
+      pending: 0,
+      delivered: 3,
+      dead: 0,
+      due: 0,
+      inFlight: 0,
+      latency: { minMs: 100, maxMs: 100, averageMs: 100 },
+      oldestPendingAgeMs: null,
+    });
+    const drained = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+    assertOk(drained);
+    assert.deepEqual(resultsOf(drained)['concurrency'], [
+      { endpointId: 'ops', maxConcurrent: 1, inFlight: 0 },
+    ]);
+    assert.equal(hook.count(), 4);
   } finally {
     await started.close();
     await hook.close();

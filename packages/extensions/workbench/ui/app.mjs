@@ -35,6 +35,7 @@ const storageOutboxFlushEl = document.querySelector('#storage-outbox-flush');
 const storageOutboxOlderEl = document.querySelector('#storage-outbox-older');
 const storageOutboxSchedulerEl = document.querySelector('#storage-outbox-scheduler');
 const storageOutboxBreakersEl = document.querySelector('#storage-outbox-breakers');
+const storageOutboxConcurrencyEl = document.querySelector('#storage-outbox-concurrency');
 const storageOutboxMetricsEl = document.querySelector('#storage-outbox-metrics');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
@@ -2052,6 +2053,15 @@ function storageOutboxBreakersLabel(breakers) {
   return `Breakers: ${parts.join(' | ')}`;
 }
 
+function storageOutboxConcurrencyLabel(concurrency) {
+  if (!Array.isArray(concurrency)) return 'Concurrency: unavailable.';
+  if (concurrency.length === 0) return 'Concurrency: none.';
+  const parts = concurrency.map(
+    (entry) => `${entry.endpointId} ${entry.inFlight}/${entry.maxConcurrent}`,
+  );
+  return `Concurrency: ${parts.join(' | ')}`;
+}
+
 function storageOutboxMetricsLabel(metrics) {
   if (metrics === null || typeof metrics !== 'object') return 'Metrics: unavailable.';
   let text = `Metrics: ${metrics.pending} pending, ${metrics.due} due, ${metrics.inFlight} in flight, ${metrics.delivered} delivered, ${metrics.dead} dead`;
@@ -2193,6 +2203,9 @@ function renderStorage(results) {
   storageOutboxSchedulerEl.textContent = storageOutboxSchedulerLabel(results.outboxScheduler ?? null);
   storageOutboxBreakersEl.textContent = storageOutboxBreakersLabel(
     results.outboxScheduler?.breakers ?? null,
+  );
+  storageOutboxConcurrencyEl.textContent = storageOutboxConcurrencyLabel(
+    results.outboxScheduler?.concurrency ?? null,
   );
   storageOutboxMetricsEl.textContent = storageOutboxMetricsLabel(
     results.outboxMetrics ?? null,

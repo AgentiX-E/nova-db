@@ -167,6 +167,24 @@ export const MIN_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_COOLDOWN_MS = 100;
 export const MAX_SNAPSHOT_APPROVAL_OUTBOX_BREAKER_COOLDOWN_MS = 3_600_000;
 
 /** Header carrying the approval event name. */
+/** Default maximum concurrent in-flight deliveries per webhook endpoint. */
+export const DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT = 4;
+
+/** Smallest accepted per-endpoint in-flight delivery limit. */
+export const MIN_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT = 1;
+
+/** Largest accepted per-endpoint in-flight delivery limit. */
+export const MAX_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT = 32;
+
+/** Default lease duration of an in-flight approval delivery claim in milliseconds. */
+export const DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS = 60_000;
+
+/** Smallest accepted claim lease duration in milliseconds. */
+export const MIN_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS = 1_000;
+
+/** Largest accepted claim lease duration in milliseconds. */
+export const MAX_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS = 3_600_000;
+
 export const SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER = 'x-nova-event';
 
 /** Header carrying the stable delivery digest of one event payload. */
@@ -287,6 +305,7 @@ const NOTIFY_KEYS: readonly string[] = Object.freeze([
   'url',
   'secret',
   'timeoutMs',
+  'maxConcurrent',
   'maxAttempts',
   'endpoints',
 ]);
@@ -296,6 +315,7 @@ const NOTIFY_ENDPOINT_KEYS: readonly string[] = Object.freeze([
   'secret',
   'events',
   'timeoutMs',
+  'maxConcurrent',
 ]);
 const OUTBOX_KEYS: readonly string[] = Object.freeze([
   'maxAttempts',
@@ -305,6 +325,7 @@ const OUTBOX_KEYS: readonly string[] = Object.freeze([
   'retryJitterPercent',
   'breakerFailureThreshold',
   'breakerCooldownMs',
+  'claimLeaseMs',
 ]);
 const STATE_KEYS: readonly string[] = Object.freeze(['schema', 'nextSequence', 'approvals']);
 const FAILURE_KEYS: readonly string[] = Object.freeze(['code', 'message']);
@@ -405,6 +426,8 @@ export interface SnapshotApprovalNotifyEndpointOptions {
   readonly events?: readonly SnapshotApprovalNotifyEvent[];
   /** Per-attempt timeout in milliseconds; defaults to the notify timeout. */
   readonly timeoutMs?: number;
+  /** Maximum concurrent in-flight deliveries to this endpoint; defaults to the notify limit. */
+  readonly maxConcurrent?: number;
 }
 
 /** Validated webhook endpoint with defaults resolved. */
@@ -413,6 +436,7 @@ export interface ResolvedSnapshotApprovalNotifyEndpoint {
   readonly url: string;
   readonly secret: string | null;
   readonly timeoutMs: number;
+  readonly maxConcurrent: number;
   readonly events: readonly SnapshotApprovalNotifyEvent[];
 }
 
@@ -424,6 +448,8 @@ export interface SnapshotApprovalNotifyOptions {
   readonly secret?: string | null;
   /** Per-attempt timeout in milliseconds. */
   readonly timeoutMs?: number;
+  /** Default maximum concurrent in-flight deliveries per endpoint. */
+  readonly maxConcurrent?: number;
   /** Total delivery attempts before giving up. */
   readonly maxAttempts?: number;
   /** Event-routed webhook endpoints; replaces `url` and `secret`. */
@@ -435,6 +461,7 @@ export interface ResolvedSnapshotApprovalNotifyOptions {
   readonly url: string;
   readonly secret: string | null;
   readonly timeoutMs: number;
+  readonly maxConcurrent: number;
   readonly maxAttempts: number;
   readonly endpoints: readonly ResolvedSnapshotApprovalNotifyEndpoint[];
 }
@@ -473,6 +500,8 @@ export interface SnapshotApprovalOutboxOptions {
   readonly breakerFailureThreshold?: number;
   /** Time an open endpoint circuit breaker stays open before probing, in milliseconds. */
   readonly breakerCooldownMs?: number;
+  /** Lease duration of an in-flight delivery claim in milliseconds. */
+  readonly claimLeaseMs?: number;
 }
 
 /** Validated outbox policy with defaults resolved. */
@@ -484,6 +513,7 @@ export interface ResolvedSnapshotApprovalOutboxOptions {
   readonly retryJitterPercent: number;
   readonly breakerFailureThreshold: number;
   readonly breakerCooldownMs: number;
+  readonly claimLeaseMs: number;
 }
 
 /** Approval options accepted by `createNovaServer`. */
@@ -1102,9 +1132,27 @@ function parseNotifyEndpointEvents(raw: unknown, path: string): readonly Snapsho
   return Object.freeze(events);
 }
 
+function parseNotifyMaxConcurrent(raw: unknown, path: string): number {
+  if (raw === undefined) return DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT;
+  if (
+    !isIntegerInRange(
+      raw,
+      MIN_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT,
+      MAX_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT,
+    )
+  ) {
+    throw new ConfigError(
+      path,
+      `must be an integer in [${MIN_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT}, ${MAX_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT}]`,
+    );
+  }
+  return raw;
+}
+
 function parseNotifyEndpoint(
   raw: unknown,
   defaultTimeoutMs: number,
+  defaultMaxConcurrent: number,
   seen: Set<string>,
 ): ResolvedSnapshotApprovalNotifyEndpoint {
   const path = 'snapshotApprovals.notify.endpoints';
@@ -1123,12 +1171,17 @@ function parseNotifyEndpoint(
   const url = parseNotifyUrl(raw['url'], `${path}.url`);
   const secret = parseNotifySecret(raw['secret'], `${path}.secret`);
   const timeoutMs = parseNotifyTimeoutMs(raw['timeoutMs'], `${path}.timeoutMs`, defaultTimeoutMs);
+  const rawMaxConcurrent = raw['maxConcurrent'];
+  const maxConcurrent =
+    rawMaxConcurrent === undefined
+      ? defaultMaxConcurrent
+      : parseNotifyMaxConcurrent(rawMaxConcurrent, `${path}.maxConcurrent`);
   const rawEvents = raw['events'];
   const events =
     rawEvents === undefined
       ? SNAPSHOT_APPROVAL_NOTIFY_EVENTS
       : parseNotifyEndpointEvents(rawEvents, `${path}.events`);
-  return Object.freeze({ id, url, secret, timeoutMs, events });
+  return Object.freeze({ id, url, secret, timeoutMs, maxConcurrent, events });
 }
 
 function parseSnapshotApprovalNotifyOptions(
@@ -1145,6 +1198,10 @@ function parseSnapshotApprovalNotifyOptions(
     raw['timeoutMs'],
     'snapshotApprovals.notify.timeoutMs',
     DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+  );
+  const maxConcurrent = parseNotifyMaxConcurrent(
+    raw['maxConcurrent'],
+    'snapshotApprovals.notify.maxConcurrent',
   );
   let maxAttempts = DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS;
   const rawAttempts = raw['maxAttempts'];
@@ -1182,12 +1239,15 @@ function parseSnapshotApprovalNotifyOptions(
       );
     }
     const seen = new Set<string>();
-    const endpoints = rawEndpoints.map((entry) => parseNotifyEndpoint(entry, timeoutMs, seen));
+    const endpoints = rawEndpoints.map((entry) =>
+      parseNotifyEndpoint(entry, timeoutMs, maxConcurrent, seen),
+    );
     const first = endpoints[0]!;
     return Object.freeze({
       url: first.url,
       secret: first.secret,
       timeoutMs: first.timeoutMs,
+      maxConcurrent: first.maxConcurrent,
       maxAttempts,
       endpoints: Object.freeze(endpoints),
     });
@@ -1199,12 +1259,14 @@ function parseSnapshotApprovalNotifyOptions(
     url,
     secret,
     timeoutMs,
+    maxConcurrent,
     events: SNAPSHOT_APPROVAL_NOTIFY_EVENTS,
   });
   return Object.freeze({
     url,
     secret,
     timeoutMs,
+    maxConcurrent,
     maxAttempts,
     endpoints: Object.freeze([endpoint]),
   });
@@ -1347,6 +1409,23 @@ function parseSnapshotApprovalOutboxOptions(
     }
     breakerCooldownMs = rawCooldown;
   }
+  let claimLeaseMs = DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS;
+  const rawLease = raw['claimLeaseMs'];
+  if (rawLease !== undefined) {
+    if (
+      !isIntegerInRange(
+        rawLease,
+        MIN_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS,
+        MAX_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS,
+      )
+    ) {
+      throw new ConfigError(
+        'snapshotApprovals.outbox.claimLeaseMs',
+        `must be an integer in [${MIN_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS}, ${MAX_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS}]`,
+      );
+    }
+    claimLeaseMs = rawLease;
+  }
   return Object.freeze({
     maxAttempts,
     retryBaseMs,
@@ -1355,6 +1434,7 @@ function parseSnapshotApprovalOutboxOptions(
     retryJitterPercent,
     breakerFailureThreshold,
     breakerCooldownMs,
+    claimLeaseMs,
   });
 }
 

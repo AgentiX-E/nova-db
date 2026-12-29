@@ -1102,6 +1102,10 @@ test('workbench storage approval deliveries display automatic flush scheduler st
       await page.locator('#storage-outbox-breakers').textContent(),
       'Breakers: default: closed (1 consecutive failures)',
     );
+    assert.equal(
+      await page.locator('#storage-outbox-concurrency').textContent(),
+      'Concurrency: default 0/4',
+    );
     assert.match(
       (await page.locator('#storage-outbox').textContent()) ?? '',
       /d1 \| requested \| a1 \| pending \| attempts 1/,
@@ -1156,6 +1160,10 @@ test('workbench storage approval deliveries display automatic flush scheduler st
                 blocked: true,
               },
             ],
+            concurrency: [
+              { endpointId: 'audit', maxConcurrent: 2, inFlight: 0 },
+              { endpointId: 'ops', maxConcurrent: 4, inFlight: 2 },
+            ],
           },
         }),
       });
@@ -1190,6 +1198,10 @@ test('workbench storage approval deliveries display automatic flush scheduler st
       'Breakers: audit: healthy | ops: closed (2 consecutive failures) | legacy: open until 2026-12-29T00:00:05.000Z (4 consecutive failures)',
     );
     assert.equal(
+      await page.locator('#storage-outbox-concurrency').textContent(),
+      'Concurrency: audit 0/2 | ops 2/4',
+    );
+    assert.equal(
       await page.locator('#storage-outbox-metrics').textContent(),
       'Metrics: 2 pending, 1 due, 1 in flight, 2 delivered, 1 dead | latency avg 300 ms (min 120, max 480) | oldest pending 900 ms',
     );
@@ -1208,6 +1220,34 @@ test('workbench storage approval deliveries display automatic flush scheduler st
       'Metrics: unavailable.',
     );
     await page.unroute('**/snapshots/approvals/outbox/metrics');
+
+    await page.route('**/snapshots/approvals/outbox/scheduler', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          code: 'OK',
+          results: {
+            autoFlushMs: null,
+            runs: 0,
+            lastRunAt: null,
+            lastResult: null,
+            lastError: null,
+          },
+        }),
+      });
+    });
+    await page.click('#storage-refresh');
+    await page.waitForSelector('#storage-status[data-state="ready"]');
+    assert.equal(
+      await page.locator('#storage-outbox-concurrency').textContent(),
+      'Concurrency: unavailable.',
+    );
+    assert.equal(
+      await page.locator('#storage-outbox-breakers').textContent(),
+      'Breakers: unavailable.',
+    );
+    await page.unroute('**/snapshots/approvals/outbox/scheduler');
 
     await page.route('**/snapshots/approvals/outbox/scheduler', async (route) => {
       await route.fulfill({

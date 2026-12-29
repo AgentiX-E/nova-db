@@ -8,12 +8,15 @@ import { join } from 'node:path';
 import { ConfigError, NovaError } from '../src/errors.ts';
 import {
   DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
+  DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT,
   DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
   DEFAULT_SNAPSHOT_APPROVAL_QUORUM,
   DEFAULT_SNAPSHOT_APPROVAL_TTL_MS,
   MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
   MAX_SNAPSHOT_APPROVAL_NOTIFY_ENDPOINTS,
+  MAX_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT,
   MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+  MIN_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT,
   MAX_SNAPSHOT_APPROVAL_QUORUM,
   MAX_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS,
   MAX_SNAPSHOT_APPROVAL_TTL_MS,
@@ -54,11 +57,13 @@ function notifyOptions(
   secret: string | null,
   timeoutMs: number,
   maxAttempts: number,
+  maxConcurrent = 4,
 ): ResolvedSnapshotApprovalNotifyOptions {
   return Object.freeze({
     url,
     secret,
     timeoutMs,
+    maxConcurrent,
     maxAttempts,
     endpoints: Object.freeze([
       Object.freeze({
@@ -66,6 +71,7 @@ function notifyOptions(
         url,
         secret,
         timeoutMs,
+        maxConcurrent,
         events: SNAPSHOT_APPROVAL_NOTIFY_EVENTS,
       }),
     ]),
@@ -440,6 +446,45 @@ test('parseSnapshotApprovalsOptions resolves quorum and webhook options', () => 
       }),
     'snapshotApprovals.notify.maxAttempts',
   );
+  const bounded = parseSnapshotApprovalsOptions({
+    notify: {
+      url: 'https://hooks.example.com/bounded',
+      maxConcurrent: MIN_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT,
+    },
+  });
+  assert.equal(DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT, 4);
+  assert.equal(bounded.notify?.maxConcurrent, MIN_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT);
+  assert.equal(
+    bounded.notify?.endpoints[0]?.maxConcurrent,
+    MIN_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT,
+  );
+  assert.deepEqual(
+    parseSnapshotApprovalsOptions({
+      notify: { url: 'https://hooks.example.com/top', maxConcurrent: MAX_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT },
+    }).notify,
+    notifyOptions(
+      'https://hooks.example.com/top',
+      null,
+      DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+      DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
+      MAX_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT,
+    ),
+  );
+  for (const maxConcurrent of [
+    MIN_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT - 1,
+    MAX_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT + 1,
+    1.5,
+    '4',
+    null,
+  ]) {
+    expectConfigError(
+      () =>
+        parseSnapshotApprovalsOptions({
+          notify: { url: 'http://127.0.0.1:9/hook', maxConcurrent: maxConcurrent as number },
+        }),
+      'snapshotApprovals.notify.maxConcurrent',
+    );
+  }
 });
 
 test('SnapshotApprovalCatalog collects votes to the configured quorum', () => {
@@ -2340,6 +2385,7 @@ test('parseSnapshotApprovalsOptions routes events across multiple webhook endpoi
     url: 'https://ops.example.com/hook',
     secret: 'ops-secret',
     timeoutMs: 500,
+    maxConcurrent: 4,
     maxAttempts: 2,
     endpoints: [
       {
@@ -2347,6 +2393,7 @@ test('parseSnapshotApprovalsOptions routes events across multiple webhook endpoi
         url: 'https://ops.example.com/hook',
         secret: 'ops-secret',
         timeoutMs: 500,
+        maxConcurrent: 4,
         events: ['requested', 'completed'],
       },
       {
@@ -2354,6 +2401,7 @@ test('parseSnapshotApprovalsOptions routes events across multiple webhook endpoi
         url: 'https://audit.example.com/hook',
         secret: null,
         timeoutMs: 750,
+        maxConcurrent: 4,
         events: SNAPSHOT_APPROVAL_NOTIFY_EVENTS,
       },
     ],
@@ -2368,9 +2416,24 @@ test('parseSnapshotApprovalsOptions routes events across multiple webhook endpoi
       url: 'https://one.example.com/hook',
       secret: null,
       timeoutMs: DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+      maxConcurrent: 4,
       events: SNAPSHOT_APPROVAL_NOTIFY_EVENTS,
     },
   ]);
+  const routed = parseSnapshotApprovalsOptions({
+    notify: {
+      maxConcurrent: 2,
+      endpoints: [
+        { id: 'ops', url: 'https://ops.example.com/hook', maxConcurrent: 7 },
+        { id: 'audit', url: 'https://audit.example.com/hook' },
+      ],
+    },
+  });
+  assert.equal(routed.notify?.maxConcurrent, 7);
+  assert.deepEqual(
+    routed.notify?.endpoints.map((endpoint) => endpoint.maxConcurrent),
+    [7, 2],
+  );
   expectConfigError(
     () =>
       parseSnapshotApprovalsOptions({
@@ -2448,6 +2511,32 @@ test('parseSnapshotApprovalsOptions routes events across multiple webhook endpoi
       [{ id: 'ops', url: 'https://ops.example.com/hook', events: ['requested', 'requested'] }],
       'snapshotApprovals.notify.endpoints.events',
     ],
+    [
+      'zero maxConcurrent',
+      [{ id: 'ops', url: 'https://ops.example.com/hook', maxConcurrent: 0 }],
+      'snapshotApprovals.notify.endpoints.maxConcurrent',
+    ],
+    [
+      'excessive maxConcurrent',
+      [
+        {
+          id: 'ops',
+          url: 'https://ops.example.com/hook',
+          maxConcurrent: MAX_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT + 1,
+        },
+      ],
+      'snapshotApprovals.notify.endpoints.maxConcurrent',
+    ],
+    [
+      'fractional maxConcurrent',
+      [{ id: 'ops', url: 'https://ops.example.com/hook', maxConcurrent: 1.5 }],
+      'snapshotApprovals.notify.endpoints.maxConcurrent',
+    ],
+    [
+      'string maxConcurrent',
+      [{ id: 'ops', url: 'https://ops.example.com/hook', maxConcurrent: '4' }],
+      'snapshotApprovals.notify.endpoints.maxConcurrent',
+    ],
   ];
   for (const [label, endpoints, path] of badEndpoints) {
     const error = expectConfigError(
@@ -2476,6 +2565,7 @@ test('dispatchSnapshotApprovalNotification fans out to subscribed endpoints', as
     url: `${base}/ops`,
     secret: null,
     timeoutMs: 1_000,
+    maxConcurrent: 4,
     maxAttempts: 1,
     endpoints: Object.freeze([
       Object.freeze({
@@ -2483,6 +2573,7 @@ test('dispatchSnapshotApprovalNotification fans out to subscribed endpoints', as
         url: `${base}/ops`,
         secret: null,
         timeoutMs: 1_000,
+        maxConcurrent: 4,
         events: Object.freeze(['requested'] as const),
       }),
       Object.freeze({
@@ -2490,6 +2581,7 @@ test('dispatchSnapshotApprovalNotification fans out to subscribed endpoints', as
         url: `${base}/audit`,
         secret: null,
         timeoutMs: 1_000,
+        maxConcurrent: 4,
         events: SNAPSHOT_APPROVAL_NOTIFY_EVENTS,
       }),
     ]),
@@ -2515,6 +2607,7 @@ test('dispatchSnapshotApprovalNotification fans out to subscribed endpoints', as
             url: `${base}/ops`,
             secret: null,
             timeoutMs: 1_000,
+            maxConcurrent: 4,
             events: Object.freeze(['completed'] as const),
           }),
         ]),

@@ -116,6 +116,8 @@ import {
   parseSnapshotApprovalDecideBody,
   parseSnapshotApprovalsOptions,
   snapshotApprovalFailure,
+  type ResolvedSnapshotApprovalNotifyOptions,
+  type ResolvedSnapshotApprovalOutboxOptions,
   type SnapshotApprovalNotification,
   type SnapshotApprovalNotifyEvent,
   type SnapshotApprovalOperation,
@@ -134,14 +136,17 @@ import {
   SNAPSHOT_APPROVAL_OUTBOX_ID_PATTERN,
   SNAPSHOT_APPROVAL_OUTBOX_LIST_STATES,
   SnapshotApprovalOutbox,
-  deliverSnapshotApprovalEventToEndpoints,
+  attemptSnapshotApprovalDelivery,
+  enqueueSnapshotApprovalEventToEndpoints,
   flushDueSnapshotApprovalOutbox,
   flushSnapshotApprovalOutbox,
   replaySnapshotApprovalOutboxDelivery,
+  type SnapshotApprovalOutboxEndpointConcurrency,
   type SnapshotApprovalOutboxEndpointState,
   type SnapshotApprovalOutboxFlushResult,
   type SnapshotApprovalOutboxListState,
   type SnapshotApprovalOutboxQuery,
+  type SnapshotApprovalOutboxQueuedDelivery,
 } from './storage-snapshot-approval-outbox.ts';
 import { readWalFile } from '../store/wal.ts';
 import {
@@ -1271,6 +1276,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       : new SnapshotApprovalOutbox({
           file: join(config.dataDir, SNAPSHOT_APPROVAL_OUTBOX_FILE),
           nowMs: snapshotApprovals.nowMs,
+          claimLeaseMs: snapshotApprovals.outbox.claimLeaseMs,
         });
   const approvalOutboxRuntime =
     approvalOutbox === null ||
@@ -1740,45 +1746,97 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     if (recycled.length > 0) snapshotCatalog.removeAll(recycled);
     return { recycled, failed };
   };
-  const notifySnapshotApproval = async (
+  type SnapshotApprovalNotifyPlan =
+    | { readonly kind: 'none' }
+    | {
+        readonly kind: 'direct';
+        readonly event: SnapshotApprovalNotifyEvent;
+        readonly record: SnapshotApprovalRecord;
+        readonly notify: ResolvedSnapshotApprovalNotifyOptions;
+      }
+    | {
+        readonly kind: 'queued';
+        readonly event: SnapshotApprovalNotifyEvent;
+        readonly notify: ResolvedSnapshotApprovalNotifyOptions;
+        readonly outbox: SnapshotApprovalOutbox;
+        readonly policy: ResolvedSnapshotApprovalOutboxOptions;
+        readonly queued: readonly SnapshotApprovalOutboxQueuedDelivery[];
+      }
+    | { readonly kind: 'failed'; readonly notification: SnapshotApprovalNotification };
+  const snapshotApprovalNotifyFailure = (
+    event: SnapshotApprovalNotifyEvent,
+    thrown: unknown,
+  ): SnapshotApprovalNotification =>
+    Object.freeze({
+      event,
+      delivered: false,
+      attempts: 0,
+      status: null,
+      error: snapshotApprovalFailure(thrown).message,
+    });
+  // Durable queueing runs inside the approval ledger serialization so event
+  // order matches ledger order, while the network attempt runs after the lock
+  // is released so a slow webhook never blocks other approval decisions.
+  const planSnapshotApprovalNotify = (
     event: SnapshotApprovalNotifyEvent,
     record: SnapshotApprovalRecord,
-  ): Promise<SnapshotApprovalNotification | null> => {
-    if (snapshotApprovals.notify === null) return null;
-    if (approvalOutbox === null || snapshotApprovals.outbox === null) {
-      return dispatchSnapshotApprovalNotification(snapshotApprovals.notify, event, record);
+  ): SnapshotApprovalNotifyPlan => {
+    const notify = snapshotApprovals.notify;
+    if (notify === null) return { kind: 'none' };
+    const outbox = approvalOutbox;
+    const policy = snapshotApprovals.outbox;
+    if (outbox === null || policy === null) {
+      return { kind: 'direct', event, record, notify };
     }
     try {
-      const delivered = await deliverSnapshotApprovalEventToEndpoints(
-        approvalOutbox,
-        snapshotApprovals.notify,
-        snapshotApprovals.outbox,
+      return {
+        kind: 'queued',
         event,
-        record,
-      );
-      return delivered[0]?.notification ?? null;
+        notify,
+        outbox,
+        policy,
+        queued: enqueueSnapshotApprovalEventToEndpoints(outbox, notify, event, record),
+      };
     } catch (thrown) {
       // Outbox bookkeeping must never change a recorded approval outcome.
-      const failure = snapshotApprovalFailure(thrown);
-      return Object.freeze({
-        event,
-        delivered: false,
-        attempts: 0,
-        status: null,
-        error: failure.message,
-      });
+      return { kind: 'failed', notification: snapshotApprovalNotifyFailure(event, thrown) };
     }
   };
-  const snapshotApprovalGate = async (
+  const runSnapshotApprovalNotify = async (
+    plan: SnapshotApprovalNotifyPlan,
+  ): Promise<SnapshotApprovalNotification | null> => {
+    if (plan.kind === 'none') return null;
+    if (plan.kind === 'failed') return plan.notification;
+    if (plan.kind === 'direct') {
+      return dispatchSnapshotApprovalNotification(plan.notify, plan.event, plan.record);
+    }
+    try {
+      let first: SnapshotApprovalNotification | null = null;
+      for (const delivery of plan.queued) {
+        const attempted = await attemptSnapshotApprovalDelivery(
+          plan.outbox,
+          plan.notify,
+          plan.policy,
+          delivery.entry.tenant,
+          delivery.entry.deliveryId,
+        );
+        if (first === null) first = attempted.notification;
+      }
+      return first;
+    } catch (thrown) {
+      return snapshotApprovalNotifyFailure(plan.event, thrown);
+    }
+  };
+  const createSnapshotApprovalGate = (
     operation: SnapshotApprovalOperation,
     tenant: string,
     principal: string,
     snapshotId: string | null,
     targetLsn: number | null,
-  ): Promise<{
+  ): {
     readonly approval: SnapshotApprovalRecord;
-    readonly notification: SnapshotApprovalNotification | null;
-  } | null> => {
+    readonly plan: SnapshotApprovalNotifyPlan;
+  } | null => {
     if (!snapshotApprovals.operations.has(operation)) return null;
     const approval = approvalCatalog.create({
       tenant,
@@ -1788,8 +1846,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       requestedBy: principal,
       ttlMs: snapshotApprovals.ttlMs,
     });
-    const notification = await notifySnapshotApproval('requested', approval);
-    return { approval, notification };
+    return { approval, plan: planSnapshotApprovalNotify('requested', approval) };
   };
   let snapshotApprovalTail: Promise<void> = Promise.resolve();
   const serializeSnapshotApproval = <T>(task: () => Promise<T> | T): Promise<T> => {
@@ -1819,6 +1876,18 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             approvalOutboxRuntime.outbox.endpointState(endpoint.id),
           ),
         );
+  const approvalOutboxConcurrencyStatus = (): readonly SnapshotApprovalOutboxEndpointConcurrency[] =>
+    approvalOutboxRuntime === null
+      ? Object.freeze([])
+      : Object.freeze(
+          approvalOutboxRuntime.notify.endpoints.map((endpoint) =>
+            Object.freeze({
+              endpointId: endpoint.id,
+              maxConcurrent: endpoint.maxConcurrent,
+              inFlight: approvalOutboxRuntime.outbox.inFlightForEndpoint(endpoint.id),
+            }),
+          ),
+        );
   const approvalOutboxSchedulerStatus = (): {
     readonly autoFlushMs: number | null;
     readonly runs: number;
@@ -1828,6 +1897,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     readonly lastResult: SnapshotApprovalOutboxFlushResult | null;
     readonly lastError: string | null;
     readonly breakers: readonly SnapshotApprovalOutboxEndpointState[];
+    readonly concurrency: readonly SnapshotApprovalOutboxEndpointConcurrency[];
   } =>
     Object.freeze({
       autoFlushMs:
@@ -1842,6 +1912,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       lastResult: approvalOutboxSchedulerLastResult,
       lastError: approvalOutboxSchedulerLastError,
       breakers: approvalOutboxBreakerStatus(),
+      concurrency: approvalOutboxConcurrencyStatus(),
     });
   const runScheduledApprovalOutboxFlush = async (
     runtime: NonNullable<typeof approvalOutboxRuntime>,
@@ -1854,8 +1925,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     approvalOutboxSchedulerRuns += 1;
     approvalOutboxSchedulerLastRunAt = new Date(snapshotApprovals.nowMs()).toISOString();
     try {
-      const result = await serializeSnapshotApproval(() =>
-        flushDueSnapshotApprovalOutbox(runtime.outbox, runtime.notify, runtime.policy),
+      // Delivery attempts are coordinated by outbox claims, so they run
+      // outside the approval ledger serialization and never block decisions.
+      const result = await flushDueSnapshotApprovalOutbox(
+        runtime.outbox,
+        runtime.notify,
+        runtime.policy,
       );
       approvalOutboxSchedulerLastResult = result;
       approvalOutboxSchedulerLastError = null;
@@ -2689,23 +2764,27 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   router.add('POST', '/snapshots/approvals/sweep', async (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     requireEmptyBody(ctx.body);
-    const swept = await serializeSnapshotApproval(async () => {
+    const swept = await serializeSnapshotApproval(() => {
       const result = approvalCatalog.sweep(ctx.tenant);
-      const notifications: (SnapshotApprovalNotification | null)[] = [];
+      const plans: SnapshotApprovalNotifyPlan[] = [];
       for (const record of result.expired) {
-        notifications.push(await notifySnapshotApproval('expired', record));
+        plans.push(planSnapshotApprovalNotify('expired', record));
       }
       for (const record of result.reminders) {
-        notifications.push(await notifySnapshotApproval('reminder', record));
+        plans.push(planSnapshotApprovalNotify('reminder', record));
       }
-      return { result, notifications };
+      return { result, plans };
     });
+    const notifications: (SnapshotApprovalNotification | null)[] = [];
+    for (const plan of swept.plans) {
+      notifications.push(await runSnapshotApprovalNotify(plan));
+    }
     return {
       status: 200,
       results: {
         expired: swept.result.expired.map((record) => record.approvalId),
         reminders: swept.result.reminders.map((record) => record.approvalId),
-        notifications: swept.notifications,
+        notifications,
       },
       applied: engine.lsn,
     };
@@ -2755,13 +2834,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         applied: engine.lsn,
       };
     }
-    const flushed = await serializeSnapshotApproval(() =>
-      flushSnapshotApprovalOutbox(
-        approvalOutboxRuntime.outbox,
-        approvalOutboxRuntime.notify,
-        approvalOutboxRuntime.policy,
-        ctx.tenant,
-      ),
+    const flushed = await flushSnapshotApprovalOutbox(
+      approvalOutboxRuntime.outbox,
+      approvalOutboxRuntime.notify,
+      approvalOutboxRuntime.policy,
+      ctx.tenant,
     );
     return { status: 200, results: flushed, applied: engine.lsn };
   });
@@ -2781,14 +2858,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         deliveryId,
       });
     }
-    const replayed = await serializeSnapshotApproval(() =>
-      replaySnapshotApprovalOutboxDelivery(
-        approvalOutboxRuntime.outbox,
-        approvalOutboxRuntime.notify,
-        approvalOutboxRuntime.policy,
-        ctx.tenant,
-        deliveryId,
-      ),
+    const replayed = await replaySnapshotApprovalOutboxDelivery(
+      approvalOutboxRuntime.outbox,
+      approvalOutboxRuntime.notify,
+      approvalOutboxRuntime.policy,
+      ctx.tenant,
+      deliveryId,
     );
     return {
       status: 200,
@@ -2831,7 +2906,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         });
         return {
           record: voted,
-          notification: await notifySnapshotApproval('voted', voted),
+          plan: planSnapshotApprovalNotify('voted', voted),
         };
       }
       let settlement: SnapshotApprovalSettlement;
@@ -2855,12 +2930,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         : 'completed') as SnapshotApprovalNotifyEvent;
       return {
         record: decided,
-        notification: await notifySnapshotApproval(event, decided),
+        plan: planSnapshotApprovalNotify(event, decided),
       };
     });
+    const notification = await runSnapshotApprovalNotify(outcome.plan);
     return {
       status: 200,
-      results: { approval: outcome.record, notification: outcome.notification },
+      results: { approval: outcome.record, notification },
       applied: engine.lsn,
     };
   });
@@ -2869,7 +2945,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const body = parseSnapshotApprovalDecideBody(ctx.body);
     const approvalId = params.id!;
-    const outcome = await serializeSnapshotApproval(async () => {
+    const outcome = await serializeSnapshotApproval(() => {
       requireDecidableSnapshotApproval(ctx.tenant, approvalId, ctx.principal);
       const approval = approvalCatalog.decide({
         tenant: ctx.tenant,
@@ -2880,12 +2956,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       });
       return {
         approval,
-        notification: await notifySnapshotApproval('rejected', approval),
+        plan: planSnapshotApprovalNotify('rejected', approval),
       };
     });
+    const notification = await runSnapshotApprovalNotify(outcome.plan);
     return {
       status: 200,
-      results: { approval: outcome.approval, notification: outcome.notification },
+      results: { approval: outcome.approval, notification },
       applied: engine.lsn,
     };
   });
@@ -2903,10 +2980,15 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     requireEmptyBody(ctx.body);
     const gate = await serializeSnapshotApproval(() =>
-      snapshotApprovalGate('recycle', ctx.tenant, ctx.principal, null, null),
+      createSnapshotApprovalGate('recycle', ctx.tenant, ctx.principal, null, null),
     );
     if (gate !== null) {
-      return { status: 202, results: gate, applied: engine.lsn };
+      const notification = await runSnapshotApprovalNotify(gate.plan);
+      return {
+        status: 202,
+        results: { approval: gate.approval, notification },
+        applied: engine.lsn,
+      };
     }
     const results = await executeSnapshotRecycle(ctx.tenant);
     return { status: 200, results, applied: engine.lsn };
@@ -2972,10 +3054,15 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       assertSnapshotPitrTarget(request.targetLsn, descriptor.lsn, engine.lsn);
     }
     const gate = await serializeSnapshotApproval(() =>
-      snapshotApprovalGate('restore', ctx.tenant, ctx.principal, snapshotId, request.targetLsn),
+      createSnapshotApprovalGate('restore', ctx.tenant, ctx.principal, snapshotId, request.targetLsn),
     );
     if (gate !== null) {
-      return { status: 202, results: gate, applied: engine.lsn };
+      const notification = await runSnapshotApprovalNotify(gate.plan);
+      return {
+        status: 202,
+        results: { approval: gate.approval, notification },
+        applied: engine.lsn,
+      };
     }
     const results = await executeSnapshotRestore(ctx.tenant, snapshotId, request.targetLsn);
     return { status: 200, results, applied: results.applied };
@@ -2987,10 +3074,15 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const snapshotId = params.id!;
     assertSnapshotDeletable(ctx.tenant, snapshotId);
     const gate = await serializeSnapshotApproval(() =>
-      snapshotApprovalGate('delete', ctx.tenant, ctx.principal, snapshotId, null),
+      createSnapshotApprovalGate('delete', ctx.tenant, ctx.principal, snapshotId, null),
     );
     if (gate !== null) {
-      return { status: 202, results: gate, applied: engine.lsn };
+      const notification = await runSnapshotApprovalNotify(gate.plan);
+      return {
+        status: 202,
+        results: { approval: gate.approval, notification },
+        applied: engine.lsn,
+      };
     }
     const results = executeSnapshotDelete(ctx.tenant, snapshotId);
     return { status: 200, results, applied: results.applied };
