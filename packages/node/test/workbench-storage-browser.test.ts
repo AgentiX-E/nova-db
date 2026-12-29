@@ -1425,6 +1425,7 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
       intervalSeconds: 1,
       retention: { keepLast: 1 },
       retryPolicy: { maxRetries: 1, baseDelaySeconds: 1, maxDelaySeconds: 1 },
+      concurrencyPolicy: 'forbid',
     });
     assert.equal(schedule.status, 200, JSON.stringify(schedule.json));
     await new Promise((resolve) => setTimeout(resolve, 1100));
@@ -1462,7 +1463,15 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
         .count(),
       1,
     );
+    assert.match(
+      (await page.locator('#storage-schedules thead').textContent()) ?? '',
+      /Concurrency/,
+    );
     assert.match((await page.locator('#storage-schedules-body tr').first().textContent()) ?? '', /active/);
+    assert.match(
+      (await page.locator('#storage-schedules-body tr').first().textContent()) ?? '',
+      /forbid/,
+    );
     assert.match(
       (await page.locator('#storage-schedules-body tr').first().textContent()) ?? '',
       /20 ok \/ 20 failed/,

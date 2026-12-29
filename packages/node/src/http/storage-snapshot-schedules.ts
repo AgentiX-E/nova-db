@@ -24,10 +24,10 @@ import { SNAPSHOT_ID_PATTERN, type SnapshotCatalog } from './storage-snapshots.t
 export const SNAPSHOT_SCHEDULES_FILE = 'snapshot-schedules.json';
 
 /** Schema version written to the schedule metadata document. */
-export const SNAPSHOT_SCHEDULES_SCHEMA = 6;
+export const SNAPSHOT_SCHEDULES_SCHEMA = 7;
 
 /** Schema versions accepted when loading an existing schedule document. */
-export const SNAPSHOT_SCHEDULES_READABLE_SCHEMAS = Object.freeze([1, 2, 3, 4, 5, 6] as const);
+export const SNAPSHOT_SCHEDULES_READABLE_SCHEMAS = Object.freeze([1, 2, 3, 4, 5, 6, 7] as const);
 
 /** Schedule job identifiers are sequential `j<number>` values. */
 export const SNAPSHOT_SCHEDULE_JOB_ID_PATTERN = /^j[1-9][0-9]{0,11}$/;
@@ -49,6 +49,16 @@ export const DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT = 20;
 
 /** Default number of failed jobs retained per schedule. */
 export const DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT = 20;
+
+/** Closed set of concurrency policies for overlapping schedule runs. */
+export const SNAPSHOT_SCHEDULE_CONCURRENCY_POLICIES = Object.freeze([
+  'allow',
+  'forbid',
+  'replace',
+] as const);
+
+/** Default concurrency policy when a schedule does not declare one. */
+export const DEFAULT_SNAPSHOT_SCHEDULE_CONCURRENCY_POLICY = 'allow' as const;
 
 /** Largest retry attempt accepted for a schedule job chain. */
 export const MAX_SNAPSHOT_SCHEDULE_JOB_ATTEMPTS = 10;
@@ -130,6 +140,7 @@ export const SNAPSHOT_SCHEDULE_CREATE_BODY_KEYS = Object.freeze([
   'paused',
   'successfulJobsHistoryLimit',
   'failedJobsHistoryLimit',
+  'concurrencyPolicy',
 ] as const);
 
 /** Closed key set of a `POST /snapshots/retention` request body. */
@@ -244,7 +255,7 @@ const SCHEDULE_KEYS_V5: readonly string[] = Object.freeze([
   'lastError',
   'paused',
 ]);
-const SCHEDULE_KEYS: readonly string[] = Object.freeze([
+const SCHEDULE_KEYS_V6: readonly string[] = Object.freeze([
   'scheduleId',
   'tenant',
   'table',
@@ -261,6 +272,24 @@ const SCHEDULE_KEYS: readonly string[] = Object.freeze([
   'successfulJobsHistoryLimit',
   'failedJobsHistoryLimit',
 ]);
+const SCHEDULE_KEYS: readonly string[] = Object.freeze([
+  'scheduleId',
+  'tenant',
+  'table',
+  'intervalSeconds',
+  'retention',
+  'retryPolicy',
+  'createdAt',
+  'nextRunAt',
+  'lastRunAt',
+  'lastSnapshotId',
+  'lastStatus',
+  'lastError',
+  'paused',
+  'successfulJobsHistoryLimit',
+  'failedJobsHistoryLimit',
+  'concurrencyPolicy',
+]);
 const SCHEDULE_STATUSES: readonly string[] = Object.freeze(['pending', 'captured', 'failed']);
 const MAX_NAME_LENGTH = 256;
 const MAX_TENANT_LENGTH = 64;
@@ -276,6 +305,10 @@ export interface SnapshotRetentionPolicy {
 
 /** Lifecycle status of the latest schedule run. */
 export type SnapshotScheduleStatus = 'pending' | 'captured' | 'failed';
+
+/** Behaviour when a trigger arrives while a run of the same schedule is in flight. */
+export type SnapshotScheduleConcurrencyPolicy =
+  (typeof SNAPSHOT_SCHEDULE_CONCURRENCY_POLICIES)[number];
 
 /** Trigger that started one schedule job. */
 export type SnapshotScheduleJobTrigger = (typeof SNAPSHOT_SCHEDULE_JOB_TRIGGERS)[number];
@@ -377,6 +410,8 @@ export interface SnapshotSchedule {
   readonly successfulJobsHistoryLimit: number;
   /** Failed jobs retained for this schedule (0..20); pending retries are protected. */
   readonly failedJobsHistoryLimit: number;
+  /** How a trigger behaves while another run of this schedule is still in flight. */
+  readonly concurrencyPolicy: SnapshotScheduleConcurrencyPolicy;
 }
 
 /** Validated `POST /snapshots/schedules` request body. */
@@ -388,6 +423,7 @@ export interface SnapshotScheduleCreateRequest {
   readonly paused: boolean;
   readonly successfulJobsHistoryLimit: number;
   readonly failedJobsHistoryLimit: number;
+  readonly concurrencyPolicy: SnapshotScheduleConcurrencyPolicy;
 }
 
 /** Validated `POST /snapshots/retention` request body. */
@@ -620,6 +656,22 @@ function parseHistoryLimit(
   return raw;
 }
 
+function parseConcurrencyPolicy(
+  raw: unknown,
+  path: string,
+  fail: (detail: string) => never,
+): SnapshotScheduleConcurrencyPolicy {
+  if (
+    typeof raw !== 'string' ||
+    !(SNAPSHOT_SCHEDULE_CONCURRENCY_POLICIES as readonly string[]).includes(raw)
+  ) {
+    fail(
+      `${path} must be one of ${SNAPSHOT_SCHEDULE_CONCURRENCY_POLICIES.join(', ')}`,
+    );
+  }
+  return raw as SnapshotScheduleConcurrencyPolicy;
+}
+
 /** Validate the closed `POST /snapshots/schedules` request body. */
 export function parseSnapshotScheduleCreateBody(body: unknown): SnapshotScheduleCreateRequest {
   if (!isPlainObject(body)) invalid('request body must be a JSON object');
@@ -663,6 +715,11 @@ export function parseSnapshotScheduleCreateBody(body: unknown): SnapshotSchedule
     DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT,
     invalid,
   );
+  const rawConcurrencyPolicy = body['concurrencyPolicy'];
+  const concurrencyPolicy =
+    rawConcurrencyPolicy === undefined
+      ? DEFAULT_SNAPSHOT_SCHEDULE_CONCURRENCY_POLICY
+      : parseConcurrencyPolicy(rawConcurrencyPolicy, 'body.concurrencyPolicy', invalid);
   return Object.freeze({
     table,
     intervalSeconds,
@@ -671,6 +728,7 @@ export function parseSnapshotScheduleCreateBody(body: unknown): SnapshotSchedule
     paused,
     successfulJobsHistoryLimit,
     failedJobsHistoryLimit,
+    concurrencyPolicy,
   });
 }
 
@@ -792,13 +850,15 @@ function parsePersistedSchedule(
   if (!isPlainObject(raw)) stateCorrupt(`${path} must be an object`);
   rejectUnknownFields(
     raw,
-    schema >= 6
+    schema >= 7
       ? SCHEDULE_KEYS
-      : schema >= 5
-        ? SCHEDULE_KEYS_V5
-        : schema >= 3
-          ? SCHEDULE_KEYS_V4
-          : SCHEDULE_KEYS_V2,
+      : schema >= 6
+        ? SCHEDULE_KEYS_V6
+        : schema >= 5
+          ? SCHEDULE_KEYS_V5
+          : schema >= 3
+            ? SCHEDULE_KEYS_V4
+            : SCHEDULE_KEYS_V2,
     path,
     stateCorrupt,
   );
@@ -898,6 +958,18 @@ function parsePersistedSchedule(
       stateCorrupt,
     );
   }
+  let concurrencyPolicy: SnapshotScheduleConcurrencyPolicy =
+    DEFAULT_SNAPSHOT_SCHEDULE_CONCURRENCY_POLICY;
+  if (schema >= 7) {
+    if (!('concurrencyPolicy' in raw)) {
+      stateCorrupt(`${path}.concurrencyPolicy is required by schema ${schema}`);
+    }
+    concurrencyPolicy = parseConcurrencyPolicy(
+      raw['concurrencyPolicy'],
+      `${path}.concurrencyPolicy`,
+      stateCorrupt,
+    );
+  }
   if (lastStatus === 'pending') {
     if (lastRunAt !== null || lastSnapshotId !== null || lastError !== null) {
       stateCorrupt(`${path} pending schedule must not carry a run outcome`);
@@ -939,6 +1011,7 @@ function parsePersistedSchedule(
     paused,
     successfulJobsHistoryLimit,
     failedJobsHistoryLimit,
+    concurrencyPolicy,
   });
 }
 
@@ -1237,6 +1310,23 @@ function parseScheduleStateDocument(raw: unknown): ParsedScheduleState {
     schedules: Object.freeze(parsed),
     jobs: Object.freeze(jobs),
   };
+}
+
+/**
+ * Decide how a trigger behaves while `activeRuns` runs of the same schedule
+ * are still in flight: `allow` always starts, `forbid` skips when a run is
+ * active, and `replace` terminates active runs and starts the new one.
+ */
+export function evaluateSnapshotScheduleConcurrency(
+  policy: SnapshotScheduleConcurrencyPolicy,
+  activeRuns: number,
+):
+  | 'start'
+  | 'skip'
+  | 'replace' {
+  if (policy === 'allow') return 'start';
+  if (activeRuns <= 0) return 'start';
+  return policy === 'forbid' ? 'skip' : 'replace';
 }
 
 /** Validate the query string of `GET /snapshots/schedules/:id/jobs`. */
@@ -1569,6 +1659,35 @@ export class SnapshotScheduleCatalog {
   }
 
   /**
+   * Advance a due schedule past a skipped interval after a `forbid` skip:
+   * `nextRunAt` becomes one full interval after `nowMs`, while `lastRunAt`
+   * and the last outcome stay untouched.
+   */
+  rescheduleSkippedRun(
+    tenant: string,
+    scheduleId: string,
+    nowMs: number,
+  ): SnapshotSchedule | null {
+    if (!Number.isFinite(nowMs)) {
+      invalid('schedule skip clock must be a finite millisecond value');
+    }
+    const schedule = this.get(tenant, scheduleId);
+    if (schedule === null) return null;
+    const updated: SnapshotSchedule = Object.freeze({
+      ...schedule,
+      nextRunAt: new Date(nowMs + schedule.intervalSeconds * 1000).toISOString(),
+    });
+    this.#schedules.set(scheduleId, updated);
+    try {
+      this.#persist();
+    } catch (error) {
+      this.#schedules.set(scheduleId, schedule);
+      throw error;
+    }
+    return updated;
+  }
+
+  /**
    * Cancel the pending automatic retry of one failed job. The job itself stays
    * failed and remains manually retryable; the cancellation timestamp is
    * persisted so the timeline shows why no automatic retry will run.
@@ -1730,6 +1849,7 @@ export class SnapshotScheduleCatalog {
         paused: previous.paused,
         successfulJobsHistoryLimit: previous.successfulJobsHistoryLimit,
         failedJobsHistoryLimit: previous.failedJobsHistoryLimit,
+        concurrencyPolicy: previous.concurrencyPolicy,
       });
     }
     const previousJobs = this.#jobs;

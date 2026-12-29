@@ -183,6 +183,8 @@ export const STORAGE_EVENT_TYPES = Object.freeze([
   'schedule.retry_cancelled',
   'schedule.paused',
   'schedule.resumed',
+  'schedule.run_skipped',
+  'schedule.run_replaced',
   'approval.requested',
   'approval.voted',
   'approval.approved',

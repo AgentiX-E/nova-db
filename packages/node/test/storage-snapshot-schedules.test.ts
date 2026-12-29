@@ -9,6 +9,7 @@ import {
   type SnapshotDescriptor,
 } from '../src/http/storage-snapshots.ts';
 import {
+  DEFAULT_SNAPSHOT_SCHEDULE_CONCURRENCY_POLICY,
   DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT,
   DEFAULT_SNAPSHOT_SCHEDULE_JOB_LIMIT,
   DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT,
@@ -32,10 +33,12 @@ import {
   MIN_SNAPSHOT_TICK_INTERVAL_MS,
   SNAPSHOT_SCHEDULES_FILE,
   SNAPSHOT_SCHEDULES_SCHEMA,
+  SNAPSHOT_SCHEDULE_CONCURRENCY_POLICIES,
   SNAPSHOT_SCHEDULE_JOB_TRIGGERS,
   SnapshotScheduleCatalog,
   applySnapshotRetention,
   describeSnapshotScheduleFailure,
+  evaluateSnapshotScheduleConcurrency,
   parseSnapshotRetentionBody,
   parseSnapshotScheduleCreateBody,
   parseSnapshotScheduleJobsQuery,
@@ -94,6 +97,7 @@ function scheduleRecord(overrides: Partial<SnapshotSchedule> = {}): SnapshotSche
     paused: false,
     successfulJobsHistoryLimit: 20,
     failedJobsHistoryLimit: 20,
+    concurrencyPolicy: 'allow',
     ...overrides,
   };
 }
@@ -115,6 +119,7 @@ function rawPending(overrides: Record<string, unknown> = {}): Record<string, unk
     paused: false,
     successfulJobsHistoryLimit: 20,
     failedJobsHistoryLimit: 20,
+    concurrencyPolicy: 'allow',
     ...overrides,
   };
 }
@@ -141,6 +146,7 @@ function rawStateV1(schedules: unknown[], nextSequence = 2): Record<string, unkn
       delete copy['paused'];
       delete copy['successfulJobsHistoryLimit'];
       delete copy['failedJobsHistoryLimit'];
+      delete copy['concurrencyPolicy'];
       return copy;
     }),
   };
@@ -208,7 +214,19 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
     paused: false,
     successfulJobsHistoryLimit: DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT,
     failedJobsHistoryLimit: DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT,
+    concurrencyPolicy: DEFAULT_SNAPSHOT_SCHEDULE_CONCURRENCY_POLICY,
   });
+  for (const policy of SNAPSHOT_SCHEDULE_CONCURRENCY_POLICIES) {
+    assert.equal(
+      parseSnapshotScheduleCreateBody({
+        table: 'orders',
+        intervalSeconds: 60,
+        retention: { keepLast: 1 },
+        concurrencyPolicy: policy,
+      }).concurrencyPolicy,
+      policy,
+    );
+  }
   assert.equal(
     parseSnapshotScheduleCreateBody({
       table: 'orders',
@@ -355,6 +373,9 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
       retention: { keepLast: 1 },
       retryPolicy: { maxRetries: 2, baseDelaySeconds: 1, maxDelaySeconds: 2, extra: 1 },
     },
+    { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, concurrencyPolicy: null },
+    { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, concurrencyPolicy: 'ALLOW' },
+    { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, concurrencyPolicy: 1 },
   ];
   for (const input of invalidInputs) {
     expectSyncError(
@@ -707,7 +728,7 @@ test('SnapshotScheduleCatalog rejects corrupt state and rolls back failed writes
     expectCorrupt(null);
     expectCorrupt([]);
     expectCorrupt({ ...rawState([]), extra: true });
-    expectCorrupt({ ...rawState([]), schema: 7 });
+    expectCorrupt({ ...rawState([]), schema: 8 });
     expectCorrupt({ ...rawState([]), schema: '1' });
     expectCorrupt({ ...rawStateV1([]), jobs: [] });
     expectCorrupt({ ...rawStateV1([]), nextJobSequence: 1 });
@@ -1344,6 +1365,7 @@ function stripPaused(schedules: unknown[]): unknown[] {
     delete copy['paused'];
     delete copy['successfulJobsHistoryLimit'];
     delete copy['failedJobsHistoryLimit'];
+    delete copy['concurrencyPolicy'];
     return copy;
   });
 }
@@ -1354,8 +1376,33 @@ function stripHistoryQuota(schedules: unknown[]): unknown[] {
     const copy = { ...(schedule as Record<string, unknown>) };
     delete copy['successfulJobsHistoryLimit'];
     delete copy['failedJobsHistoryLimit'];
+    delete copy['concurrencyPolicy'];
     return copy;
   });
+}
+
+function stripConcurrencyPolicy(schedules: unknown[]): unknown[] {
+  return schedules.map((schedule) => {
+    if (typeof schedule !== 'object' || schedule === null) return schedule;
+    const copy = { ...(schedule as Record<string, unknown>) };
+    delete copy['concurrencyPolicy'];
+    return copy;
+  });
+}
+
+function rawStateV6(
+  schedules: unknown[],
+  jobs: unknown[] = [],
+  nextSequence = 2,
+  nextJobSequence = 1,
+): Record<string, unknown> {
+  return {
+    schema: 6,
+    nextSequence,
+    nextJobSequence,
+    schedules: stripConcurrencyPolicy(schedules),
+    jobs,
+  };
 }
 
 function rawStateV5(
@@ -2370,6 +2417,110 @@ test('SnapshotScheduleCatalog migrates schema 5 quota defaults and rejects bad q
         jobs: [...capturedJobs(2), ...failedJobs(2, 2)],
       }),
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('evaluateSnapshotScheduleConcurrency resolves allow, forbid and replace decisions', () => {
+  assert.equal(evaluateSnapshotScheduleConcurrency('allow', 0), 'start');
+  assert.equal(evaluateSnapshotScheduleConcurrency('allow', 3), 'start');
+  assert.equal(evaluateSnapshotScheduleConcurrency('forbid', 0), 'start');
+  assert.equal(evaluateSnapshotScheduleConcurrency('forbid', 1), 'skip');
+  assert.equal(evaluateSnapshotScheduleConcurrency('replace', 0), 'start');
+  assert.equal(evaluateSnapshotScheduleConcurrency('replace', 2), 'replace');
+  assert.deepEqual([...SNAPSHOT_SCHEDULE_CONCURRENCY_POLICIES], ['allow', 'forbid', 'replace']);
+  assert.equal(DEFAULT_SNAPSHOT_SCHEDULE_CONCURRENCY_POLICY, 'allow');
+});
+
+test('SnapshotScheduleCatalog reschedules a skipped run and rolls back on write failure', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-skip-'));
+  try {
+    const file = join(root, SNAPSHOT_SCHEDULES_FILE);
+    const catalog = new SnapshotScheduleCatalog({ file });
+    catalog.nextScheduleId();
+    catalog.add(scheduleRecord({ concurrencyPolicy: 'forbid' }));
+    expectSyncError(
+      () => catalog.rescheduleSkippedRun('acme', 'c1', Number.NaN),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+    assert.equal(catalog.rescheduleSkippedRun('acme', 'c9', BASE_MS), null);
+    assert.equal(catalog.rescheduleSkippedRun('beta', 'c1', BASE_MS), null);
+    assert.equal(catalog.rescheduleSkippedRun('acme', 'x1', BASE_MS), null);
+    const skipped = catalog.rescheduleSkippedRun('acme', 'c1', BASE_MS + 180_000);
+    assert.equal(skipped?.nextRunAt, iso(240_000));
+    assert.equal(skipped?.lastRunAt, null);
+    assert.equal(skipped?.lastStatus, 'pending');
+    assert.equal(skipped?.concurrencyPolicy, 'forbid');
+    const doc = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(doc['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
+    const stored = (doc['schedules'] as Record<string, unknown>[])[0]!;
+    assert.equal(stored['nextRunAt'], iso(240_000));
+    assert.equal(stored['concurrencyPolicy'], 'forbid');
+    const reloaded = new SnapshotScheduleCatalog({ file });
+    assert.equal(reloaded.get('acme', 'c1')?.nextRunAt, iso(240_000));
+    assert.equal(reloaded.get('acme', 'c1')?.concurrencyPolicy, 'forbid');
+    rmSync(root, { recursive: true, force: true });
+    expectSyncError(
+      () => catalog.rescheduleSkippedRun('acme', 'c1', BASE_MS + 300_000),
+      'E_SNAPSHOT_SCHEDULE_STATE_FAILED',
+      500,
+    );
+    assert.equal(catalog.get('acme', 'c1')?.nextRunAt, iso(240_000));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SnapshotScheduleCatalog preserves concurrency policy across mutations and migrations', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-concurrency-schema-'));
+  try {
+    const file = join(root, SNAPSHOT_SCHEDULES_FILE);
+    const legacy = rawStateV6([rawPending()]);
+    writeFileSync(file, JSON.stringify(legacy));
+    const migrated = new SnapshotScheduleCatalog({ file });
+    const loaded = migrated.get('acme', 'c1');
+    assert.equal(loaded?.concurrencyPolicy, DEFAULT_SNAPSHOT_SCHEDULE_CONCURRENCY_POLICY);
+    const recorded = migrated.recordJobRun(
+      'acme',
+      'c1',
+      BASE_MS,
+      { snapshotId: 's1' },
+      { trigger: 'manual' },
+    );
+    assert.equal(recorded.schedule?.concurrencyPolicy, 'allow');
+    assert.equal(migrated.pause('acme', 'c1').concurrencyPolicy, 'allow');
+    assert.equal(migrated.resume('acme', 'c1', BASE_MS + 1_000).concurrencyPolicy, 'allow');
+    const doc = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(doc['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
+    const stored = (doc['schedules'] as Record<string, unknown>[])[0]!;
+    assert.equal(stored['concurrencyPolicy'], 'allow');
+
+    for (const policy of SNAPSHOT_SCHEDULE_CONCURRENCY_POLICIES) {
+      writeFileSync(file, JSON.stringify(rawState([rawPending({ concurrencyPolicy: policy })])));
+      const valid = new SnapshotScheduleCatalog({ file });
+      assert.equal(valid.get('acme', 'c1')?.concurrencyPolicy, policy);
+    }
+
+    const expectCorrupt = (state: Record<string, unknown>): void => {
+      writeFileSync(file, JSON.stringify(state));
+      expectSyncError(
+        () => new SnapshotScheduleCatalog({ file }),
+        'E_SNAPSHOT_SCHEDULE_STATE_CORRUPT',
+        500,
+      );
+    };
+    const withoutPolicy = rawPending();
+    delete withoutPolicy['concurrencyPolicy'];
+    expectCorrupt(rawState([withoutPolicy]));
+    for (const bad of [null, 'ALLOW', 'parallel', 1, true, ['allow']]) {
+      expectCorrupt(rawState([rawPending({ concurrencyPolicy: bad })]));
+    }
+    const legacyWithPolicy = rawPending({ concurrencyPolicy: 'forbid' });
+    expectCorrupt({ ...rawStateV6([]), schedules: [legacyWithPolicy] });
+    const v5WithPolicy = rawPending({ concurrencyPolicy: 'replace' });
+    expectCorrupt({ ...rawStateV5([]), schedules: [v5WithPolicy] });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

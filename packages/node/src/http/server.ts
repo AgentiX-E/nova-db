@@ -88,6 +88,7 @@ import {
   SnapshotScheduleCatalog,
   applySnapshotRetention,
   describeSnapshotScheduleFailure,
+  evaluateSnapshotScheduleConcurrency,
   parseSnapshotRetentionBody,
   parseSnapshotScheduleCreateBody,
   parseSnapshotScheduleJobsQuery,
@@ -1596,81 +1597,169 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       bytes: descriptor.bytes,
     };
   };
+  interface ActiveScheduleRun {
+    readonly runId: string;
+    readonly startedAtMs: number;
+    readonly trigger: SnapshotScheduleJobTrigger;
+    readonly retryOf: string | null;
+    replaced: boolean;
+  }
+  const activeScheduleRuns = new Map<string, Set<ActiveScheduleRun>>();
+  let scheduleRunSequence = 1;
   const runSnapshotSchedule = async (
     schedule: SnapshotSchedule,
     nowMs: number,
     trigger: SnapshotScheduleJobTrigger = 'schedule',
     retryOf: string | null = null,
   ): Promise<SnapshotScheduleRunResult | null> => {
-    let snapshotId: string | null = null;
-    let retention: {
-      readonly deleted: readonly string[];
-      readonly skippedLocked: readonly string[];
-    } | null = null;
-    let failure: SnapshotScheduleRunError | null = null;
-    try {
-      const captured = await captureSnapshot(schedule.tenant, {
-        table: schedule.table,
-        lsn: engine.lsn,
-        chunks: null,
-        chunking: DEFAULT_SNAPSHOT_CHUNKING,
-        parentSnapshotId: undefined,
-      });
-      snapshotId = captured.snapshotId;
-      retention = applySnapshotRetention(
-        snapshotCatalog,
-        schedule.tenant,
-        schedule.table,
-        schedule.retention,
-        nowMs,
-      );
-    } catch (error) {
-      failure = describeSnapshotScheduleFailure(error);
-    }
-    const outcome: SnapshotScheduleRunOutcome =
-      failure === null
-        ? { snapshotId: snapshotId! }
-        : { error: `${failure.code}: ${failure.message}` };
-    const recorded = scheduleCatalog.recordJobRun(
-      schedule.tenant,
-      schedule.scheduleId,
-      nowMs,
-      outcome,
-      { trigger, retryOf, finishedAtMs: snapshotNow() },
+    const current = scheduleCatalog.get(schedule.tenant, schedule.scheduleId);
+    if (current === null) return null;
+    const key = `${current.tenant}\0${current.scheduleId}`;
+    const active = activeScheduleRuns.get(key);
+    const decision = evaluateSnapshotScheduleConcurrency(
+      current.concurrencyPolicy,
+      active?.size ?? 0,
     );
-    if (recorded.schedule === null || recorded.job === null) return null;
-    const updated = recorded.schedule;
-    const job = recorded.job;
-    const status: 'captured' | 'failed' = failure === null ? 'captured' : 'failed';
-    const label =
-      trigger === 'retry'
-        ? `Schedule ${schedule.scheduleId} job ${job.jobId} (retry attempt ${job.attempt})`
-        : trigger === 'auto'
-          ? `Schedule ${schedule.scheduleId} job ${job.jobId} (auto retry attempt ${job.attempt})`
-          : `Schedule ${schedule.scheduleId} job ${job.jobId}`;
-    storageEvents.record({
-      type: 'schedule.ran',
-      tenant: schedule.tenant,
-      subjectId: schedule.scheduleId,
-      summary:
+    if (decision === 'skip') {
+      if (trigger === 'manual' || trigger === 'retry') {
+        throw new NovaError(
+          'E_SNAPSHOT_SCHEDULE_RUN_IN_PROGRESS',
+          `snapshot schedule ${current.scheduleId} already has an active run`,
+        );
+      }
+      if (trigger === 'schedule') {
+        const rescheduled = scheduleCatalog.rescheduleSkippedRun(
+          current.tenant,
+          current.scheduleId,
+          nowMs,
+        )!;
+        storageEvents.record({
+          type: 'schedule.run_skipped',
+          tenant: current.tenant,
+          subjectId: current.scheduleId,
+          summary: `Schedule ${current.scheduleId} run skipped under concurrency policy forbid; next run at ${rescheduled.nextRunAt}`,
+        });
+      } else {
+        storageEvents.record({
+          type: 'schedule.run_skipped',
+          tenant: current.tenant,
+          subjectId: current.scheduleId,
+          summary: `Schedule ${current.scheduleId} automatic retry skipped under concurrency policy forbid`,
+        });
+      }
+      return null;
+    }
+    const runs = active ?? new Set<ActiveScheduleRun>();
+    if (active === undefined) activeScheduleRuns.set(key, runs);
+    if (decision === 'replace') {
+      for (const old of runs) {
+        old.replaced = true;
+        storageEvents.record({
+          type: 'schedule.run_replaced',
+          tenant: current.tenant,
+          subjectId: current.scheduleId,
+          summary: `Schedule ${current.scheduleId} run ${old.runId} was replaced by a newer ${trigger} trigger`,
+        });
+      }
+      runs.clear();
+    }
+    const token: ActiveScheduleRun = {
+      runId: `r${scheduleRunSequence}`,
+      startedAtMs: nowMs,
+      trigger,
+      retryOf,
+      replaced: false,
+    };
+    scheduleRunSequence += 1;
+    runs.add(token);
+    try {
+      let snapshotId: string | null = null;
+      let retention: {
+        readonly deleted: readonly string[];
+        readonly skippedLocked: readonly string[];
+      } | null = null;
+      let failure: SnapshotScheduleRunError | null = null;
+      let replaced = false;
+      try {
+        const captured = await captureSnapshot(current.tenant, {
+          table: current.table,
+          lsn: engine.lsn,
+          chunks: null,
+          chunking: DEFAULT_SNAPSHOT_CHUNKING,
+          parentSnapshotId: undefined,
+        });
+        if (token.replaced) {
+          replaced = true;
+        } else {
+          snapshotId = captured.snapshotId;
+          retention = applySnapshotRetention(
+            snapshotCatalog,
+            current.tenant,
+            current.table,
+            current.retention,
+            nowMs,
+          );
+        }
+      } catch (error) {
+        failure = describeSnapshotScheduleFailure(error);
+      }
+      if (replaced) {
+        if (trigger === 'manual' || trigger === 'retry') {
+          throw new NovaError(
+            'E_SNAPSHOT_SCHEDULE_RUN_REPLACED',
+            `snapshot schedule ${current.scheduleId} run was replaced by a newer run`,
+          );
+        }
+        return null;
+      }
+      const outcome: SnapshotScheduleRunOutcome =
         failure === null
-          ? `${label} captured snapshot ${snapshotId} for table ${schedule.table}`
-          : `${label} failed for table ${schedule.table}: ${failure.code}: ${failure.message}`,
-    });
-    return Object.freeze({
-      scheduleId: schedule.scheduleId,
-      table: schedule.table,
-      status,
-      snapshotId,
-      retention,
-      error: failure,
-      nextRunAt: updated.nextRunAt,
-      jobId: job.jobId,
-      attempt: job.attempt,
-      trigger: job.trigger,
-      retryOf: job.retryOf,
-      nextRetryAt: job.nextRetryAt,
-    });
+          ? { snapshotId: snapshotId! }
+          : { error: `${failure.code}: ${failure.message}` };
+      const recorded = scheduleCatalog.recordJobRun(
+        current.tenant,
+        current.scheduleId,
+        nowMs,
+        outcome,
+        { trigger, retryOf, finishedAtMs: snapshotNow() },
+      );
+      if (recorded.schedule === null || recorded.job === null) return null;
+      const updated = recorded.schedule;
+      const job = recorded.job;
+      const status: 'captured' | 'failed' = failure === null ? 'captured' : 'failed';
+      const label =
+        trigger === 'retry'
+          ? `Schedule ${current.scheduleId} job ${job.jobId} (retry attempt ${job.attempt})`
+          : trigger === 'auto'
+            ? `Schedule ${current.scheduleId} job ${job.jobId} (auto retry attempt ${job.attempt})`
+            : `Schedule ${current.scheduleId} job ${job.jobId}`;
+      storageEvents.record({
+        type: 'schedule.ran',
+        tenant: current.tenant,
+        subjectId: current.scheduleId,
+        summary:
+          failure === null
+            ? `${label} captured snapshot ${snapshotId} for table ${current.table}`
+            : `${label} failed for table ${current.table}: ${failure.code}: ${failure.message}`,
+      });
+      return Object.freeze({
+        scheduleId: current.scheduleId,
+        table: current.table,
+        status,
+        snapshotId,
+        retention,
+        error: failure,
+        nextRunAt: updated.nextRunAt,
+        jobId: job.jobId,
+        attempt: job.attempt,
+        trigger: job.trigger,
+        retryOf: job.retryOf,
+        nextRetryAt: job.nextRetryAt,
+      });
+    } finally {
+      runs.delete(token);
+      if (runs.size === 0) activeScheduleRuns.delete(key);
+    }
   };
   let scheduleTickTail: Promise<void> = Promise.resolve();
   const executeDueSnapshotSchedules = (
@@ -2921,6 +3010,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       paused: request.paused,
       successfulJobsHistoryLimit: request.successfulJobsHistoryLimit,
       failedJobsHistoryLimit: request.failedJobsHistoryLimit,
+      concurrencyPolicy: request.concurrencyPolicy,
     });
     scheduleCatalog.add(schedule);
     storageEvents.record({

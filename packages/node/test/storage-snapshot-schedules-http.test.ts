@@ -1634,3 +1634,259 @@ test('snapshot schedule job history quotas trim successes and failures separatel
     await started.close();
   }
 });
+
+test('forbid concurrency policy rejects overlapping runs and skips due schedules and retries', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new HookBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(backend)]);
+  let clockMs = BASE_MS;
+  const started = await startServer({ registry, clock: () => clockMs, autoTickMs: null });
+  try {
+    await createTenant(started.base, 'beta');
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      concurrencyPolicy: 'forbid',
+      retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 60 },
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['concurrencyPolicy'], 'forbid');
+
+    backend.failUpload = true;
+    await seedRows(started.base, 'orders', [{ pk: 'b', value: { n: 2 } }]);
+    const first = await call(started.base, 'POST', '/snapshots/schedules/c1/run');
+    assertOk(first);
+    assert.equal(resultsOf(first)['status'], 'failed');
+    assert.equal(resultsOf(first)['jobId'], 'j1');
+    assert.equal(
+      resultsOf(first)['nextRetryAt'],
+      new Date(BASE_MS + 10_000).toISOString(),
+    );
+    backend.failUpload = false;
+
+    let hold = true;
+    let entered = false;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    backend.onUpload = async () => {
+      if (!hold) return;
+      entered = true;
+      await gate;
+    };
+    const active = call(started.base, 'POST', '/snapshots/schedules/c1/run');
+    await waitFor(async () => entered);
+
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c1/run'),
+      409,
+      'E_SNAPSHOT_SCHEDULE_RUN_IN_PROGRESS',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c1/jobs/j1/retry'),
+      409,
+      'E_SNAPSHOT_SCHEDULE_RUN_IN_PROGRESS',
+    );
+
+    clockMs = BASE_MS + 120_000;
+    const skippedTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(skippedTick);
+    assert.deepEqual(resultsOf(skippedTick)['runs'], []);
+    const afterSkip = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(afterSkip);
+    assert.equal(
+      resultsOf(afterSkip)['nextRunAt'],
+      new Date(BASE_MS + 180_000).toISOString(),
+    );
+    assert.equal(resultsOf(afterSkip)['lastRunAt'], new Date(BASE_MS).toISOString());
+
+    hold = false;
+    release();
+    const second = await active;
+    assertOk(second);
+    assert.equal(resultsOf(second)['jobId'], 'j2');
+    assert.equal(resultsOf(second)['status'], 'captured');
+
+    const skipHistory = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.run_skipped&limit=10',
+    );
+    assertOk(skipHistory);
+    const skippedEvents = resultsOf(skipHistory)['events'] as Record<string, unknown>[];
+    assert.equal(skippedEvents.length, 2);
+    assert.match(
+      String(skippedEvents[0]!['summary']),
+      /c1 run skipped under concurrency policy forbid; next run at /,
+    );
+    assert.match(
+      String(skippedEvents[1]!['summary']),
+      /c1 automatic retry skipped under concurrency policy forbid/,
+    );
+
+    await seedRows(started.base, 'orders', [{ pk: 'c', value: { n: 3 } }]);
+    clockMs = BASE_MS + 180_000;
+    const resumedTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(resumedTick);
+    const runs = resultsOf(resumedTick)['runs'] as Record<string, unknown>[];
+    assert.equal(runs.length, 2);
+    assert.equal(runs[0]!['jobId'], 'j3');
+    assert.equal(runs[0]!['status'], 'captured');
+    assert.equal(runs[0]!['trigger'], 'schedule');
+    assert.equal(runs[1]!['jobId'], 'j4');
+    assert.equal(runs[1]!['status'], 'captured');
+    assert.equal(runs[1]!['trigger'], 'auto');
+    assert.equal(runs[1]!['retryOf'], 'j1');
+  } finally {
+    await started.close();
+  }
+});
+
+test('replace concurrency policy terminates active runs while allow runs them concurrently', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new HookBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(backend)]);
+  let clockMs = BASE_MS;
+  const started = await startServer({ registry, clock: () => clockMs, autoTickMs: null });
+  try {
+    await createTenant(started.base, 'beta');
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const replacing = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      concurrencyPolicy: 'replace',
+    });
+    assertOk(replacing);
+    assert.equal(resultsOf(replacing)['concurrencyPolicy'], 'replace');
+
+    let hold = true;
+    let entered = false;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    backend.onUpload = async () => {
+      if (!hold) return;
+      entered = true;
+      await gate;
+    };
+    const first = call(started.base, 'POST', '/snapshots/schedules/c1/run');
+    await waitFor(async () => entered);
+    hold = false;
+    const second = await call(started.base, 'POST', '/snapshots/schedules/c1/run');
+    assertOk(second);
+    assert.equal(resultsOf(second)['jobId'], 'j1');
+    assert.equal(resultsOf(second)['status'], 'captured');
+    release();
+    assertProblem(
+      await first,
+      409,
+      'E_SNAPSHOT_SCHEDULE_RUN_REPLACED',
+    );
+
+    let jobs = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10');
+    assertOk(jobs);
+    assert.deepEqual(
+      (resultsOf(jobs)['jobs'] as Record<string, unknown>[]).map((job) => job['jobId']),
+      ['j1'],
+    );
+
+    // A scheduled tick run that is replaced afterwards finishes silently.
+    clockMs = BASE_MS + 60_000;
+    await seedRows(started.base, 'orders', [{ pk: 'b', value: { n: 2 } }]);
+    let tickHold = true;
+    let tickEntered = false;
+    let releaseTick: () => void = () => {};
+    const tickGate = new Promise<void>((resolve) => {
+      releaseTick = resolve;
+    });
+    backend.onUpload = async () => {
+      if (!tickHold) return;
+      tickEntered = true;
+      await tickGate;
+    };
+    const ticking = call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    await waitFor(async () => tickEntered);
+    tickHold = false;
+    const manual = await call(started.base, 'POST', '/snapshots/schedules/c1/run');
+    assertOk(manual);
+    assert.equal(resultsOf(manual)['jobId'], 'j2');
+    assert.equal(resultsOf(manual)['status'], 'captured');
+    releaseTick();
+    const ticked = await ticking;
+    assertOk(ticked);
+    assert.deepEqual(resultsOf(ticked)['runs'], []);
+
+    jobs = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10');
+    assertOk(jobs);
+    assert.deepEqual(
+      (resultsOf(jobs)['jobs'] as Record<string, unknown>[]).map((job) => job['jobId']),
+      ['j2', 'j1'],
+    );
+    const replacedHistory = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.run_replaced&limit=10',
+    );
+    assertOk(replacedHistory);
+    const replacedEvents = resultsOf(replacedHistory)['events'] as Record<string, unknown>[];
+    assert.equal(replacedEvents.length, 2);
+    assert.match(
+      String(replacedEvents[0]!['summary']),
+      /c1 run r1 was replaced by a newer manual trigger/,
+    );
+    assert.match(
+      String(replacedEvents[1]!['summary']),
+      /c1 run r3 was replaced by a newer manual trigger/,
+    );
+
+    const allowing = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+    });
+    assertOk(allowing);
+    assert.equal(resultsOf(allowing)['scheduleId'], 'c2');
+    assert.equal(resultsOf(allowing)['concurrencyPolicy'], 'allow');
+
+    await seedRows(started.base, 'orders', [{ pk: 'd', value: { n: 4 } }]);
+    let allowHold = true;
+    let allowEntered = false;
+    let releaseAllow: () => void = () => {};
+    const allowGate = new Promise<void>((resolve) => {
+      releaseAllow = resolve;
+    });
+    backend.onUpload = async () => {
+      if (!allowHold) return;
+      allowEntered = true;
+      await allowGate;
+    };
+    const allowFirst = call(started.base, 'POST', '/snapshots/schedules/c2/run');
+    await waitFor(async () => allowEntered);
+    allowHold = false;
+    const allowSecond = await call(started.base, 'POST', '/snapshots/schedules/c2/run');
+    assertOk(allowSecond);
+    assert.equal(resultsOf(allowSecond)['jobId'], 'j3');
+    assert.equal(resultsOf(allowSecond)['status'], 'captured');
+    releaseAllow();
+    const allowFirstResult = await allowFirst;
+    assertOk(allowFirstResult);
+    assert.equal(resultsOf(allowFirstResult)['jobId'], 'j4');
+    assert.equal(resultsOf(allowFirstResult)['status'], 'captured');
+
+    const allowedJobs = await call(started.base, 'GET', '/snapshots/schedules/c2/jobs?limit=10');
+    assertOk(allowedJobs);
+    assert.deepEqual(
+      (resultsOf(allowedJobs)['jobs'] as Record<string, unknown>[]).map((job) => job['jobId']),
+      ['j4', 'j3'],
+    );
+  } finally {
+    await started.close();
+  }
+});
