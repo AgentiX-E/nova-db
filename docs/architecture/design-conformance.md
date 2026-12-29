@@ -12429,6 +12429,58 @@ document faces over committed ontology records, with an `ontology` startup block
   and protocol E2E CI gates, RIF entailment, the G8 leaderboard, automatic default back-feeding and the npm release
   remain open.
 
+## D-N6ew corrections (Approval webhook delivery decoupled from the approval lock, endpoint concurrency limits and expiring claim leases)
+
+- **Scope.** `packages/node/src/http/storage-snapshot-approvals.ts` adds
+  `DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT` (4), `MIN_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT` (1),
+  `MAX_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT` (32), `DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS` (60000),
+  `MIN_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS` (1000) and `MAX_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS`
+  (3600000), accepts `notify.maxConcurrent` and `endpoints[].maxConcurrent` plus `outbox.claimLeaseMs`, and exposes
+  `maxConcurrent` on resolved endpoints and notify options. `packages/node/src/http/storage-snapshot-approval-outbox.ts`
+  turns in-flight claims into expiring leases (`claimLeaseMs` on the outbox options), adds the optional
+  `maxConcurrent` budget to `claim`, adds `inFlightForEndpoint`, and splits delivery into
+  `enqueueSnapshotApprovalEventToEndpoints` (durable queueing only) and `attemptSnapshotApprovalDelivery` (one
+  network attempt); the existing deliver and replay functions compose those steps. `packages/node/src/http/server.ts`
+  queues approval events inside `serializeSnapshotApproval` and runs webhook attempts after the lock is released,
+  removes the approval ledger serialization from flushes and replays, and reports `concurrency` from
+  `GET /snapshots/approvals/outbox/scheduler`. `packages/node/src/index.ts` exports the new constants, functions and
+  types (`SnapshotApprovalOutboxQueuedDelivery`, `SnapshotApprovalOutboxEndpointConcurrency`); the Workbench adds
+  `#storage-outbox-concurrency`.
+- **Semantics and boundaries.** `notify.maxConcurrent` defaults to 4 and must be an integer in [1, 32];
+  `endpoints[].maxConcurrent` defaults to the resolved notify value and must be an integer in [1, 32]; the resolved
+  notify options mirror the first endpoint, matching `timeoutMs`. `outbox.claimLeaseMs` defaults to 60000 and must be
+  an integer in [1000, 3600000]. A claim records `now + claimLeaseMs`; claims with an expiry at or before the current
+  clock are pruned before `claim`, `inFlight`, `metrics`, `inFlightForEndpoint` and endpoint concurrency views, so an
+  abandoned attempt cannot block a delivery forever. `claim(tenant, deliveryId, maxConcurrent)` answers `null` when
+  the delivery is missing, foreign, settled, already claimed, not yet due, or when its endpoint already holds
+  `maxConcurrent` active claims; the budget only counts active claims of the same endpoint. `attemptSnapshotApprovalDelivery`
+  validates tenant and delivery identifiers (`400 E_VALIDATION_FAILED`), answers `404 E_NOT_FOUND` for an unknown
+  delivery and `400 E_VALIDATION_FAILED` for a delivery whose endpoint is not configured, and otherwise keeps the
+  entry pending with `attempts: 0` when the endpoint circuit is open, the endpoint is at its concurrency limit
+  (`endpoint <id> concurrency limit reached`) or the delivery is already in flight (`delivery <id> is already in
+  flight`); the claim is always released in `finally`. Flushes skip unconfigured, blocked and saturated deliveries
+  without counting them as attempted. Approval events are enqueued while the ledger lock is held (so durable event
+  order matches ledger order), and every webhook attempt — immediate, replayed, manually flushed or scheduled — runs
+  after the lock is released, so a slow endpoint no longer blocks concurrent approval decisions, sweeps, flushes or
+  replays. `GET /snapshots/approvals/outbox/scheduler` reports `concurrency` as one
+  `{endpointId, maxConcurrent, inFlight}` object per configured endpoint in declaration order and `[]` when inert;
+  the Workbench shows `Concurrency: unavailable.`, `Concurrency: none.` or `<id> <inFlight>/<maxConcurrent>` entries.
+- **Tests and evidence.** `storage-snapshot-approvals.test.ts` 24 tests; `storage-snapshot-approval-outbox.test.ts`
+  20 tests; `storage-snapshot-approvals-http.test.ts` 19 tests; `workbench-storage-browser.test.ts` 6 tests;
+  `npm run verify` reports **1917** tests (1916 pass, 1 `psql` skip, 0 fail), 190/190 files at or above 95 percent on
+  all four dimensions (149 at 100 percent; `storage-snapshot-approval-outbox.ts` 100/100/100/100,
+  `storage-snapshot-approvals.ts` 100/100/100/100, `server.ts` 99.49/99.49/100/98.63), total lines 99.84 /
+  statements 99.84 / functions 99.95 / branches 99.38 percent, lint 456 modules clean, layout gate 11 packages with
+  zero deviations and docs gate OK.
+- **Honest remaining.** Inbound callback signature verification, delivery deadlines and ordering, priority queues,
+  cross-node breaker, queue and claim coordination, clustered or coordinated outbox ownership, ticket and chat
+  integrations with dedicated adapters, multi-level approval chains and vote weights, approver directories with
+  OIDC/SAML/SCIM and MFA re-authentication, Workbench real-time storage streaming and job timeline, schedule editing
+  and snapshot dialogs, WAL segment archiving and time-based recovery targets, protocol-level S3/GCS/Azure multipart
+  and conditional PUTs, KMS envelope encryption and rotation, zstd and CDC tuning benchmarks, remote archive segment
+  indexing and tier migration execution, the remaining D-O3 gates, real-endpoint ablations and protocol E2E CI gates,
+  RIF entailment, the G8 leaderboard, automatic default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
