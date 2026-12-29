@@ -12189,6 +12189,56 @@ document faces over committed ontology records, with an `ontology` startup block
   indexing and tier migration execution; the remaining D-O3 gates, real-endpoint ablations and protocol E2E CI
   gates, RIF entailment, the G8 leaderboard, automatic default back-feeding and the npm release remain open.
 
+## D-N6er corrections (Approval expiry sweeps, reminders and list search pagination)
+
+- **Scope.** `packages/node/src/http/storage-snapshot-approvals.ts` raises `SNAPSHOT_APPROVALS_SCHEMA` to 3, reads
+  schemas `[1, 2, 3]`, persists the `expired` state and adds `remindedAt` (`ISO timestamp | null`) to every record
+  (schema 1 and 2 ledgers load it as `null`). New constants are `MIN_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS` (1000),
+  `MAX_SNAPSHOT_APPROVAL_REMIND_BEFORE_MS` (604800000) and `SNAPSHOT_APPROVAL_SEARCH_MAX_LENGTH` (128); the notify
+  event set adds `reminder` and `expired`. `snapshotApprovals` options gain `remindBeforeMs`, and
+  `SnapshotApprovalCatalogOptions` gains `reminderLeadMs`. The catalog adds
+  `page(tenant, {state?, limit?, operation?, q?, before?})` returning `{approvals, nextBefore}` and `sweep(tenant)`
+  returning `{expired, reminders}`; `list` now delegates to `page`. `server.ts` extends the listing query keys with
+  `operation`, `q` and `before`, returns `nextBefore` from `GET /snapshots/approvals`, and adds
+  `POST /snapshots/approvals/sweep` (empty body, no query keys, inside the serialized approval queue) that answers
+  `200 {expired, reminders, notifications}`. `packages/extensions/workbench/ui/index.html` and `ui/app.mjs` add
+  `#storage-approval-operation`, `#storage-approval-search`, `#storage-approval-sweep` and
+  `#storage-approval-older`, with older pages prepended and a disabled cursor when no older page exists.
+- **Semantics and boundaries.** Expiry stays lazily projected for readers and becomes durable only through `sweep`:
+  a sweep stamps every pending record of one tenant with `Date.parse(expiresAt) <= now` as `expired`, stamps
+  `remindedAt` once on pending records with `expiresAt - now <= reminderLeadMs` (expiry wins when both match), and
+  writes both transition sets in one atomic ledger write that rolls back on persistence failure and writes nothing
+  when no record transitions. Persisted expired records require `expiresAt`, carry no decision, error or result and
+  must have fewer votes than their quorum; `expired` is refused in schema 1 and 2 documents, `remindedAt` must lie
+  between `createdAt` and `expiresAt`, and a record without expiry never carries a reminder. `before` is exclusive and
+  reported back as `nextBefore` only when older matched records remain; `q` is a case-insensitive substring match over
+  approval id, operation, snapshot, requester, decider, reason and vote principals and reasons; records with a
+  `null` field skip that field. The sweep is tenant-scoped and explicit: there is still no background sweep timer and
+  no per-tenant reminder schedule, no multi-level approval chain, no OIDC/SAML/SCIM directory or MFA, no durable
+  outbound webhook queue with dead letters or backoff, no inbound callback verification, no ticket/chat integration
+  and no cross-node approval coordination.
+- **Tests and evidence.** `storage-snapshot-approvals.test.ts` reports 22 tests (five new: reminder option matrix;
+  tenant-scoped sweep with one-time reminders, expiry, reload, invalid tenant and clock; sweep write-failure
+  rollback; `page` filter, search, cursor and validation matrix; schema 3 corruption and acceptance matrix).
+  `storage-snapshot-approvals-http.test.ts` reports 11 tests (two new: sweep with signed `reminder` and `expired`
+  webhook delivery, idempotent re-sweep, tenant isolation and request validation; listing with `operation`, `q`,
+  `limit` and `before`/`nextBefore` pagination and invalid filter refusals). `workbench-storage-browser.test.ts`
+  reports 4 tests (fourth: 53 real approvals driven from Chromium through a 50-record page, search, operation filter,
+  older-page loading, reminder sweep and expiry sweep with axe, mobile overflow and page-error checks). `npm run
+  verify` reports **1885** tests (1884 pass, 1 `psql` skip, 0 fail), 189/189 files at or above 95 percent on all four
+  dimensions (148 at 100 percent; `storage-snapshot-approvals.ts` 100/100/100/100, `server.ts`
+  99.5/99.5/100/98.61), total lines 99.84 / statements 99.84 / functions 99.95 / branches 99.37 percent, lint 454
+  modules clean, layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** Background sweep scheduling and per-tenant reminder policies; multi-level approval chains,
+  quorum weights and per-tenant approver directories; OIDC/SAML/SCIM identity and MFA re-authentication; durable
+  webhook outbox with dead letters, exponential backoff, per-tenant endpoints and inbound callback verification;
+  ticket and chat integrations; Workbench real-time storage streaming, job timeline, schedule editing and snapshot
+  capture/restore dialogs; WAL segment archiving and time-based recovery targets; backend protocol-level S3/GCS/Azure
+  multipart uploads and conditional PUTs; KMS envelope encryption and key rotation; zstd compression and CDC tuning
+  benchmarks; remote archive segment indexing and tier migration execution; the remaining D-O3 gates, real-endpoint
+  ablations and protocol E2E CI gates, RIF entailment, the G8 leaderboard, automatic default back-feeding and the npm
+  release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
