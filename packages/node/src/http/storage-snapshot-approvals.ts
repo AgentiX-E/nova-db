@@ -124,6 +124,21 @@ export const DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_RETRY_MAX_DELAY_MS = 60_000;
 /** Largest accepted upper bound on the exponential retry delay in milliseconds. */
 export const MAX_SNAPSHOT_APPROVAL_OUTBOX_RETRY_MAX_DELAY_MS = 3_600_000;
 
+/** Default ratio of the retry delay added as random jitter, in percent. */
+export const DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT = 0;
+
+/** Smallest accepted retry jitter ratio, in percent. */
+export const MIN_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT = 0;
+
+/** Largest accepted retry jitter ratio, in percent. */
+export const MAX_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT = 50;
+
+/** Smallest accepted automatic outbox flush interval in milliseconds. */
+export const MIN_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS = 50;
+
+/** Largest accepted automatic outbox flush interval in milliseconds. */
+export const MAX_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS = 3_600_000;
+
 /** Header carrying the approval event name. */
 export const SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER = 'x-nova-event';
 
@@ -251,6 +266,8 @@ const OUTBOX_KEYS: readonly string[] = Object.freeze([
   'maxAttempts',
   'retryBaseMs',
   'retryMaxDelayMs',
+  'autoFlushMs',
+  'retryJitterPercent',
 ]);
 const STATE_KEYS: readonly string[] = Object.freeze(['schema', 'nextSequence', 'approvals']);
 const FAILURE_KEYS: readonly string[] = Object.freeze(['code', 'message']);
@@ -385,6 +402,10 @@ export interface SnapshotApprovalOutboxOptions {
   readonly retryBaseMs?: number;
   /** Upper bound on the exponential retry delay in milliseconds. */
   readonly retryMaxDelayMs?: number;
+  /** Automatic due-flush interval in milliseconds, or `null` to flush only on demand. */
+  readonly autoFlushMs?: number | null;
+  /** Percentage of the computed retry delay added as random jitter (0 disables jitter). */
+  readonly retryJitterPercent?: number;
 }
 
 /** Validated outbox policy with defaults resolved. */
@@ -392,6 +413,8 @@ export interface ResolvedSnapshotApprovalOutboxOptions {
   readonly maxAttempts: number;
   readonly retryBaseMs: number;
   readonly retryMaxDelayMs: number;
+  readonly autoFlushMs: number | null;
+  readonly retryJitterPercent: number;
 }
 
 /** Approval options accepted by `createNovaServer`. */
@@ -1086,7 +1109,47 @@ function parseSnapshotApprovalOutboxOptions(
     }
     retryMaxDelayMs = rawMaxDelay;
   }
-  return Object.freeze({ maxAttempts, retryBaseMs, retryMaxDelayMs });
+  let autoFlushMs: number | null = null;
+  const rawAutoFlush = raw['autoFlushMs'];
+  if (rawAutoFlush !== undefined && rawAutoFlush !== null) {
+    if (
+      !isIntegerInRange(
+        rawAutoFlush,
+        MIN_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS,
+        MAX_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS,
+      )
+    ) {
+      throw new ConfigError(
+        'snapshotApprovals.outbox.autoFlushMs',
+        `must be null or an integer in [${MIN_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS}, ${MAX_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS}]`,
+      );
+    }
+    autoFlushMs = rawAutoFlush;
+  }
+  let retryJitterPercent = DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT;
+  const rawJitter = raw['retryJitterPercent'];
+  if (rawJitter !== undefined) {
+    if (
+      !isIntegerInRange(
+        rawJitter,
+        MIN_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT,
+        MAX_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT,
+      )
+    ) {
+      throw new ConfigError(
+        'snapshotApprovals.outbox.retryJitterPercent',
+        `must be an integer in [${MIN_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT}, ${MAX_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT}]`,
+      );
+    }
+    retryJitterPercent = rawJitter;
+  }
+  return Object.freeze({
+    maxAttempts,
+    retryBaseMs,
+    retryMaxDelayMs,
+    autoFlushMs,
+    retryJitterPercent,
+  });
 }
 
 /** Validate server approval options and resolve defaults. */

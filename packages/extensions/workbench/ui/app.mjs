@@ -33,6 +33,7 @@ const storageOutboxEl = document.querySelector('#storage-outbox');
 const storageOutboxStateEl = document.querySelector('#storage-outbox-state');
 const storageOutboxFlushEl = document.querySelector('#storage-outbox-flush');
 const storageOutboxOlderEl = document.querySelector('#storage-outbox-older');
+const storageOutboxSchedulerEl = document.querySelector('#storage-outbox-scheduler');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
 const extensionsRefreshEl = document.querySelector('#extensions-refresh');
@@ -2023,6 +2024,17 @@ function updateStorageDeliveriesOlder() {
   storageOutboxOlderEl.disabled = storageDeliveriesNextBefore === null;
 }
 
+function storageOutboxSchedulerLabel(scheduler) {
+  if (scheduler === null || scheduler.autoFlushMs === null) return 'Auto flush: disabled.';
+  let text = `Auto flush: every ${scheduler.autoFlushMs} ms | runs ${scheduler.runs}`;
+  if (scheduler.lastRunAt !== null) text += ` | last ${scheduler.lastRunAt}`;
+  if (scheduler.lastResult !== null) {
+    text += ` | ${scheduler.lastResult.delivered} delivered, ${scheduler.lastResult.retried} retried, ${scheduler.lastResult.dead} dead`;
+  }
+  if (scheduler.lastError !== null) text += ` | error ${scheduler.lastError}`;
+  return text;
+}
+
 function snapshotDeliveryLabel(delivery) {
   let text = `${delivery.deliveryId} | ${delivery.event} | ${delivery.approvalId} | ${delivery.state} | attempts ${delivery.attempts}`;
   if (delivery.nextAttemptAt !== null) text += ` | next ${delivery.nextAttemptAt}`;
@@ -2149,6 +2161,7 @@ function renderStorage(results) {
   updateStorageApprovalsOlder();
   renderStorageDeliveries(deliveries);
   updateStorageDeliveriesOlder();
+  storageOutboxSchedulerEl.textContent = storageOutboxSchedulerLabel(results.outboxScheduler ?? null);
 }
 
 async function readStorageResults(tenant) {
@@ -2161,6 +2174,7 @@ async function readStorageResults(tenant) {
     fetch(`/snapshots/approvals?${approvalQuery.toString()}`, { headers }),
     fetch('/admin/storage/backends', { headers }),
     fetch(`/snapshots/approvals/outbox?${outboxQuery.toString()}`, { headers }),
+    fetch('/snapshots/approvals/outbox/scheduler', { headers }),
   ]);
   const payloads = await Promise.all(
     responses.map(async (response) => {
@@ -2177,6 +2191,7 @@ async function readStorageResults(tenant) {
     backends: payloads[3].backends ?? [],
     deliveries: payloads[4].deliveries ?? [],
     deliveriesNextBefore: payloads[4].nextBefore ?? null,
+    outboxScheduler: payloads[5] ?? null,
   };
 }
 

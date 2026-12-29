@@ -115,6 +115,8 @@ export interface SnapshotApprovalOutboxCatalogOptions {
   readonly file?: string | null;
   /** Clock used for creation and retry scheduling. */
   readonly nowMs?: () => number;
+  /** Random source in `[0, 1)` used for retry jitter; defaults to `Math.random`. */
+  readonly random?: () => number;
 }
 
 /** Input for queueing one approval event. */
@@ -440,11 +442,13 @@ export class SnapshotApprovalOutbox {
   readonly #entries: Map<string, SnapshotApprovalOutboxEntry> = new Map();
   readonly #file: string | null;
   readonly #clock: () => number;
+  readonly #random: () => number;
   #nextSequence: number = 1;
 
   constructor(options: SnapshotApprovalOutboxCatalogOptions = {}) {
     this.#file = options.file ?? null;
     this.#clock = options.nowMs ?? (() => Date.now());
+    this.#random = options.random ?? Math.random;
     if (this.#file !== null && existsSync(this.#file)) this.#load(this.#file);
   }
 
@@ -569,11 +573,20 @@ export class SnapshotApprovalOutbox {
     if (!isBoundedString(tenant, MAX_TENANT_LENGTH)) {
       invalid('outbox tenant must be a non-empty string');
     }
+    return this.#dueWhere((entry) => entry.tenant === tenant);
+  }
+
+  /** Pending deliveries of every tenant whose `nextAttemptAt` is due now. */
+  dueAll(): readonly SnapshotApprovalOutboxEntry[] {
+    return this.#dueWhere(() => true);
+  }
+
+  #dueWhere(predicate: (entry: SnapshotApprovalOutboxEntry) => boolean): readonly SnapshotApprovalOutboxEntry[] {
     const nowMs = this.#nowMs();
     const entries = [...this.#entries.values()]
       .filter(
         (entry) =>
-          entry.tenant === tenant &&
+          predicate(entry) &&
           entry.state === 'pending' &&
           entry.nextAttemptAt !== null &&
           Date.parse(entry.nextAttemptAt) <= nowMs,
@@ -636,10 +649,17 @@ export class SnapshotApprovalOutbox {
         deliveredAt: null,
       });
     } else {
-      const delay = Math.min(
+      const baseDelay = Math.min(
         input.policy.retryMaxDelayMs,
         input.policy.retryBaseMs * 2 ** (attempts - 1),
       );
+      const jitter =
+        input.policy.retryJitterPercent === 0
+          ? 0
+          : Math.floor(
+              (baseDelay * input.policy.retryJitterPercent * this.#sampleRandom()) / 100,
+            );
+      const delay = Math.min(input.policy.retryMaxDelayMs, baseDelay + jitter);
       next = Object.freeze({
         ...entry,
         state: 'pending' as const,
@@ -703,6 +723,14 @@ export class SnapshotApprovalOutbox {
     const nowMs = this.#clock();
     if (!Number.isFinite(nowMs)) invalid('outbox clock must be a finite millisecond value');
     return nowMs;
+  }
+
+  #sampleRandom(): number {
+    const sample = this.#random();
+    if (!Number.isFinite(sample) || sample < 0 || sample >= 1) {
+      invalid('outbox random source must return a number in [0, 1)');
+    }
+    return sample;
   }
 
   #requireEntry(tenant: string, deliveryId: string): SnapshotApprovalOutboxEntry {
@@ -845,23 +873,18 @@ export async function deliverSnapshotApprovalEvent(
   return Object.freeze({ entry, notification: notificationFor(event, attempt) });
 }
 
-/**
- * Attempt every due pending delivery of one tenant once and report the counts.
- * Entries whose `nextAttemptAt` is still in the future are left untouched.
- */
-export async function flushSnapshotApprovalOutbox(
+async function flushSnapshotApprovalEntries(
   outbox: SnapshotApprovalOutbox,
   notify: ResolvedSnapshotApprovalNotifyOptions,
   policy: ResolvedSnapshotApprovalOutboxOptions,
-  tenant: string,
+  due: readonly SnapshotApprovalOutboxEntry[],
 ): Promise<SnapshotApprovalOutboxFlushResult> {
-  const due = outbox.due(tenant);
   let delivered = 0;
   let dead = 0;
   for (const entry of due) {
     const attempt = await sendSnapshotApprovalWebhook(notify, entry.event, entry.digest, entry.body);
     const settled = outbox.recordAttempt({
-      tenant,
+      tenant: entry.tenant,
       deliveryId: entry.deliveryId,
       ok: attempt.ok,
       status: attempt.status,
@@ -877,6 +900,31 @@ export async function flushSnapshotApprovalOutbox(
     retried: due.length - delivered - dead,
     dead,
   });
+}
+
+/**
+ * Attempt every due pending delivery of one tenant once and report the counts.
+ * Entries whose `nextAttemptAt` is still in the future are left untouched.
+ */
+export async function flushSnapshotApprovalOutbox(
+  outbox: SnapshotApprovalOutbox,
+  notify: ResolvedSnapshotApprovalNotifyOptions,
+  policy: ResolvedSnapshotApprovalOutboxOptions,
+  tenant: string,
+): Promise<SnapshotApprovalOutboxFlushResult> {
+  return flushSnapshotApprovalEntries(outbox, notify, policy, outbox.due(tenant));
+}
+
+/**
+ * Attempt every due pending delivery of every tenant once in delivery
+ * identifier order and report the aggregated counts.
+ */
+export async function flushDueSnapshotApprovalOutbox(
+  outbox: SnapshotApprovalOutbox,
+  notify: ResolvedSnapshotApprovalNotifyOptions,
+  policy: ResolvedSnapshotApprovalOutboxOptions,
+): Promise<SnapshotApprovalOutboxFlushResult> {
+  return flushSnapshotApprovalEntries(outbox, notify, policy, outbox.dueAll());
 }
 
 /**

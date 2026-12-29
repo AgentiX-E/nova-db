@@ -1378,6 +1378,18 @@ function outboxDeliveriesOf(result: HttpResult): SnapshotApprovalOutboxEntry[] {
   return resultsOf(result)['deliveries'] as SnapshotApprovalOutboxEntry[];
 }
 
+async function waitFor(
+  condition: () => Promise<boolean> | boolean,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await condition()) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  }
+  assert.fail('condition was not met before the deadline');
+}
+
 test('snapshot approval outbox retries dead-letters replays and pages deliveries', async () => {
   const hook = await startFlakyWebhook(200);
   const inner = new InMemoryStorageBackend();
@@ -1679,6 +1691,15 @@ test('snapshot approval outbox endpoints stay inert without the outbox policy', 
       404,
       'E_NOT_FOUND',
     );
+    const scheduler = await call(inline.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+    assertOk(scheduler);
+    assert.deepEqual(resultsOf(scheduler), {
+      autoFlushMs: null,
+      runs: 0,
+      lastRunAt: null,
+      lastResult: null,
+      lastError: null,
+    });
   } finally {
     await inline.close();
     await hook.close();
@@ -1755,6 +1776,132 @@ test('snapshot approval outbox write failures keep approvals working and retries
     started = null;
   } finally {
     if (started !== null) await started.closeKeep().catch(() => undefined);
+    await hook.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
+test('snapshot approval outbox auto flush retries due deliveries and reports scheduler status', async () => {
+  const hook = await startFlakyWebhook(500);
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  let clockMs = BASE_MS;
+  const clock = (): number => clockMs;
+  const started = await startServer({
+    registry,
+    clock,
+    approvals: {
+      operations: ['recycle'],
+      notify: { url: hook.url, timeoutMs: 2_000, maxAttempts: 1 },
+      outbox: {
+        maxAttempts: 3,
+        retryBaseMs: 100,
+        retryMaxDelayMs: 500,
+        autoFlushMs: 50,
+        retryJitterPercent: 0,
+      },
+      now: clock,
+    },
+  });
+  try {
+    const first = await call(started.base, 'POST', '/snapshots/recycle', {});
+    assertOk(first, 202);
+    assert.equal(asRecord(resultsOf(first)['notification'])['delivered'], false);
+    assert.equal(hook.received.length, 1);
+    const listed = await call(started.base, 'GET', '/snapshots/approvals/outbox');
+    assertOk(listed);
+    assert.equal(outboxDeliveriesOf(listed)[0]!.state, 'pending');
+    assert.equal(outboxDeliveriesOf(listed)[0]!.nextAttemptAt, new Date(BASE_MS + 100).toISOString());
+
+    clockMs = BASE_MS + 100;
+    hook.setStatus(200);
+    await waitFor(async () => {
+      const polled = await call(started.base, 'GET', '/snapshots/approvals/outbox');
+      return outboxDeliveriesOf(polled)[0]?.state === 'delivered';
+    });
+    const delivered = await call(started.base, 'GET', '/snapshots/approvals/outbox');
+    assertOk(delivered);
+    const entry = outboxDeliveriesOf(delivered)[0]!;
+    assert.equal(entry.attempts, 2);
+    assert.equal(entry.deliveredAt, new Date(BASE_MS + 100).toISOString());
+    assert.equal(hook.received.length, 2);
+
+    const scheduler = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+    assertOk(scheduler);
+    const state = resultsOf(scheduler);
+    assert.equal(state['autoFlushMs'], 50);
+    assert.ok(typeof state['runs'] === 'number' && (state['runs'] as number) >= 1);
+    assert.equal(state['lastRunAt'], new Date(BASE_MS + 100).toISOString());
+    assert.equal(state['lastError'], null);
+    const lastResult = asRecord(state['lastResult'] ?? null);
+    for (const key of ['attempted', 'delivered', 'retried', 'dead']) {
+      assert.equal(typeof lastResult[key], 'number');
+    }
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler?limit=1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+  } finally {
+    await started.close();
+    await hook.close();
+  }
+});
+
+test('snapshot approval outbox auto flush records scheduler errors and keeps approvals working', async () => {
+  const hook = await startFlakyWebhook(500);
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const root = mkdtempSync(join(tmpdir(), 'novadb-snapshot-approvals-scheduler-'));
+  let clockMs = BASE_MS;
+  const clock = (): number => clockMs;
+  const started = await startServer({
+    registry,
+    root,
+    clock,
+    keep: true,
+    approvals: {
+      operations: ['recycle'],
+      notify: { url: hook.url, timeoutMs: 2_000, maxAttempts: 1 },
+      outbox: {
+        maxAttempts: 3,
+        retryBaseMs: 100,
+        retryMaxDelayMs: 500,
+        autoFlushMs: 50,
+        retryJitterPercent: 0,
+      },
+      now: clock,
+    },
+  });
+  try {
+    const gated = await call(started.base, 'POST', '/snapshots/recycle', {});
+    assertOk(gated, 202);
+    // Block the next outbox persistence so the scheduled flush records an error.
+    mkdirSync(join(root, `${SNAPSHOT_APPROVAL_OUTBOX_FILE}.tmp`));
+    clockMs = BASE_MS + 100;
+    await waitFor(async () => {
+      const polled = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+      return typeof resultsOf(polled)['lastError'] === 'string';
+    });
+    const scheduler = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+    assertOk(scheduler);
+    const state = resultsOf(scheduler);
+    assert.equal(state['autoFlushMs'], 50);
+    assert.ok((state['runs'] as number) >= 1);
+    assert.match(String(state['lastError']), /could not be persisted/);
+    // Approval decisions still succeed while delivery bookkeeping is blocked.
+    const approval = approvalOf(gated);
+    const approved = await call(
+      started.base,
+      'POST',
+      `/snapshots/approvals/${String(approval['approvalId'])}/approve`,
+      {},
+    );
+    assertOk(approved);
+    assert.equal(approvalOf(approved)['state'], 'completed');
+  } finally {
+    await started.closeKeep();
     await hook.close();
     rmSync(root, { recursive: true, force: true });
   }

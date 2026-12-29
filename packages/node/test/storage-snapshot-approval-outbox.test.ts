@@ -14,10 +14,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ConfigError, NovaError } from '../src/errors.ts';
 import {
+  DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT,
   DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS,
   DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_RETRY_BASE_MS,
   DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_RETRY_MAX_DELAY_MS,
+  MAX_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS,
+  MAX_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT,
   MAX_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS,
+  MIN_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS,
+  MIN_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT,
   MAX_SNAPSHOT_APPROVAL_OUTBOX_RETRY_BASE_MS,
   MAX_SNAPSHOT_APPROVAL_OUTBOX_RETRY_MAX_DELAY_MS,
   MIN_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS,
@@ -37,6 +42,7 @@ import {
   SNAPSHOT_APPROVAL_OUTBOX_SCHEMA,
   SnapshotApprovalOutbox,
   deliverSnapshotApprovalEvent,
+  flushDueSnapshotApprovalOutbox,
   flushSnapshotApprovalOutbox,
   replaySnapshotApprovalOutboxDelivery,
   sendSnapshotApprovalWebhook,
@@ -109,6 +115,8 @@ const POLICY: ResolvedSnapshotApprovalOutboxOptions = Object.freeze({
   maxAttempts: 3,
   retryBaseMs: 1_000,
   retryMaxDelayMs: 5_000,
+  autoFlushMs: null,
+  retryJitterPercent: 0,
 });
 
 function attemptInput(
@@ -255,12 +263,91 @@ test('parseSnapshotApprovalsOptions validates the outbox policy matrix', () => {
     maxAttempts: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS,
     retryBaseMs: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_RETRY_BASE_MS,
     retryMaxDelayMs: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_RETRY_MAX_DELAY_MS,
+    autoFlushMs: null,
+    retryJitterPercent: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT,
   });
   const explicit = parseSnapshotApprovalsOptions({
     notify: { url: 'http://127.0.0.1:1/hook' },
-    outbox: { maxAttempts: 10, retryBaseMs: 500, retryMaxDelayMs: 10_000 },
+    outbox: {
+      maxAttempts: 10,
+      retryBaseMs: 500,
+      retryMaxDelayMs: 10_000,
+      autoFlushMs: 250,
+      retryJitterPercent: 25,
+    },
   }).outbox;
-  assert.deepEqual(explicit, { maxAttempts: 10, retryBaseMs: 500, retryMaxDelayMs: 10_000 });
+  assert.deepEqual(explicit, {
+    maxAttempts: 10,
+    retryBaseMs: 500,
+    retryMaxDelayMs: 10_000,
+    autoFlushMs: 250,
+    retryJitterPercent: 25,
+  });
+  assert.equal(
+    parseSnapshotApprovalsOptions({
+      notify: { url: 'http://127.0.0.1:1/hook' },
+      outbox: { autoFlushMs: null },
+    }).outbox?.autoFlushMs,
+    null,
+  );
+  assert.equal(
+    parseSnapshotApprovalsOptions({
+      notify: { url: 'http://127.0.0.1:1/hook' },
+      outbox: { autoFlushMs: MIN_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS },
+    }).outbox?.autoFlushMs,
+    MIN_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS,
+  );
+  assert.equal(
+    parseSnapshotApprovalsOptions({
+      notify: { url: 'http://127.0.0.1:1/hook' },
+      outbox: { autoFlushMs: MAX_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS },
+    }).outbox?.autoFlushMs,
+    MAX_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS,
+  );
+  for (const autoFlushMs of [
+    MIN_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS - 1,
+    MAX_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS + 1,
+    'x',
+    1.5,
+  ]) {
+    expectConfigError(
+      () =>
+        parseSnapshotApprovalsOptions({
+          notify: { url: 'http://127.0.0.1:1/hook' },
+          outbox: { autoFlushMs },
+        }),
+      'snapshotApprovals.outbox.autoFlushMs',
+    );
+  }
+  assert.equal(
+    parseSnapshotApprovalsOptions({
+      notify: { url: 'http://127.0.0.1:1/hook' },
+      outbox: { retryJitterPercent: MIN_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT },
+    }).outbox?.retryJitterPercent,
+    MIN_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT,
+  );
+  assert.equal(
+    parseSnapshotApprovalsOptions({
+      notify: { url: 'http://127.0.0.1:1/hook' },
+      outbox: { retryJitterPercent: MAX_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT },
+    }).outbox?.retryJitterPercent,
+    MAX_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT,
+  );
+  for (const retryJitterPercent of [
+    MIN_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT - 1,
+    MAX_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT + 1,
+    'x',
+    1.5,
+  ]) {
+    expectConfigError(
+      () =>
+        parseSnapshotApprovalsOptions({
+          notify: { url: 'http://127.0.0.1:1/hook' },
+          outbox: { retryJitterPercent },
+        }),
+      'snapshotApprovals.outbox.retryJitterPercent',
+    );
+  }
   for (const maxAttempts of [
     0,
     MAX_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS + 1,
@@ -402,7 +489,7 @@ test('SnapshotApprovalOutbox pages and filters deliveries per tenant', () => {
     catalog.enqueue(enqueueInput({ tenant: index < 4 ? 'acme' : 'other', approvalId: `a${index + 1}` }));
   }
   catalog.recordAttempt(attemptInput()); // d1 delivered
-  catalog.recordAttempt(attemptInput({ deliveryId: 'd2', ok: false, status: 500, error: 'HTTP 500', policy: { maxAttempts: 1, retryBaseMs: 1_000, retryMaxDelayMs: 5_000 } })); // d2 dead
+  catalog.recordAttempt(attemptInput({ deliveryId: 'd2', ok: false, status: 500, error: 'HTTP 500', policy: { maxAttempts: 1, retryBaseMs: 1_000, retryMaxDelayMs: 5_000, autoFlushMs: null, retryJitterPercent: 0 } })); // d2 dead
   const all = catalog.page('acme');
   assert.deepEqual(all.deliveries.map((entry) => entry.deliveryId), ['d1', 'd2', 'd3', 'd4']);
   assert.equal(all.nextBefore, null);
@@ -448,6 +535,8 @@ test('SnapshotApprovalOutbox escalates retries with exponential backoff and dead
     maxAttempts: 4,
     retryBaseMs: 100,
     retryMaxDelayMs: 250,
+    autoFlushMs: null,
+    retryJitterPercent: 0,
   };
   const first = catalog.recordAttempt(
     attemptInput({ ok: false, status: 500, error: null, policy }),
@@ -546,7 +635,7 @@ test('SnapshotApprovalOutbox replays settled deliveries and rolls back write fai
         ok: false,
         status: 500,
         error: 'HTTP 500',
-        policy: { maxAttempts: 1, retryBaseMs: 1_000, retryMaxDelayMs: 5_000 },
+        policy: { maxAttempts: 1, retryBaseMs: 1_000, retryMaxDelayMs: 5_000, autoFlushMs: null, retryJitterPercent: 0 },
       }),
     );
     assert.equal(catalog.get('acme', 'd1')?.state, 'dead');
@@ -823,6 +912,8 @@ test('deliverSnapshotApprovalEvent signs retries and flush dispatches due delive
     maxAttempts: 2,
     retryBaseMs: 1_000,
     retryMaxDelayMs: 5_000,
+    autoFlushMs: null,
+    retryJitterPercent: 0,
   };
   try {
     const record = makeRecord();
@@ -884,7 +975,7 @@ test('deliverSnapshotApprovalEvent signs retries and flush dispatches due delive
     const deadEntry = await deliverSnapshotApprovalEvent(
       outbox,
       notify,
-      { maxAttempts: 2, retryBaseMs: 10, retryMaxDelayMs: 100 },
+      { maxAttempts: 2, retryBaseMs: 10, retryMaxDelayMs: 100, autoFlushMs: null, retryJitterPercent: 0 },
       'expired',
       makeRecord({ approvalId: 'a3' }),
     );
@@ -893,7 +984,7 @@ test('deliverSnapshotApprovalEvent signs retries and flush dispatches due delive
     const deadFlush = await flushSnapshotApprovalOutbox(
       outbox,
       notify,
-      { maxAttempts: 2, retryBaseMs: 10, retryMaxDelayMs: 100 },
+      { maxAttempts: 2, retryBaseMs: 10, retryMaxDelayMs: 100, autoFlushMs: null, retryJitterPercent: 0 },
       'acme',
     );
     assert.deepEqual(deadFlush, { attempted: 1, delivered: 0, retried: 0, dead: 1 });
@@ -903,7 +994,7 @@ test('deliverSnapshotApprovalEvent signs retries and flush dispatches due delive
     const replayed = await replaySnapshotApprovalOutboxDelivery(
       outbox,
       notify,
-      { maxAttempts: 2, retryBaseMs: 10, retryMaxDelayMs: 100 },
+      { maxAttempts: 2, retryBaseMs: 10, retryMaxDelayMs: 100, autoFlushMs: null, retryJitterPercent: 0 },
       'acme',
       'd3',
     );
@@ -959,7 +1050,7 @@ test('deliverSnapshotApprovalEvent signs retries and flush dispatches due delive
     const retryFlush = await flushSnapshotApprovalOutbox(
       outbox,
       { url: hook.url, secret: null, timeoutMs: 1_000, maxAttempts: 1 },
-      { maxAttempts: 3, retryBaseMs: 10, retryMaxDelayMs: 100 },
+      { maxAttempts: 3, retryBaseMs: 10, retryMaxDelayMs: 100, autoFlushMs: null, retryJitterPercent: 0 },
       'acme',
     );
     assert.equal(retryFlush.attempted, 0);
@@ -967,7 +1058,7 @@ test('deliverSnapshotApprovalEvent signs retries and flush dispatches due delive
     const deferred = await flushSnapshotApprovalOutbox(
       outbox,
       { url: hook.url, secret: null, timeoutMs: 1_000, maxAttempts: 1 },
-      { maxAttempts: 3, retryBaseMs: 10, retryMaxDelayMs: 100 },
+      { maxAttempts: 3, retryBaseMs: 10, retryMaxDelayMs: 100, autoFlushMs: null, retryJitterPercent: 0 },
       'acme',
     );
     assert.equal(deferred.attempted, 1);
@@ -1014,5 +1105,174 @@ test('sendSnapshotApprovalWebhook reports transport and timeout failures', async
   } finally {
     silent.closeAllConnections();
     await new Promise<void>((resolve) => silent.close(() => resolve()));
+  }
+});
+
+
+test('SnapshotApprovalOutbox jitters retry delays deterministically', () => {
+  let clockMs = BASE_MS;
+  let sample = 0.5;
+  const outbox = new SnapshotApprovalOutbox({
+    nowMs: () => clockMs,
+    random: () => sample,
+  });
+  outbox.enqueue(enqueueInput());
+  const jitterPolicy = {
+    maxAttempts: 3,
+    retryBaseMs: 1_000,
+    retryMaxDelayMs: 5_000,
+    autoFlushMs: null,
+    retryJitterPercent: 20,
+  };
+  const first = outbox.recordAttempt(
+    attemptInput({ ok: false, status: 500, error: 'HTTP 500', policy: jitterPolicy }),
+  );
+  // base 1000 ms plus 20% of 1000 scaled by 0.5 = 100 ms.
+  assert.equal(first.nextAttemptAt, iso(1_100));
+  const second = outbox.recordAttempt(
+    attemptInput({ ok: false, status: 500, error: 'HTTP 500', policy: jitterPolicy }),
+  );
+  // base 2000 ms plus 20% of 2000 scaled by 0.5 = 200 ms.
+  assert.equal(second.nextAttemptAt, iso(2_200));
+  assert.equal(second.attempts, 2);
+  // Jitter never pushes the delay beyond the configured upper bound.
+  clockMs = BASE_MS;
+  sample = 0.999;
+  const capped = new SnapshotApprovalOutbox({
+    nowMs: () => clockMs,
+    random: () => sample,
+  });
+  capped.enqueue(enqueueInput());
+  const settled = capped.recordAttempt(
+    attemptInput({
+      ok: false,
+      status: 500,
+      error: 'HTTP 500',
+      policy: {
+        maxAttempts: 3,
+        retryBaseMs: 4_000,
+        retryMaxDelayMs: 5_000,
+        autoFlushMs: null,
+        retryJitterPercent: 50,
+      },
+    }),
+  );
+  // base 4000 + floor(4000 * 50 * 0.999 / 100) = 5998, capped at 5000 ms.
+  assert.equal(settled.nextAttemptAt, iso(5_000));
+  // A zero jitter ratio never consumes the random source.
+  const zero = new SnapshotApprovalOutbox({
+    nowMs: () => clockMs,
+    random: () => {
+      throw new Error('random source must not be called');
+    },
+  });
+  zero.enqueue(enqueueInput());
+  const plain = zero.recordAttempt(
+    attemptInput({
+      ok: false,
+      status: 500,
+      error: 'HTTP 500',
+      policy: {
+        maxAttempts: 3,
+        retryBaseMs: 1_000,
+        retryMaxDelayMs: 5_000,
+        autoFlushMs: null,
+        retryJitterPercent: 0,
+      },
+    }),
+  );
+  assert.equal(plain.nextAttemptAt, iso(1_000));
+  for (const invalidSample of [-0.1, 1, Number.NaN]) {
+    sample = invalidSample;
+    const broken = new SnapshotApprovalOutbox({
+      nowMs: () => clockMs,
+      random: () => sample,
+    });
+    broken.enqueue(enqueueInput());
+    expectSyncError(
+      () =>
+        broken.recordAttempt(
+          attemptInput({
+            ok: false,
+            status: 500,
+            error: 'HTTP 500',
+            policy: {
+              maxAttempts: 3,
+              retryBaseMs: 1_000,
+              retryMaxDelayMs: 5_000,
+              autoFlushMs: null,
+              retryJitterPercent: 10,
+            },
+          }),
+        ),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+  }
+});
+
+test('flushDueSnapshotApprovalOutbox drains due deliveries across tenants in id order', async () => {
+  const hook = await startWebhook(500);
+  let clockMs = BASE_MS;
+  const outbox = new SnapshotApprovalOutbox({ nowMs: () => clockMs });
+  const notify: ResolvedSnapshotApprovalNotifyOptions = {
+    url: hook.url,
+    secret: null,
+    timeoutMs: 1_000,
+    maxAttempts: 1,
+  };
+  const policy: ResolvedSnapshotApprovalOutboxOptions = Object.freeze({
+    maxAttempts: 2,
+    retryBaseMs: 1_000,
+    retryMaxDelayMs: 5_000,
+    autoFlushMs: 50,
+    retryJitterPercent: 0,
+  });
+  try {
+    const acme = makeRecord({ tenant: 'acme', approvalId: 'a1' });
+    const beta = makeRecord({ tenant: 'beta', approvalId: 'a2' });
+    await deliverSnapshotApprovalEvent(outbox, notify, policy, 'requested', acme);
+    await deliverSnapshotApprovalEvent(outbox, notify, policy, 'requested', beta);
+    assert.deepEqual(outbox.dueAll(), []);
+    assert.deepEqual(
+      outbox.due('acme').map((entry) => entry.deliveryId),
+      [],
+    );
+    clockMs = BASE_MS + 1_000;
+    assert.deepEqual(
+      outbox.dueAll().map((entry) => `${entry.tenant}:${entry.deliveryId}`),
+      ['acme:d1', 'beta:d2'],
+    );
+    assert.deepEqual(
+      outbox.due('acme').map((entry) => entry.deliveryId),
+      ['d1'],
+    );
+    hook.setStatus(200);
+    const flushed = await flushDueSnapshotApprovalOutbox(outbox, notify, policy);
+    assert.deepEqual(flushed, { attempted: 2, delivered: 2, retried: 0, dead: 0 });
+    assert.equal(hook.received.length, 4);
+    assert.equal(outbox.get('acme', 'd1')?.state, 'delivered');
+    assert.equal(outbox.get('beta', 'd2')?.state, 'delivered');
+    assert.deepEqual(outbox.dueAll(), []);
+    // A delivery that fails again keeps its retry schedule for a later due flush.
+    hook.setStatus(503);
+    const gamma = makeRecord({ tenant: 'gamma', approvalId: 'a3' });
+    await deliverSnapshotApprovalEvent(
+      outbox,
+      notify,
+      { ...policy, maxAttempts: 3 },
+      'requested',
+      gamma,
+    );
+    hook.setStatus(200);
+    clockMs = BASE_MS + 5_000;
+    const retried = await flushDueSnapshotApprovalOutbox(outbox, notify, {
+      ...policy,
+      maxAttempts: 3,
+    });
+    assert.deepEqual(retried, { attempted: 1, delivered: 1, retried: 0, dead: 0 });
+    assert.equal(outbox.get('gamma', 'd3')?.state, 'delivered');
+  } finally {
+    await hook.close();
   }
 });

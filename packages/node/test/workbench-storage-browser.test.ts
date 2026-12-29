@@ -924,6 +924,10 @@ test('workbench storage approval deliveries observe flush and replay dead letter
     };
 
     assert.match(await deliveriesText(), /d1 \| requested \| a1 \| pending \| attempts 1 \| next /);
+    assert.equal(
+      await page.locator('#storage-outbox-scheduler').textContent(),
+      'Auto flush: disabled.',
+    );
     assert.equal(await page.locator('#storage-outbox-older').isDisabled(), true);
     assert.equal(await page.locator('button[data-outbox-delivery-id="d1"]').count(), 0);
     assert.deepEqual(await runAxe(), []);
@@ -1034,6 +1038,130 @@ test('workbench storage approval deliveries observe flush and replay dead letter
     });
     assert.ok(mobileScrollWidth <= 420, `storage panel overflows the 420px viewport: ${mobileScrollWidth}`);
     await page.setViewportSize({ width: 1280, height: 900 });
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await hook.close();
+    await ts.close();
+  }
+});
+
+
+test('workbench storage approval deliveries display automatic flush scheduler status', async () => {
+  const hook = await startBrowserWebhook(500);
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  let clockMs = Date.now();
+  const clock = (): number => clockMs;
+  const ts = await startServer({
+    registry,
+    approvals: {
+      operations: ['recycle'],
+      ttlMs: null,
+      notify: { url: hook.url, timeoutMs: 2_000, maxAttempts: 1 },
+      outbox: {
+        maxAttempts: 3,
+        retryBaseMs: 100,
+        retryMaxDelayMs: 500,
+        autoFlushMs: 50,
+        retryJitterPercent: 0,
+      },
+      now: clock,
+    },
+  });
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const first = await call(ts.base, 'POST', '/snapshots/recycle', {});
+    assert.equal(first.status, 202, JSON.stringify(first.json));
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('#storage-status[data-state="ready"]');
+    await page.waitForSelector('#storage-outbox li');
+    assert.match(
+      (await page.locator('#storage-outbox-scheduler').textContent()) ?? '',
+      /^Auto flush: every 50 ms \| runs \d+/,
+    );
+    assert.match(
+      (await page.locator('#storage-outbox').textContent()) ?? '',
+      /d1 \| requested \| a1 \| pending \| attempts 1/,
+    );
+    const runAxe = await attachAxe(page);
+
+    hook.setStatus(200);
+    clockMs += 1_000;
+    const deadline = Date.now() + 5_000;
+    let delivered = false;
+    while (Date.now() < deadline) {
+      const listed = await call(ts.base, 'GET', '/snapshots/approvals/outbox');
+      const results = (listed.json?.['results'] ?? {}) as { deliveries?: { state?: string }[] };
+      if (results.deliveries?.[0]?.state === 'delivered') {
+        delivered = true;
+        break;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(delivered, true, 'auto flush did not deliver the pending outbox entry');
+    await page.click('#storage-refresh');
+    await page.waitForSelector('#storage-status[data-state="ready"]');
+    assert.match(
+      (await page.locator('#storage-outbox').textContent()) ?? '',
+      /d1 \| requested \| a1 \| delivered \| attempts 2 \| delivered/,
+    );
+    const schedulerText = (await page.locator('#storage-outbox-scheduler').textContent()) ?? '';
+    assert.match(
+      schedulerText,
+      /^Auto flush: every 50 ms \| runs [1-9]\d* \| last \d{4}-.+ \| \d+ delivered, \d+ retried, \d+ dead$/,
+    );
+
+    await page.route('**/snapshots/approvals/outbox/scheduler', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          code: 'OK',
+          results: {
+            autoFlushMs: 50,
+            runs: 3,
+            lastRunAt: '2026-12-29T00:00:00.000Z',
+            lastResult: { attempted: 1, delivered: 1, retried: 0, dead: 0 },
+            lastError: 'persist failed',
+          },
+        }),
+      });
+    });
+    await page.click('#storage-refresh');
+    await page.waitForSelector('#storage-status[data-state="ready"]');
+    assert.match(
+      (await page.locator('#storage-outbox-scheduler').textContent()) ?? '',
+      /runs 3 \| last 2026-12-29T00:00:00\.000Z \| 1 delivered, 0 retried, 0 dead \| error persist failed$/,
+    );
+
+    await page.route('**/snapshots/approvals/outbox/scheduler', async (route) => {
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 'E_TEST_FAILURE', detail: 'scheduler down' }),
+      });
+    });
+    await page.click('#storage-refresh');
+    await page.waitForSelector('#storage-status[data-state="error"]');
+    assert.match(
+      (await page.locator('#storage-status').textContent()) ?? '',
+      /Storage observation failed\./,
+    );
+    await page.unroute('**/snapshots/approvals/outbox/scheduler');
+    await page.click('#storage-refresh');
+    await page.waitForSelector('#storage-status[data-state="ready"]');
+
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {
