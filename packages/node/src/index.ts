@@ -1313,6 +1313,7 @@ export {
   parseStorageEventId,
   parseStorageEventStreamRequest,
   parseStorageEventSubjectFilter,
+  parseStorageEventSubjectPatternFilter,
   parseStorageEventTimeRange,
   parseStorageEventTypeFilter,
   pipeStorageEventExport,

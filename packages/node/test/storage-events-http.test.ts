@@ -1572,3 +1572,100 @@ test('storage activity stream byte bounds and metrics persist across HTTP restar
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('storage activity wildcard subject patterns filter history, export and streams over HTTP', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const server = await startServer({ registry });
+  try {
+    await createTable(server.base, 'orders');
+    await seedRows(server.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    for (const snapshot of ['s1', 's2']) {
+      assertOk(
+        await call(server.base, 'POST', '/snapshots', {
+          table: 'orders',
+          lsn: await currentLsn(server.base, 'orders'),
+          chunks: 1,
+        }),
+      );
+      assert.ok(snapshot.length === 2);
+    }
+    assertOk(await call(server.base, 'POST', '/snapshots/s1/verify'));
+    assertOk(await call(server.base, 'POST', '/snapshots/s2/lock', { seconds: 300 }));
+    const headers = { 'x-nova-tenant': 'default' };
+    const historyIds = async (query: string): Promise<string[]> => {
+      const response = await call(
+        server.base,
+        'GET',
+        `/snapshots/events/history?${query}`,
+        undefined,
+        headers,
+      );
+      assertOk(response);
+      return (resultsOf(response)['events'] as StreamEvent[]).map((event) => event.eventId);
+    };
+
+    assert.deepEqual(await historyIds('subjectPattern=s*'), [
+      'storage-1',
+      'storage-2',
+      'storage-3',
+      'storage-4',
+    ]);
+    assert.deepEqual(await historyIds('subjectPattern=s2'), ['storage-2', 'storage-4']);
+    assert.deepEqual(
+      await historyIds('subjectPattern=s%3F&type=snapshot.created'),
+      ['storage-1', 'storage-2'],
+    );
+    assert.deepEqual(await historyIds('subjectPattern=orders*'), []);
+    assert.deepEqual(await historyIds('subject=s1&subjectPattern=s*'), [
+      'storage-1',
+      'storage-3',
+    ]);
+    const subjectExport = await fetch(
+      `${server.base}/snapshots/events/export?subjectPattern=s1*`,
+      { headers },
+    );
+    assert.equal(subjectExport.status, 200);
+    assert.equal(subjectExport.headers.get('x-nova-storage-exported'), '2');
+    assert.deepEqual(
+      (await subjectExport.text())
+        .trimEnd()
+        .split('\n')
+        .map((line) => (JSON.parse(line) as StreamEvent).eventId),
+      ['storage-1', 'storage-3'],
+    );
+    const subjectStream = await fetch(
+      `${server.base}/snapshots/events?subjectPattern=s2&maxEvents=2&timeoutMs=5000&queueLimit=1`,
+      { headers },
+    );
+    assert.equal(subjectStream.status, 200);
+    assert.deepEqual(
+      streamEvents(await readAllFrames(subjectStream)).map((event) => event.eventId),
+      ['storage-2', 'storage-4'],
+    );
+
+    for (const query of [
+      'subjectPattern=',
+      'subjectPattern=a%0Ab',
+      `subjectPattern=${'a'.repeat(257)}`,
+    ]) {
+      assertProblem(
+        await call(server.base, 'GET', `/snapshots/events/history?${query}`, undefined, headers),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+      assertProblem(
+        await call(server.base, 'GET', `/snapshots/events?${query}`, undefined, headers),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+      assertProblem(
+        await call(server.base, 'GET', `/snapshots/events/export?${query}`, undefined, headers),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+    }
+  } finally {
+    await server.close();
+  }
+});

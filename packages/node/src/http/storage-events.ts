@@ -118,6 +118,7 @@ export const STORAGE_EVENT_STREAM_QUERY_KEYS: ReadonlySet<string> = new Set([
   'limit',
   'type',
   'subject',
+  'subjectPattern',
   'from',
   'to',
   'heartbeatMs',
@@ -132,6 +133,7 @@ export const STORAGE_EVENT_HISTORY_QUERY_KEYS: ReadonlySet<string> = new Set([
   'limit',
   'type',
   'subject',
+  'subjectPattern',
   'before',
   'after',
   'from',
@@ -143,6 +145,7 @@ export const STORAGE_EVENT_HISTORY_QUERY_KEYS: ReadonlySet<string> = new Set([
 export const STORAGE_EVENT_EXPORT_QUERY_KEYS: ReadonlySet<string> = new Set([
   'type',
   'subject',
+  'subjectPattern',
   'from',
   'to',
   'after',
@@ -283,6 +286,8 @@ export interface StorageEventStreamRequest {
   readonly types: readonly StorageEventType[] | null;
   /** Exact affected-resource identifier to deliver, or `null` for every subject. */
   readonly subject: string | null;
+  /** Wildcard affected-resource pattern (`*` and `?`) to deliver, or `null` for every subject. */
+  readonly subjectPattern: string | null;
   /** Inclusive lower timestamp bound in epoch milliseconds, or `null`. */
   readonly fromMs: number | null;
   /** Inclusive upper timestamp bound in epoch milliseconds, or `null`. */
@@ -311,6 +316,8 @@ export interface StorageEventHistoryRequest {
   readonly types: readonly StorageEventType[] | null;
   /** Exact affected-resource identifier to include, or `null` for every subject. */
   readonly subject: string | null;
+  /** Wildcard affected-resource pattern (`*` and `?`) to include, or `null` for every subject. */
+  readonly subjectPattern: string | null;
   /** Exclusive upper sequence bound, or `null` for the newest records. */
   readonly beforeSequence: number | null;
   /** Exclusive lower sequence bound for forward paging, or `null`. */
@@ -343,6 +350,8 @@ export interface StorageEventExportRequest {
   readonly types: readonly StorageEventType[] | null;
   /** Exact affected-resource identifier to include, or `null` for every subject. */
   readonly subject: string | null;
+  /** Wildcard affected-resource pattern (`*` and `?`) to include, or `null` for every subject. */
+  readonly subjectPattern: string | null;
   /** Inclusive lower timestamp bound in epoch milliseconds, or `null`. */
   readonly fromMs: number | null;
   /** Inclusive upper timestamp bound in epoch milliseconds, or `null`. */
@@ -431,11 +440,10 @@ export function parseStorageEventTypeFilter(
   return Object.freeze(types);
 }
 
-/**
- * Parse the exact `subject` filter. An absent filter matches every record;
- * an empty, over-long or control-character value is rejected.
- */
-export function parseStorageEventSubjectFilter(raw: string | null): string | null {
+function parseStorageEventSubjectValue(
+  raw: string | null,
+  parameter: 'subject' | 'subjectPattern',
+): string | null {
   if (raw === null) return null;
   if (
     raw.length === 0 ||
@@ -444,10 +452,59 @@ export function parseStorageEventSubjectFilter(raw: string | null): string | nul
   ) {
     throw new NovaError(
       'E_VALIDATION_FAILED',
-      `query subject must be 1..${MAX_STORAGE_EVENT_SUBJECT_LENGTH} characters without control characters`,
+      `query ${parameter} must be 1..${MAX_STORAGE_EVENT_SUBJECT_LENGTH} characters without control characters`,
     );
   }
   return raw;
+}
+
+/**
+ * Parse the exact `subject` filter. An absent filter matches every record;
+ * an empty, over-long or control-character value is rejected.
+ */
+export function parseStorageEventSubjectFilter(raw: string | null): string | null {
+  return parseStorageEventSubjectValue(raw, 'subject');
+}
+
+/**
+ * Parse the wildcard `subjectPattern` filter. `*` matches any run of
+ * characters (including separators, so `orders.*` also covers `orders.2026.01`)
+ * and `?` matches exactly one character. Matching runs in linear time without
+ * a regular expression, so user-supplied patterns cannot cause backtracking.
+ * An absent pattern matches every record; empty, over-long or control-character
+ * values are rejected.
+ */
+export function parseStorageEventSubjectPatternFilter(raw: string | null): string | null {
+  return parseStorageEventSubjectValue(raw, 'subjectPattern');
+}
+
+/** Linear-time wildcard match (`*` any run, `?` one character) over the whole value. */
+function storageEventSubjectMatchesPattern(pattern: string, value: string): boolean {
+  let patternIndex = 0;
+  let valueIndex = 0;
+  let starIndex = -1;
+  let starValueIndex = 0;
+  while (valueIndex < value.length) {
+    if (
+      patternIndex < pattern.length &&
+      (pattern[patternIndex] === '?' || pattern[patternIndex] === value[valueIndex])
+    ) {
+      patternIndex += 1;
+      valueIndex += 1;
+    } else if (patternIndex < pattern.length && pattern[patternIndex] === '*') {
+      starIndex = patternIndex;
+      starValueIndex = valueIndex;
+      patternIndex += 1;
+    } else if (starIndex !== -1) {
+      patternIndex = starIndex + 1;
+      starValueIndex += 1;
+      valueIndex = starValueIndex;
+    } else {
+      return false;
+    }
+  }
+  while (patternIndex < pattern.length && pattern[patternIndex] === '*') patternIndex += 1;
+  return patternIndex === pattern.length;
 }
 
 function badQueryInteger(name: string, min: number, max: number): NovaError {
@@ -502,9 +559,16 @@ function storageEventMatchesFilter(
   types: readonly StorageEventType[] | null,
   range: StorageEventTimeRange | null,
   subject: string | null = null,
+  subjectPattern: string | null = null,
 ): boolean {
   if (types !== null && !types.includes(event.type)) return false;
   if (subject !== null && event.subjectId !== subject) return false;
+  if (
+    subjectPattern !== null &&
+    (event.subjectId === null || !storageEventSubjectMatchesPattern(subjectPattern, event.subjectId))
+  ) {
+    return false;
+  }
   if (range === null) return true;
   if (range.fromMs === null && range.toMs === null) return true;
   const atMs = Date.parse(event.at);
@@ -536,8 +600,9 @@ function parseQueryInteger(
  * `maxEvents` bounds a connection's frame budget, `heartbeatMs` paces
  * keep-alive comments, `timeoutMs` is either `0` (stay open) or a bounded
  * lifetime, `queueLimit` caps queued frames, `queueMaxBytes` caps queued UTF-8
- * bytes, `from`/`to` bound record timestamps and `type` narrows replay and
- * live delivery to selected kinds. A malformed resume marker is rejected
+ * bytes, `from`/`to` bound record timestamps, `type` narrows replay and
+ * live delivery to selected kinds and `subject`/`subjectPattern` narrow it to
+ * one exact subject or a linear-time `*`/`?` wildcard pattern. A malformed resume marker is rejected
  * before the stream opens; a valid marker outside the retained window is
  * rejected during replay.
  */
@@ -554,6 +619,9 @@ export function parseStorageEventStreamRequest(
   );
   const types = parseStorageEventTypeFilter(url.searchParams.get('type'));
   const subject = parseStorageEventSubjectFilter(url.searchParams.get('subject'));
+  const subjectPattern = parseStorageEventSubjectPatternFilter(
+    url.searchParams.get('subjectPattern'),
+  );
   const { fromMs, toMs } = parseStorageEventTimeRange(url);
   const heartbeatMs = parseQueryInteger(
     url,
@@ -615,6 +683,7 @@ export function parseStorageEventStreamRequest(
     limit,
     types,
     subject,
+    subjectPattern,
     fromMs,
     toMs,
     heartbeatMs,
@@ -629,7 +698,8 @@ export function parseStorageEventStreamRequest(
 
 /**
  * Parse the query of one storage activity history request. `limit` caps the
- * page, `type` filters activity kinds, `before` and `after` are exclusive
+ * page, `type` filters activity kinds, `subject` and `subjectPattern` narrow
+ * records to one exact subject or a `*`/`?` wildcard pattern, `before` and `after` are exclusive
  * `storage-<n>` cursors for older and newer pages (mutually exclusive),
  * `from`/`to` bound record timestamps and `format` selects JSON or NDJSON.
  */
@@ -645,6 +715,9 @@ export function parseStorageEventHistoryRequest(
   );
   const types = parseStorageEventTypeFilter(url.searchParams.get('type'));
   const subject = parseStorageEventSubjectFilter(url.searchParams.get('subject'));
+  const subjectPattern = parseStorageEventSubjectPatternFilter(
+    url.searchParams.get('subjectPattern'),
+  );
   const { fromMs, toMs } = parseStorageEventTimeRange(url);
   let beforeSequence: number | null = null;
   const rawBefore = url.searchParams.get('before');
@@ -684,6 +757,7 @@ export function parseStorageEventHistoryRequest(
     limit,
     types,
     subject,
+    subjectPattern,
     beforeSequence,
     afterSequence,
     fromMs,
@@ -694,7 +768,8 @@ export function parseStorageEventHistoryRequest(
 
 /**
  * Parse the query of one streaming storage activity export. `type` filters
- * activity kinds, `from`/`to` bound record timestamps and `after`/`before`
+ * activity kinds, `subject` and `subjectPattern` narrow records to one exact
+ * subject or a `*`/`?` wildcard pattern, `from`/`to` bound record timestamps and `after`/`before`
  * are exclusive cursor bounds that may be combined to export a sequence range.
  */
 export function parseStorageEventExportRequest(
@@ -702,6 +777,9 @@ export function parseStorageEventExportRequest(
 ): StorageEventExportRequest {
   const types = parseStorageEventTypeFilter(url.searchParams.get('type'));
   const subject = parseStorageEventSubjectFilter(url.searchParams.get('subject'));
+  const subjectPattern = parseStorageEventSubjectPatternFilter(
+    url.searchParams.get('subjectPattern'),
+  );
   const { fromMs, toMs } = parseStorageEventTimeRange(url);
   const parseCursor = (name: 'after' | 'before'): number | null => {
     const raw = url.searchParams.get(name);
@@ -718,7 +796,15 @@ export function parseStorageEventExportRequest(
   };
   const afterSequence = parseCursor('after');
   const beforeSequence = parseCursor('before');
-  return Object.freeze({ types, subject, fromMs, toMs, afterSequence, beforeSequence });
+  return Object.freeze({
+    types,
+    subject,
+    subjectPattern,
+    fromMs,
+    toMs,
+    afterSequence,
+    beforeSequence,
+  });
 }
 
 function parseStoredEvent(raw: unknown, tenant: string): StorageEvent {
@@ -1212,6 +1298,7 @@ export class StorageEventLog {
     types: readonly StorageEventType[] | null = null,
     range: StorageEventTimeRange | null = null,
     subject: string | null = null,
+    subjectPattern: string | null = null,
   ): readonly StorageEvent[] {
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_STORAGE_EVENT_REPLAY_LIMIT) {
       throw new NovaError(
@@ -1222,7 +1309,7 @@ export class StorageEventLog {
     const state = this.#tenants.get(tenant);
     if (state === undefined) return Object.freeze([]);
     const source = state.events.filter((event) =>
-      storageEventMatchesFilter(event, types, range, subject),
+      storageEventMatchesFilter(event, types, range, subject, subjectPattern),
     );
     return Object.freeze(source.slice(-limit));
   }
@@ -1240,6 +1327,7 @@ export class StorageEventLog {
     types: readonly StorageEventType[] | null = null,
     range: StorageEventTimeRange | null = null,
     subject: string | null = null,
+    subjectPattern: string | null = null,
   ): readonly StorageEvent[] {
     if (!Number.isSafeInteger(afterSequence) || afterSequence < 0) {
       throw new NovaError(
@@ -1262,7 +1350,7 @@ export class StorageEventLog {
     const retained = state.events.filter(
       (event) =>
         event.sequence > afterSequence &&
-        storageEventMatchesFilter(event, types, range, subject),
+        storageEventMatchesFilter(event, types, range, subject, subjectPattern),
     );
     return Object.freeze(retained);
   }
@@ -1340,7 +1428,13 @@ export class StorageEventLog {
       const matching = state.events.filter(
         (event) =>
           event.sequence > request.afterSequence! &&
-          storageEventMatchesFilter(event, request.types, range, request.subject),
+          storageEventMatchesFilter(
+            event,
+            request.types,
+            range,
+            request.subject,
+            request.subjectPattern,
+          ),
       );
       const page = matching.slice(0, request.limit);
       const nextAfter = matching.length > page.length ? page[page.length - 1]!.eventId : null;
@@ -1355,7 +1449,13 @@ export class StorageEventLog {
     const matching = state.events.filter(
       (event) =>
         (request.beforeSequence === null || event.sequence < request.beforeSequence) &&
-        storageEventMatchesFilter(event, request.types, range, request.subject),
+        storageEventMatchesFilter(
+          event,
+          request.types,
+          range,
+          request.subject,
+          request.subjectPattern,
+        ),
     );
     const page = matching.slice(-request.limit);
     const nextBefore = matching.length > page.length ? page[0]!.eventId : null;
@@ -1407,7 +1507,13 @@ export class StorageEventLog {
       (event) =>
         (request.afterSequence === null || event.sequence > request.afterSequence) &&
         (request.beforeSequence === null || event.sequence < request.beforeSequence) &&
-        storageEventMatchesFilter(event, request.types, range, request.subject),
+        storageEventMatchesFilter(
+          event,
+          request.types,
+          range,
+          request.subject,
+          request.subjectPattern,
+        ),
     );
     return Object.freeze(events);
   }
@@ -1506,7 +1612,13 @@ export function pipeStorageEventStream(
   const queue: Array<{ readonly frame: string; readonly bytes: number }> = [];
   const range = timeRangeOf(request.fromMs, request.toMs);
   const matches = (event: StorageEvent): boolean =>
-    storageEventMatchesFilter(event, request.types, range, request.subject);
+    storageEventMatchesFilter(
+      event,
+      request.types,
+      range,
+      request.subject,
+      request.subjectPattern,
+    );
   const clearTimers = (): void => {
     if (heartbeatTimer !== null) {
       clearInterval(heartbeatTimer);

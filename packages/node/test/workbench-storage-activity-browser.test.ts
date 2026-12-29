@@ -253,6 +253,57 @@ test('workbench storage activity streams live events, pauses, resumes and isolat
     await page.dispatchEvent('#storage-activity-subject', 'change');
     await page.waitForSelector('#storage-activity li[data-storage-event-id="storage-4"]');
     assert.equal(await page.locator('#storage-activity li').count(), 4);
+
+    await page.fill('#storage-activity-pattern', 's?');
+    await page.dispatchEvent('#storage-activity-pattern', 'change');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-activity-history')?.textContent ===
+        'Activity history: 4 event(s) for all types subject matching s?.'
+      );
+    });
+    assert.equal(await page.locator('#storage-activity li').count(), 4);
+    const [patternDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.click('#storage-activity-export'),
+    ]);
+    assert.equal(
+      patternDownload.suggestedFilename(),
+      'storage-activity-default-pattern-s_.ndjson',
+    );
+    const patternPath = await patternDownload.path();
+    assert.ok(patternPath !== null);
+    assert.equal(readFileSync(patternPath, 'utf8').trim().split('\n').length, 4);
+    assert.equal(
+      await page.locator('#storage-activity-history').textContent(),
+      'Activity export: 4 event(s) downloaded.',
+    );
+    await page.fill('#storage-activity-pattern', 'missing-*');
+    await page.dispatchEvent('#storage-activity-pattern', 'change');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-activity')?.textContent ===
+        'No storage activity for this filter.'
+      );
+    });
+    await page.fill('#storage-activity-pattern', '');
+    await page.dispatchEvent('#storage-activity-pattern', 'change');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-activity-history')?.textContent ===
+        'Activity history: 4 event(s) for all types.'
+      );
+    });
+    assert.equal(await page.locator('#storage-activity li').count(), 4);
     await page.waitForFunction(() => {
       const scope = globalThis as unknown as {
         document: { querySelector(selector: string): { textContent: string | null } | null };
