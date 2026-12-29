@@ -12879,6 +12879,53 @@ document faces over committed ontology records, with an `ontology` startup block
   point-in-time restore, protocol object-store multipart/conditional PUT, zstd/CDC benchmarks, the remaining D-O3 gates,
   real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm publication.
 
+## D-N7q corrections (storage activity byte budget, background sweep and stream metrics)
+
+- **Scope.** `packages/node/src/http/storage-events.ts` adds `DEFAULT_STORAGE_EVENT_MAX_BYTES` (0),
+  `MIN_STORAGE_EVENT_MAX_BYTES` (256), `MAX_STORAGE_EVENT_MAX_BYTES` (1073741824),
+  `DEFAULT_STORAGE_EVENT_PRUNE_INTERVAL_MS` (0), `MIN_STORAGE_EVENT_PRUNE_INTERVAL_MS` (1000),
+  `MAX_STORAGE_EVENT_PRUNE_INTERVAL_MS` (3600000), `StorageEventStreamCloseReason`,
+  `StorageEventLogMetrics` and `StorageEventStreamHandle`; `StorageEventLogOptions` gains `maxBytes` and
+  `pruneIntervalMs`; `StorageEventLog` gains `maxBytes`, `pruneIntervalMs`, idempotent `close()`,
+  `beginStream()` and `metrics()`. `packages/node/src/config.ts` and `packages/specs/src/core/config.ts`
+  add `limits.storageEventMaxBytes` and `limits.storageEventPruneIntervalMs`; `server.ts` wires both into
+  the journal, serves `GET /snapshots/events/metrics` and stops the sweep timer during shutdown; `index.ts`
+  re-exports the new surface. Workbench `index.html`/`app.mjs` add `#storage-activity-metrics` and refresh
+  it on load, refresh, tenant change and history fetch.
+- **Semantics and boundaries.** `maxBytes` counts each record's UTF-8 JSON size across every tenant and
+  evicts oldest records in append order after age pruning, always keeping the newest record even when it
+  alone exceeds the budget; `record()` appends before pruning so the byte bound holds after every append and
+  a failed persist restores age evictions, byte evictions, the appended record and its sequence. A reload
+  orders records chronologically before byte pruning without rewriting the file. `pruneIntervalMs` requires
+  `maxAgeMs`; the sweep calls `prune()`, swallows a failed sweep so the previous window stays in memory and
+  retries on the next tick, and `close()` is idempotent. `metrics()` counters are node-wide: `finish` is
+  idempotent, `slow_consumer` closures count the overflowing frame plus dropped queued frames as
+  `droppedFrames`, disconnect closures count dropped queued frames, and late `close` events are ignored.
+  Configured bounds remain 0 or 256..1073741824 for bytes and 0 or 1000..3600000 for the sweep interval with
+  a positive `storageEventMaxAgeMs`. The journal remains single-node, has no cross-process writer lock and no
+  replication, recomputes byte totals on each prune rather than maintaining them incrementally, and does not
+  persist stream counters; no measurement side logic is introduced.
+- **Tests.** `storage-events.test.ts` reports 20 tests, adding global byte budget FIFO eviction across
+  tenants, newest-record retention, rollback on failed persist and reload enforcement, background sweep
+  under mock timers with failed-sweep retry and idempotent close, and stream metrics for direct handles plus
+  pipe `max_events`/`timeout`/`slow_consumer`/disconnect closes. `storage-events-http.test.ts` reports 8
+  tests, adding a real-server test for history byte retention and `/snapshots/events/metrics` counters
+  across a `max_events` close and client disconnect plus query validation, and a real-server test for config
+  limits wiring. `config.test.ts` reports 18 tests with new byte budget and sweep interval bounds and
+  cross-field validation. `workbench-storage-activity-browser.test.ts` reports 1 real Chromium/axe test
+  extended with the metrics label; zero axe violations and no page errors. `npm run verify` exits 0 with
+  **1960** tests (1959 pass, 1 `psql` skip, 0 fail), 191/191 files at or above 95 percent on all
+  four dimensions (150 at 100 percent; `storage-events.ts` 100/100/100/100, `server.ts` 99.52/99.52/100/98.44), total
+  lines 99.84 / statements 99.84 / functions 99.95 / branches 99.38 percent, lint 460 modules clean,
+  layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** The journal is still not replicated across cluster nodes and has no cross-process
+  writer lock or persisted stream metrics. SSE backpressure remains bounded by a frame-count queue rather
+  than a byte budget, byte totals are recomputed on each prune, and topic/wildcard subject matching and
+  durable job ids remain open, as do cross-node nonce caching, KMS/HSM key custody, OIDC/SAML/SCIM
+  directories, multi-stage approvals, ticket/IM adapters, schedule editing, WAL archiving and point-in-time
+  restore, protocol object-store multipart/conditional PUT, zstd/CDC benchmarks, the remaining D-O3 gates,
+  real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm publication.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
