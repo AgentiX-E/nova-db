@@ -268,11 +268,14 @@ test('workbench storage actions capture restore lock retain and request gated re
     await page.fill('#storage-action-interval-seconds', '1800');
     await page.fill('#storage-action-keep-last', '3');
     await page.fill('#storage-action-max-age-seconds', '86400');
+    await page.fill('#storage-action-retry-max', '2');
+    await page.fill('#storage-action-retry-base-seconds', '30');
+    await page.fill('#storage-action-retry-max-delay-seconds', '60');
     await runAction('create-schedule');
     await waitReady('Storage action create-schedule completed.');
     assert.match(
       (await page.locator('#storage-schedules-body').textContent()) ?? '',
-      /c1[\s\S]*orders[\s\S]*1800[\s\S]*3[\s\S]*86400/,
+      /c1[\s\S]*orders[\s\S]*1800[\s\S]*3[\s\S]*86400[\s\S]*2 retries, 30-60 s/,
     );
 
     await runAction('tick-schedules');
@@ -1421,6 +1424,7 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
       table: 'orders',
       intervalSeconds: 1,
       retention: { keepLast: 1 },
+      retryPolicy: { maxRetries: 1, baseDelaySeconds: 1, maxDelaySeconds: 1 },
     });
     assert.equal(schedule.status, 200, JSON.stringify(schedule.json));
     await new Promise((resolve) => setTimeout(resolve, 1100));
@@ -1448,7 +1452,7 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
     const failedTimeline = (await page.locator('#storage-schedule-jobs').textContent()) ?? '';
     assert.match(
       failedTimeline,
-      /j1 \| c1 \| schedule attempt 1 \| failed \| error E_SNAPSHOT_WRITE_FAILED: snapshot chunk 0 upload failed: simulated upload failure/,
+      /j1 \| c1 \| schedule attempt 1 \| failed \| error E_SNAPSHOT_WRITE_FAILED: snapshot chunk 0 upload failed: simulated upload failure \| finished [^|]+ \| next retry /,
     );
     assert.equal(await page.locator('button[data-schedule-job-id="j1"]').count(), 1);
     assert.deepEqual(await runAxe(), []);

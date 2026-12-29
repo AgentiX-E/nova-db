@@ -18,6 +18,9 @@ import {
   MAX_SNAPSHOT_SCHEDULE_JOB_LIMIT,
   MAX_SNAPSHOT_SCHEDULE_JOBS,
   MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE,
+  MAX_SNAPSHOT_SCHEDULE_RETRY_BASE_DELAY_SECONDS,
+  MAX_SNAPSHOT_SCHEDULE_RETRY_MAX_DELAY_SECONDS,
+  MAX_SNAPSHOT_SCHEDULE_RETRY_MAX_RETRIES,
   MAX_SNAPSHOT_SCHEDULES,
   MAX_SNAPSHOT_TICK_INTERVAL_MS,
   MIN_SNAPSHOT_INTERVAL_SECONDS,
@@ -34,6 +37,7 @@ import {
   parseSnapshotScheduleJobsQuery,
   parseSnapshotSchedulesOptions,
   selectSnapshotRetention,
+  snapshotScheduleRetryDelayMs,
   type SnapshotRetentionTarget,
   type SnapshotSchedule,
   type SnapshotScheduleJob,
@@ -76,6 +80,7 @@ function scheduleRecord(overrides: Partial<SnapshotSchedule> = {}): SnapshotSche
     table: 'orders',
     intervalSeconds: 60,
     retention: { keepLast: 2, maxAgeSeconds: null },
+    retryPolicy: null,
     createdAt: BASE_ISO,
     nextRunAt: iso(60_000),
     lastRunAt: null,
@@ -93,6 +98,7 @@ function rawPending(overrides: Record<string, unknown> = {}): Record<string, unk
     table: 'orders',
     intervalSeconds: 60,
     retention: { keepLast: 2, maxAgeSeconds: null },
+    retryPolicy: null,
     createdAt: BASE_ISO,
     nextRunAt: iso(60_000),
     lastRunAt: null,
@@ -118,7 +124,12 @@ function rawStateV1(schedules: unknown[], nextSequence = 2): Record<string, unkn
   return {
     schema: 1,
     nextSequence,
-    schedules,
+    schedules: schedules.map((schedule) => {
+      if (typeof schedule !== 'object' || schedule === null) return schedule;
+      const copy = { ...(schedule as Record<string, unknown>) };
+      delete copy['retryPolicy'];
+      return copy;
+    }),
   };
 }
 
@@ -136,6 +147,7 @@ function rawJob(overrides: Record<string, unknown> = {}): Record<string, unknown
     error: null,
     startedAt: BASE_ISO,
     finishedAt: BASE_ISO,
+    nextRetryAt: null,
     ...overrides,
   };
 }
@@ -178,6 +190,7 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
     table: 'orders',
     intervalSeconds: 60,
     retention: { keepLast: 2, maxAgeSeconds: 3600 },
+    retryPolicy: null,
   });
   assert.deepEqual(
     parseSnapshotScheduleCreateBody({
@@ -222,6 +235,38 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
       retention: { keepLast: 1, maxAgeSeconds: MAX_SNAPSHOT_MAX_AGE_SECONDS + 1 },
     },
     { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1, maxAgeSeconds: '60' } },
+    { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, retryPolicy: 'x' },
+    { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, retryPolicy: { maxRetries: 0 } },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      retryPolicy: { maxRetries: 10, baseDelaySeconds: 1, maxDelaySeconds: 2 },
+    },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      retryPolicy: { maxRetries: 2, baseDelaySeconds: 1.5, maxDelaySeconds: 2 },
+    },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      retryPolicy: { maxRetries: 2, baseDelaySeconds: 3, maxDelaySeconds: 2 },
+    },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      retryPolicy: { maxRetries: 2, baseDelaySeconds: 1, maxDelaySeconds: 86401 },
+    },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      retryPolicy: { maxRetries: 2, baseDelaySeconds: 1, maxDelaySeconds: 2, extra: 1 },
+    },
   ];
   for (const input of invalidInputs) {
     expectSyncError(
@@ -245,6 +290,24 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
       retention: { keepLast: 1, maxAgeSeconds: MAX_SNAPSHOT_MAX_AGE_SECONDS },
     }).retention.maxAgeSeconds,
     MAX_SNAPSHOT_MAX_AGE_SECONDS,
+  );
+  assert.deepEqual(
+    parseSnapshotScheduleCreateBody({
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      retryPolicy: { maxRetries: 3, baseDelaySeconds: 5, maxDelaySeconds: 60 },
+    }).retryPolicy,
+    { maxRetries: 3, baseDelaySeconds: 5, maxDelaySeconds: 60 },
+  );
+  assert.equal(
+    parseSnapshotScheduleCreateBody({
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      retryPolicy: null,
+    }).retryPolicy,
+    null,
   );
 });
 
@@ -474,6 +537,7 @@ test('SnapshotScheduleCatalog tracks identities, due runs and persistence', () =
       error: null,
       startedAt: new Date(runAt).toISOString(),
       finishedAt: new Date(runAt).toISOString(),
+      nextRetryAt: null,
     });
     assert.equal(catalog.getJob('acme', 'j2')?.status, 'failed');
     assert.equal(catalog.getJob('acme', 'j2')?.error, 'E_SNAPSHOT_WRITE_FAILED: down');
@@ -554,7 +618,7 @@ test('SnapshotScheduleCatalog rejects corrupt state and rolls back failed writes
     expectCorrupt(null);
     expectCorrupt([]);
     expectCorrupt({ ...rawState([]), extra: true });
-    expectCorrupt({ ...rawState([]), schema: 3 });
+    expectCorrupt({ ...rawState([]), schema: 4 });
     expectCorrupt({ ...rawState([]), schema: '1' });
     expectCorrupt({ ...rawStateV1([]), jobs: [] });
     expectCorrupt({ ...rawStateV1([]), nextJobSequence: 1 });
@@ -884,6 +948,7 @@ test('SnapshotScheduleCatalog records durable job chains and retries', () => {
     error: 'E_SNAPSHOT_WRITE_FAILED: down',
     startedAt: iso(60_000),
     finishedAt: iso(61_000),
+    nextRetryAt: null,
   });
   assert.equal(catalog.get('acme', 'c1')?.nextRunAt, iso(120_000));
   assert.equal(catalog.get('acme', 'c1')?.lastStatus, 'failed');
@@ -1157,6 +1222,406 @@ test('SnapshotScheduleCatalog rolls back job ledger mutations when persistence f
       500,
     );
     assert.equal(catalog.getJob('acme', `j${2}`), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function rawLegacySchedule(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const schedule = rawPending(overrides);
+  delete schedule['retryPolicy'];
+  return schedule;
+}
+
+function rawLegacyJob(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const job = rawJob(overrides);
+  delete job['nextRetryAt'];
+  return job;
+}
+
+function rawStateV2(
+  schedules: unknown[],
+  jobs: unknown[] = [],
+  nextSequence = 2,
+  nextJobSequence = 1,
+): Record<string, unknown> {
+  return {
+    schema: 2,
+    nextSequence,
+    nextJobSequence,
+    schedules,
+    jobs,
+  };
+}
+
+test('snapshot schedule retry backoff caps exponentially and rejects bad attempts', () => {
+  const policy = { maxRetries: 3, baseDelaySeconds: 5, maxDelaySeconds: 12 };
+  assert.equal(snapshotScheduleRetryDelayMs(policy, 1), 5_000);
+  assert.equal(snapshotScheduleRetryDelayMs(policy, 2), 10_000);
+  assert.equal(snapshotScheduleRetryDelayMs(policy, 3), 12_000);
+  assert.equal(snapshotScheduleRetryDelayMs(policy, 4), 12_000);
+  assert.deepEqual(
+    parseSnapshotScheduleCreateBody({
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      retryPolicy: { ...policy, maxRetries: MAX_SNAPSHOT_SCHEDULE_RETRY_MAX_RETRIES },
+    }).retryPolicy,
+    { ...policy, maxRetries: MAX_SNAPSHOT_SCHEDULE_RETRY_MAX_RETRIES },
+  );
+  for (const attempt of [0, -1, 1.5, MAX_SNAPSHOT_SCHEDULE_JOB_ATTEMPTS + 1]) {
+    expectSyncError(
+      () => snapshotScheduleRetryDelayMs(policy, attempt),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+  }
+  assert.equal(
+    parseSnapshotScheduleCreateBody({
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      retryPolicy: {
+        maxRetries: 1,
+        baseDelaySeconds: MAX_SNAPSHOT_SCHEDULE_RETRY_BASE_DELAY_SECONDS,
+        maxDelaySeconds: MAX_SNAPSHOT_SCHEDULE_RETRY_MAX_DELAY_SECONDS,
+      },
+    }).retryPolicy?.maxDelaySeconds,
+    MAX_SNAPSHOT_SCHEDULE_RETRY_MAX_DELAY_SECONDS,
+  );
+});
+
+test('SnapshotScheduleCatalog schedules and drains exponential automatic retries', () => {
+  const policy = { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 15 };
+  const catalog = new SnapshotScheduleCatalog();
+  catalog.add(scheduleRecord({ retryPolicy: policy }));
+  const at = BASE_MS + 60_000;
+  const failed = catalog.recordJobRun(
+    'acme',
+    'c1',
+    at,
+    { error: 'E_SNAPSHOT_WRITE_FAILED: down' },
+    { trigger: 'manual', finishedAtMs: at + 1_000 },
+  );
+  assert.equal(failed.job?.jobId, 'j1');
+  assert.equal(failed.job?.nextRetryAt, iso(71_000));
+  assert.equal(failed.schedule?.nextRunAt, iso(120_000));
+  assert.equal(failed.schedule?.lastStatus, 'failed');
+  assert.deepEqual(catalog.dueRetries(BASE_MS + 70_999), []);
+  assert.deepEqual(catalog.dueRetries(BASE_MS + 71_000, 'beta'), []);
+  const dueFirst = catalog.dueRetries(BASE_MS + 71_000);
+  assert.equal(dueFirst.length, 1);
+  assert.equal(dueFirst[0]?.schedule.scheduleId, 'c1');
+  assert.equal(dueFirst[0]?.job.jobId, 'j1');
+
+  const auto2 = catalog.recordJobRun(
+    'acme',
+    'c1',
+    BASE_MS + 71_000,
+    { error: 'E_SNAPSHOT_WRITE_FAILED: still down' },
+    { trigger: 'auto', retryOf: 'j1', finishedAtMs: BASE_MS + 72_000 },
+  );
+  assert.equal(auto2.job?.jobId, 'j2');
+  assert.equal(auto2.job?.attempt, 2);
+  assert.equal(auto2.job?.trigger, 'auto');
+  assert.equal(auto2.job?.retryOf, 'j1');
+  assert.equal(auto2.job?.nextRetryAt, iso(87_000));
+  assert.equal(catalog.getJob('acme', 'j1')?.nextRetryAt, null);
+  assert.equal(auto2.schedule?.nextRunAt, iso(120_000));
+  assert.equal(auto2.schedule?.lastRunAt, iso(60_000));
+  assert.equal(auto2.schedule?.lastStatus, 'failed');
+  assert.deepEqual(catalog.dueRetries(BASE_MS + 86_999), []);
+  assert.equal(catalog.dueRetries(BASE_MS + 87_000)[0]?.job.jobId, 'j2');
+
+  const auto3 = catalog.recordJobRun(
+    'acme',
+    'c1',
+    BASE_MS + 87_000,
+    { snapshotId: 's1' },
+    { trigger: 'auto', retryOf: 'j2', finishedAtMs: BASE_MS + 88_000 },
+  );
+  assert.equal(auto3.job?.jobId, 'j3');
+  assert.equal(auto3.job?.status, 'captured');
+  assert.equal(auto3.job?.attempt, 3);
+  assert.equal(auto3.job?.nextRetryAt, null);
+  assert.equal(catalog.getJob('acme', 'j2')?.nextRetryAt, null);
+  assert.equal(auto3.schedule?.lastSnapshotId, null);
+  assert.equal(auto3.schedule?.lastStatus, 'failed');
+  assert.deepEqual(catalog.dueRetries(BASE_MS + 1_000_000), []);
+
+  catalog.add(
+    scheduleRecord({
+      scheduleId: 'c2',
+      retryPolicy: { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 5 },
+      nextRunAt: iso(120_000),
+    }),
+  );
+  const c2First = catalog.recordJobRun(
+    'acme',
+    'c2',
+    BASE_MS + 120_000,
+    { error: 'down' },
+    { trigger: 'schedule' },
+  );
+  assert.equal(c2First.job?.nextRetryAt, iso(125_000));
+  const c2Second = catalog.recordJobRun(
+    'acme',
+    'c2',
+    BASE_MS + 125_000,
+    { error: 'down again' },
+    { trigger: 'auto', retryOf: c2First.job!.jobId },
+  );
+  assert.equal(c2Second.job?.attempt, 2);
+  assert.equal(c2Second.job?.nextRetryAt, null);
+  assert.equal(catalog.getJob('acme', c2First.job!.jobId)?.nextRetryAt, null);
+
+  expectSyncError(
+    () =>
+      catalog.recordJobRun(
+        'acme',
+        'c2',
+        BASE_MS + 130_000,
+        { error: 'no parent' },
+        { trigger: 'auto' },
+      ),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectSyncError(
+    () =>
+      catalog.recordJobRun(
+        'acme',
+        'c1',
+        BASE_MS + 130_000,
+        { error: 'captured parent' },
+        { trigger: 'auto', retryOf: auto3.job!.jobId },
+      ),
+    'E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE',
+    409,
+  );
+  expectSyncError(() => catalog.dueRetries(Number.NaN), 'E_VALIDATION_FAILED', 400);
+
+  const multi = new SnapshotScheduleCatalog();
+  const multiPolicy = { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 5 };
+  multi.add(scheduleRecord({ scheduleId: 'c1', retryPolicy: multiPolicy }));
+  multi.add(scheduleRecord({ scheduleId: 'c2', retryPolicy: multiPolicy }));
+  multi.recordJobRun(
+    'acme',
+    'c1',
+    BASE_MS + 60_000,
+    { error: 'first' },
+    { trigger: 'schedule', finishedAtMs: BASE_MS + 60_000 },
+  );
+  multi.recordJobRun(
+    'acme',
+    'c2',
+    BASE_MS + 60_000,
+    { error: 'second' },
+    { trigger: 'schedule', finishedAtMs: BASE_MS + 60_000 },
+  );
+  assert.deepEqual(
+    multi.dueRetries(BASE_MS + 65_000).map((entry) => entry.job.jobId),
+    ['j1', 'j2'],
+  );
+});
+
+test('SnapshotScheduleCatalog persists retry policies and rejects corrupt pending retries', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-retry-'));
+  const file = join(root, SNAPSHOT_SCHEDULES_FILE);
+  try {
+    writeFileSync(
+      file,
+      JSON.stringify(
+        rawStateV2(
+          [rawLegacySchedule()],
+          [rawLegacyJob({ status: 'failed', snapshotId: null, error: 'legacy down' })],
+          2,
+          2,
+        ),
+      ),
+    );
+    const legacy = new SnapshotScheduleCatalog({ file });
+    assert.equal(legacy.get('acme', 'c1')?.retryPolicy, null);
+    assert.equal(legacy.getJob('acme', 'j1')?.nextRetryAt, null);
+    assert.deepEqual(legacy.dueRetries(BASE_MS + 1_000_000), []);
+
+    const policy = { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 15 };
+    const reserved = legacy.nextScheduleId();
+    assert.equal(reserved.scheduleId, 'c2');
+    legacy.add(scheduleRecord({ scheduleId: reserved.scheduleId, retryPolicy: policy, nextRunAt: iso(300_000) }));
+    const pending = legacy.recordJobRun(
+      'acme',
+      'c2',
+      BASE_MS + 300_000,
+      { error: 'down' },
+      { trigger: 'schedule', finishedAtMs: BASE_MS + 301_000 },
+    );
+    assert.equal(pending.job?.nextRetryAt, iso(311_000));
+    const reloaded = new SnapshotScheduleCatalog({ file });
+    assert.deepEqual(reloaded.get('acme', 'c2')?.retryPolicy, policy);
+    assert.equal(reloaded.getJob('acme', pending.job!.jobId)?.nextRetryAt, iso(311_000));
+    assert.equal(reloaded.dueRetries(BASE_MS + 311_000)[0]?.job.jobId, pending.job!.jobId);
+    const doc = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(doc['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
+
+    const retryState = (overrides: Record<string, unknown> = {}): Record<string, unknown> =>
+      rawState(
+        [rawPending({ retryPolicy: policy, lastStatus: 'failed', lastRunAt: iso(300_000), lastError: 'down', nextRunAt: iso(360_000) })],
+        2,
+        {
+          nextJobSequence: 3,
+          jobs: [
+            rawJob({
+              status: 'failed',
+              snapshotId: null,
+              error: 'down',
+              startedAt: iso(300_000),
+              finishedAt: iso(301_000),
+              nextRetryAt: iso(311_000),
+              ...overrides,
+            }),
+          ],
+        },
+      );
+    const expectStateCorrupt = (doc: Record<string, unknown>): void => {
+      writeFileSync(file, JSON.stringify(doc));
+      expectSyncError(
+        () => new SnapshotScheduleCatalog({ file }),
+        'E_SNAPSHOT_SCHEDULE_STATE_CORRUPT',
+        500,
+      );
+    };
+    const withoutRetryPolicy = rawPending({ lastStatus: 'failed', lastRunAt: iso(300_000), lastError: 'down', nextRunAt: iso(360_000) });
+    delete withoutRetryPolicy['retryPolicy'];
+    expectStateCorrupt(rawState([withoutRetryPolicy], 2, { nextJobSequence: 1, jobs: [] }));
+    for (const badPolicy of [
+      'x',
+      {},
+      { maxRetries: 0, baseDelaySeconds: 1, maxDelaySeconds: 1 },
+      { maxRetries: 10, baseDelaySeconds: 1, maxDelaySeconds: 1 },
+      { maxRetries: 1, baseDelaySeconds: 0, maxDelaySeconds: 1 },
+      { maxRetries: 1, baseDelaySeconds: 1, maxDelaySeconds: 0 },
+      { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 4 },
+      { maxRetries: 1, baseDelaySeconds: 1, maxDelaySeconds: 2, extra: true },
+    ]) {
+      expectStateCorrupt(
+        rawState(
+          [rawPending({ retryPolicy: badPolicy, lastStatus: 'failed', lastRunAt: iso(300_000), lastError: 'down', nextRunAt: iso(360_000) })],
+          2,
+          { nextJobSequence: 1, jobs: [] },
+        ),
+      );
+    }
+    const withoutNextRetryAt = rawJob({
+      status: 'failed',
+      snapshotId: null,
+      error: 'down',
+      startedAt: iso(300_000),
+      finishedAt: iso(301_000),
+    });
+    delete withoutNextRetryAt['nextRetryAt'];
+    expectStateCorrupt(
+      rawState(
+        [rawPending({ retryPolicy: policy, lastStatus: 'failed', lastRunAt: iso(300_000), lastError: 'down', nextRunAt: iso(360_000) })],
+        2,
+        { nextJobSequence: 2, jobs: [withoutNextRetryAt] },
+      ),
+    );
+    expectStateCorrupt(retryState({ nextRetryAt: 5 }));
+    expectStateCorrupt(retryState({ nextRetryAt: 'soon' }));
+    expectStateCorrupt(retryState({ nextRetryAt: iso(315_000) }));
+    expectStateCorrupt(retryState({ status: 'captured', snapshotId: 's1', error: null }));
+    expectStateCorrupt(retryState({ nextRetryAt: null }));
+    expectStateCorrupt(retryState({ trigger: 'auto', attempt: 2, retryOf: 'j9', jobId: 'j2' }));
+    expectStateCorrupt(
+      rawState(
+        [rawPending({ retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 15 }, lastStatus: 'failed', lastRunAt: iso(300_000), lastError: 'down', nextRunAt: iso(360_000) })],
+        2,
+        {
+          nextJobSequence: 2,
+          jobs: [
+            rawJob({
+              status: 'failed',
+              snapshotId: null,
+              error: 'down',
+              startedAt: iso(300_000),
+              finishedAt: iso(301_000),
+              nextRetryAt: null,
+            }),
+          ],
+        },
+      ),
+    );
+    expectStateCorrupt(
+      rawState(
+        [rawPending({ retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 15 }, lastStatus: 'failed', lastRunAt: iso(300_000), lastError: 'down', nextRunAt: iso(360_000) })],
+        2,
+        {
+          nextJobSequence: 3,
+          jobs: [
+            rawJob({
+              status: 'failed',
+              snapshotId: null,
+              error: 'down',
+              startedAt: iso(300_000),
+              finishedAt: iso(301_000),
+              nextRetryAt: iso(311_000),
+            }),
+            rawJob({
+              jobId: 'j2',
+              trigger: 'auto',
+              attempt: 2,
+              retryOf: 'j1',
+              status: 'failed',
+              snapshotId: null,
+              error: 'down',
+              startedAt: iso(311_000),
+              finishedAt: iso(312_000),
+              nextRetryAt: null,
+            }),
+          ],
+        },
+      ),
+    );
+    expectStateCorrupt(
+      rawState(
+        [rawPending({ retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 15 }, lastStatus: 'failed', lastRunAt: iso(300_000), lastError: 'down', nextRunAt: iso(360_000) })],
+        2,
+        {
+          nextJobSequence: 2,
+          jobs: [
+            rawJob({
+              status: 'failed',
+              snapshotId: null,
+              error: 'down',
+              startedAt: iso(300_000),
+              finishedAt: iso(301_000),
+              nextRetryAt: iso(340_000),
+            }),
+          ],
+        },
+      ),
+    );
+    expectStateCorrupt(retryState({ nextRetryAt: iso(311_000), status: 'failed', snapshotId: 's1', error: null }));
+    expectStateCorrupt(
+      rawState(
+        [rawPending({ retryPolicy: null, lastStatus: 'failed', lastRunAt: iso(300_000), lastError: 'down', nextRunAt: iso(360_000) })],
+        2,
+        {
+          nextJobSequence: 2,
+          jobs: [
+            rawJob({
+              status: 'failed',
+              snapshotId: null,
+              error: 'down',
+              startedAt: iso(300_000),
+              finishedAt: iso(301_000),
+              nextRetryAt: iso(311_000),
+            }),
+          ],
+        },
+      ),
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -1645,7 +1645,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const label =
       trigger === 'retry'
         ? `Schedule ${schedule.scheduleId} job ${job.jobId} (retry attempt ${job.attempt})`
-        : `Schedule ${schedule.scheduleId} job ${job.jobId}`;
+        : trigger === 'auto'
+          ? `Schedule ${schedule.scheduleId} job ${job.jobId} (auto retry attempt ${job.attempt})`
+          : `Schedule ${schedule.scheduleId} job ${job.jobId}`;
     storageEvents.record({
       type: 'schedule.ran',
       tenant: schedule.tenant,
@@ -1667,6 +1669,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       attempt: job.attempt,
       trigger: job.trigger,
       retryOf: job.retryOf,
+      nextRetryAt: job.nextRetryAt,
     });
   };
   let scheduleTickTail: Promise<void> = Promise.resolve();
@@ -1680,6 +1683,40 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       for (const schedule of due) {
         const result = await runSnapshotSchedule(schedule, nowMs);
         if (result !== null) results.push(result);
+      }
+      for (const entry of scheduleCatalog.dueRetries(nowMs, tenant)) {
+        try {
+          scheduleCatalog.requireRetryableJob(
+            entry.schedule.tenant,
+            entry.schedule.scheduleId,
+            entry.job.jobId,
+          );
+        } catch (error) {
+          if (
+            error instanceof NovaError &&
+            error.code === 'E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE'
+          ) {
+            continue;
+          }
+          throw error;
+        }
+        try {
+          const result = await runSnapshotSchedule(
+            entry.schedule,
+            snapshotNow(),
+            'auto',
+            entry.job.jobId,
+          );
+          if (result !== null) results.push(result);
+        } catch (error) {
+          if (
+            error instanceof NovaError &&
+            error.code === 'E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE'
+          ) {
+            continue;
+          }
+          throw error;
+        }
       }
       return Object.freeze(results);
     });
@@ -2874,6 +2911,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       table: request.table,
       intervalSeconds: request.intervalSeconds,
       retention: request.retention,
+      retryPolicy: request.retryPolicy,
       createdAt,
       nextRunAt: new Date(nowMs + request.intervalSeconds * 1000).toISOString(),
       lastRunAt: null,

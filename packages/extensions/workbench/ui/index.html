@@ -80,6 +80,18 @@
             <label for="storage-action-max-age-seconds">Max age seconds (optional)</label>
             <input id="storage-action-max-age-seconds" name="maxAgeSeconds" type="text" inputmode="numeric" spellcheck="false" placeholder="no age limit">
           </div>
+          <div class="field">
+            <label for="storage-action-retry-max">Max auto retries (optional)</label>
+            <input id="storage-action-retry-max" name="retryMax" type="text" inputmode="numeric" spellcheck="false" placeholder="no auto retry">
+          </div>
+          <div class="field">
+            <label for="storage-action-retry-base-seconds">Retry base seconds</label>
+            <input id="storage-action-retry-base-seconds" name="retryBaseSeconds" type="text" inputmode="numeric" spellcheck="false" value="60">
+          </div>
+          <div class="field">
+            <label for="storage-action-retry-max-delay-seconds">Retry max delay seconds</label>
+            <input id="storage-action-retry-max-delay-seconds" name="retryMaxDelaySeconds" type="text" inputmode="numeric" spellcheck="false" value="3600">
+          </div>
           <button id="storage-action-submit" type="submit">Run storage action</button>
         </form>
         <h3 id="storage-snapshots-heading">Active snapshots</h3>
@@ -111,6 +123,7 @@
                 <th scope="col">Interval (s)</th>
                 <th scope="col">Keep last</th>
                 <th scope="col">Max age (s)</th>
+                <th scope="col">Retry policy</th>
                 <th scope="col">Next run</th>
                 <th scope="col">Last status</th>
               </tr>

@@ -26,6 +26,9 @@ const storageActionLockSecondsEl = document.querySelector('#storage-action-lock-
 const storageActionIntervalEl = document.querySelector('#storage-action-interval-seconds');
 const storageActionKeepLastEl = document.querySelector('#storage-action-keep-last');
 const storageActionMaxAgeEl = document.querySelector('#storage-action-max-age-seconds');
+const storageActionRetryMaxEl = document.querySelector('#storage-action-retry-max');
+const storageActionRetryBaseEl = document.querySelector('#storage-action-retry-base-seconds');
+const storageActionRetryMaxDelayEl = document.querySelector('#storage-action-retry-max-delay-seconds');
 const storageApprovalStateEl = document.querySelector('#storage-approval-state');
 const storageApprovalOperationEl = document.querySelector('#storage-approval-operation');
 const storageApprovalSearchEl = document.querySelector('#storage-approval-search');
@@ -2209,7 +2212,8 @@ function scheduleJobLabel(job) {
       ? `snapshot ${job.snapshotId}`
       : `error ${job.error}`;
   const retryOf = job.retryOf === null ? '' : ` retryOf ${job.retryOf}`;
-  return `${job.jobId} | ${job.scheduleId} | ${job.trigger} attempt ${job.attempt}${retryOf} | ${job.status} | ${outcome} | finished ${job.finishedAt}`;
+  const nextRetry = job.nextRetryAt === null ? '' : ` | next retry ${job.nextRetryAt}`;
+  return `${job.jobId} | ${job.scheduleId} | ${job.trigger} attempt ${job.attempt}${retryOf} | ${job.status} | ${outcome} | finished ${job.finishedAt}${nextRetry}`;
 }
 
 function renderStorageScheduleJobs(jobs) {
@@ -2280,11 +2284,14 @@ function renderStorage(results) {
       String(schedule.intervalSeconds),
       String(schedule.retention.keepLast),
       schedule.retention.maxAgeSeconds === null ? '-' : String(schedule.retention.maxAgeSeconds),
+      schedule.retryPolicy === null
+        ? '-'
+        : `${schedule.retryPolicy.maxRetries} retries, ${schedule.retryPolicy.baseDelaySeconds}-${schedule.retryPolicy.maxDelaySeconds} s`,
       schedule.nextRunAt,
       schedule.lastStatus,
     ]),
     'No retention schedules.',
-    7,
+    8,
   );
   renderStorageScheduleJobs(results.scheduleJobs ?? []);
   renderExtensionTable(
@@ -3018,6 +3025,25 @@ function storageRetentionBody() {
   return retention;
 }
 
+function storageRetryPolicyBody() {
+  const maxRetries = optionalStorageInteger(storageActionRetryMaxEl, 'Max auto retries', 1);
+  if (maxRetries === null) return null;
+  const baseDelaySeconds = parseStorageInteger(
+    storageActionRetryBaseEl,
+    'Retry base seconds',
+    1,
+  );
+  const maxDelaySeconds = parseStorageInteger(
+    storageActionRetryMaxDelayEl,
+    'Retry max delay seconds',
+    1,
+  );
+  if (maxDelaySeconds < baseDelaySeconds) {
+    throw new Error('Retry max delay seconds must not be smaller than retry base seconds.');
+  }
+  return { maxRetries, baseDelaySeconds, maxDelaySeconds };
+}
+
 async function storageActionRequest(tenant) {
   const action = storageActionNameEl.value;
   if (action === 'recycle') return { action, path: '/snapshots/recycle', body: {} };
@@ -3059,7 +3085,12 @@ async function storageActionRequest(tenant) {
     return {
       action,
       path: '/snapshots/schedules',
-      body: { table, intervalSeconds, retention: storageRetentionBody() },
+      body: {
+        table,
+        intervalSeconds,
+        retention: storageRetentionBody(),
+        retryPolicy: storageRetryPolicyBody(),
+      },
     };
   }
   if (action === 'apply-retention') {
