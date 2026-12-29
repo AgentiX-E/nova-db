@@ -12776,6 +12776,69 @@ document faces over committed ontology records, with an `ontology` startup block
   Cross-node replication, cross-process journal locking, time/subject filters, streaming full exports and durable job
   ids remain open.
 
+## D-N7o corrections (forward storage activity history, time bounds, age retention and streaming export)
+
+- **Scope.** `packages/node/src/http/storage-events.ts` adds `MIN_STORAGE_EVENT_MAX_AGE_MS` (1000),
+  `MAX_STORAGE_EVENT_MAX_AGE_MS` (31536000000), `STORAGE_EVENT_EXPORT_QUERY_KEYS` (`type`, `from`, `to`, `after`, `before`),
+  `STORAGE_EVENT_EXPORT_BATCH_SIZE` (64), `StorageEventTimeRange`, `StorageEventExportRequest`,
+  `StorageEventExportResponse`, `parseStorageEventTimeRange`, `parseStorageEventExportRequest` and
+  `pipeStorageEventExport`; `StorageEventStreamRequest` and `StorageEventHistoryRequest` gain `fromMs`/`toMs`,
+  `StorageEventHistoryRequest` gains `afterSequence`, `StorageEventHistoryPage` gains `nextAfter`, `StorageEventLogOptions`
+  gains `maxAgeMs`, `StorageEventLog` gains `prune()`, `matching()` and the `maxAgeMs` getter, `recent`/`after` accept an
+  optional time range and `history` supports forward pages. `packages/specs/src/core/config.ts` and
+  `packages/node/src/config.ts` add `limits.storageEventCapacity` and `limits.storageEventMaxAgeMs`. `server.ts` wires
+  both limits, passes `from`/`to` to SSE replay and live delivery, adds `x-nova-storage-next-after` to NDJSON history
+  responses and adds `GET /snapshots/events/export`. `index.ts` re-exports the new surface. Workbench `app.mjs` exports
+  through the streaming endpoint.
+- **Semantics and boundaries.** `StorageEventLog` validates `maxAgeMs` as an integer in `[1000, 31536000000]` and rejects
+  anything else with `E_VALIDATION_FAILED`; omitted means capacity-only retention (`maxAgeMs` getter returns `null`).
+  Expired records are those whose `Date.parse(at) <= now - maxAgeMs` (records with an unparseable timestamp never expire).
+  Expiry is applied across all tenants on every append, on `prune()` and in memory when a persisted journal loads (the load
+  does not rewrite the file). `prune()` persists once and returns the removed count; if persistence fails it restores every
+  pruned window and raises `E_STORAGE_EVENT_LOG_FAILED`. An append that fails after pruning restores the pruned windows, the
+  pushed record, any capacity-evicted record and the sequence before notifying subscribers, and `latest` stays monotonic
+  when a tenant's window becomes empty. `from`/`to` parse only ISO-8601 dates or date-times (`YYYY-MM-DD`, optional
+  `THH:MM[:SS[.fraction]]` with `Z` or `±HH:MM`); malformed values, empty values, numeric epochs and `from > to` answer 400
+  `E_VALIDATION_FAILED`, and the bounds are inclusive on `at`. `GET /snapshots/events` applies type and time filters to
+  replay and live frames. `GET /snapshots/events/history` accepts `limit`, `type`, `before`, `after`, `from`, `to` and
+  `format`; `before` and `after` are mutually exclusive (400), and malformed cursors or timestamps answer 400. With `after`
+  (exclusive lower bound) pages ascend from the cursor, `nextBefore` is `null`, `nextAfter` is the last returned event id
+  when more matching records remain, an `after` at or past `latestSequence` returns an empty page, and an `after` behind the
+  retained window (or behind a window emptied by age retention) while newer records exist answers 409 `E_RESUME_UNAVAILABLE`
+  with `{lastEventId, latestSequence, oldestSequence}`. Backward pages keep their previous shape with `nextAfter: null`.
+  NDJSON history responses add `x-nova-storage-next-after` when `nextAfter` is non-null. `GET /snapshots/events/export`
+  accepts `type`, `from`, `to`, `after` and `before` (`after` and `before` may be combined to select a sequence range),
+  rejects unknown query keys and malformed values with 400, rejects a stale `after` with 409 `E_RESUME_UNAVAILABLE`, and
+  streams every retained matching record oldest first as `application/x-ndjson; charset=utf-8` with
+  `cache-control: no-store`, `content-disposition: attachment; filename="storage-events.ndjson"` and
+  `x-nova-storage-exported`. `pipeStorageEventExport` writes batches of `STORAGE_EVENT_EXPORT_BATCH_SIZE` records, waits
+  for `drain` when `write` returns false unless the connection already closed, stops without `end()` once closed, and
+  always ends an empty or complete response. `limits.storageEventCapacity` defaults to 256 (`1..4096`) and
+  `limits.storageEventMaxAgeMs` defaults to 0 (`0` disables, otherwise `1000..31536000000`); server options
+  `storageEvents.capacity`/`storageEvents.maxAgeMs` override the config values and `0` disables age pruning. Workbench
+  **Export filtered activity** fetches the export endpoint and reports `Activity export: <n> event(s) downloaded.`. The
+  journal remains single-node, is not replicated, has no cross-process writer lock and has no background prune timer.
+- **Tests.** `storage-events.test.ts` reports 15 tests, adding the age-retention option matrix, append/prune/load pruning
+  across tenants with persist-failure rollback, time-range parsing and inclusive filters (including unparseable
+  timestamps), forward history pages, export matching with gaps and a 230-record export, SSE time filtering for replay and
+  live frames, and streaming export batches with drain backpressure and close handling. `storage-events-http.test.ts` reports
+  5 tests, adding a real-server test for forward JSON/NDJSON history pages with `nextAfter`/`x-nova-storage-next-after`,
+  time-range history and SSE filtering, export headers and filters, empty tenants, 400 validation, age retirement on append,
+  409 gaps with context for history/export/SSE resume, boundary resume and persisted restart continuity. `config.test.ts`
+  reports 18 tests covering the new defaults, explicit values and retention-bound validation.
+  `workbench-storage-activity-browser.test.ts` reports 1 real Chromium/axe test whose export download and count status use
+  the streaming endpoint, with zero axe violations and no page errors. `npm run verify` exits 0 with **1952** tests (1951
+  pass, 1 `psql` skip, 0 fail), 191/191 files at or above 95 percent on all four dimensions (150 at 100 percent;
+  `storage-events.ts` and `config.ts` 100/100/100/100, `server.ts` 99.52/99.52/100/98.56), total lines 99.84 / statements
+  99.84 / functions 99.95 / branches 99.38 percent, lint 460 modules clean, layout gate 11 packages with zero deviations and
+  docs gate OK.
+- **Honest remaining.** The journal is still not replicated across cluster nodes and has no cross-process writer lock, so
+  concurrent writers to the same file can overwrite each other's rename. Retention prunes only on append, explicit
+  `prune()` or load; there is no background sweep timer and no retention bound by total bytes. Export still collects the
+  matching retained records (bounded by the per-tenant window of at most 4096) before streaming them. Filters still have no
+  subject/topic matcher, SSE live delivery still relies on Node socket buffering rather than an explicit backpressure queue,
+  and the Workbench timeline still correlates by `subjectId` rather than a durable job id.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
