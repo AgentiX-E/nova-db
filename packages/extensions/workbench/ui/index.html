@@ -31,6 +31,74 @@
         </div>
         <button type="submit">Run</button>
       </form>
+      <section aria-labelledby="storage-heading" id="storage-section">
+        <h2 id="storage-heading">Storage</h2>
+        <p class="lede">Observe snapshots, retention schedules, operation approvals and object store backends, and decide pending snapshot operation approvals.</p>
+        <button id="storage-refresh" type="button">Refresh storage</button>
+        <p id="storage-status" role="status" aria-live="polite" data-state="idle">Storage not loaded.</p>
+        <div id="storage-error" role="alert" hidden></div>
+        <p id="storage-summary" class="extensions-summary"></p>
+        <h3 id="storage-snapshots-heading">Active snapshots</h3>
+        <div class="table-wrap" role="region" aria-labelledby="storage-snapshots-heading" tabindex="0">
+          <table id="storage-snapshots" aria-labelledby="storage-snapshots-heading">
+            <thead>
+              <tr>
+                <th scope="col">Snapshot</th>
+                <th scope="col">Table</th>
+                <th scope="col">LSN</th>
+                <th scope="col">Bytes</th>
+                <th scope="col">Chunks</th>
+                <th scope="col">Compression</th>
+                <th scope="col">Encryption</th>
+                <th scope="col">Created</th>
+                <th scope="col">Locked until</th>
+              </tr>
+            </thead>
+            <tbody id="storage-snapshots-body"></tbody>
+          </table>
+        </div>
+        <h3 id="storage-schedules-heading">Retention schedules</h3>
+        <div class="table-wrap" role="region" aria-labelledby="storage-schedules-heading" tabindex="0">
+          <table id="storage-schedules" aria-labelledby="storage-schedules-heading">
+            <thead>
+              <tr>
+                <th scope="col">Schedule</th>
+                <th scope="col">Table</th>
+                <th scope="col">Interval (s)</th>
+                <th scope="col">Keep last</th>
+                <th scope="col">Max age (s)</th>
+                <th scope="col">Next run</th>
+                <th scope="col">Last status</th>
+              </tr>
+            </thead>
+            <tbody id="storage-schedules-body"></tbody>
+          </table>
+        </div>
+        <h3 id="storage-backends-heading">Storage backends</h3>
+        <div class="table-wrap" role="region" aria-labelledby="storage-backends-heading" tabindex="0">
+          <table id="storage-backends" aria-labelledby="storage-backends-heading">
+            <thead>
+              <tr>
+                <th scope="col">Backend</th>
+                <th scope="col">Package</th>
+                <th scope="col">Schemes</th>
+                <th scope="col">Priority</th>
+              </tr>
+            </thead>
+            <tbody id="storage-backends-body"></tbody>
+          </table>
+        </div>
+        <h3 id="storage-approvals-heading">Operation approvals</h3>
+        <div class="field">
+          <label for="storage-approval-reason">Decision reason (optional)</label>
+          <input id="storage-approval-reason" type="text" maxlength="512" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="storage-principal">Approver principal (optional)</label>
+          <input id="storage-principal" type="text" maxlength="48" spellcheck="false" placeholder="root@platform">
+        </div>
+        <ul id="storage-approvals" aria-labelledby="storage-approvals-heading"></ul>
+      </section>
       <section aria-labelledby="extensions-heading" id="extensions-section">
         <h2 id="extensions-heading">Extensions</h2>
         <p class="lede">Observe extension lifecycle states, approvals, rollouts and upgrade leases on this node.</p>

@@ -374,7 +374,8 @@ th[data-column] {
   margin-bottom: 16px;
 }
 
-#extensions-approvals {
+#extensions-approvals,
+#storage-approvals {
   margin: 0 0 24px;
   padding-left: 20px;
 }

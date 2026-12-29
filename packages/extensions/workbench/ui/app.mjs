@@ -5,6 +5,16 @@ const questionEl = document.querySelector('#question');
 const queryEl = document.querySelector('#query');
 const tablesEl = document.querySelector('#tables');
 const tenantEl = document.querySelector('#tenant');
+const storageRefreshEl = document.querySelector('#storage-refresh');
+const storageStatusEl = document.querySelector('#storage-status');
+const storageErrorEl = document.querySelector('#storage-error');
+const storageSummaryEl = document.querySelector('#storage-summary');
+const storageSnapshotsBodyEl = document.querySelector('#storage-snapshots-body');
+const storageSchedulesBodyEl = document.querySelector('#storage-schedules-body');
+const storageBackendsBodyEl = document.querySelector('#storage-backends-body');
+const storageApprovalsEl = document.querySelector('#storage-approvals');
+const storageApprovalReasonEl = document.querySelector('#storage-approval-reason');
+const storagePrincipalEl = document.querySelector('#storage-principal');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
 const extensionsRefreshEl = document.querySelector('#extensions-refresh');
@@ -1945,6 +1955,170 @@ async function loadOlderAlarmActivity() {
   }
 }
 
+function snapshotApprovalLabel(approval) {
+  const target = approval.targetLsn === null ? '' : ` @ LSN ${approval.targetLsn}`;
+  const subject = approval.snapshotId === null ? 'tenant snapshots' : approval.snapshotId;
+  let text = `${approval.approvalId} | ${approval.operation} ${subject}${target} | ${approval.state} | requested by ${approval.requestedBy} | expires ${approval.expiresAt ?? 'never'}`;
+  if (approval.decidedBy !== null) text += ` | decided by ${approval.decidedBy}`;
+  if (approval.reason !== null) text += ` | reason: ${approval.reason}`;
+  if (approval.error !== null) text += ` | error ${approval.error.code}: ${approval.error.message}`;
+  return text;
+}
+
+function renderStorageApprovals(approvals) {
+  if (approvals.length === 0) {
+    const item = document.createElement('li');
+    item.textContent = 'No snapshot approvals.';
+    storageApprovalsEl.replaceChildren(item);
+    return;
+  }
+  storageApprovalsEl.replaceChildren(
+    ...approvals.map((approval) => {
+      const item = document.createElement('li');
+      const label = document.createElement('span');
+      label.className = 'approval-label';
+      label.textContent = snapshotApprovalLabel(approval);
+      item.append(label);
+      if (approval.state === 'pending') {
+        for (const [decision, text] of [
+          ['approve', 'Approve'],
+          ['reject', 'Reject'],
+        ]) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'approval-action';
+          button.dataset.snapshotApprovalId = approval.approvalId;
+          button.dataset.snapshotDecision = decision;
+          button.setAttribute('aria-label', `${text} snapshot approval ${approval.approvalId}`);
+          button.textContent = text;
+          item.append(button);
+        }
+      }
+      return item;
+    }),
+  );
+}
+
+function renderStorage(results) {
+  const { snapshots, schedules, approvals, backends } = results;
+  const totalBytes = snapshots.reduce((sum, snapshot) => sum + snapshot.bytes, 0);
+  const pendingApprovals = approvals.filter((approval) => approval.state === 'pending').length;
+  storageSummaryEl.textContent = `Snapshots ${snapshots.length} (${totalBytes} bytes) | schedules ${schedules.length} | approvals ${pendingApprovals} pending of ${approvals.length} | backends ${backends.length}`;
+  renderExtensionTable(
+    storageSnapshotsBodyEl,
+    snapshots.map((snapshot) => [
+      snapshot.snapshotId,
+      snapshot.table,
+      String(snapshot.lsn),
+      `${snapshot.bytes} B`,
+      String(snapshot.chunks.length),
+      snapshot.compression,
+      snapshot.encryption,
+      snapshot.createdAt,
+      snapshot.lockedUntil ?? '-',
+    ]),
+    'No active snapshots.',
+    9,
+  );
+  renderExtensionTable(
+    storageSchedulesBodyEl,
+    schedules.map((schedule) => [
+      schedule.scheduleId,
+      schedule.table,
+      String(schedule.intervalSeconds),
+      String(schedule.retention.keepLast),
+      schedule.retention.maxAgeSeconds === null ? '-' : String(schedule.retention.maxAgeSeconds),
+      schedule.nextRunAt,
+      schedule.lastStatus,
+    ]),
+    'No retention schedules.',
+    7,
+  );
+  renderExtensionTable(
+    storageBackendsBodyEl,
+    backends.map((backend) => [
+      backend.name,
+      backend.package,
+      backend.schemes.length === 0 ? '-' : backend.schemes.join(', '),
+      String(backend.priority),
+    ]),
+    'No storage backends.',
+    4,
+  );
+  renderStorageApprovals(approvals);
+}
+
+async function readStorageResults(tenant) {
+  const headers = { 'x-nova-tenant': tenant };
+  const responses = await Promise.all([
+    fetch('/snapshots', { headers }),
+    fetch('/snapshots/schedules', { headers }),
+    fetch('/snapshots/approvals?limit=50', { headers }),
+    fetch('/admin/storage/backends', { headers }),
+  ]);
+  const payloads = await Promise.all(
+    responses.map(async (response) => {
+      const body = await response.json();
+      if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+      return body.results;
+    }),
+  );
+  return {
+    snapshots: payloads[0].snapshots ?? [],
+    schedules: payloads[1].schedules ?? [],
+    approvals: payloads[2].approvals ?? [],
+    backends: payloads[3].backends ?? [],
+  };
+}
+
+async function loadStorage() {
+  storageErrorEl.hidden = true;
+  storageErrorEl.textContent = '';
+  storageStatusEl.dataset.state = 'loading';
+  storageStatusEl.textContent = 'Loading storage...';
+  try {
+    const results = await readStorageResults(tenantEl.value.trim() || 'default');
+    renderStorage(results);
+    storageStatusEl.dataset.state = 'ready';
+    storageStatusEl.textContent = `Storage observed: ${results.snapshots.length} active snapshots, ${results.schedules.length} schedules, ${results.approvals.length} approvals.`;
+  } catch (error) {
+    storageStatusEl.dataset.state = 'error';
+    storageStatusEl.textContent = 'Storage observation failed.';
+    storageErrorEl.hidden = false;
+    storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function decideSnapshotApproval(approvalId, decision) {
+  storageErrorEl.hidden = true;
+  storageErrorEl.textContent = '';
+  storageStatusEl.dataset.state = 'loading';
+  storageStatusEl.textContent = `Submitting ${decision} for ${approvalId}...`;
+  try {
+    const tenant = tenantEl.value.trim() || 'default';
+    const reason = storageApprovalReasonEl.value;
+    const principal = storagePrincipalEl.value.trim();
+    const headers = { 'content-type': 'application/json', 'x-nova-tenant': tenant };
+    if (principal.length > 0) headers['x-nova-principal'] = principal;
+    const response = await fetch(
+      `/snapshots/approvals/${encodeURIComponent(approvalId)}/${decision}`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(reason.length === 0 ? {} : { reason }),
+      },
+    );
+    const body = await response.json();
+    if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    await loadStorage();
+  } catch (error) {
+    storageStatusEl.dataset.state = 'error';
+    storageStatusEl.textContent = 'Storage approval failed.';
+    storageErrorEl.hidden = false;
+    storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
 function renderExtensions(results) {
   extensionLastResults = results;
   const summary = results.summary;
@@ -2335,6 +2509,15 @@ compileStreamRenderEl.addEventListener('click', toggleOpenUiRender);
 layoutFormEl.addEventListener('submit', runLayout);
 viewFormEl.addEventListener('submit', runView);
 extensionsRefreshEl.addEventListener('click', loadExtensions);
+storageRefreshEl.addEventListener('click', loadStorage);
+storageApprovalsEl.addEventListener('click', (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const approvalId = target.dataset.snapshotApprovalId;
+  const decision = target.dataset.snapshotDecision;
+  if (approvalId === undefined || decision === undefined) return;
+  void decideSnapshotApproval(approvalId, decision);
+});
 extensionsAlarmFilterActivityEl.addEventListener('change', () => {
   void resetAlarmActivityPage();
 });
@@ -2408,4 +2591,5 @@ loadManifest()
     showError(error instanceof Error ? error.message : String(error));
   });
 
+void loadStorage();
 void loadExtensions();
