@@ -12143,6 +12143,52 @@ document faces over committed ontology records, with an `ontology` startup block
   ablations and protocol E2E CI gates, RIF entailment and the G8 leaderboard, automatic default back-feeding and the npm
   release remain open.
 
+## D-N6eq corrections (Multi-approver quorum and signed approval webhooks)
+
+- **Scope.** `packages/node/src/http/storage-snapshot-approvals.ts` raises `SNAPSHOT_APPROVALS_SCHEMA` to 2, reads
+  schemas `[1, 2]` and upgrades schema 1 records in memory (one required approval; completed and failed records
+  synthesize their deciding vote). Records gain `requiredApprovals` and `votes` (`principal`, `reason`, `decidedAt`).
+  `snapshotApprovals` options gain `requiredApprovals` (1..8, refused above an approver allowlist) and `notify`
+  (`url` http/https, optional `secret` 1..256, `timeoutMs` 10..30000, `maxAttempts` 1..5). The catalog adds
+  `vote({tenant, approvalId, actor, reason})` for partial votes and `decide` requires a full quorum for an approval
+  settlement. `dispatchSnapshotApprovalNotification` posts canonical JSON with `x-nova-event`, `x-nova-delivery` and
+  optional `x-nova-signature` and retries up to `maxAttempts`. `packages/node/src/http/server.ts` awaits a
+  `requested` notification on gated routes, returns `{approval, notification}` on all approval routes, records
+  partial votes as `voted` and refuses a duplicate approver before executing any operation.
+  `packages/extensions/workbench/ui/app.mjs` renders quorum progress and the partial-vote status message.
+- **Semantics and boundaries.** A partial vote persists one vote while the record stays `pending`; the vote that
+  reaches the quorum and the settlement share one ledger write, so a crash cannot leave a pending record at or above
+  its quorum. Rejection settles immediately and keeps the votes already cast; duplicate principals are refused by
+  `E_SNAPSHOT_APPROVAL_STATE` with `context.actor`; approving below quorum is `E_VALIDATION_FAILED`. Webhook delivery
+  is best-effort and bounded: the payload binds the projected record, the delivery digest is `SHA-256(event + "\n" +
+  body)` so retries are deduplicable, the signature is `sha256=` plus HMAC-SHA256 of the body when a secret is
+  configured, and failures are reported in `results.notification` without altering the decision. Notifications are
+  still single-endpoint HTTP callbacks: there is no event queue, no dead-letter store, no retry backoff, no per-tenant
+  routing, no outbound allowlist and no inbound webhook signature verification beyond the documented headers; there is
+  still no multi-level approval chain, no OIDC/SAML/SCIM approver directory, no MFA re-authentication, no ticket
+  system synchronization and no cross-node decision coordination.
+- **Tests and evidence.** `storage-snapshot-approvals.test.ts` reports 17 tests (five new: quorum and webhook option
+  matrix; partial votes to quorum with duplicate and quorum errors, rollback and persistence; legacy schema upgrade;
+  notification dispatch with signature, digest, retry, failure, timeout and refused connection) and a corrupt-ledger
+  matrix of 125 invalid and 7 accepted documents. `storage-snapshot-approvals-http.test.ts` reports 9 tests (three
+  new: two-approver delete quorum with signed event ordering, duplicate vote refusal before side effects, rejection
+  after a partial vote and HMAC recomputation; webhook 500 reported without blocking; partial votes surviving a
+  restart). `workbench-storage-browser.test.ts` reports 3 tests (third: quorum progress labels, `Approval recorded: a1
+  (1 of 2 approvals).`, duplicate error text, settlement on the second approver, axe with zero violations). `npm run
+  verify` reports **1877** tests (1876 pass, 1 `psql` skip, 0 fail), 189/189 files at or above 95 percent on all four
+  dimensions (148 at 100 percent; `storage-snapshot-approvals.ts` 100/100/100/100, `errors.ts` 100/100/100/100,
+  `server.ts` 99.49/99.49/100/98.59), total lines 99.84 / statements 99.84 / functions 99.95 / branches 99.37 percent,
+  lint 454 modules clean, layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** Multi-level approval chains, quorum weights and per-tenant approver directories; OIDC/SAML/
+  SCIM identity, MFA re-authentication and non-repudiation; durable webhook outbox with dead letters, exponential
+  backoff, per-tenant endpoints and inbound callback verification; ticket and chat integrations; approval expiry
+  sweeping and reminders; pagination, search and operation filters on `GET /snapshots/approvals`; Workbench
+  real-time storage streaming, job timeline, schedule editing and snapshot capture/restore dialogs; WAL segment
+  archiving and time-based recovery targets; backend protocol-level S3/GCS/Azure multipart uploads and conditional
+  PUTs; KMS envelope encryption and key rotation; zstd compression and CDC tuning benchmarks; remote archive segment
+  indexing and tier migration execution; the remaining D-O3 gates, real-endpoint ablations and protocol E2E CI
+  gates, RIF entailment, the G8 leaderboard, automatic default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
