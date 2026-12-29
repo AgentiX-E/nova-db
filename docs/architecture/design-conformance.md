@@ -12346,6 +12346,50 @@ document faces over committed ontology records, with an `ontology` startup block
   ablations and protocol E2E CI gates, RIF entailment, the G8 leaderboard, automatic default back-feeding and the npm
   release remain open.
 
+## D-N6eu corrections (Approval webhook multi-endpoint routing and endpoint circuit breakers)
+
+- **Scope.** `packages/node/src/http/storage-snapshot-approvals.ts` adds
+  `SnapshotApprovalNotifyEndpointOptions` and `ResolvedSnapshotApprovalNotifyEndpoint`,
+  `SnapshotApprovalNotifyOptions.endpoints` (constants `MAX_SNAPSHOT_APPROVAL_NOTIFY_ENDPOINTS` 8,
+  `DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ENDPOINT_ID` `default`, `SNAPSHOT_APPROVAL_NOTIFY_ENDPOINT_ID_PATTERN`),
+  `ResolvedSnapshotApprovalNotifyOptions.endpoints`, and the outbox breaker options `breakerFailureThreshold`
+  (1..10, default 3) and `breakerCooldownMs` (100..3600000, default 30000) with their `DEFAULT/MIN/MAX` constants.
+  `dispatchSnapshotApprovalNotification` delivers to every subscribed endpoint. `storage-snapshot-approval-outbox.ts`
+  adds `endpointId` to entries and `SnapshotApprovalOutboxBreaker` / `SnapshotApprovalOutboxEndpointState` breakers to
+  the document, raises `SNAPSHOT_APPROVAL_OUTBOX_SCHEMA` to 2 with `SNAPSHOT_APPROVAL_OUTBOX_READABLE_SCHEMAS` `[1, 2]`,
+  adds `SnapshotApprovalWebhookTarget`, `deliverSnapshotApprovalEventToEndpoints`, `SnapshotApprovalOutbox.endpointState`,
+  `isBlocked` and `breakers`, and extends `replay` with an optional endpoint allowlist. `server.ts` uses the fan-out
+  delivery and reports `breakers` in the scheduler status; `index.ts` exports the new surface; the Workbench adds
+  `#storage-outbox-breakers`.
+- **Semantics and boundaries.** Endpoint ids are unique lowercase slugs; `events` is a non-empty subset of the approval
+  events without duplicates and defaults to all of them; endpoint `timeoutMs` inherits the top-level timeout;
+  `endpoints` must not be combined with top-level `url` or `secret`; a single-endpoint configuration resolves to one
+  endpoint `default` carrying every event while the resolved `url`, `secret` and `timeoutMs` mirror the first endpoint.
+  Events queue one outbox entry per subscribed endpoint and queue nothing when no endpoint subscribes. A failed attempt
+  increments the endpoint's consecutive failures, opens the breaker at the threshold until `now + breakerCooldownMs`,
+  reopens it after a failed probe and deletes the breaker record on any success; a blocked endpoint receives no request
+  and its due entries are skipped by flushes and by admission without spending attempts. Outbox documents persist sorted
+  breakers, read schema 1 documents with entries defaulting to `default` and no breakers, and rewrite as schema 2 on the
+  next mutation; write failures roll back both the entry and the breaker change. Replaying a settlement whose endpoint
+  is missing from the configuration answers `400 E_VALIDATION_FAILED`. The scheduler status lists one breaker view per
+  configured endpoint in declaration order and `[]` without an outbox runtime. Endpoint credentials are not stored in
+  the outbox document, and breaker state is per node rather than coordinated across nodes.
+- **Tests and evidence.** `storage-snapshot-approvals.test.ts` 24 tests; `storage-snapshot-approval-outbox.test.ts`
+  15 tests; `storage-snapshot-approvals-http.test.ts` 17 tests; `workbench-storage-browser.test.ts` 6 tests;
+  `npm run verify` reports **1910** tests (1909 pass, 1 `psql` skip, 0 fail), 190/190 files at or above 95 percent on
+  all four dimensions (149 at 100 percent; `storage-snapshot-approval-outbox.ts` 100/100/100/100,
+  `storage-snapshot-approvals.ts` 100/100/100/100, `server.ts` 99.52/99.52/100/98.62), total lines 99.84 / statements
+  99.84 / functions 99.95 / branches 99.38 percent, lint 456 modules clean, layout gate 11 packages with zero
+  deviations and docs gate OK.
+- **Honest remaining.** Inbound callback signature verification, delivery deadlines and ordering, per-endpoint
+  concurrency limits, cross-node breaker and queue coordination, delivery latency and backlog SLO metrics, ticket and
+  chat integrations with dedicated adapters, multi-level approval chains and vote weights, approver directories with
+  OIDC/SAML/SCIM and MFA re-authentication, Workbench real-time storage streaming and job timeline, schedule editing
+  and snapshot dialogs, WAL segment archiving and time-based recovery targets, protocol-level S3/GCS/Azure multipart
+  and conditional PUTs, KMS envelope encryption and rotation, zstd and CDC tuning benchmarks, remote archive segment
+  indexing and tier migration execution, the remaining D-O3 gates, real-endpoint ablations and protocol E2E CI gates,
+  RIF entailment, the G8 leaderboard, automatic default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
