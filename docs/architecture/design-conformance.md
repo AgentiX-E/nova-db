@@ -13051,6 +13051,40 @@ document faces over committed ontology records, with an `ontology` startup block
   real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm publication also
   remain open.
 
+## D-N7u corrections (NATS-style tokenized storage activity subject topics)
+
+- **Surface.** `packages/node/src/http/storage-events.ts` adds `parseStorageEventSubjectTopicFilter`
+  and the `subjectTopic` query parameter on `GET /snapshots/events`,
+  `GET /snapshots/events/history` and `GET /snapshots/events/export`; all three request types carry
+  `subjectTopic`. `server.ts` forwards `request.subjectTopic` to `recent`, `after` and stream delivery,
+  and `index.ts` re-exports the parser. Workbench adds the `Subject topic` field
+  (`#storage-activity-topic`), a linear token matcher, request parameters, empty-state handling and a
+  sanitized `-topic-<segment>` export filename suffix.
+- **Semantics and boundaries.** Dots separate tokens; `*` matches exactly one token; a final `>` matches
+  one or more trailing tokens (`orders.*` covers `orders.created` only, `orders.>` covers
+  `orders.created` and `orders.created.v1` but not `orders`, and `>` alone covers every non-null
+  subject). Wildcards must occupy a whole token, `>` may only be final, and empty tokens, empty values,
+  control characters or values over 256 characters raise `E_VALIDATION_FAILED`. Matching is linear
+  without a regular expression, is conjunctive with `subject`, `subjectPattern`, `type` and the time
+  bounds, and never matches records whose `subjectId` is null. Unlike NATS subjects, NovaDB subject ids
+  are not required to be valid NATS publish subjects; matching compares literal tokens and never
+  performs NATS server routing.
+- **Tests.** `storage-events.test.ts` reports 25 tests, adding valid and invalid topic parsing,
+  token-boundary matching, conjunction, replay/page/export/live filtering. `storage-events-http.test.ts`
+  reports 11 tests, extending the wildcard HTTP test with topic history, export and SSE filtering plus
+  400 responses on all three endpoints. The Workbench Chromium test adds topic filtering, export
+  filename and no-match/clear assertions. `npm run verify` exits 0 with **1968** tests (1967 pass,
+  1 `psql` skip, 0 fail), 191/191 files at or above 95 percent on all four dimensions (150 at
+  100 percent; `storage-events.ts` 100/100/100/100, `server.ts` 99.53/99.53/100/98.39), total lines
+  99.85 / statements 99.85 / functions 99.95 / branches 99.38 percent, lint 460 modules clean, layout
+  gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** The journal is still single-node, un-replicated and without a cross-process
+  writer lock; durable job ids and retry timelines, cross-node nonce caching, KMS/HSM key custody,
+  OIDC/SAML/SCIM directories, multi-stage approvals, ticket/IM adapters, schedule editing, WAL
+  archiving and point-in-time restore, protocol object-store multipart/conditional PUT, zstd/CDC
+  benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
+  publication remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
