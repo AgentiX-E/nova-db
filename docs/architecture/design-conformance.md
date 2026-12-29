@@ -13085,6 +13085,59 @@ document faces over committed ontology records, with an `ontology` startup block
   benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
   publication remain open.
 
+## D-N8a corrections (snapshot schedule concurrency policies)
+
+- **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
+  document to schema 7 with readable schemas `[1, 2, 3, 4, 5, 6, 7]`; schema 1 through 6 documents
+  load with `concurrencyPolicy: "allow"` and are rewritten as schema 7 on the next mutation. It
+  adds `concurrencyPolicy` to `SnapshotSchedule` and `SnapshotScheduleCreateRequest`, accepts the
+  same optional field in `POST /snapshots/schedules`, and exports
+  `SNAPSHOT_SCHEDULE_CONCURRENCY_POLICIES` (`allow`, `forbid`, `replace`),
+  `DEFAULT_SNAPSHOT_SCHEDULE_CONCURRENCY_POLICY` (`allow`),
+  `evaluateSnapshotScheduleConcurrency(policy, activeRuns)` and
+  `SnapshotScheduleCatalog.rescheduleSkippedRun(tenant, scheduleId, nowMs)`. `index.ts` re-exports
+  the new names and `errors.ts` adds 409 `E_SNAPSHOT_SCHEDULE_RUN_IN_PROGRESS` and 409
+  `E_SNAPSHOT_SCHEDULE_RUN_REPLACED`. The storage event closed set grows to 28 types with
+  `schedule.run_skipped` and `schedule.run_replaced`, and Workbench adds a `Concurrency` column
+  plus both event filter options.
+- **Semantics and boundaries.** In-flight runs of one schedule are tracked as process-local runs
+  that hold a store-captured token; no running state is persisted, so a restart cannot resurrect a
+  half-finished capture. `allow` admits every trigger. `forbid` refuses a manual run or manual
+  retry with 409 `E_SNAPSHOT_SCHEDULE_RUN_IN_PROGRESS`, skips a due scheduled tick by advancing
+  `nextRunAt` one interval past the tick through `rescheduleSkippedRun` and recording
+  `schedule.run_skipped`, and skips a due automatic retry while keeping its pending `nextRetryAt`
+  for a later tick. `replace` marks each in-flight run superseded, records `schedule.run_replaced`,
+  admits the new trigger, and makes superseded runs discard their result without writing a job
+  entry; a superseded manual run or retry answers 409 `E_SNAPSHOT_SCHEDULE_RUN_REPLACED`, while a
+  superseded scheduled or automatic-retry run finishes silently. Snapshots captured by a superseded
+  run stay in the snapshot catalog until retention recycles them. Loading schema 7 requires
+  `concurrencyPolicy` to be one of the closed set and rejects missing, non-string, unsupported or
+  cross-version policy fields as `E_SNAPSHOT_SCHEDULE_STATE_CORRUPT`; `rescheduleSkippedRun`
+  validates a finite clock, returns `null` for an unknown or foreign schedule, and rolls back on
+  persistence failure.
+- **Tests.** `storage-snapshot-schedules.test.ts` reports 25 tests, adding concurrency decision
+  coverage for `allow`/`forbid`/`replace`, skipped-run rescheduling with invalid clock, unknown
+  schedule and write rollback, and schema 6 migration with a corrupt policy matrix and
+  cross-version policy fields. `storage-snapshot-schedules-http.test.ts` reports 12 tests with two
+  real HTTP concurrency flows driven by a gated upload backend: `forbid` rejecting overlapping
+  manual runs and manual retries, skipping due ticks and automatic retries with rescheduled
+  `nextRunAt`, and `replace` replacing in-flight manual and scheduled runs while `allow` lets two
+  manual runs complete concurrently. `workbench-storage-browser.test.ts` reports 7 real
+  Chromium/axe tests with the `Concurrency` column and zero axe violations, and
+  `storage-events.test.ts` asserts the 28-type closed set. `npm run verify` exits 0 with **1993**
+  tests (1992 pass, 1 `psql` skip, 0 fail), 191/191 files at or above 95 percent on all four
+  dimensions (150 at 100 percent; `storage-snapshot-schedules.ts` 100/100/100/100, `server.ts`
+  99.25/99.25/100/98.26), total lines 99.84 / statements 99.84 / functions 99.96 / branches 99.38
+  percent, lint 460 modules clean, layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** Concurrency admission is process-local: there is no cross-node or
+  cross-process run lock, no persistence of running state and no recovery ledger for captures
+  interrupted by a crash. Schedules still lack execution deadlines, retry jitter/non-retryable
+  error classification and in-place schedule editing. Cross-node activity and job ledger
+  replication, KMS/HSM key custody, OIDC/SAML/SCIM directories, multi-stage approvals, ticket/IM
+  adapters, WAL archiving and point-in-time restore, protocol object-store multipart/conditional
+  PUT, zstd/CDC benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8
+  leaderboards and npm publication remain open.
+
 ## D-N7z corrections (separate success/failure snapshot schedule history quotas)
 
 - **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
