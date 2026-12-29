@@ -12536,6 +12536,70 @@ document faces over committed ontology records, with an `ontology` startup block
   execution, the remaining D-O3 gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment, the G8
   leaderboard, automatic default back-feeding and the npm release remain open.
 
+## D-N6ey corrections (Approval outbox delivery priorities and deadlines)
+
+- **Scope.** `packages/node/src/http/storage-snapshot-approvals.ts` adds
+  `SNAPSHOT_APPROVAL_OUTBOX_PRIORITIES` (`low`, `normal`, `high`),
+  `DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_PRIORITY` (`normal`),
+  `MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS` (1000),
+  `MAX_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS` (86400000),
+  `DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES` (every notify event `normal`) and the
+  `SnapshotApprovalOutboxPriority` type; accepts `snapshotApprovals.outbox.deliveryTtlMs` and
+  `snapshotApprovals.outbox.eventPriorities` into the resolved policy.
+  `packages/node/src/http/storage-snapshot-approval-outbox.ts` raises `SNAPSHOT_APPROVAL_OUTBOX_SCHEMA` to 3
+  while reading schemas 1, 2 and 3: entries carry `priority`, `expiresAt` and `expiredAt`, the state set gains
+  the terminal `expired` state, `enqueue` accepts optional `priority` and `ttlMs`, `page` accepts a `priority`
+  filter, `metrics` counts `expired` entries in `total`, `replay` accepts an optional `ttlMs`, and
+  `attemptSnapshotApprovalDelivery` returns `attempts: 0` with `delivery <id> expired` without sending.
+  `enqueueSnapshotApprovalEventToEndpoints`, `deliverSnapshotApprovalEventToEndpoint`,
+  `deliverSnapshotApprovalEventToEndpoints` and `replaySnapshotApprovalOutboxDelivery` apply the policy
+  priority and TTL. `packages/node/src/http/server.ts` adds `GET /snapshots/approvals/outbox/policy` and
+  accepts `priority` on the outbox list query. `packages/node/src/index.ts` exports the new constants and type;
+  the Workbench adds `#storage-outbox-policy`, the `expired` state filter option, `priority`/`expires`/`expired`
+  delivery fields and the expired metrics count.
+- **Semantics and boundaries.** `snapshotApprovals.outbox.deliveryTtlMs` defaults to `null` (no deadline), and
+  when set must be an integer in [1000, 86400000]; `snapshotApprovals.outbox.eventPriorities` must be a plain
+  object whose keys are notify events and whose values are priorities, with every unlisted event defaulting to
+  `normal`; unknown option keys, unknown events and unknown priorities are configuration errors. New entries
+  copy `priority` from the policy mapping of their event (or an explicit `enqueue` priority) and `expiresAt`
+  from `ttlMs` (or an explicit `enqueue` TTL), or `null` when no deadline applies. A pending entry whose
+  `expiresAt` is at or before the current clock moves to `expired` with `expiredAt` equal to the transition
+  time and `nextAttemptAt: null` before any `get`, `page`, `due`, `dueAll`, `recordAttempt`, `claim`, `replay`
+  or `metrics` call; all transitions of one call are persisted atomically and rolled back in memory if the
+  write throws. Stored documents are validated strictly: `priority` must be a supported priority, `expiresAt`
+  must not precede `createdAt`, `pending` and `delivered` entries must have `expiredAt: null`, `expired`
+  entries require `expiredAt` not before `createdAt` or `expiresAt`, and `dead` entries must have
+  `expiredAt: null`; schema 1 and 2 documents load with `normal` priority and null deadlines. Due deliveries
+  are ordered by priority rank `high` > `normal` > `low` and then by delivery sequence; `page` keeps sequence
+  order and filters by `priority` when requested. `metrics.total` is the sum of pending, delivered, dead and
+  expired entries, while latency and oldest-pending age ignore expired entries. `replay` accepts an optional
+  `ttlMs` (null or integer in [1000, 86400000]) and resets `expiresAt`, `expiredAt: null` and `attempts: 0`.
+  `GET /snapshots/approvals/outbox/policy` answers `{enabled: false, deliveryTtlMs: null, eventPriorities:
+  null}` without an outbox runtime and the resolved policy otherwise. The Workbench renders `Policy:
+  unavailable.`, `Policy: disabled.` or `Policy: <delivery ttl <ms> ms | delivery ttl disabled> | priorities
+  <all normal | event=high, ...>.` and lists non-normal priorities, deadlines and expiry timestamps on
+  delivery rows.
+- **Tests.** `storage-snapshot-approval-outbox.test.ts` reports 26 tests (six new: policy option parsing
+  matrix; priority ordering, expiry, filters, persistence, replay and validation errors; schema 2 legacy
+  loading; 12-case corrupt-document matrix plus valid expired loading; expiry rollback on write failure; real
+  webhook policy priority, deadline, non-delivery of expired entries and replay). `storage-snapshot-approvals-
+  http.test.ts` reports 21 tests (one new: policy route, event priorities, priority filter, clock-driven
+  expiry with metrics and flush skipping expired entries, and replay re-arming). `workbench-storage-
+  browser.test.ts` reports 6 tests (extended: real and mocked policy labels, expired state filtering,
+  delivery fields and expired metrics fallback). `npm run verify` reports **1927** tests (1926 pass, 1 `psql`
+  skip, 0 fail), 190/190 files at or above 95 percent on all four dimensions (149 at 100 percent;
+  `storage-snapshot-approval-outbox.ts` 100/100/100/100, `storage-snapshot-approvals.ts` 100/100/100/100,
+  `server.ts` 99.5/99.5/100/98.65), total lines 99.84 / statements 99.84 / functions 99.95 / branches 99.38
+  percent, lint 456 modules clean, layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** Cross-node breaker, queue and claim coordination, callback secret rotation with `kid`
+  and nonce replay caches, ticket and chat integrations with dedicated adapters, multi-level approval chains
+  and vote weights, approver directories with OIDC/SAML/SCIM and MFA re-authentication, Workbench real-time
+  storage streaming and job timeline, schedule editing and snapshot dialogs, WAL segment archiving and
+  time-based recovery targets, protocol-level S3/GCS/Azure multipart and conditional PUTs, KMS envelope
+  encryption and rotation, zstd and CDC tuning benchmarks, remote archive segment indexing and tier migration
+  execution, the remaining D-O3 gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment, the
+  G8 leaderboard, automatic default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
