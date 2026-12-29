@@ -13085,6 +13085,54 @@ document faces over committed ontology records, with an `ontology` startup block
   benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
   publication remain open.
 
+## D-N7z corrections (separate success/failure snapshot schedule history quotas)
+
+- **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
+  document to schema 6 with readable schemas `[1, 2, 3, 4, 5, 6]`; schema 1 through 5 documents load
+  with `successfulJobsHistoryLimit: 20` and `failedJobsHistoryLimit: 20` and are rewritten as schema
+  6 on the next mutation. It adds `successfulJobsHistoryLimit` and `failedJobsHistoryLimit` to
+  `SnapshotSchedule` and `SnapshotScheduleCreateRequest`, accepts the same optional fields in
+  `POST /snapshots/schedules`, and exports `MIN_SNAPSHOT_SCHEDULE_HISTORY_LIMIT` (0),
+  `MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT` (20),
+  `DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT` (20) and
+  `DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT` (20); `MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE`
+  remains the legacy schema 1 to 5 per-schedule cap. `server.ts` stores both quotas on creation,
+  `index.ts` re-exports the new constants, and Workbench adds a `History` column rendering
+  `<successful> ok / <failed> failed`.
+- **Semantics and boundaries.** After every recorded job the ledger keeps at most the newest
+  `successfulJobsHistoryLimit` captured jobs and the newest `failedJobsHistoryLimit` failed jobs
+  per schedule, preferring newer identifiers. A failed job that still carries a pending automatic
+  retry is protected from quota trimming; `cancelPendingRetry` re-applies trimming so cancelling a
+  retry can retire the oldest non-pending failure. The global 256-job cap still evicts the oldest
+  job first, including protected jobs when the cap requires it. A quota of 0 keeps no jobs of that
+  status while the run result and schedule outcome are still returned. Loading rejects schema 6
+  schedules with missing, non-integer, out-of-range or cross-version quota fields and rejects
+  documents over their recorded successful or non-pending failed quotas as
+  `E_SNAPSHOT_SCHEDULE_STATE_CORRUPT`; schema 1 through 5 documents keep the legacy per-schedule
+  cap check. `packages/extensions/workbench/ui/app.mjs` bumps the activity history request
+  generation at export start and writes the export confirmation only while that generation is
+  current, so a history reload triggered by the same filter edit cannot overwrite the export
+  status.
+- **Tests.** `storage-snapshot-schedules.test.ts` reports 22 tests, adding per-status trimming with
+  zero quotas, pending-retry protection with cancellation re-trimming, schema 5 quota migration, a
+  corrupt quota matrix, per-status over-quota loads and the legacy schema 5 per-schedule job cap.
+  `storage-snapshot-schedules-http.test.ts` reports 10 tests with a real HTTP quota create, invalid
+  quota validation, separate trimming across manual successes and injected failures, cursor
+  pagination over the trimmed timeline and restart persistence. `workbench-storage-browser.test.ts`
+  reports 7 real Chromium/axe tests covering the `History` column and zero axe violations. `npm run
+  verify` exits 0 with **1988** tests (1987 pass, 1 `psql` skip, 0 fail), 191/191 files at or above
+  95 percent on all four dimensions (150 at 100 percent; `storage-snapshot-schedules.ts`
+  100/100/100/100, `server.ts` 99.24/99.24/100/98.23), total lines 99.84 / statements 99.84 /
+  functions 99.96 / branches 99.38 percent, lint 460 modules clean, layout gate 11 packages with
+  zero deviations and docs gate OK.
+- **Honest remaining.** The job ledger and quotas remain node-local with no cross-node replication
+  or cross-process write lock; schedules still lack per-trigger concurrency policy, execution
+  deadlines, retry jitter/non-retryable error classification and in-place schedule editing.
+  Cross-node activity replication, KMS/HSM key custody, OIDC/SAML/SCIM directories, multi-stage
+  approvals, ticket/IM adapters, WAL archiving and point-in-time restore, protocol object-store
+  multipart/conditional PUT, zstd/CDC benchmarks, real-endpoint ablations, protocol E2E CI gates,
+  RIF entailment, G8 leaderboards and npm publication remain open.
+
 ## D-N7y corrections (pausable snapshot schedules without catch-up)
 
 - **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
