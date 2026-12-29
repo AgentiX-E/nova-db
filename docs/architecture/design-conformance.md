@@ -12839,6 +12839,46 @@ document faces over committed ontology records, with an `ontology` startup block
   subject/topic matcher, SSE live delivery still relies on Node socket buffering rather than an explicit backpressure queue,
   and the Workbench timeline still correlates by `subjectId` rather than a durable job id.
 
+## D-N7p corrections (storage activity subject filters and stream backpressure queues)
+
+- **Scope.** `packages/node/src/http/storage-events.ts` adds `DEFAULT_STORAGE_EVENT_STREAM_QUEUE_LIMIT` (64),
+  `MAX_STORAGE_EVENT_STREAM_QUEUE_LIMIT` (256), `MAX_STORAGE_EVENT_SUBJECT_LENGTH` (256) and
+  `parseStorageEventSubjectFilter`; the stream, history and export query-key sets accept `subject`, the stream set accepts
+  `queueLimit`, `StorageEventStreamRequest`/`StorageEventHistoryRequest`/`StorageEventExportRequest` gain `subject`,
+  `StorageEventStreamRequest` gains `queueLimit`, `recent`/`after`/`history`/`matching` and `pipeStorageEventStream`
+  apply the subject filter, and `StorageEventStreamResponse` requires `once('drain')`. `server.ts` passes the subject
+  filter into SSE replay and live delivery, and `index.ts` re-exports the new constants and parser. Workbench
+  `index.html`/`app.mjs` add `#storage-activity-subject` and apply it to the timeline, history request, export request
+  and exported filename.
+- **Semantics and boundaries.** `subject` is an exact match against `subjectId`; absent matches every record, while an
+  empty value, a value longer than 256 characters or a value containing control characters answers 400
+  `E_VALIDATION_FAILED`. Subject filtering composes conjunctively with `type`, `from`/`to`, `before`/`after` and
+  `format` on SSE replay and live frames, history pages, forward pages and exports. `queueLimit` parses as an integer in
+  `[1, 256]` and defaults to 64. `pipeStorageEventStream` writes frames directly while `write` returns true; once it
+  returns false the stream enters backpressure, buffers subsequent frames up to `queueLimit` and flushes them oldest first
+  on `drain` (re-arming the drain wait if a queued write blocks again). A further frame beyond the bound closes the stream
+  with `event: closed` and reason `slow_consumer` after dropping queued frames, heartbeats are skipped while blocked, a
+  `max_events` or `timeout` close flushes queued frames before the closed frame, and a client `close` clears the queue and
+  stops further drains. The journal remains single-node, has no background prune timer or total-byte retention bound, and
+  `pipeStorageEventStream` still buffers at most `queueLimit` frames plus the socket buffer; no measurement side logic is
+  introduced.
+- **Tests.** `storage-events.test.ts` reports 17 tests, adding subject parsing/filtering across replay, forward pages,
+  exports and SSE plus SSE queueing under backpressure, re-armed drain waits, `slow_consumer` closure, queued-frame flush
+  on budget close, disconnect cleanup and paused/resumed heartbeats. `storage-events-http.test.ts` reports 6 tests, adding
+  a real-server test for `subject` on JSON/NDJSON history, export and SSE plus 400 validation for `subject` and
+  `queueLimit`. `workbench-storage-activity-browser.test.ts` reports 1 real Chromium/axe test extended with the subject
+  filter; zero axe violations and no page errors. `npm run verify` exits 0 with **1955** tests (1954 pass, 1
+  `psql` skip, 0 fail), 191/191 files at or above 95 percent on all four dimensions (149 at 100 percent;
+  `storage-events.ts` 99.69/99.69/100/99.49, `server.ts` 99.52/99.52/100/98.56), total lines 99.84 / statements 99.84 / functions
+  99.95 / branches 99.38 percent, lint 460 modules clean, layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** The journal is still not replicated across cluster nodes, has no cross-process writer lock and
+  prunes only on append, explicit `prune()` or load (no background timer and no total-byte retention bound). SSE
+  backpressure is bounded by a frame-count queue rather than a byte budget and does not persist slow-consumer metrics.
+  Topic/wildcard subject matching and durable job ids remain open, as do cross-node nonce caching, KMS/HSM key custody,
+  OIDC/SAML/SCIM directories, multi-stage approvals, ticket/IM adapters, schedule editing, WAL archiving and
+  point-in-time restore, protocol object-store multipart/conditional PUT, zstd/CDC benchmarks, the remaining D-O3 gates,
+  real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm publication.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
