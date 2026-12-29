@@ -12239,6 +12239,74 @@ document faces over committed ontology records, with an `ontology` startup block
   ablations and protocol E2E CI gates, RIF entailment, the G8 leaderboard, automatic default back-feeding and the npm
   release remain open.
 
+## D-N6es corrections (Approval webhook outbox with retry schedules, dead letters and Workbench deliveries)
+
+- **Scope.** `packages/node/src/http/storage-snapshot-approval-outbox.ts` adds `SnapshotApprovalOutbox` and the
+  delivery helpers `sendSnapshotApprovalWebhook`, `deliverSnapshotApprovalEvent`, `flushSnapshotApprovalOutbox` and
+  `replaySnapshotApprovalOutboxDelivery`. Deliveries persist in `dataDir/snapshot-approval-outbox.json`
+  (`SNAPSHOT_APPROVAL_OUTBOX_FILE`, `SNAPSHOT_APPROVAL_OUTBOX_SCHEMA` 1, atomic `0600`, at most
+  `MAX_SNAPSHOT_APPROVAL_OUTBOX_ENTRIES` 256 entries; the oldest entry is evicted at capacity). An entry holds
+  `deliveryId` (`d<number>`), `tenant`, `approvalId`, `event`, `digest`, `body`, `state` (`pending`, `delivered`,
+  `dead`), `attempts`, `createdAt`, `nextAttemptAt`, `lastAttemptAt`, `lastStatus`, `lastError` and `deliveredAt`.
+  `storage-snapshot-approvals.ts` adds the outbox policy constants (`DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS` 5,
+  `MIN/MAX_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS` 1/10, `DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_RETRY_BASE_MS` 1000,
+  `MIN/MAX_SNAPSHOT_APPROVAL_OUTBOX_RETRY_BASE_MS` 10/300000, `DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_RETRY_MAX_DELAY_MS`
+  60000, `MAX_SNAPSHOT_APPROVAL_OUTBOX_RETRY_MAX_DELAY_MS` 3600000), the `snapshotApprovals.outbox` option
+  (`maxAttempts`, `retryBaseMs`, `retryMaxDelayMs`, which requires `snapshotApprovals.notify`) and
+  `buildSnapshotApprovalWebhookPayload`. `errors.ts` adds `E_SNAPSHOT_APPROVAL_OUTBOX_STATE` (409),
+  `E_SNAPSHOT_APPROVAL_OUTBOX_STORE_CORRUPT` (500) and `E_SNAPSHOT_APPROVAL_OUTBOX_STORE_FAILED` (500).
+  `server.ts` adds `GET /snapshots/approvals/outbox`, `POST /snapshots/approvals/outbox/flush` and
+  `POST /snapshots/approvals/outbox/:id/replay` and routes every approval event through the outbox when both options
+  are configured. `packages/extensions/workbench/ui/index.html` and `ui/app.mjs` add `#storage-outbox-state`,
+  `#storage-outbox-flush`, `#storage-outbox-older` and `#storage-outbox` with per-entry `Replay` buttons.
+- **Semantics and boundaries.** When `notify` and `outbox` are both configured, every event (`requested`, `voted`,
+  `completed`, `failed`, `rejected`, `reminder`, `expired`) is written to the outbox with its exact canonical body
+  and digest before the first delivery attempt; the immediate `notification` mirrors that single attempt
+  (`{event, delivered, attempts: 1, status, error}`). A failed attempt increments `attempts` and schedules
+  `nextAttemptAt = now + min(retryMaxDelayMs, retryBaseMs * 2^(attempts-1))` until `attempts` reaches `maxAttempts`,
+  when the entry becomes `dead` with `nextAttemptAt: null`; a successful attempt settles it `delivered` with
+  `deliveredAt` and no `nextAttemptAt`. Retries only run through an explicit flush of due pending entries of the
+  caller tenant; a replay re-arms a `dead` or `delivered` entry with `attempts: 0` and delivers it once; replaying a
+  pending entry answers `409 E_SNAPSHOT_APPROVAL_OUTBOX_STATE`. Stored bodies and digests are replayed verbatim so
+  `x-nova-delivery` stays stable across retries and replays and the optional HMAC-SHA256 `x-nova-signature` is
+  recomputed from the configured secret. Outbox bookkeeping never changes a recorded approval outcome: an enqueue or
+  persist failure answers with `{event, delivered: false, attempts: 0, status: null, error}` while the approval
+  still settles, every failed write rolls the in-memory change back, and every failed attempt's error is normalized
+  (`HTTP <status>`, the transport message, or `delivery failed`, truncated to 1024 characters). A corrupted outbox
+  document (invalid JSON, unknown or missing fields, unsupported schema, bad sequence, duplicate ids, malformed
+  timestamps or statuses, inconsistent `pending`/`delivered`/`dead` fields) is refused at startup with
+  `E_SNAPSHOT_APPROVAL_OUTBOX_STORE_CORRUPT`; an unreadable file answers `E_SNAPSHOT_APPROVAL_OUTBOX_STORE_FAILED`.
+  Without the outbox policy the routes stay inert (empty page, zero flush counts, `404` replay) and inline
+  `dispatchSnapshotApprovalNotification` behavior is unchanged. Still open: a background retry timer or scheduler,
+  per-tenant webhook endpoints and routing, delivery ordering guarantees, inbound callback verification, multi-level
+  approval chains, OIDC/SAML/SCIM directories and MFA.
+- **Tests and evidence.** `packages/node/test/storage-snapshot-approval-outbox.test.ts` reports 10 tests (outbox
+  option matrix including notify requirement and bounds; persisted enqueue/reload with `0600` mode and reload
+  sequence; enqueue validation and clock guards; tenant-scoped `page` filters, limit, cursor and `due` scheduling;
+  exponential backoff with cap, dead letters, error normalization and state guards; replay re-arming of `dead` and
+  `delivered` entries with rollback on write failure; 256-entry capacity eviction and eviction rollback; corrupt
+  document matrix and unreadable-file refusal; real local webhook delivery with signature, stable digest on retry,
+  flush counts and replay; transport timeout and connection refusal).
+  `packages/node/test/storage-snapshot-approvals-http.test.ts` reports 14 tests (three new: real server outbox with
+  retry flush, dead letter, replay, paging, tenant isolation and validation; inert endpoints without the policy and
+  inline notify mode; write failure keeping approvals working and pending retries surviving restart).
+  `packages/node/test/workbench-storage-browser.test.ts` reports 5 tests (fifth: real Chromium pending delivery,
+  flush, dead letter, state filter, replay, flush and replay failures, 420px overflow and axe).
+  `npm run verify` reports **1899** tests (1898 pass, 1 `psql` skip, 0 fail), 190/190 files at or above 95 percent on
+  all four dimensions (149 at 100 percent; `storage-snapshot-approval-outbox.ts` 100/100/100/100,
+  `storage-snapshot-approvals.ts` 100/100/100/100, `server.ts` 99.51/99.51/100/98.66, `errors.ts` 100/100/100/100),
+  total lines 99.84 / statements 99.84 / functions 99.95 / branches 99.38 percent, lint 456 modules clean, layout
+  gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** Background retry scheduling (the flush endpoint drives retries explicitly), per-tenant
+  webhook endpoints and routing, delivery deadlines/ordering, exponential jitter, inbound callback verification,
+  multi-level approval chains, quorum weights and approver directories, OIDC/SAML/SCIM identity and MFA
+  re-authentication, ticket and chat integrations, Workbench real-time storage streaming and job timeline, schedule
+  editing and snapshot capture/restore dialogs, WAL segment archiving and time-based recovery targets, backend
+  protocol-level S3/GCS/Azure multipart uploads and conditional PUTs, KMS envelope encryption and key rotation, zstd
+  compression and CDC tuning benchmarks, remote archive segment indexing and tier migration execution, the remaining
+  D-O3 gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment, the G8 leaderboard, automatic
+  default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
