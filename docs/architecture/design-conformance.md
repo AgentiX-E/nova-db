@@ -11933,6 +11933,85 @@ document faces over committed ontology records, with an `ontology` startup block
   real-endpoint ablations and protocol E2E CI gates, RIF entailment and the G8 leaderboard,
   automatic default back-feeding and the npm release remain open.
 
+## D-N6em corrections (scheduled snapshot capture, retention scheduling and point-in-time recovery)
+
+- **Scope.** `packages/node/src/http/storage-snapshot-schedules.ts` (new) adds the
+  `SNAPSHOT_SCHEDULES_FILE`, `SNAPSHOT_SCHEDULES_SCHEMA`, `SNAPSHOT_SCHEDULES_READABLE_SCHEMAS`,
+  `MAX_SNAPSHOT_SCHEDULES`, `MIN_SNAPSHOT_INTERVAL_SECONDS`, `MAX_SNAPSHOT_INTERVAL_SECONDS`,
+  `MIN_SNAPSHOT_KEEP_LAST`, `MAX_SNAPSHOT_KEEP_LAST`, `MIN_SNAPSHOT_MAX_AGE_SECONDS`,
+  `MAX_SNAPSHOT_MAX_AGE_SECONDS`, `SNAPSHOT_SCHEDULE_ID_PATTERN`,
+  `MIN_SNAPSHOT_TICK_INTERVAL_MS`, `MAX_SNAPSHOT_TICK_INTERVAL_MS`,
+  `DEFAULT_SNAPSHOT_TICK_INTERVAL_MS`, `SNAPSHOT_SCHEDULE_CREATE_BODY_KEYS` and
+  `SNAPSHOT_RETENTION_BODY_KEYS` constants, the schedule, retention, run and option types,
+  the `parseSnapshotScheduleCreateBody`, `parseSnapshotRetentionBody`,
+  `parseSnapshotSchedulesOptions`, `selectSnapshotRetention`, `applySnapshotRetention` and
+  `describeSnapshotScheduleFailure` functions, and the `SnapshotScheduleCatalog` class.
+  `packages/node/src/http/storage-snapshot-pitr.ts` (new) adds `SNAPSHOT_RESTORE_BODY_KEYS`,
+  `parseSnapshotRestoreBody`, `assertSnapshotPitrTarget`, `planSnapshotPointInTime` and
+  `describeSnapshotPitrFailure`. `server.ts` extracts the existing capture path into one
+  helper shared by `POST /snapshots` and scheduled captures, accepts
+  `snapshotSchedules: { now?, autoTickMs? }`, uses the injected clock for snapshot
+  timestamps, locks and recycle, wires a serialized tick queue and optional unref'd
+  background timer cleared on server close, and registers `/snapshots/schedules` (create,
+  list, status, delete, run, tick) and `/snapshots/retention`. `errors.ts` adds
+  `E_SNAPSHOT_SCHEDULE_LIMIT`, `E_SNAPSHOT_SCHEDULE_STATE_FAILED`,
+  `E_SNAPSHOT_SCHEDULE_STATE_CORRUPT` and `E_SNAPSHOT_PITR_TARGET_INVALID`; `index.ts`
+  re-exports both modules.
+- **Semantics and boundaries.** A schedule binds a tenant table to `intervalSeconds`
+  (1..31536000) and `{ keepLast: 1..256, maxAgeSeconds?: 1..315360000 }`; creation requires
+  an existing table and sets `nextRunAt = createdAt + interval`. Schedules persist in
+  `dataDir/snapshot-schedules.json` (schema 1, atomic `0600`, at most 64, strict closed-field
+  and status-consistency validation; malformed state answers
+  `E_SNAPSHOT_SCHEDULE_STATE_CORRUPT`, persistence failure answers
+  `E_SNAPSHOT_SCHEDULE_STATE_FAILED` with rollback). A schedule is due when
+  `Date.parse(nextRunAt) <= now`. Ticks execute due schedules in identifier order through a
+  promise queue; the HTTP tick route is tenant-scoped and the background timer (default 30
+  seconds, `autoTickMs: null` disables) covers all tenants. A successful run captures at the
+  currently applied LSN through the shared capture path with default CDC chunking, then
+  tombstones policy candidates: the newest `keepLast` active snapshots are always retained,
+  older snapshots are retained while `createdAt + maxAgeSeconds > now` (or unconditionally
+  when the age bound is `null`), active immutability locks (`lockedUntil > now`) are never
+  overridden and are reported under `skippedLocked`. Both successes and failures record the
+  attempt and advance `nextRunAt` one interval past the attempt without catch-up; failures
+  record `lastStatus: failed`, `lastError` and keep the schedule. Tombstoning stays logical
+  until `POST /snapshots/recycle`; a schedule deleted while its capture is in flight produces
+  no run record (the manual run route answers `404`). `POST /snapshots/retention` requires an
+  existing table and applies the same selection ad hoc. `POST /snapshots/{id}/restore`
+  accepts an empty body, `{ targetLsn: null }` or `{ targetLsn }` within
+  `[snapshotLsn, appliedLsn]`; records in `(snapshotLsn, targetLsn]` contribute only
+  `PUT_ITEM` and `DELETE_ITEM` mutations for the descriptor's tenant and table, replayed in
+  log order onto the snapshot rows, and the reconstructed rows flow through the existing
+  restore planner and batch writer. Malformed bodies answer `400`, out-of-range targets
+  `409 E_SNAPSHOT_PITR_TARGET_INVALID`, corrupt or unreadable WAL
+  `502 E_SNAPSHOT_READ_FAILED`. Point-in-time replay reads the whole WAL file per request,
+  WAL segments and archival timestamps are not implemented (record-time targets are not
+  offered because WAL records carry no wall-clock field), schedules are local to one node's
+  `dataDir` without cross-node coordination, and no HITL gate protects schedule, retention or
+  restore operations.
+- **Tests and evidence.** `storage-snapshot-schedules.test.ts` adds 8 real unit tests and
+  `storage-snapshot-pitr.test.ts` adds 4 real unit tests; both new modules sit at
+  100/100/100/100. `storage-snapshot-schedules-http.test.ts` adds 5 real `createNovaServer`
+  HTTP tests covering schedule CRUD and tenant isolation, multi-tick retention with real
+  tombstones, lock-skipped retention, ad hoc retention, intermediate-LSN restores with
+  replayed-record counts, malformed and out-of-range targets, corrupt WAL failures, restart
+  persistence with sequence continuation, upload-failure reporting and retry recovery,
+  in-flight schedule deletion, background timer capture and failing-clock survival, and
+  invalid server options. `npm run verify` reports **1848** tests (1847 pass, 1 `psql` skip,
+  0 fail), 188/188 files at or above 95 percent on all four dimensions (147 at 100 percent;
+  `storage-snapshot-schedules.ts` 100/100/100/100, `storage-snapshot-pitr.ts` 100/100/100/100,
+  `server.ts` 99.46/99.46/100/98.51), total lines 99.84 / statements 99.84 / functions 99.93
+  / branches 99.36 percent, lint 450 modules clean and layout gate 11 packages with zero
+  deviations.
+- **Honest remaining.** WAL segmenting and retention for point-in-time recovery, time-based
+  recovery targets with per-record timestamps, backend-level S3/GCS/Azure multipart protocols
+  and conditional PUTs, KMS envelope encryption and key rotation, zstd compression and CDC
+  tuning benchmarks, GCS XML API and service-account token exchange, Azure SAS/Entra ID,
+  remote archive segment indexing, tier migration execution and lifecycle timers, storage
+  leases and rollback recovery, snapshot operation HITL approval gates and a Workbench storage
+  panel, policy templates and SuperAdmin controls, network-level consensus, the remaining
+  D-O3 gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment and the G8
+  leaderboard, automatic default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
