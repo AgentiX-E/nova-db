@@ -13085,6 +13085,52 @@ document faces over committed ontology records, with an `ontology` startup block
   benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
   publication remain open.
 
+## D-N7x corrections (cancellable pending snapshot schedule retries and cursor-paginated jobs)
+
+- **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
+  document to schema 4 with readable schemas `[1, 2, 3, 4]`; schema 1 through 3 documents load with
+  `retryCancelledAt: null` and are rewritten as schema 4 on the next mutation. It adds
+  `retryCancelledAt` to `SnapshotScheduleJob`, `before` to `SnapshotScheduleJobsListOptions` and
+  `SnapshotScheduleJobsQuery`, `before` to `SNAPSHOT_SCHEDULE_JOBS_QUERY_KEYS`,
+  `SnapshotScheduleJobsPage`, `SnapshotScheduleCatalog.listJobsPage` and
+  `SnapshotScheduleCatalog.cancelPendingRetry`. `errors.ts` adds
+  `E_SNAPSHOT_SCHEDULE_RETRY_NOT_PENDING`; `storage-events.ts` adds `schedule.retry_cancelled` to
+  `STORAGE_EVENT_TYPES` (24 types); `index.ts` re-exports `SnapshotScheduleJobsPage`.
+  `server.ts` adds `DELETE /snapshots/schedules/{id}/jobs/{jobId}/retry`, returns `nextBefore`
+  from `GET /snapshots/schedules/{id}/jobs` and records `schedule.retry_cancelled`. Workbench adds
+  a `Cancel retry` button for failed jobs with a pending retry, a `retry cancelled` timeline
+  suffix and the new activity filter option.
+- **Semantics and boundaries.** Cancellation requires a failed job with a non-null
+  `nextRetryAt`; it clears that field, records `retryCancelledAt` at or after `finishedAt`,
+  persists atomically with rollback on write failure, leaves the job failed and manually retryable,
+  and answers `409 E_SNAPSHOT_SCHEDULE_RETRY_NOT_PENDING` otherwise. `dueRetries` therefore skips
+  cancelled jobs, and a manual retry after cancellation may legally attach a child. `listJobsPage`
+  applies an exclusive numeric `before` cursor, sorts newest first, returns at most `limit` jobs and
+  reports `nextBefore` only when older jobs remain; `listJobs` delegates to it. Loading rejects
+  cancellation records that are non-ISO, precede `finishedAt`, belong to a non-failed job or a job
+  that still carries `nextRetryAt`, or exceed the schedule retry policy as
+  `E_SNAPSHOT_SCHEDULE_STATE_CORRUPT`; cancelled jobs are exempt from the missing-pending-retry
+  invariant.
+- **Tests.** `storage-snapshot-schedules.test.ts` reports 17 tests, adding cancellation across
+  multiple jobs, cursor paging boundaries and invalid cursors, write rollback, schema 3 migration
+  and a corrupt cancellation matrix. `storage-snapshot-schedules-http.test.ts` reports 8 tests with
+  a real HTTP cancellation, tick skipping and pagination flow across a restart.
+  `storage-events.test.ts` reports 25 tests; `workbench-storage-browser.test.ts` reports 7 real
+  Chromium/axe tests covering the cancel button, the cancelled timeline and accessible naming.
+  `npm run verify` exits 0 with **1981** tests (1980 pass, 1 `psql` skip, 0 fail), 191/191 files
+  at or above 95 percent on all four dimensions (150 at 100 percent;
+  `storage-snapshot-schedules.ts` 100/100/100/100, `server.ts` 99.24/99.24/100/98.22), total lines
+  99.83 / statements 99.83 / functions 99.95 / branches 99.38 percent, lint 460 modules clean,
+  layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** Job cancellation and pagination remain node-local with no cross-node
+  ledger replication or cross-process write lock; jobs still have no per-trigger concurrency
+  policy, per-status history quotas, execution deadline or retry jitter/non-retryable error
+  classification. Cross-node activity replication, KMS/HSM key custody, OIDC/SAML/SCIM directories,
+  multi-stage approvals, ticket/IM adapters, schedule editing, WAL archiving and point-in-time
+  restore, protocol object-store multipart/conditional PUT, zstd/CDC benchmarks, real-endpoint
+  ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm publication remain
+  open.
+
 ## D-N7w corrections (automatic exponential backoff retry scheduling for snapshot schedules)
 
 - **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
