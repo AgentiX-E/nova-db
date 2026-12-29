@@ -8,9 +8,12 @@ import {
   DEFAULT_STORAGE_EVENT_HEARTBEAT_MS,
   DEFAULT_STORAGE_EVENT_MAX_EVENTS,
   DEFAULT_STORAGE_EVENT_REPLAY_LIMIT,
+  DEFAULT_STORAGE_EVENT_STREAM_QUEUE_LIMIT,
   MAX_STORAGE_EVENT_CAPACITY,
   MAX_STORAGE_EVENT_MAX_AGE_MS,
   MAX_STORAGE_EVENT_REPLAY_LIMIT,
+  MAX_STORAGE_EVENT_STREAM_QUEUE_LIMIT,
+  MAX_STORAGE_EVENT_SUBJECT_LENGTH,
   MIN_STORAGE_EVENT_MAX_AGE_MS,
   STORAGE_EVENT_TYPES,
   StorageEventLog,
@@ -19,6 +22,7 @@ import {
   parseStorageEventHistoryRequest,
   parseStorageEventId,
   parseStorageEventStreamRequest,
+  parseStorageEventSubjectFilter,
   parseStorageEventTimeRange,
   parseStorageEventTypeFilter,
   pipeStorageEventExport,
@@ -42,10 +46,17 @@ interface FakeResponse extends StorageEventStreamResponse {
   ended: boolean;
   readonly chunks: string[];
   emitClose(): void;
+  emitDrain(): void;
 }
 
-function fakeResponse(options: { readonly withFlush?: boolean } = {}): FakeResponse {
+function fakeResponse(
+  options: {
+    readonly withFlush?: boolean;
+    readonly writeResult?: (index: number, chunk: string) => boolean;
+  } = {},
+): FakeResponse {
   const closeListeners: Array<() => void> = [];
+  const drainListeners: Array<() => void> = [];
   const response: FakeResponse = {
     status: null,
     headers: null,
@@ -58,7 +69,7 @@ function fakeResponse(options: { readonly withFlush?: boolean } = {}): FakeRespo
     },
     write(chunk) {
       response.chunks.push(chunk);
-      return true;
+      return options.writeResult?.(response.chunks.length, chunk) ?? true;
     },
     end() {
       response.ended = true;
@@ -66,8 +77,14 @@ function fakeResponse(options: { readonly withFlush?: boolean } = {}): FakeRespo
     on(event, listener) {
       if (event === 'close') closeListeners.push(listener);
     },
+    once(event, listener) {
+      if (event === 'drain') drainListeners.push(listener);
+    },
     emitClose() {
       for (const listener of closeListeners) listener();
+    },
+    emitDrain() {
+      for (const listener of drainListeners.splice(0)) listener();
     },
     ...(options.withFlush === false
       ? {}
@@ -86,11 +103,13 @@ function streamRequest(
   return {
     limit: 50,
     types: null,
+    subject: null,
     fromMs: null,
     toMs: null,
     heartbeatMs: 60_000,
     timeoutMs: 0,
     maxEvents: 500,
+    queueLimit: DEFAULT_STORAGE_EVENT_STREAM_QUEUE_LIMIT,
     lastSequence: null,
     lastEventId: null,
     ...overrides,
@@ -250,28 +269,32 @@ test('storage event stream request parses bounds and resume markers', () => {
   assert.deepEqual(defaults, {
     limit: DEFAULT_STORAGE_EVENT_REPLAY_LIMIT,
     types: null,
+    subject: null,
     fromMs: null,
     toMs: null,
     heartbeatMs: DEFAULT_STORAGE_EVENT_HEARTBEAT_MS,
     timeoutMs: 0,
     maxEvents: DEFAULT_STORAGE_EVENT_MAX_EVENTS,
+    queueLimit: DEFAULT_STORAGE_EVENT_STREAM_QUEUE_LIMIT,
     lastSequence: null,
     lastEventId: null,
   });
   const parsed = parseStorageEventStreamRequest(
     new URL(
-      'http://localhost/snapshots/events?limit=5&heartbeatMs=100&timeoutMs=1000&maxEvents=7&type=snapshot.created,approval.approved&from=2026-12-29T00:00:00Z&to=2026-12-29T00:00:05.500Z',
+      'http://localhost/snapshots/events?limit=5&heartbeatMs=100&timeoutMs=1000&maxEvents=7&queueLimit=8&type=snapshot.created,approval.approved&subject=s1&from=2026-12-29T00:00:00Z&to=2026-12-29T00:00:05.500Z',
     ),
     'storage-9',
   );
   assert.deepEqual(parsed, {
     limit: 5,
     types: ['snapshot.created', 'approval.approved'],
+    subject: 's1',
     fromMs: Date.parse('2026-12-29T00:00:00Z'),
     toMs: Date.parse('2026-12-29T00:00:05.500Z'),
     heartbeatMs: 100,
     timeoutMs: 1000,
     maxEvents: 7,
+    queueLimit: 8,
     lastSequence: 9,
     lastEventId: 'storage-9',
   });
@@ -293,6 +316,8 @@ test('storage event stream request parses bounds and resume markers', () => {
     'timeoutMs=-1',
     'maxEvents=0',
     'maxEvents=1001',
+    'queueLimit=0',
+    `queueLimit=${MAX_STORAGE_EVENT_STREAM_QUEUE_LIMIT + 1}`,
   ]) {
     assert.throws(
       () =>
@@ -584,6 +609,7 @@ test('storage event type filters apply to replay, resume and history pages', () 
   assert.deepEqual(defaults, {
     limit: DEFAULT_STORAGE_EVENT_REPLAY_LIMIT,
     types: null,
+    subject: null,
     beforeSequence: null,
     afterSequence: null,
     fromMs: null,
@@ -592,12 +618,13 @@ test('storage event type filters apply to replay, resume and history pages', () 
   });
   const parsed = parseStorageEventHistoryRequest(
     new URL(
-      'http://localhost/snapshots/events/history?limit=2&type=snapshot.created,upload.completed&before=storage-5&format=ndjson&from=2026-12-29T00:00:00Z&to=2026-12-29T09:00:00%2B08:00',
+      'http://localhost/snapshots/events/history?limit=2&type=snapshot.created,upload.completed&subject=s1&before=storage-5&format=ndjson&from=2026-12-29T00:00:00Z&to=2026-12-29T09:00:00%2B08:00',
     ),
   );
   assert.deepEqual(parsed, {
     limit: 2,
     types: ['snapshot.created', 'upload.completed'],
+    subject: 's1',
     beforeSequence: 5,
     afterSequence: null,
     fromMs: Date.parse('2026-12-29T00:00:00Z'),
@@ -611,6 +638,7 @@ test('storage event type filters apply to replay, resume and history pages', () 
     'before=alarm-1',
     'format=xml',
     'type=unknown.type',
+    'subject=',
   ]) {
     assert.throws(
       () =>
@@ -641,6 +669,7 @@ test('storage event type filters apply to replay, resume and history pages', () 
   ): StorageEventHistoryRequest => ({
     limit: 2,
     types: null,
+    subject: null,
     beforeSequence: null,
     afterSequence: null,
     fromMs: null,
@@ -911,6 +940,7 @@ test('storage event time range parsing and inclusive filters', () => {
   ): StorageEventHistoryRequest => ({
     limit: 10,
     types: null,
+    subject: null,
     beforeSequence: null,
     afterSequence: null,
     fromMs: null,
@@ -922,6 +952,7 @@ test('storage event time range parsing and inclusive filters', () => {
     overrides: Partial<StorageEventExportRequest> = {},
   ): StorageEventExportRequest => ({
     types: null,
+    subject: null,
     fromMs: null,
     toMs: null,
     afterSequence: null,
@@ -1048,13 +1079,21 @@ test('storage event history forward cursor and export matching enforce cursor bo
 
   assert.deepEqual(
     parseStorageEventExportRequest(new URL('http://localhost/snapshots/events/export')),
-    { types: null, fromMs: null, toMs: null, afterSequence: null, beforeSequence: null },
+    {
+      types: null,
+      subject: null,
+      fromMs: null,
+      toMs: null,
+      afterSequence: null,
+      beforeSequence: null,
+    },
   );
   const parsedExport = parseStorageEventExportRequest(
     new URL(
-      'http://localhost/snapshots/events/export?type=snapshot.created&after=storage-2&to=2026-12-29T00:00:05Z',
+      'http://localhost/snapshots/events/export?type=snapshot.created&subject=s1&after=storage-2&to=2026-12-29T00:00:05Z',
     ),
   );
+  assert.equal(parsedExport.subject, 's1');
   assert.deepEqual(parsedExport.types, ['snapshot.created']);
   assert.equal(parsedExport.afterSequence, 2);
   assert.equal(parsedExport.beforeSequence, null);
@@ -1091,6 +1130,7 @@ test('storage event history forward cursor and export matching enforce cursor bo
   ): StorageEventHistoryRequest => ({
     limit: 2,
     types: null,
+    subject: null,
     beforeSequence: null,
     afterSequence: null,
     fromMs: null,
@@ -1137,6 +1177,7 @@ test('storage event history forward cursor and export matching enforce cursor bo
     overrides: Partial<StorageEventExportRequest> = {},
   ): StorageEventExportRequest => ({
     types: null,
+    subject: null,
     fromMs: null,
     toMs: null,
     afterSequence: null,
@@ -1345,4 +1386,242 @@ test('pipeStorageEventExport streams NDJSON batches with backpressure and close 
   await pipeStorageEventExport(events, closedBackpressured, 2);
   assert.equal(closedBackpressured.ended, false);
   assert.equal(closedBackpressured.chunks.length, 1);
+});
+
+test('storage event subject filters parse and apply to replay, forward pages and exports', () => {
+  assert.equal(parseStorageEventSubjectFilter(null), null);
+  assert.equal(parseStorageEventSubjectFilter('s1'), 's1');
+  assert.equal(
+    parseStorageEventSubjectFilter('a'.repeat(MAX_STORAGE_EVENT_SUBJECT_LENGTH)),
+    'a'.repeat(MAX_STORAGE_EVENT_SUBJECT_LENGTH),
+  );
+  for (const raw of ['', 'a'.repeat(MAX_STORAGE_EVENT_SUBJECT_LENGTH + 1), 'a\nb', 'a\u0000b', 'a\u007fb']) {
+    assert.throws(
+      () => parseStorageEventSubjectFilter(raw),
+      { code: 'E_VALIDATION_FAILED' },
+      JSON.stringify(raw),
+    );
+  }
+  assert.equal(
+    parseStorageEventStreamRequest(
+      new URL('http://localhost/snapshots/events?subject=s1'),
+      undefined,
+    ).subject,
+    's1',
+  );
+  assert.equal(
+    parseStorageEventHistoryRequest(
+      new URL('http://localhost/snapshots/events/history?subject=s1'),
+    ).subject,
+    's1',
+  );
+  assert.equal(
+    parseStorageEventExportRequest(
+      new URL('http://localhost/snapshots/events/export?subject=s1'),
+    ).subject,
+    's1',
+  );
+
+  let nowMs = BASE_MS;
+  const log = new StorageEventLog({ now: () => new Date(nowMs).toISOString() });
+  log.record({ type: 'snapshot.created', tenant: 'alpha', subjectId: 's1', summary: 'one' });
+  nowMs += 1_000;
+  log.record({ type: 'snapshot.verified', tenant: 'alpha', subjectId: 's2', summary: 'two' });
+  nowMs += 1_000;
+  log.record({ type: 'snapshot.created', tenant: 'alpha', subjectId: 's2', summary: 'three' });
+  nowMs += 1_000;
+  log.record({ type: 'snapshot.created', tenant: 'alpha', subjectId: 's1', summary: 'four' });
+  log.record({ type: 'snapshot.locked', tenant: 'alpha', summary: 'five' });
+
+  assert.deepEqual(
+    log.recent('alpha', 10, null, null, 's1').map((event) => event.sequence),
+    [1, 4],
+  );
+  assert.deepEqual(log.recent('alpha', 10, null, null, 'missing'), []);
+  assert.deepEqual(
+    log.after('alpha', 0, null, null, 's2').map((event) => event.sequence),
+    [2, 3],
+  );
+  assert.deepEqual(
+    log.after('alpha', 0, ['snapshot.created'], { fromMs: BASE_MS + 1_000, toMs: BASE_MS + 3_000 }, 's2')
+      .map((event) => event.sequence),
+    [3],
+  );
+  const historyRequest = (overrides: Partial<StorageEventHistoryRequest> = {}): StorageEventHistoryRequest => ({
+    limit: 10,
+    types: null,
+    subject: null,
+    beforeSequence: null,
+    afterSequence: null,
+    fromMs: null,
+    toMs: null,
+    format: 'json',
+    ...overrides,
+  });
+  assert.deepEqual(
+    log.history('alpha', historyRequest({ subject: 's1' })).events.map((event) => event.sequence),
+    [1, 4],
+  );
+  assert.deepEqual(
+    log.history('alpha', historyRequest({ subject: 's2', afterSequence: 0, limit: 1 })).events.map(
+      (event) => event.sequence,
+    ),
+    [2],
+  );
+  assert.equal(
+    log.history('alpha', historyRequest({ subject: 's2', afterSequence: 0, limit: 1 })).nextAfter,
+    'storage-2',
+  );
+  const exportRequest = (overrides: Partial<StorageEventExportRequest> = {}): StorageEventExportRequest => ({
+    types: null,
+    subject: null,
+    fromMs: null,
+    toMs: null,
+    afterSequence: null,
+    beforeSequence: null,
+    ...overrides,
+  });
+  assert.deepEqual(
+    log.matching('alpha', exportRequest({ subject: 's2' })).map((event) => event.sequence),
+    [2, 3],
+  );
+  assert.deepEqual(
+    log.matching('alpha', exportRequest({ subject: 's2', types: ['snapshot.created'] })).map(
+      (event) => event.sequence,
+    ),
+    [3],
+  );
+  assert.deepEqual(log.matching('alpha', exportRequest({ subject: 'missing' })), []);
+
+  const response = fakeResponse();
+  pipeStorageEventStream(
+    log,
+    'alpha',
+    streamRequest({ subject: 's1', maxEvents: 10 }),
+    log.recent('alpha', 10),
+    response,
+  );
+  assert.equal(response.chunks.length, 2);
+  assert.match(response.chunks[0]!, /^id: storage-1\nevent: storage\ndata: /);
+  assert.match(response.chunks[1]!, /^id: storage-4\nevent: storage\ndata: /);
+  log.record({ type: 'snapshot.verified', tenant: 'alpha', subjectId: 's2', summary: 'ignored' });
+  assert.equal(response.chunks.length, 2);
+  const live = log.record({
+    type: 'snapshot.verified',
+    tenant: 'alpha',
+    subjectId: 's1',
+    summary: 'live subject',
+  });
+  assert.equal(response.chunks.length, 3);
+  assert.match(response.chunks[2]!, new RegExp(`^id: ${live.eventId}\\n`));
+  response.emitClose();
+});
+
+test('pipeStorageEventStream queues frames under backpressure and closes slow consumers', async () => {
+  const log = new StorageEventLog({ now: () => BASE_ISO });
+  const first = log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'one' });
+  const second = log.record({ type: 'snapshot.verified', tenant: 'alpha', summary: 'two' });
+  const third = log.record({ type: 'snapshot.locked', tenant: 'alpha', summary: 'three' });
+  const fourth = log.record({ type: 'snapshot.restored', tenant: 'alpha', summary: 'four' });
+
+  // A blocked response buffers up to queueLimit frames and flushes them on drain.
+  const queued = fakeResponse({ writeResult: (index) => index !== 1 });
+  pipeStorageEventStream(log, 'alpha', streamRequest({ queueLimit: 2, maxEvents: 10 }), [first], queued);
+  assert.equal(queued.chunks.length, 1);
+  const liveThree = log.record({ type: 'schedule.created', tenant: 'alpha', summary: 'live three' });
+  const liveFour = log.record({ type: 'schedule.ticked', tenant: 'alpha', summary: 'live four' });
+  assert.equal(queued.chunks.length, 1);
+  queued.emitDrain();
+  assert.equal(queued.chunks.length, 3);
+  assert.match(queued.chunks[1]!, /^id: storage-5\nevent: storage\ndata: /);
+  assert.match(queued.chunks[2]!, /^id: storage-6\nevent: storage\ndata: /);
+  log.record({ type: 'schedule.ran', tenant: 'alpha', summary: 'live five' });
+  assert.equal(queued.chunks.length, 4);
+  assert.match(queued.chunks[3]!, /^id: storage-7\nevent: storage\ndata: /);
+  queued.emitClose();
+  assert.ok(liveThree.sequence === 5 && liveFour.sequence === 6);
+
+  // Exceeding queueLimit closes the stream as a slow consumer and drops queued frames.
+  const slow = fakeResponse({ writeResult: (index) => index !== 1 });
+  pipeStorageEventStream(log, 'alpha', streamRequest({ queueLimit: 1, maxEvents: 10 }), [first], slow);
+  log.record({ type: 'schedule.ticked', tenant: 'alpha', summary: 'slow one' });
+  log.record({ type: 'schedule.ran', tenant: 'alpha', summary: 'slow two' });
+  assert.equal(slow.ended, true);
+  assert.equal(slow.chunks.length, 2);
+  assert.match(slow.chunks[0]!, /^id: storage-1\nevent: storage\ndata: /);
+  assert.equal(slow.chunks[1], 'event: closed\ndata: {"reason":"slow_consumer"}\n\n');
+  log.record({ type: 'schedule.ticked', tenant: 'alpha', summary: 'after slow close' });
+  assert.equal(slow.chunks.length, 2);
+
+  // The frame budget flushes queued frames before emitting the closed frame.
+  const budgeted = fakeResponse({ writeResult: (index) => index !== 1 });
+  pipeStorageEventStream(log, 'alpha', streamRequest({ queueLimit: 5, maxEvents: 2 }), [first, second], budgeted);
+  assert.equal(budgeted.ended, true);
+  assert.equal(budgeted.chunks.length, 3);
+  assert.match(budgeted.chunks[0]!, /^id: storage-1\nevent: storage\ndata: /);
+  assert.match(budgeted.chunks[1]!, /^id: storage-2\nevent: storage\ndata: /);
+  assert.equal(budgeted.chunks[2], 'event: closed\ndata: {"reason":"max_events"}\n\n');
+
+  // A client disconnect while blocked clears the queue and stops draining.
+  const disconnected = fakeResponse({ writeResult: (index) => index !== 1 });
+  pipeStorageEventStream(log, 'alpha', streamRequest({ queueLimit: 4, maxEvents: 10 }), [first], disconnected);
+  log.record({ type: 'schedule.created', tenant: 'alpha', summary: 'queued before close' });
+  disconnected.emitClose();
+  disconnected.emitDrain();
+  assert.equal(disconnected.chunks.length, 1);
+
+  // Draining a partially blocked queue re-arms the drain wait for remaining frames.
+  const reLog = new StorageEventLog({ now: () => BASE_ISO });
+  const reFirst = reLog.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'one' });
+  const reblocked = fakeResponse({ writeResult: (index) => index === 1 || index === 3 });
+  pipeStorageEventStream(
+    reLog,
+    'alpha',
+    streamRequest({ queueLimit: 5, maxEvents: 10 }),
+    [reFirst],
+    reblocked,
+  );
+  reLog.record({ type: 'snapshot.verified', tenant: 'alpha', summary: 'two' });
+  reLog.record({ type: 'snapshot.locked', tenant: 'alpha', summary: 'three' });
+  reblocked.emitDrain();
+  assert.equal(reblocked.chunks.length, 3);
+  assert.match(reblocked.chunks[1]!, /^id: storage-2\n/);
+  assert.match(reblocked.chunks[2]!, /^id: storage-3\n/);
+  reblocked.emitDrain();
+  assert.equal(reblocked.chunks.length, 3);
+  reblocked.emitClose();
+
+  // Heartbeats pause while the response is blocked and resume after drain.
+  const heart = fakeResponse({ writeResult: (index) => index !== 1 });
+  pipeStorageEventStream(
+    log,
+    'alpha',
+    streamRequest({ heartbeatMs: 5, queueLimit: 4, maxEvents: 100 }),
+    [first],
+    heart,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(heart.chunks.length, 1);
+  heart.emitDrain();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.ok(heart.chunks.includes(': heartbeat\n\n'));
+  heart.emitClose();
+
+  // A heartbeat write that reports backpressure arms the drain wait.
+  const heartBlocked = fakeResponse({
+    writeResult: (_index, chunk) => !chunk.startsWith(': heartbeat'),
+  });
+  pipeStorageEventStream(
+    log,
+    'alpha',
+    streamRequest({ heartbeatMs: 5, queueLimit: 4, maxEvents: 100 }),
+    [],
+    heartBlocked,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.ok(heartBlocked.chunks.includes(': heartbeat\n\n'));
+  heartBlocked.emitDrain();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.ok(heartBlocked.chunks.length >= 2);
+  heartBlocked.emitClose();
 });

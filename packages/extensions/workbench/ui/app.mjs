@@ -42,6 +42,7 @@ const storageOutboxMetricsEl = document.querySelector('#storage-outbox-metrics')
 const storageLiveEl = document.querySelector('#storage-live');
 const storageLiveStatusEl = document.querySelector('#storage-live-status');
 const storageActivityTypeEl = document.querySelector('#storage-activity-type');
+const storageActivitySubjectEl = document.querySelector('#storage-activity-subject');
 const storageActivityExportEl = document.querySelector('#storage-activity-export');
 const storageActivityHistoryEl = document.querySelector('#storage-activity-history');
 const storageActivityEl = document.querySelector('#storage-activity');
@@ -2347,16 +2348,22 @@ function storageActivityLabel(event) {
 
 function storageActivityMatchesFilter(event) {
   const filter = storageActivityTypeEl.value;
-  return filter === '' || event.type === filter;
+  const subject = storageActivitySubjectEl.value.trim();
+  return (
+    (filter === '' || event.type === filter) &&
+    (subject === '' || event.subjectId === subject)
+  );
 }
 
 function renderStorageActivity() {
   if (storageActivity.length === 0) {
     const item = document.createElement('li');
     item.textContent =
-      storageActivityTypeEl.value === ''
-        ? 'No storage activity.'
-        : 'No storage activity for this type.';
+      storageActivitySubjectEl.value.trim() !== ''
+        ? 'No storage activity for this filter.'
+        : storageActivityTypeEl.value === ''
+          ? 'No storage activity.'
+          : 'No storage activity for this type.';
     storageActivityEl.replaceChildren(item);
     return;
   }
@@ -2404,10 +2411,12 @@ async function loadStorageActivityHistory() {
   const generation = ++storageActivityHistoryRequest;
   const tenant = tenantEl.value.trim() || 'default';
   const filter = storageActivityTypeEl.value;
+  const subject = storageActivitySubjectEl.value.trim();
   storageActivityHistoryEl.textContent = 'Activity history: loading...';
   try {
     const params = new URLSearchParams({ limit: String(STORAGE_ACTIVITY_LIMIT) });
     if (filter !== '') params.set('type', filter);
+    if (subject !== '') params.set('subject', subject);
     const response = await fetch(`/snapshots/events/history?${params.toString()}`, {
       headers: { 'x-nova-tenant': tenant },
     });
@@ -2421,7 +2430,13 @@ async function loadStorageActivityHistory() {
     const results = payload.results ?? {};
     const events = Array.isArray(results.events) ? results.events : [];
     mergeStorageActivity(events);
-    storageActivityHistoryEl.textContent = `Activity history: ${events.length} event(s) for ${filter === '' ? 'all types' : filter}.`;
+    const scope =
+      subject === ''
+        ? filter === ''
+          ? 'all types'
+          : filter
+        : `${filter === '' ? 'all types' : filter} subject ${subject}`;
+    storageActivityHistoryEl.textContent = `Activity history: ${events.length} event(s) for ${scope}.`;
   } catch (error) {
     if (generation !== storageActivityHistoryRequest) return;
     storageActivityHistoryEl.textContent = 'Activity history failed.';
@@ -2433,8 +2448,10 @@ async function loadStorageActivityHistory() {
 async function exportStorageActivity() {
   const tenant = tenantEl.value.trim() || 'default';
   const filter = storageActivityTypeEl.value;
+  const subject = storageActivitySubjectEl.value.trim();
   const params = new URLSearchParams();
   if (filter !== '') params.set('type', filter);
+  if (subject !== '') params.set('subject', subject);
   const query = params.toString();
   try {
     const response = await fetch(`/snapshots/events/export${query === '' ? '' : `?${query}`}`, {
@@ -2448,7 +2465,7 @@ async function exportStorageActivity() {
     const url = URL.createObjectURL(new Blob([text], { type: 'application/x-ndjson' }));
     const anchor = document.createElement('a');
     anchor.href = url;
-    anchor.download = `storage-activity-${tenant}${filter === '' ? '' : `-${filter}`}.ndjson`;
+    anchor.download = `storage-activity-${tenant}${filter === '' ? '' : `-${filter}`}${subject === '' ? '' : `-subject-${subject}`}.ndjson`;
     document.body.append(anchor);
     anchor.click();
     anchor.remove();
@@ -3285,6 +3302,9 @@ extensionsRefreshEl.addEventListener('click', loadExtensions);
 storageRefreshEl.addEventListener('click', loadStorage);
 storageLiveEl.addEventListener('click', toggleStorageLive);
 storageActivityTypeEl.addEventListener('change', () => {
+  void loadStorageActivityHistory();
+});
+storageActivitySubjectEl.addEventListener('change', () => {
   void loadStorageActivityHistory();
 });
 storageActivityExportEl.addEventListener('click', () => {

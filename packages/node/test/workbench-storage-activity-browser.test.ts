@@ -238,6 +238,22 @@ test('workbench storage activity streams live events, pauses, resumes and isolat
       4,
     );
 
+    await page.fill('#storage-activity-subject', 'missing-subject');
+    await page.dispatchEvent('#storage-activity-subject', 'change');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-activity')?.textContent ===
+        'No storage activity for this filter.'
+      );
+    });
+    await page.fill('#storage-activity-subject', '');
+    await page.dispatchEvent('#storage-activity-subject', 'change');
+    await page.waitForSelector('#storage-activity li[data-storage-event-id="storage-4"]');
+    assert.equal(await page.locator('#storage-activity li').count(), 4);
+
     const betaTenant = await call(ts.base, 'POST', '/tenants', {
       tenantId: 'beta',
       displayName: 'beta',

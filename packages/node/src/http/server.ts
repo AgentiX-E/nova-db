@@ -3215,8 +3215,20 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         : { fromMs: request.fromMs, toMs: request.toMs };
     const initial =
       request.lastSequence === null
-        ? storageEvents.recent(ctx.tenant, request.limit, request.types, range)
-        : storageEvents.after(ctx.tenant, request.lastSequence, request.types, range);
+        ? storageEvents.recent(
+            ctx.tenant,
+            request.limit,
+            request.types,
+            range,
+            request.subject,
+          )
+        : storageEvents.after(
+            ctx.tenant,
+            request.lastSequence,
+            request.types,
+            range,
+            request.subject,
+          );
     return {
       status: 200,
       applied: engine.lsn,

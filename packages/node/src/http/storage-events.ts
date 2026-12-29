@@ -74,21 +74,33 @@ export const MIN_STORAGE_EVENT_MAX_AGE_MS = 1_000;
 /** Longest configurable age bound for retained storage activity, in milliseconds. */
 export const MAX_STORAGE_EVENT_MAX_AGE_MS = 31_536_000_000;
 
+/** Default maximum number of frames queued for a slow stream consumer. */
+export const DEFAULT_STORAGE_EVENT_STREAM_QUEUE_LIMIT = 64;
+
+/** Largest configurable slow-consumer frame queue per stream. */
+export const MAX_STORAGE_EVENT_STREAM_QUEUE_LIMIT = 256;
+
+/** Longest accepted `subject` activity filter. */
+export const MAX_STORAGE_EVENT_SUBJECT_LENGTH = 256;
+
 /** Query parameters accepted by the storage activity stream endpoint. */
 export const STORAGE_EVENT_STREAM_QUERY_KEYS: ReadonlySet<string> = new Set([
   'limit',
   'type',
+  'subject',
   'from',
   'to',
   'heartbeatMs',
   'timeoutMs',
   'maxEvents',
+  'queueLimit',
 ]);
 
 /** Query parameters accepted by the storage activity history endpoint. */
 export const STORAGE_EVENT_HISTORY_QUERY_KEYS: ReadonlySet<string> = new Set([
   'limit',
   'type',
+  'subject',
   'before',
   'after',
   'from',
@@ -99,6 +111,7 @@ export const STORAGE_EVENT_HISTORY_QUERY_KEYS: ReadonlySet<string> = new Set([
 /** Query parameters accepted by the streaming storage activity export endpoint. */
 export const STORAGE_EVENT_EXPORT_QUERY_KEYS: ReadonlySet<string> = new Set([
   'type',
+  'subject',
   'from',
   'to',
   'after',
@@ -200,6 +213,8 @@ export interface StorageEventStreamRequest {
   readonly limit: number;
   /** Types to deliver, or `null` to deliver every activity type. */
   readonly types: readonly StorageEventType[] | null;
+  /** Exact affected-resource identifier to deliver, or `null` for every subject. */
+  readonly subject: string | null;
   /** Inclusive lower timestamp bound in epoch milliseconds, or `null`. */
   readonly fromMs: number | null;
   /** Inclusive upper timestamp bound in epoch milliseconds, or `null`. */
@@ -210,6 +225,8 @@ export interface StorageEventStreamRequest {
   readonly timeoutMs: number;
   /** Maximum number of event frames sent before the stream closes itself. */
   readonly maxEvents: number;
+  /** Maximum number of frames queued while the response is backpressured. */
+  readonly queueLimit: number;
   /** Resume sequence parsed from `Last-Event-ID`, or `null` for a fresh stream. */
   readonly lastSequence: number | null;
   /** Raw `Last-Event-ID` value that produced `lastSequence`, or `null`. */
@@ -222,6 +239,8 @@ export interface StorageEventHistoryRequest {
   readonly limit: number;
   /** Types to include, or `null` for every activity type. */
   readonly types: readonly StorageEventType[] | null;
+  /** Exact affected-resource identifier to include, or `null` for every subject. */
+  readonly subject: string | null;
   /** Exclusive upper sequence bound, or `null` for the newest records. */
   readonly beforeSequence: number | null;
   /** Exclusive lower sequence bound for forward paging, or `null`. */
@@ -252,6 +271,8 @@ export interface StorageEventHistoryPage {
 export interface StorageEventExportRequest {
   /** Types to include, or `null` for every activity type. */
   readonly types: readonly StorageEventType[] | null;
+  /** Exact affected-resource identifier to include, or `null` for every subject. */
+  readonly subject: string | null;
   /** Inclusive lower timestamp bound in epoch milliseconds, or `null`. */
   readonly fromMs: number | null;
   /** Inclusive upper timestamp bound in epoch milliseconds, or `null`. */
@@ -268,6 +289,7 @@ export interface StorageEventStreamResponse {
   write(chunk: string): boolean;
   end(): void;
   on(event: 'close', listener: () => void): unknown;
+  once(event: 'drain', listener: () => void): unknown;
   flushHeaders?(): void;
 }
 
@@ -339,6 +361,25 @@ export function parseStorageEventTypeFilter(
   return Object.freeze(types);
 }
 
+/**
+ * Parse the exact `subject` filter. An absent filter matches every record;
+ * an empty, over-long or control-character value is rejected.
+ */
+export function parseStorageEventSubjectFilter(raw: string | null): string | null {
+  if (raw === null) return null;
+  if (
+    raw.length === 0 ||
+    raw.length > MAX_STORAGE_EVENT_SUBJECT_LENGTH ||
+    /[\u0000-\u001f\u007f]/.test(raw)
+  ) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `query subject must be 1..${MAX_STORAGE_EVENT_SUBJECT_LENGTH} characters without control characters`,
+    );
+  }
+  return raw;
+}
+
 function badQueryInteger(name: string, min: number, max: number): NovaError {
   return new NovaError(
     'E_VALIDATION_FAILED',
@@ -386,8 +427,10 @@ function storageEventMatchesFilter(
   event: StorageEvent,
   types: readonly StorageEventType[] | null,
   range: StorageEventTimeRange | null,
+  subject: string | null = null,
 ): boolean {
   if (types !== null && !types.includes(event.type)) return false;
+  if (subject !== null && event.subjectId !== subject) return false;
   if (range === null) return true;
   if (range.fromMs === null && range.toMs === null) return true;
   const atMs = Date.parse(event.at);
@@ -435,6 +478,7 @@ export function parseStorageEventStreamRequest(
     MAX_STORAGE_EVENT_REPLAY_LIMIT,
   );
   const types = parseStorageEventTypeFilter(url.searchParams.get('type'));
+  const subject = parseStorageEventSubjectFilter(url.searchParams.get('subject'));
   const { fromMs, toMs } = parseStorageEventTimeRange(url);
   const heartbeatMs = parseQueryInteger(
     url,
@@ -460,6 +504,13 @@ export function parseStorageEventStreamRequest(
     1,
     MAX_STORAGE_EVENT_MAX_EVENTS,
   );
+  const queueLimit = parseQueryInteger(
+    url,
+    'queueLimit',
+    DEFAULT_STORAGE_EVENT_STREAM_QUEUE_LIMIT,
+    1,
+    MAX_STORAGE_EVENT_STREAM_QUEUE_LIMIT,
+  );
   let lastSequence: number | null = null;
   if (lastEventId !== undefined) {
     lastSequence = parseStorageEventId(lastEventId);
@@ -474,11 +525,13 @@ export function parseStorageEventStreamRequest(
   return Object.freeze({
     limit,
     types,
+    subject,
     fromMs,
     toMs,
     heartbeatMs,
     timeoutMs,
     maxEvents,
+    queueLimit,
     lastSequence,
     lastEventId: lastEventId ?? null,
   });
@@ -501,6 +554,7 @@ export function parseStorageEventHistoryRequest(
     MAX_STORAGE_EVENT_REPLAY_LIMIT,
   );
   const types = parseStorageEventTypeFilter(url.searchParams.get('type'));
+  const subject = parseStorageEventSubjectFilter(url.searchParams.get('subject'));
   const { fromMs, toMs } = parseStorageEventTimeRange(url);
   let beforeSequence: number | null = null;
   const rawBefore = url.searchParams.get('before');
@@ -536,7 +590,16 @@ export function parseStorageEventHistoryRequest(
       `query format must be one of ${STORAGE_EVENT_HISTORY_FORMATS.join(', ')}`,
     );
   }
-  return Object.freeze({ limit, types, beforeSequence, afterSequence, fromMs, toMs, format });
+  return Object.freeze({
+    limit,
+    types,
+    subject,
+    beforeSequence,
+    afterSequence,
+    fromMs,
+    toMs,
+    format,
+  });
 }
 
 /**
@@ -548,6 +611,7 @@ export function parseStorageEventExportRequest(
   url: URL,
 ): StorageEventExportRequest {
   const types = parseStorageEventTypeFilter(url.searchParams.get('type'));
+  const subject = parseStorageEventSubjectFilter(url.searchParams.get('subject'));
   const { fromMs, toMs } = parseStorageEventTimeRange(url);
   const parseCursor = (name: 'after' | 'before'): number | null => {
     const raw = url.searchParams.get(name);
@@ -564,7 +628,7 @@ export function parseStorageEventExportRequest(
   };
   const afterSequence = parseCursor('after');
   const beforeSequence = parseCursor('before');
-  return Object.freeze({ types, fromMs, toMs, afterSequence, beforeSequence });
+  return Object.freeze({ types, subject, fromMs, toMs, afterSequence, beforeSequence });
 }
 
 function parseStoredEvent(raw: unknown, tenant: string): StorageEvent {
@@ -882,6 +946,7 @@ export class StorageEventLog {
     limit: number,
     types: readonly StorageEventType[] | null = null,
     range: StorageEventTimeRange | null = null,
+    subject: string | null = null,
   ): readonly StorageEvent[] {
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_STORAGE_EVENT_REPLAY_LIMIT) {
       throw new NovaError(
@@ -892,7 +957,7 @@ export class StorageEventLog {
     const state = this.#tenants.get(tenant);
     if (state === undefined) return Object.freeze([]);
     const source = state.events.filter((event) =>
-      storageEventMatchesFilter(event, types, range),
+      storageEventMatchesFilter(event, types, range, subject),
     );
     return Object.freeze(source.slice(-limit));
   }
@@ -909,6 +974,7 @@ export class StorageEventLog {
     afterSequence: number,
     types: readonly StorageEventType[] | null = null,
     range: StorageEventTimeRange | null = null,
+    subject: string | null = null,
   ): readonly StorageEvent[] {
     if (!Number.isSafeInteger(afterSequence) || afterSequence < 0) {
       throw new NovaError(
@@ -931,7 +997,7 @@ export class StorageEventLog {
     const retained = state.events.filter(
       (event) =>
         event.sequence > afterSequence &&
-        storageEventMatchesFilter(event, types, range),
+        storageEventMatchesFilter(event, types, range, subject),
     );
     return Object.freeze(retained);
   }
@@ -1009,7 +1075,7 @@ export class StorageEventLog {
       const matching = state.events.filter(
         (event) =>
           event.sequence > request.afterSequence! &&
-          storageEventMatchesFilter(event, request.types, range),
+          storageEventMatchesFilter(event, request.types, range, request.subject),
       );
       const page = matching.slice(0, request.limit);
       const nextAfter = matching.length > page.length ? page[page.length - 1]!.eventId : null;
@@ -1024,7 +1090,7 @@ export class StorageEventLog {
     const matching = state.events.filter(
       (event) =>
         (request.beforeSequence === null || event.sequence < request.beforeSequence) &&
-        storageEventMatchesFilter(event, request.types, range),
+        storageEventMatchesFilter(event, request.types, range, request.subject),
     );
     const page = matching.slice(-request.limit);
     const nextBefore = matching.length > page.length ? page[0]!.eventId : null;
@@ -1076,7 +1142,7 @@ export class StorageEventLog {
       (event) =>
         (request.afterSequence === null || event.sequence > request.afterSequence) &&
         (request.beforeSequence === null || event.sequence < request.beforeSequence) &&
-        storageEventMatchesFilter(event, request.types, range),
+        storageEventMatchesFilter(event, request.types, range, request.subject),
     );
     return Object.freeze(events);
   }
@@ -1119,12 +1185,14 @@ export function pipeStorageEventStream(
   let closed = false;
   let emitted = 0;
   let lastWritten = request.lastSequence ?? 0;
+  let blocked = false;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
   let unsubscribe: (() => void) | null = null;
+  const queue: string[] = [];
   const range = timeRangeOf(request.fromMs, request.toMs);
   const matches = (event: StorageEvent): boolean =>
-    storageEventMatchesFilter(event, request.types, range);
+    storageEventMatchesFilter(event, request.types, range, request.subject);
   const clearTimers = (): void => {
     if (heartbeatTimer !== null) {
       clearInterval(heartbeatTimer);
@@ -1141,21 +1209,55 @@ export function pipeStorageEventStream(
       unsubscribe = null;
     }
   };
+  const armDrain = (): void => {
+    res.once('drain', () => {
+      blocked = false;
+      while (!closed && queue.length > 0) {
+        const next = queue.shift()!;
+        if (!res.write(next)) {
+          blocked = true;
+          armDrain();
+          return;
+        }
+      }
+    });
+  };
   const finish = (reason: string): void => {
+    if (closed) return;
     closed = true;
     clearTimers();
     release();
+    if (reason === 'slow_consumer') {
+      queue.length = 0;
+    } else {
+      while (queue.length > 0) res.write(queue.shift()!);
+    }
     res.write(`event: closed\ndata: ${JSON.stringify({ reason })}\n\n`);
     res.end();
   };
+  const writeFrame = (frame: string): void => {
+    if (blocked) {
+      if (queue.length >= request.queueLimit) {
+        finish('slow_consumer');
+        return;
+      }
+      queue.push(frame);
+      return;
+    }
+    if (!res.write(frame)) {
+      blocked = true;
+      armDrain();
+    }
+  };
   const writeEvent = (event: StorageEvent): void => {
     lastWritten = event.sequence;
-    res.write(`id: ${event.eventId}\nevent: storage\ndata: ${JSON.stringify(event)}\n\n`);
+    writeFrame(`id: ${event.eventId}\nevent: storage\ndata: ${JSON.stringify(event)}\n\n`);
     emitted += 1;
     if (emitted >= request.maxEvents) finish('max_events');
   };
   res.on('close', () => {
     closed = true;
+    queue.length = 0;
     clearTimers();
     release();
   });
@@ -1174,7 +1276,11 @@ export function pipeStorageEventStream(
     timeoutTimer.unref?.();
   }
   heartbeatTimer = setInterval(() => {
-    res.write(': heartbeat\n\n');
+    if (closed || blocked) return;
+    if (!res.write(': heartbeat\n\n')) {
+      blocked = true;
+      armDrain();
+    }
   }, request.heartbeatMs);
   heartbeatTimer.unref?.();
 }
