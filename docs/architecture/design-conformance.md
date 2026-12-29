@@ -12108,6 +12108,41 @@ document faces over committed ontology records, with an `ontology` startup block
   the remaining D-O3 gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment and the G8 leaderboard,
   automatic default back-feeding and the npm release remain open.
 
+## D-N6ep corrections (Workbench storage action console and approval filters)
+
+- **Scope.** `packages/extensions/workbench/ui/index.html` adds a `Run storage action` form before the storage tables with
+  an action selector (`capture`, `restore`, `lock`, `create-schedule`, `tick-schedules`, `apply-retention`, `recycle`) and
+  fields for table, snapshot, optional target LSN, lock seconds, interval seconds, keep last and optional max age seconds,
+  plus an approval state selector above the approvals list. `ui/app.mjs` validates the numeric and required fields, resolves
+  the applied LSN from `GET /tables/{table}` for capture, posts the matching public snapshot routes and reloads the panel
+  after each action, reporting `202` gated operations as `Approval requested: <id>.` and loading
+  `GET /snapshots/approvals?state=<state>&limit=50`. `packages/node/test/workbench-storage-browser.test.ts` adds a second
+  real Chromium browser test. No server, package API or CSS change was needed.
+- **Semantics and boundaries.** Capture uses `{table, lsn: applied, chunks: 1}`; restore sends `{}` or `{targetLsn}`;
+  lock sends `{seconds}`; schedule creation sends `{table, intervalSeconds, retention}` with optional `maxAgeSeconds`;
+  retention sends `{table, retention}`; tick and recycle send empty objects. Client-side validation refuses empty table
+  or snapshot values and non-integer numbers before any request, while server errors such as forbidden approvers or lock
+  conflicts are surfaced in the alert region with the previous rows kept. The panel still has no live streaming, no
+  multi-approver UX, no snapshot deletion from the browser (delete stays approval-requested through the API), no backends
+  or schedule editing, and remains English-only.
+- **Tests and evidence.** `workbench-storage-browser.test.ts` exercises the two validation failures, capture, lock,
+  target-LSN restore, verbatim restore, schedule creation, schedule tick, retention, gated recycle reported as
+  `Approval requested: <id>.`, approval by an allowlisted principal, approval state filters across `pending`, `completed`,
+  `rejected` and `all`, a 420-pixel overflow check and axe with zero violations. `npm run verify` reports **1868** tests
+  (1867 pass, 1 `psql` skip, 0 fail), 189/189 files at or above 95 percent on all four dimensions (148 at 100 percent;
+  `storage-snapshot-approvals.ts` 100/100/100/100, `errors.ts` 100/100/100/100, `server.ts` 99.49/99.49/100/98.57), total
+  lines 99.84 / statements 99.84 / functions 99.95 / branches 99.37 percent, lint 454 modules clean and layout gate 11
+  packages with zero deviations.
+- **Honest remaining.** Live storage streaming, snapshot capture/restore forms for schedule editing and deletion,
+  multi-approver policy UX, WAL segmenting and retention for point-in-time recovery, time-based recovery targets with
+  per-record timestamps, backend-level S3/GCS/Azure multipart protocols and conditional PUTs, KMS envelope encryption and
+  key rotation, zstd compression and CDC tuning benchmarks, GCS XML API and service-account token exchange, Azure
+  SAS/Entra ID, remote archive segment indexing, tier migration execution and lifecycle timers, storage leases and
+  rollback recovery, approval expiry sweeping and cross-node decision coordination, external notification and ticket
+  integration, policy templates and SuperAdmin controls, network-level consensus, the remaining D-O3 gates, real-endpoint
+  ablations and protocol E2E CI gates, RIF entailment and the G8 leaderboard, automatic default back-feeding and the npm
+  release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
