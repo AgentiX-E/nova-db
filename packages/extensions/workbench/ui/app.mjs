@@ -2265,6 +2265,52 @@ function renderStorageScheduleJobs(jobs) {
   );
 }
 
+function renderStorageSchedules(schedules) {
+  if (schedules.length === 0) {
+    renderExtensionTable(storageSchedulesBodyEl, [], 'No retention schedules.', 10);
+    return;
+  }
+  storageSchedulesBodyEl.replaceChildren(
+    ...schedules.map((schedule) => {
+      const row = document.createElement('tr');
+      const cells = [
+        schedule.scheduleId,
+        schedule.table,
+        String(schedule.intervalSeconds),
+        String(schedule.retention.keepLast),
+        schedule.retention.maxAgeSeconds === null
+          ? '-'
+          : String(schedule.retention.maxAgeSeconds),
+        schedule.retryPolicy === null
+          ? '-'
+          : `${schedule.retryPolicy.maxRetries} retries, ${schedule.retryPolicy.baseDelaySeconds}-${schedule.retryPolicy.maxDelaySeconds} s`,
+        schedule.nextRunAt,
+        schedule.lastStatus,
+        schedule.paused ? 'paused' : 'active',
+      ];
+      for (const text of cells) {
+        const cell = document.createElement('td');
+        cell.textContent = text;
+        row.append(cell);
+      }
+      const actionCell = document.createElement('td');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'schedule-toggle';
+      button.dataset.scheduleToggleId = schedule.scheduleId;
+      button.dataset.scheduleToggleAction = schedule.paused ? 'resume' : 'pause';
+      button.setAttribute(
+        'aria-label',
+        `${schedule.paused ? 'Resume' : 'Pause'} snapshot schedule ${schedule.scheduleId}`,
+      );
+      button.textContent = schedule.paused ? 'Resume' : 'Pause';
+      actionCell.append(button);
+      row.append(actionCell);
+      return row;
+    }),
+  );
+}
+
 function renderStorage(results) {
   const { snapshots, schedules, approvals, backends, deliveries, deliveriesNextBefore } = results;
   storageApprovals = approvals;
@@ -2291,23 +2337,7 @@ function renderStorage(results) {
     'No active snapshots.',
     9,
   );
-  renderExtensionTable(
-    storageSchedulesBodyEl,
-    schedules.map((schedule) => [
-      schedule.scheduleId,
-      schedule.table,
-      String(schedule.intervalSeconds),
-      String(schedule.retention.keepLast),
-      schedule.retention.maxAgeSeconds === null ? '-' : String(schedule.retention.maxAgeSeconds),
-      schedule.retryPolicy === null
-        ? '-'
-        : `${schedule.retryPolicy.maxRetries} retries, ${schedule.retryPolicy.baseDelaySeconds}-${schedule.retryPolicy.maxDelaySeconds} s`,
-      schedule.nextRunAt,
-      schedule.lastStatus,
-    ]),
-    'No retention schedules.',
-    8,
-  );
+  renderStorageSchedules(schedules);
   renderStorageScheduleJobs(results.scheduleJobs ?? []);
   renderExtensionTable(
     storageBackendsBodyEl,
@@ -2978,6 +3008,36 @@ async function retrySnapshotScheduleJob(scheduleId, jobId) {
   }
 }
 
+async function toggleSnapshotSchedule(scheduleId, action) {
+  storageErrorEl.hidden = true;
+  storageErrorEl.textContent = '';
+  storageStatusEl.dataset.state = 'loading';
+  storageStatusEl.textContent = `${action === 'pause' ? 'Pausing' : 'Resuming'} schedule ${scheduleId}...`;
+  try {
+    const tenant = tenantEl.value.trim() || 'default';
+    const response = await fetch(
+      `/snapshots/schedules/${encodeURIComponent(scheduleId)}/${action}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-nova-tenant': tenant },
+        body: JSON.stringify({}),
+      },
+    );
+    const body = await response.json();
+    if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    const refreshed = await loadStorage();
+    if (refreshed) {
+      storageStatusEl.dataset.state = 'ready';
+      storageStatusEl.textContent = `Schedule ${action === 'pause' ? 'paused' : 'resumed'}: ${scheduleId}.`;
+    }
+  } catch (error) {
+    storageStatusEl.dataset.state = 'error';
+    storageStatusEl.textContent = `Schedule ${action === 'pause' ? 'pause' : 'resume'} failed.`;
+    storageErrorEl.hidden = false;
+    storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
 async function cancelSnapshotScheduleRetry(scheduleId, jobId) {
   storageErrorEl.hidden = true;
   storageErrorEl.textContent = '';
@@ -3628,6 +3688,14 @@ storageOutboxEl.addEventListener('click', (event) => {
   const deliveryId = target.dataset.outboxDeliveryId;
   if (deliveryId === undefined) return;
   void replaySnapshotDelivery(deliveryId);
+});
+storageSchedulesBodyEl.addEventListener('click', (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const scheduleId = target.dataset.scheduleToggleId;
+  const action = target.dataset.scheduleToggleAction;
+  if (scheduleId === undefined || action === undefined) return;
+  void toggleSnapshotSchedule(scheduleId, action);
 });
 storageScheduleJobsEl.addEventListener('click', (event) => {
   const target = event.target;

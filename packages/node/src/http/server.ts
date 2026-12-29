@@ -2918,6 +2918,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       lastSnapshotId: null,
       lastStatus: 'pending',
       lastError: null,
+      paused: request.paused,
     });
     scheduleCatalog.add(schedule);
     storageEvents.record({
@@ -2981,6 +2982,46 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       results: { scheduleId, deleted: true },
       applied: engine.lsn,
     };
+  });
+
+  router.add('POST', '/snapshots/schedules/:id/pause', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const scheduleId = params.id!;
+    const before = scheduleCatalog.get(ctx.tenant, scheduleId);
+    if (before === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
+    }
+    const schedule = scheduleCatalog.pause(ctx.tenant, scheduleId);
+    if (!before.paused) {
+      storageEvents.record({
+        type: 'schedule.paused',
+        tenant: ctx.tenant,
+        subjectId: scheduleId,
+        summary: `Schedule ${scheduleId} paused for table ${schedule.table}`,
+      });
+    }
+    return { status: 200, results: schedule, applied: engine.lsn };
+  });
+
+  router.add('POST', '/snapshots/schedules/:id/resume', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const scheduleId = params.id!;
+    const before = scheduleCatalog.get(ctx.tenant, scheduleId);
+    if (before === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
+    }
+    const schedule = scheduleCatalog.resume(ctx.tenant, scheduleId, snapshotNow());
+    if (before.paused) {
+      storageEvents.record({
+        type: 'schedule.resumed',
+        tenant: ctx.tenant,
+        subjectId: scheduleId,
+        summary: `Schedule ${scheduleId} resumed; next run at ${schedule.nextRunAt}`,
+      });
+    }
+    return { status: 200, results: schedule, applied: engine.lsn };
   });
 
   router.add('POST', '/snapshots/schedules/:id/run', async (params, ctx) => {

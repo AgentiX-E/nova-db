@@ -244,7 +244,7 @@ test('storage event log validates inputs and retains per-tenant windows', () => 
     () => log.record({ type: 'snapshot.created', tenant: 'alpha', summary: '' }),
     { code: 'E_VALIDATION_FAILED' },
   );
-  assert.equal(STORAGE_EVENT_TYPES.length, 24);
+  assert.equal(STORAGE_EVENT_TYPES.length, 26);
 });
 
 test('storage event log fans out per tenant and isolates subscriber failures', () => {

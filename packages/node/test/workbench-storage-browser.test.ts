@@ -1456,6 +1456,55 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
     );
     assert.equal(await page.locator('button[data-schedule-job-id="j1"]').count(), 1);
     assert.equal(await page.locator('button[data-schedule-cancel-id="j1"]').count(), 1);
+    assert.equal(
+      await page
+        .locator('button[data-schedule-toggle-id="c1"][data-schedule-toggle-action="pause"]')
+        .count(),
+      1,
+    );
+    assert.match((await page.locator('#storage-schedules-body tr').first().textContent()) ?? '', /active/);
+    assert.deepEqual(await runAxe(), []);
+
+    await page
+      .locator('button[data-schedule-toggle-id="c1"][data-schedule-toggle-action="pause"]')
+      .click();
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-status')?.textContent ===
+        'Schedule paused: c1.'
+      );
+    });
+    assert.match((await page.locator('#storage-schedules-body tr').first().textContent()) ?? '', /paused/);
+    assert.equal(
+      await page
+        .locator('button[data-schedule-toggle-id="c1"][data-schedule-toggle-action="resume"]')
+        .count(),
+      1,
+    );
+    assert.deepEqual(await runAxe(), []);
+
+    await page
+      .locator('button[data-schedule-toggle-id="c1"][data-schedule-toggle-action="resume"]')
+      .click();
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-status')?.textContent ===
+        'Schedule resumed: c1.'
+      );
+    });
+    assert.match((await page.locator('#storage-schedules-body tr').first().textContent()) ?? '', /active/);
+    assert.equal(
+      await page
+        .locator('button[data-schedule-toggle-id="c1"][data-schedule-toggle-action="pause"]')
+        .count(),
+      1,
+    );
     assert.deepEqual(await runAxe(), []);
 
     await page.locator('button[data-schedule-cancel-id="j1"]').click();

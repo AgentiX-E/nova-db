@@ -87,6 +87,7 @@ function scheduleRecord(overrides: Partial<SnapshotSchedule> = {}): SnapshotSche
     lastSnapshotId: null,
     lastStatus: 'pending',
     lastError: null,
+    paused: false,
     ...overrides,
   };
 }
@@ -105,6 +106,7 @@ function rawPending(overrides: Record<string, unknown> = {}): Record<string, unk
     lastSnapshotId: null,
     lastStatus: 'pending',
     lastError: null,
+    paused: false,
     ...overrides,
   };
 }
@@ -128,6 +130,7 @@ function rawStateV1(schedules: unknown[], nextSequence = 2): Record<string, unkn
       if (typeof schedule !== 'object' || schedule === null) return schedule;
       const copy = { ...(schedule as Record<string, unknown>) };
       delete copy['retryPolicy'];
+      delete copy['paused'];
       return copy;
     }),
   };
@@ -192,7 +195,17 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
     intervalSeconds: 60,
     retention: { keepLast: 2, maxAgeSeconds: 3600 },
     retryPolicy: null,
+    paused: false,
   });
+  assert.equal(
+    parseSnapshotScheduleCreateBody({
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      paused: true,
+    }).paused,
+    true,
+  );
   assert.deepEqual(
     parseSnapshotScheduleCreateBody({
       table: 'orders',
@@ -215,6 +228,8 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
     [],
     'orders',
     { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, extra: true },
+    { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, paused: 'yes' },
+    { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, paused: 1 },
     { table: '', intervalSeconds: 60, retention: { keepLast: 1 } },
     { table: 't'.repeat(257), intervalSeconds: 60, retention: { keepLast: 1 } },
     { table: 7, intervalSeconds: 60, retention: { keepLast: 1 } },
@@ -620,7 +635,7 @@ test('SnapshotScheduleCatalog rejects corrupt state and rolls back failed writes
     expectCorrupt(null);
     expectCorrupt([]);
     expectCorrupt({ ...rawState([]), extra: true });
-    expectCorrupt({ ...rawState([]), schema: 5 });
+    expectCorrupt({ ...rawState([]), schema: 6 });
     expectCorrupt({ ...rawState([]), schema: '1' });
     expectCorrupt({ ...rawStateV1([]), jobs: [] });
     expectCorrupt({ ...rawStateV1([]), nextJobSequence: 1 });
@@ -1239,6 +1254,7 @@ test('SnapshotScheduleCatalog rolls back job ledger mutations when persistence f
 function rawLegacySchedule(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   const schedule = rawPending(overrides);
   delete schedule['retryPolicy'];
+  delete schedule['paused'];
   return schedule;
 }
 
@@ -1247,6 +1263,30 @@ function rawLegacyJob(overrides: Record<string, unknown> = {}): Record<string, u
   delete job['nextRetryAt'];
   delete job['retryCancelledAt'];
   return job;
+}
+
+function stripPaused(schedules: unknown[]): unknown[] {
+  return schedules.map((schedule) => {
+    if (typeof schedule !== 'object' || schedule === null) return schedule;
+    const copy = { ...(schedule as Record<string, unknown>) };
+    delete copy['paused'];
+    return copy;
+  });
+}
+
+function rawStateV4(
+  schedules: unknown[],
+  jobs: unknown[] = [],
+  nextSequence = 2,
+  nextJobSequence = 1,
+): Record<string, unknown> {
+  return {
+    schema: 4,
+    nextSequence,
+    nextJobSequence,
+    schedules: stripPaused(schedules),
+    jobs,
+  };
 }
 
 function rawStateV3(
@@ -1259,7 +1299,7 @@ function rawStateV3(
     schema: 3,
     nextSequence,
     nextJobSequence,
-    schedules,
+    schedules: stripPaused(schedules),
     jobs: jobs.map((job) => {
       if (typeof job !== 'object' || job === null) return job;
       const copy = { ...(job as Record<string, unknown>) };
@@ -1279,7 +1319,7 @@ function rawStateV2(
     schema: 2,
     nextSequence,
     nextJobSequence,
-    schedules,
+    schedules: stripPaused(schedules),
     jobs,
   };
 }
@@ -1892,6 +1932,168 @@ test('SnapshotScheduleCatalog migrates schema 3 job ledgers and rejects corrupt 
         retrySchedule({ maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 20 }),
       ),
     );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SnapshotScheduleCatalog pauses and resumes schedules without catch-up', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-pause-'));
+  const rollbackRoot = mkdtempSync(join(tmpdir(), 'novadb-schedules-pause-rollback-'));
+  const resumeRollbackRoot = mkdtempSync(join(tmpdir(), 'novadb-schedules-resume-rollback-'));
+  try {
+    const file = join(root, SNAPSHOT_SCHEDULES_FILE);
+    const catalog = new SnapshotScheduleCatalog({ file });
+    const policy = { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 10 };
+    assert.equal(catalog.nextScheduleId().scheduleId, 'c1');
+    assert.equal(catalog.nextScheduleId().scheduleId, 'c2');
+    catalog.add(scheduleRecord());
+    catalog.add(
+      scheduleRecord({
+        scheduleId: 'c2',
+        nextRunAt: iso(60_000),
+        retryPolicy: policy,
+      }),
+    );
+    const failed = catalog.recordJobRun(
+      'acme',
+      'c2',
+      BASE_MS + 60_000,
+      { error: 'down' },
+      { trigger: 'schedule', finishedAtMs: BASE_MS + 61_000 },
+    );
+    assert.equal(failed.job?.jobId, 'j1');
+    assert.equal(failed.job?.nextRetryAt, iso(71_000));
+    assert.equal(catalog.get('acme', 'c2')?.paused, false);
+    assert.equal(catalog.due(BASE_MS + 60_000).length, 1);
+    assert.equal(catalog.dueRetries(BASE_MS + 71_000).length, 1);
+
+    const paused = catalog.pause('acme', 'c1');
+    assert.equal(paused.paused, true);
+    assert.equal(catalog.pause('acme', 'c1'), paused);
+    assert.deepEqual(catalog.due(BASE_MS + 120_000).map((schedule) => schedule.scheduleId), ['c2']);
+    const manual = catalog.recordRun('acme', 'c1', BASE_MS + 120_000, { snapshotId: 's1' });
+    assert.equal(manual?.paused, true);
+    assert.equal(manual?.nextRunAt, iso(180_000));
+    assert.equal(catalog.get('acme', 'c1')?.paused, true);
+
+    const pausedRetry = catalog.pause('acme', 'c2');
+    assert.equal(pausedRetry.paused, true);
+    assert.deepEqual(catalog.due(BASE_MS + 180_000), []);
+    assert.deepEqual(catalog.dueRetries(BASE_MS + 200_000), []);
+
+    expectSyncError(
+      () => catalog.pause('beta', 'c1'),
+      'E_NOT_FOUND',
+      404,
+    );
+    expectSyncError(
+      () => catalog.pause('acme', 'c9'),
+      'E_NOT_FOUND',
+      404,
+    );
+    expectSyncError(
+      () => catalog.resume('beta', 'c1', BASE_MS + 200_000),
+      'E_NOT_FOUND',
+      404,
+    );
+    expectSyncError(
+      () => catalog.resume('acme', 'c9', BASE_MS + 200_000),
+      'E_NOT_FOUND',
+      404,
+    );
+    expectSyncError(
+      () => catalog.resume('acme', 'c1', Number.NaN),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+
+    const resumedBeforeDue = catalog.resume('acme', 'c1', BASE_MS + 150_000);
+    assert.equal(resumedBeforeDue.paused, false);
+    assert.equal(resumedBeforeDue.nextRunAt, iso(180_000));
+    assert.equal(catalog.resume('acme', 'c1', BASE_MS + 160_000), resumedBeforeDue);
+
+    const resumedAfterDue = catalog.resume('acme', 'c2', BASE_MS + 200_000);
+    assert.equal(resumedAfterDue.paused, false);
+    assert.equal(resumedAfterDue.nextRunAt, iso(260_000));
+    assert.deepEqual(
+      catalog.dueRetries(BASE_MS + 200_000).map((entry) => entry.job.jobId),
+      ['j1'],
+    );
+
+    const reloaded = new SnapshotScheduleCatalog({ file });
+    assert.equal(reloaded.get('acme', 'c1')?.paused, false);
+    assert.equal(reloaded.get('acme', 'c1')?.nextRunAt, iso(180_000));
+    assert.equal(reloaded.get('acme', 'c2')?.paused, false);
+    assert.equal(reloaded.get('acme', 'c2')?.nextRunAt, iso(260_000));
+    assert.equal(reloaded.getJob('acme', 'j1')?.nextRetryAt, iso(71_000));
+
+    catalog.pause('acme', 'c1');
+    const pausedReloaded = new SnapshotScheduleCatalog({ file });
+    assert.equal(pausedReloaded.get('acme', 'c1')?.paused, true);
+
+    const rollbackFile = join(rollbackRoot, SNAPSHOT_SCHEDULES_FILE);
+    const rollbackCatalog = new SnapshotScheduleCatalog({ file: rollbackFile });
+    rollbackCatalog.add(scheduleRecord());
+    rmSync(rollbackRoot, { recursive: true, force: true });
+    expectSyncError(
+      () => rollbackCatalog.pause('acme', 'c1'),
+      'E_SNAPSHOT_SCHEDULE_STATE_FAILED',
+      500,
+    );
+    assert.equal(rollbackCatalog.get('acme', 'c1')?.paused, false);
+
+    const resumeRollbackFile = join(resumeRollbackRoot, SNAPSHOT_SCHEDULES_FILE);
+    const resumeRollbackCatalog = new SnapshotScheduleCatalog({ file: resumeRollbackFile });
+    resumeRollbackCatalog.add(scheduleRecord({ paused: true }));
+    rmSync(resumeRollbackRoot, { recursive: true, force: true });
+    expectSyncError(
+      () => resumeRollbackCatalog.resume('acme', 'c1', BASE_MS + 200_000),
+      'E_SNAPSHOT_SCHEDULE_STATE_FAILED',
+      500,
+    );
+    assert.equal(resumeRollbackCatalog.get('acme', 'c1')?.paused, true);
+    assert.equal(resumeRollbackCatalog.get('acme', 'c1')?.nextRunAt, iso(60_000));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(rollbackRoot, { recursive: true, force: true });
+    rmSync(resumeRollbackRoot, { recursive: true, force: true });
+  }
+});
+
+test('SnapshotScheduleCatalog migrates schema 4 schedules and rejects bad pause flags', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-pause-schema-'));
+  try {
+    const file = join(root, SNAPSHOT_SCHEDULES_FILE);
+    writeFileSync(file, JSON.stringify(rawStateV4([rawPending()])));
+    const migrated = new SnapshotScheduleCatalog({ file });
+    assert.equal(migrated.get('acme', 'c1')?.paused, false);
+    migrated.pause('acme', 'c1');
+    const doc = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(doc['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
+    assert.equal(
+      (doc['schedules'] as Record<string, unknown>[])[0]!['paused'],
+      true,
+    );
+
+    const expectCorrupt = (state: Record<string, unknown>): void => {
+      writeFileSync(file, JSON.stringify(state));
+      expectSyncError(
+        () => new SnapshotScheduleCatalog({ file }),
+        'E_SNAPSHOT_SCHEDULE_STATE_CORRUPT',
+        500,
+      );
+    };
+    const withoutPaused = rawPending();
+    delete withoutPaused['paused'];
+    expectCorrupt(rawState([withoutPaused]));
+    expectCorrupt(rawState([rawPending({ paused: 'true' })]));
+    expectCorrupt(rawState([rawPending({ paused: 1 })]));
+    expectCorrupt(rawState([rawPending({ paused: null })]));
+    expectCorrupt({
+      ...rawStateV4([]),
+      schedules: [rawPending()],
+    });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

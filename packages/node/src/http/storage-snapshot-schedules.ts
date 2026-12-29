@@ -24,10 +24,10 @@ import { SNAPSHOT_ID_PATTERN, type SnapshotCatalog } from './storage-snapshots.t
 export const SNAPSHOT_SCHEDULES_FILE = 'snapshot-schedules.json';
 
 /** Schema version written to the schedule metadata document. */
-export const SNAPSHOT_SCHEDULES_SCHEMA = 4;
+export const SNAPSHOT_SCHEDULES_SCHEMA = 5;
 
 /** Schema versions accepted when loading an existing schedule document. */
-export const SNAPSHOT_SCHEDULES_READABLE_SCHEMAS = Object.freeze([1, 2, 3, 4] as const);
+export const SNAPSHOT_SCHEDULES_READABLE_SCHEMAS = Object.freeze([1, 2, 3, 4, 5] as const);
 
 /** Schedule job identifiers are sequential `j<number>` values. */
 export const SNAPSHOT_SCHEDULE_JOB_ID_PATTERN = /^j[1-9][0-9]{0,11}$/;
@@ -115,6 +115,7 @@ export const SNAPSHOT_SCHEDULE_CREATE_BODY_KEYS = Object.freeze([
   'intervalSeconds',
   'retention',
   'retryPolicy',
+  'paused',
 ] as const);
 
 /** Closed key set of a `POST /snapshots/retention` request body. */
@@ -200,6 +201,20 @@ const SCHEDULE_KEYS_V2: readonly string[] = Object.freeze([
   'lastStatus',
   'lastError',
 ]);
+const SCHEDULE_KEYS_V4: readonly string[] = Object.freeze([
+  'scheduleId',
+  'tenant',
+  'table',
+  'intervalSeconds',
+  'retention',
+  'retryPolicy',
+  'createdAt',
+  'nextRunAt',
+  'lastRunAt',
+  'lastSnapshotId',
+  'lastStatus',
+  'lastError',
+]);
 const SCHEDULE_KEYS: readonly string[] = Object.freeze([
   'scheduleId',
   'tenant',
@@ -213,6 +228,7 @@ const SCHEDULE_KEYS: readonly string[] = Object.freeze([
   'lastSnapshotId',
   'lastStatus',
   'lastError',
+  'paused',
 ]);
 const SCHEDULE_STATUSES: readonly string[] = Object.freeze(['pending', 'captured', 'failed']);
 const MAX_NAME_LENGTH = 256;
@@ -324,6 +340,8 @@ export interface SnapshotSchedule {
   readonly lastSnapshotId: string | null;
   readonly lastStatus: SnapshotScheduleStatus;
   readonly lastError: string | null;
+  /** When true, due ticks skip this schedule and its automatic retries. */
+  readonly paused: boolean;
 }
 
 /** Validated `POST /snapshots/schedules` request body. */
@@ -332,6 +350,7 @@ export interface SnapshotScheduleCreateRequest {
   readonly intervalSeconds: number;
   readonly retention: SnapshotRetentionPolicy;
   readonly retryPolicy: SnapshotScheduleRetryPolicy | null;
+  readonly paused: boolean;
 }
 
 /** Validated `POST /snapshots/retention` request body. */
@@ -569,7 +588,12 @@ export function parseSnapshotScheduleCreateBody(body: unknown): SnapshotSchedule
     rawRetryPolicy === undefined || rawRetryPolicy === null
       ? null
       : parseRetryPolicy(rawRetryPolicy, 'body.retryPolicy', invalid);
-  return Object.freeze({ table, intervalSeconds, retention, retryPolicy });
+  const rawPaused = body['paused'];
+  if (rawPaused !== undefined && typeof rawPaused !== 'boolean') {
+    invalid('body.paused must be a boolean');
+  }
+  const paused = rawPaused === true;
+  return Object.freeze({ table, intervalSeconds, retention, retryPolicy, paused });
 }
 
 /** Validate the closed `POST /snapshots/retention` request body. */
@@ -688,7 +712,12 @@ function parsePersistedSchedule(
 ): SnapshotSchedule {
   const path = `schedules[${position}]`;
   if (!isPlainObject(raw)) stateCorrupt(`${path} must be an object`);
-  rejectUnknownFields(raw, schema >= 3 ? SCHEDULE_KEYS : SCHEDULE_KEYS_V2, path, stateCorrupt);
+  rejectUnknownFields(
+    raw,
+    schema >= 5 ? SCHEDULE_KEYS : schema >= 3 ? SCHEDULE_KEYS_V4 : SCHEDULE_KEYS_V2,
+    path,
+    stateCorrupt,
+  );
   const scheduleId = raw['scheduleId'];
   if (
     typeof scheduleId !== 'string' ||
@@ -752,6 +781,17 @@ function parsePersistedSchedule(
   if (lastError !== null && !isBoundedString(lastError, MAX_SCHEDULE_ERROR_LENGTH)) {
     stateCorrupt(`${path}.lastError must be a non-empty bounded string or null`);
   }
+  let paused = false;
+  if (schema >= 5) {
+    if (!('paused' in raw)) {
+      stateCorrupt(`${path}.paused is required by schema ${schema}`);
+    }
+    const rawPaused = raw['paused'];
+    if (typeof rawPaused !== 'boolean') {
+      stateCorrupt(`${path}.paused must be a boolean`);
+    }
+    paused = rawPaused;
+  }
   if (lastStatus === 'pending') {
     if (lastRunAt !== null || lastSnapshotId !== null || lastError !== null) {
       stateCorrupt(`${path} pending schedule must not carry a run outcome`);
@@ -790,6 +830,7 @@ function parsePersistedSchedule(
     lastSnapshotId,
     lastStatus: lastStatus as SnapshotScheduleStatus,
     lastError,
+    paused,
   });
 }
 
@@ -1200,6 +1241,7 @@ export class SnapshotScheduleCatalog {
     if (!Number.isFinite(nowMs)) invalid('schedule clock must be a finite millisecond value');
     const schedules: SnapshotSchedule[] = [];
     for (const schedule of this.#schedules.values()) {
+      if (schedule.paused) continue;
       if (tenant !== undefined && schedule.tenant !== tenant) continue;
       if (Date.parse(schedule.nextRunAt) > nowMs) continue;
       schedules.push(schedule);
@@ -1220,6 +1262,7 @@ export class SnapshotScheduleCatalog {
       if (nextRetryAt === null || Date.parse(nextRetryAt) > nowMs) continue;
       if (tenant !== undefined && job.tenant !== tenant) continue;
       const schedule = this.#schedules.get(job.scheduleId)!;
+      if (schedule.paused) continue;
       due.push(Object.freeze({ schedule, job }));
     }
     due.sort(
@@ -1328,6 +1371,64 @@ export class SnapshotScheduleCatalog {
       jobNotRetryable(`schedule job ${jobId} reached the retry attempt limit`);
     }
     return job;
+  }
+
+  /**
+   * Pause automatic runs of one schedule. Pausing is idempotent: pausing an
+   * already paused schedule returns it unchanged and writes nothing.
+   */
+  pause(tenant: string, scheduleId: string): SnapshotSchedule {
+    const schedule = this.get(tenant, scheduleId);
+    if (schedule === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
+    }
+    if (schedule.paused) return schedule;
+    const updated: SnapshotSchedule = Object.freeze({ ...schedule, paused: true });
+    const previous = this.#schedules.get(scheduleId)!;
+    this.#schedules.set(scheduleId, updated);
+    try {
+      this.#persist();
+    } catch (error) {
+      this.#schedules.set(scheduleId, previous);
+      throw error;
+    }
+    return updated;
+  }
+
+  /**
+   * Resume automatic runs of one schedule. A schedule whose next run fell due
+   * while paused skips the missed interval instead of catching up: its next
+   * run becomes one full interval after `resumedAtMs`. A schedule whose next
+   * run is still in the future keeps it. Resuming an active schedule is a
+   * no-op.
+   */
+  resume(tenant: string, scheduleId: string, resumedAtMs: number): SnapshotSchedule {
+    if (!Number.isFinite(resumedAtMs)) {
+      invalid('schedule resume clock must be a finite millisecond value');
+    }
+    const schedule = this.get(tenant, scheduleId);
+    if (schedule === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
+    }
+    if (!schedule.paused) return schedule;
+    const nextRunAt =
+      Date.parse(schedule.nextRunAt) <= resumedAtMs
+        ? new Date(resumedAtMs + schedule.intervalSeconds * 1000).toISOString()
+        : schedule.nextRunAt;
+    const updated: SnapshotSchedule = Object.freeze({
+      ...schedule,
+      paused: false,
+      nextRunAt,
+    });
+    const previous = this.#schedules.get(scheduleId)!;
+    this.#schedules.set(scheduleId, updated);
+    try {
+      this.#persist();
+    } catch (error) {
+      this.#schedules.set(scheduleId, previous);
+      throw error;
+    }
+    return updated;
   }
 
   /**
@@ -1488,6 +1589,7 @@ export class SnapshotScheduleCatalog {
         lastSnapshotId: snapshotId,
         lastStatus: snapshotId !== null ? 'captured' : 'failed',
         lastError,
+        paused: previous.paused,
       });
     }
     const previousJobs = this.#jobs;

@@ -1296,3 +1296,221 @@ test('snapshot schedule retries can be cancelled and job timelines paginate by c
     await started.close();
   }
 });
+
+test('snapshot schedules can be paused and resumed without catch-up', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new HookBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(backend)]);
+  let clockMs = BASE_MS;
+  const started = await startServer({ registry, clock: () => clockMs, autoTickMs: null });
+  try {
+    await createTenant(started.base, 'beta');
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      paused: true,
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['scheduleId'], 'c1');
+    assert.equal(resultsOf(created)['paused'], true);
+    assert.equal(resultsOf(created)['nextRunAt'], new Date(BASE_MS + 60_000).toISOString());
+
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c1/pause?x=1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c99/pause'),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c99/resume'),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c1/pause', undefined, {
+        'x-nova-tenant': 'beta',
+      }),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c1/resume', undefined, {
+        'x-nova-tenant': 'beta',
+      }),
+      404,
+      'E_NOT_FOUND',
+    );
+
+    clockMs = BASE_MS + 120_000;
+    const pausedTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(pausedTick);
+    assert.deepEqual(resultsOf(pausedTick)['runs'], []);
+    const manual = await call(started.base, 'POST', '/snapshots/schedules/c1/run');
+    assertOk(manual);
+    assert.equal(resultsOf(manual)['jobId'], 'j1');
+    assert.equal(resultsOf(manual)['status'], 'captured');
+    const afterManual = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(afterManual);
+    assert.equal(resultsOf(afterManual)['paused'], true);
+    assert.equal(
+      resultsOf(afterManual)['nextRunAt'],
+      new Date(BASE_MS + 180_000).toISOString(),
+    );
+    const repeatPause = await call(started.base, 'POST', '/snapshots/schedules/c1/pause');
+    assertOk(repeatPause);
+    assert.equal(resultsOf(repeatPause)['paused'], true);
+    const pauseHistoryEmpty = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.paused&limit=5',
+    );
+    assertOk(pauseHistoryEmpty);
+    assert.deepEqual(resultsOf(pauseHistoryEmpty)['events'], []);
+
+    clockMs = BASE_MS + 150_000;
+    const resumedBeforeDue = await call(started.base, 'POST', '/snapshots/schedules/c1/resume');
+    assertOk(resumedBeforeDue);
+    assert.equal(resultsOf(resumedBeforeDue)['paused'], false);
+    assert.equal(
+      resultsOf(resumedBeforeDue)['nextRunAt'],
+      new Date(BASE_MS + 180_000).toISOString(),
+    );
+    const repeatResume = await call(started.base, 'POST', '/snapshots/schedules/c1/resume');
+    assertOk(repeatResume);
+    const resumeHistory = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.resumed&limit=5',
+    );
+    assertOk(resumeHistory);
+    assert.equal((resultsOf(resumeHistory)['events'] as unknown[]).length, 1);
+    assert.match(
+      String((resultsOf(resumeHistory)['events'] as Record<string, unknown>[])[0]!['summary']),
+      /c1 resumed; next run at /,
+    );
+
+    clockMs = BASE_MS + 160_000;
+    const earlyTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(earlyTick);
+    assert.deepEqual(resultsOf(earlyTick)['runs'], []);
+
+    clockMs = BASE_MS + 180_000;
+    const resumeTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(resumeTick);
+    const resumeRuns = resultsOf(resumeTick)['runs'] as Record<string, unknown>[];
+    assert.equal(resumeRuns.length, 1);
+    assert.equal(resumeRuns[0]!['jobId'], 'j2');
+    assert.equal(resumeRuns[0]!['status'], 'captured');
+
+    const pausedAgain = await call(started.base, 'POST', '/snapshots/schedules/c1/pause');
+    assertOk(pausedAgain);
+    assert.equal(resultsOf(pausedAgain)['paused'], true);
+    await call(started.base, 'POST', '/snapshots/schedules/c1/pause');
+    const pauseHistory = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.paused&limit=5',
+    );
+    assertOk(pauseHistory);
+    assert.equal((resultsOf(pauseHistory)['events'] as unknown[]).length, 1);
+
+    const retrying = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 10 },
+    });
+    assertOk(retrying);
+    assert.equal(resultsOf(retrying)['scheduleId'], 'c2');
+    assert.equal(resultsOf(retrying)['paused'], false);
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 2 } }]);
+    backend.failUpload = true;
+    clockMs = BASE_MS + 240_000;
+    const failedTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(failedTick);
+    const failedRuns = resultsOf(failedTick)['runs'] as Record<string, unknown>[];
+    assert.equal(failedRuns.length, 1);
+    assert.equal(failedRuns[0]!['jobId'], 'j3');
+    assert.equal(failedRuns[0]!['status'], 'failed');
+    assert.equal(
+      failedRuns[0]!['nextRetryAt'],
+      new Date(BASE_MS + 250_000).toISOString(),
+    );
+    const pausedRetry = await call(started.base, 'POST', '/snapshots/schedules/c2/pause');
+    assertOk(pausedRetry);
+    assert.equal(resultsOf(pausedRetry)['paused'], true);
+
+    clockMs = BASE_MS + 300_000;
+    const suppressedRetryTick = await call(
+      started.base,
+      'POST',
+      '/snapshots/schedules/tick',
+      {},
+    );
+    assertOk(suppressedRetryTick);
+    assert.deepEqual(resultsOf(suppressedRetryTick)['runs'], []);
+    const stillPending = await call(started.base, 'GET', '/snapshots/schedules/c2/jobs?limit=5');
+    assertOk(stillPending);
+    const pendingJobs = resultsOf(stillPending)['jobs'] as Record<string, unknown>[];
+    assert.equal(pendingJobs.length, 1);
+    assert.equal(
+      pendingJobs[0]!['nextRetryAt'],
+      new Date(BASE_MS + 250_000).toISOString(),
+    );
+
+    backend.failUpload = false;
+    const resumedRetry = await call(started.base, 'POST', '/snapshots/schedules/c2/resume');
+    assertOk(resumedRetry);
+    assert.equal(resultsOf(resumedRetry)['paused'], false);
+    assert.equal(
+      resultsOf(resumedRetry)['nextRunAt'],
+      new Date(BASE_MS + 360_000).toISOString(),
+    );
+    const retryTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(retryTick);
+    const retryRuns = resultsOf(retryTick)['runs'] as Record<string, unknown>[];
+    assert.equal(retryRuns.length, 1);
+    assert.equal(retryRuns[0]!['jobId'], 'j4');
+    assert.equal(retryRuns[0]!['attempt'], 2);
+    assert.equal(retryRuns[0]!['trigger'], 'auto');
+    assert.equal(retryRuns[0]!['retryOf'], 'j3');
+    assert.equal(retryRuns[0]!['status'], 'captured');
+
+    await started.closeKeep();
+    const restarted = await startServer({
+      registry: new ObjectStoreRegistry([registration(inner)]),
+      root: started.root,
+      clock: () => clockMs,
+      autoTickMs: null,
+    });
+    try {
+      const c1 = await call(restarted.base, 'GET', '/snapshots/schedules/c1');
+      assertOk(c1);
+      assert.equal(resultsOf(c1)['paused'], true);
+      const c2 = await call(restarted.base, 'GET', '/snapshots/schedules/c2');
+      assertOk(c2);
+      assert.equal(resultsOf(c2)['paused'], false);
+      assert.equal(
+        resultsOf(c2)['nextRunAt'],
+        new Date(BASE_MS + 360_000).toISOString(),
+      );
+      const jobs = await call(restarted.base, 'GET', '/snapshots/schedules/c2/jobs?limit=5');
+      assertOk(jobs);
+      assert.deepEqual(
+        (resultsOf(jobs)['jobs'] as Record<string, unknown>[]).map((job) => job['jobId']),
+        ['j4', 'j3'],
+      );
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await started.close();
+  }
+});
