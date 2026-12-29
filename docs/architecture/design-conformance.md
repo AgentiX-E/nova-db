@@ -12390,6 +12390,45 @@ document faces over committed ontology records, with an `ontology` startup block
   indexing and tier migration execution, the remaining D-O3 gates, real-endpoint ablations and protocol E2E CI gates,
   RIF entailment, the G8 leaderboard, automatic default back-feeding and the npm release remain open.
 
+## D-N6ev corrections (Approval outbox in-flight delivery claims, serialized scheduler flushes and tenant delivery metrics)
+
+- **Scope.** `packages/node/src/http/storage-snapshot-approval-outbox.ts` adds process-local in-flight claims to
+  `SnapshotApprovalOutbox` (`claim(tenant, deliveryId)` returning the current pending entry or `null`, `release`,
+  `inFlight`) and tenant delivery metrics (`metrics(tenant)` returning `SnapshotApprovalOutboxMetrics` with
+  `SnapshotApprovalOutboxLatencySummary` and the zero constant `EMPTY_SNAPSHOT_APPROVAL_OUTBOX_METRICS`).
+  `deliverSnapshotApprovalEvent`, `replaySnapshotApprovalOutboxDelivery` and the shared flush loop hold a claim around
+  each webhook attempt and release it in `finally`. `server.ts` adds `GET /snapshots/approvals/outbox/metrics`,
+  reports `running` and `inFlight` in `GET /snapshots/approvals/outbox/scheduler`, and skips a timer tick while a
+  scheduled flush is still running; `index.ts` exports the new surface; the Workbench adds `#storage-outbox-metrics`.
+- **Semantics and boundaries.** A claim succeeds only for a pending delivery of the requesting tenant whose
+  `nextAttemptAt` is at or before the clock and that is not already claimed; settled, foreign, missing, claimed and
+  not-yet-due deliveries answer `null`, and `claim`, `release` and `metrics` validate tenant and delivery identifiers
+  (`400 E_VALIDATION_FAILED`). Claims are process-local (not persisted, not coordinated across nodes) and do not
+  block eviction at the entry cap. Overlapping flushes therefore send each due delivery once, and a flush holding a
+  stale due snapshot skips an entry whose retry another flush rescheduled into the future. Metrics report counts of
+  all entries of the tenant (`total` = `pending` + `delivered` + `dead`), `due` as pending entries whose
+  `nextAttemptAt` is due at the current clock instant (including in-flight ones), `inFlight` as claimed pending
+  entries, `latency` over delivered entries as `{minMs, maxMs, averageMs}` with `averageMs` rounded and `null`
+  without deliveries, and `oldestPendingAgeMs` as the largest `now - createdAt` among pending entries (`null` without
+  pending entries). The metrics route is tenant-scoped and answers the zero metrics without an outbox runtime; the
+  scheduler status reports `running: false` and `inFlight: []` when inert. A scheduled tick that fires while the
+  previous scheduled flush is still active is skipped without incrementing `runs`.
+- **Tests and evidence.** `storage-snapshot-approval-outbox.test.ts` 18 tests; `storage-snapshot-approvals-http.test.ts`
+  18 tests; `workbench-storage-browser.test.ts` 6 tests; `npm run verify` reports **1914** tests (1913 pass, 1 `psql`
+  skip, 0 fail), 190/190 files at or above 95 percent on all four dimensions (149 at 100 percent;
+  `storage-snapshot-approval-outbox.ts` 100/100/100/100, `storage-snapshot-approvals.ts` 100/100/100/100,
+  `server.ts` 99.52/99.52/100/98.62), total lines 99.84 / statements 99.84 / functions 99.95 / branches 99.38 percent,
+  lint 456 modules clean, layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** Inbound callback signature verification, delivery deadlines and ordering, per-endpoint
+  concurrency limits, cross-node breaker, queue and claim coordination, clustered or coordinated outbox ownership,
+  ticket and chat integrations with dedicated adapters, multi-level approval chains and vote weights, approver
+  directories with OIDC/SAML/SCIM and MFA re-authentication, Workbench real-time storage streaming and job timeline,
+  schedule editing and snapshot dialogs, WAL segment archiving and time-based recovery targets, protocol-level
+  S3/GCS/Azure multipart and conditional PUTs, KMS envelope encryption and rotation, zstd and CDC tuning benchmarks,
+  remote archive segment indexing and tier migration execution, the remaining D-O3 gates, real-endpoint ablations
+  and protocol E2E CI gates, RIF entailment, the G8 leaderboard, automatic default back-feeding and the npm release
+  remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
