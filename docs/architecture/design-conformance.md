@@ -13085,6 +13085,50 @@ document faces over committed ontology records, with an `ontology` startup block
   benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
   publication remain open.
 
+## D-N7y corrections (pausable snapshot schedules without catch-up)
+
+- **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
+  document to schema 5 with readable schemas `[1, 2, 3, 4, 5]`; schema 1 through 4 documents load
+  with `paused: false` and are rewritten as schema 5 on the next mutation. It adds `paused` to
+  `SnapshotSchedule` and `SnapshotScheduleCreateRequest`, accepts an optional boolean `paused` in
+  `POST /snapshots/schedules`, and adds idempotent
+  `SnapshotScheduleCatalog.pause(tenant, scheduleId)` and
+  `SnapshotScheduleCatalog.resume(tenant, scheduleId, resumedAtMs)` methods. `server.ts` adds
+  `POST /snapshots/schedules/{id}/pause` and `/resume`; `storage-events.ts` adds
+  `schedule.paused` and `schedule.resumed` to `STORAGE_EVENT_TYPES` (26 types). Workbench adds
+  `State` and `Action` columns to the schedule table, an accessible `Pause`/`Resume` button per
+  schedule, status messages and both event types in the activity filter.
+- **Semantics and boundaries.** `due` and `dueRetries` skip paused schedules, so pausing suppresses
+  scheduled captures and automatic retries while pending jobs keep `nextRetryAt`. Manual runs and
+  manual retries stay available and preserve the `paused` flag. Pause and resume are idempotent and
+  persist atomically with rollback on write failure. Resuming a schedule whose next run fell due
+  while paused skips the missed interval by setting `nextRunAt` to one full interval after the
+  resume instant; a still-future `nextRunAt` is preserved. Both routes reject unsupported query keys
+  and bodies, answer `404 E_NOT_FOUND` for missing or cross-tenant schedules, and record an event
+  only on a real state transition. Loading rejects schema 5 schedules whose `paused` is missing or
+  not a boolean, and schema 4 schedules carrying `paused`, as `E_SNAPSHOT_SCHEDULE_STATE_CORRUPT`.
+- **Tests.** `storage-snapshot-schedules.test.ts` reports 19 tests, adding pausing and resuming with
+  pending retries, no-catch-up and future-only `nextRunAt`, idempotence, invalid clocks, write
+  rollback, schema 4 migration and a corrupt pause-flag matrix.
+  `storage-snapshot-schedules-http.test.ts` reports 9 tests with a real HTTP create-paused flow,
+  suppressed ticks and automatic retries, preserved pending retries, manual runs while paused,
+  event history, no-catch-up resume and restart persistence. `storage-events.test.ts` reports 25
+  tests; `workbench-storage-browser.test.ts` reports 7 real Chromium/axe tests covering the pause
+  and resume controls, state cells, status messages and accessible naming. `npm run verify` exits
+  0 with **1984** tests (1983 pass, 1 `psql` skip, 0 fail), 191/191 files at or above 95 percent on
+  all four dimensions (150 at 100 percent; `storage-snapshot-schedules.ts` 100/100/100/100,
+  `server.ts` 99.24/99.24/100/98.23), total lines 99.83 / statements 99.83 / functions 99.95 /
+  branches 99.38 percent, lint 460 modules clean, layout gate 11 packages with zero deviations and
+  docs gate OK.
+- **Honest remaining.** Pause state and the job ledger remain node-local with no cross-node
+  replication or cross-process write lock; schedules still lack per-trigger concurrency policy,
+  separate success/failure history quotas, execution deadlines, retry jitter/non-retryable error
+  classification and in-place schedule editing. Cross-node activity replication, KMS/HSM key
+  custody, OIDC/SAML/SCIM directories, multi-stage approvals, ticket/IM adapters, WAL archiving and
+  point-in-time restore, protocol object-store multipart/conditional PUT, zstd/CDC benchmarks,
+  real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
+  publication remain open.
+
 ## D-N7x corrections (cancellable pending snapshot schedule retries and cursor-paginated jobs)
 
 - **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
