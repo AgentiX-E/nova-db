@@ -13085,6 +13085,56 @@ document faces over committed ontology records, with an `ontology` startup block
   benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
   publication remain open.
 
+## D-N7v corrections (durable snapshot schedule jobs and retry timeline)
+
+- **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` adds
+  `SNAPSHOT_SCHEDULE_JOB_ID_PATTERN` (`j<number>`), `MAX_SNAPSHOT_SCHEDULE_JOBS` (256),
+  `MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE` (20), `MAX_SNAPSHOT_SCHEDULE_JOB_ATTEMPTS` (10),
+  `DEFAULT_SNAPSHOT_SCHEDULE_JOB_LIMIT` (20), `MAX_SNAPSHOT_SCHEDULE_JOB_LIMIT` (100),
+  `SNAPSHOT_SCHEDULE_JOB_TRIGGERS`, `SNAPSHOT_SCHEDULE_JOBS_QUERY_KEYS`,
+  `parseSnapshotScheduleJobsQuery`, the `SnapshotScheduleJob*` types, and catalog methods
+  `recordJobRun`, `getJob`, `listJobs` and `requireRetryableJob`; `recordRun` remains a compatibility
+  wrapper that records a `schedule` job. The state document schema advances to 2 with readable schemas
+  `[1, 2]` and persists `nextJobSequence` and `jobs`; schema 1 documents load with an empty ledger and
+  are rewritten as schema 2 on the next mutation. `errors.ts` adds
+  `E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE` (409); `server.ts` threads `trigger`/`retryOf` through
+  `runSnapshotSchedule`, records `manual` runs for `POST /snapshots/schedules/{id}/run`, enriches
+  `schedule.ran` summaries with the job id and retry attempt, and adds
+  `GET /snapshots/schedules/{id}/jobs` and `POST /snapshots/schedules/{id}/jobs/{jobId}/retry`;
+  `index.ts` re-exports the new surface. Workbench adds `#storage-schedule-jobs` and
+  `#storage-schedule-jobs-status` with per-row retry buttons for failed jobs.
+- **Semantics and boundaries.** Job ids are monotonic `j<number>` values that are never reused; the
+  ledger keeps at most 20 jobs per schedule and 256 overall, evicting the oldest jobs first. Scheduled
+  and manual jobs advance `nextRunAt` exactly as before; retry jobs run the same capture and retention
+  path and leave `nextRunAt`, `lastRunAt`, `lastStatus` and `lastSnapshotId` untouched, so refresh of
+  the schedule record cannot violate the persisted `nextRunAt > lastRunAt` invariant. Only a failed
+  job without an existing retry child and below 10 attempts is retryable; a second retry of the same
+  parent, a retry of a captured job or a retry at the attempt cap answers 409
+  `E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE`. `finishedAt` must be a finite timestamp at or after the
+  run start, and job validation on load rejects unknown fields, duplicate ids, mismatched
+  tenant/table, inconsistent retry/attempt shapes, missing outcomes and timestamps before schedule
+  creation with `E_SNAPSHOT_SCHEDULE_STATE_CORRUPT`. Deleting a schedule cascades its jobs. Job state
+  carries no table data, keys or secrets.
+- **Tests.** `storage-snapshot-schedules.test.ts` reports 12 tests, adding job query parsing, durable
+  job chains with retry and attempt-cap refusals, per-schedule and global ledger bounds, a corrupt job
+  state matrix, schema 1 migration and rollback on persistence failure.
+  `storage-snapshot-schedules-http.test.ts` reports 6 tests, adding a real HTTP test for failed and
+  retried jobs, tenant isolation, query/body validation, `schedule.ran` summaries, manual runs, restart
+  persistence and cascade deletion. `workbench-storage-browser.test.ts` reports 7 tests, adding the
+  schedule jobs list, retry button flow and already-retried 409 reporting with zero axe violations and
+  zero page errors. `npm run verify` exits 0 with **1974** tests (1973 pass, 1 `psql` skip, 0 fail),
+  191/191 files at or above 95 percent on all four dimensions (150 at 100 percent;
+  `storage-snapshot-schedules.ts` 100/100/100/100, `server.ts` 99.5/99.5/100/98.34), total lines 99.84
+  / statements 99.84 / functions 99.95 / branches 99.38 percent, lint 460 modules clean, layout gate 11
+  packages with zero deviations and docs gate OK.
+- **Honest remaining.** The schedule job ledger is still single-node without cross-node replication or
+  a cross-process writer lock, and automatic retry scheduling is not implemented (retries are explicit
+  HTTP calls). Cross-node activity replication, persistent engine job ids/retry timelines, cross-node
+  nonce caching, KMS/HSM key custody, OIDC/SAML/SCIM directories, multi-stage approvals, ticket/IM
+  adapters, schedule editing, WAL archiving and point-in-time restore, protocol object-store
+  multipart/conditional PUT, zstd/CDC benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF
+  entailment, G8 leaderboards and npm publication remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
