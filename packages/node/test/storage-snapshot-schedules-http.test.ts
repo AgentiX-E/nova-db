@@ -1,0 +1,705 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { InMemoryStorageBackend } from '@agentix-e/db-node/backup';
+import type { IStorageBackend } from '@agentix-e/db-node/backup';
+import { parseUserConfig } from '../src/config.ts';
+import { ConfigError } from '../src/errors.ts';
+import { createNovaServer } from '../src/http/server.ts';
+import {
+  ObjectStoreRegistry,
+  type ObjectStoreBackendRegistration,
+} from '../src/http/storage-registry.ts';
+
+const BASE_MS = Date.parse('2026-12-29T00:00:00.000Z');
+
+interface HttpResult {
+  status: number;
+  headers: Headers;
+  json: Record<string, unknown> | null;
+}
+
+async function call(
+  base: string,
+  method: string,
+  path: string,
+  body?: unknown,
+  headers: Record<string, string> = {},
+): Promise<HttpResult> {
+  const init: RequestInit = { method, headers: { ...headers } };
+  if (body !== undefined) {
+    init.headers = { ...headers, 'content-type': 'application/json' };
+    init.body = JSON.stringify(body);
+  }
+  const response = await fetch(`${base}${path}`, init);
+  const text = await response.text();
+  return {
+    status: response.status,
+    headers: response.headers,
+    json: text.length > 0 ? (JSON.parse(text) as Record<string, unknown>) : null,
+  };
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  assert.ok(typeof value === 'object' && value !== null && !Array.isArray(value));
+  return value as Record<string, unknown>;
+}
+
+function resultsOf(result: HttpResult): Record<string, unknown> {
+  return asRecord(result.json?.['results'] ?? null);
+}
+
+function assertProblem(result: HttpResult, status: number, code: string): void {
+  assert.equal(result.status, status, JSON.stringify(result.json));
+  assert.match(result.headers.get('content-type') ?? '', /^application\/problem\+json/);
+  assert.ok(result.json !== null);
+  assert.equal(result.json['code'], code);
+}
+
+function assertOk(result: HttpResult, status = 200): void {
+  assert.equal(result.status, status, JSON.stringify(result.json));
+}
+
+class HookBackend implements IStorageBackend {
+  readonly name = 'hook';
+  readonly inner: InMemoryStorageBackend;
+  failUpload = false;
+  onUpload: ((key: string) => Promise<void> | void) | null = null;
+
+  constructor(inner: InMemoryStorageBackend) {
+    this.inner = inner;
+  }
+
+  async upload(sourcePath: string, destKey: string): Promise<void> {
+    if (this.onUpload !== null) await this.onUpload(destKey);
+    if (this.failUpload) throw new Error('simulated upload failure');
+    await this.inner.upload(sourcePath, destKey);
+  }
+
+  download(sourceKey: string, destPath: string): Promise<void> {
+    return this.inner.download(sourceKey, destPath);
+  }
+
+  list(prefix: string): Promise<Array<{ key: string; size: number; lastModified: string }>> {
+    return this.inner.list(prefix);
+  }
+
+  delete(key: string): Promise<void> {
+    return this.inner.delete(key);
+  }
+
+  health(): Promise<{ ok: boolean; message?: string }> {
+    return this.inner.health();
+  }
+
+  getUsageBytes(): Promise<number> {
+    return this.inner.getUsageBytes();
+  }
+}
+
+function registration(
+  backend: IStorageBackend,
+  overrides: Partial<ObjectStoreBackendRegistration> = {},
+): ObjectStoreBackendRegistration {
+  return {
+    name: 'aws-s3',
+    package: '@agentix-e/novadb-extension-aws',
+    schemes: ['s3'],
+    priority: 100,
+    configEpoch: 1,
+    globalEpoch: 1,
+    backend,
+    ...overrides,
+  };
+}
+
+const S3_ARCHIVE_TIERS = [
+  { tier: 'archive', location: 's3://novadb-archive/snapshots?region=us-east-1' },
+];
+
+interface TestServer {
+  base: string;
+  root: string;
+  server: ReturnType<typeof createNovaServer>;
+  close(): Promise<void>;
+  closeKeep(): Promise<void>;
+}
+
+async function startServer(options: {
+  registry: ObjectStoreRegistry;
+  root?: string;
+  clock: () => number;
+  autoTickMs: number | null;
+}): Promise<TestServer> {
+  const owned = options.root === undefined;
+  const root = options.root ?? mkdtempSync(join(tmpdir(), 'novadb-snapshot-schedules-'));
+  const storage: Record<string, unknown> = { fsync: false, tiers: S3_ARCHIVE_TIERS };
+  const config = parseUserConfig({
+    dataDir: root,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage,
+  });
+  const server = createNovaServer(config, {
+    objectStoreRegistry: options.registry,
+    snapshotSchedules: { now: options.clock, autoTickMs: options.autoTickMs },
+  });
+  const { host, port } = await server.listen();
+  return {
+    base: `http://${host}:${port}`,
+    root,
+    server,
+    async close(): Promise<void> {
+      await server.close();
+      if (owned) rmSync(root, { recursive: true, force: true });
+    },
+    async closeKeep(): Promise<void> {
+      await server.close();
+    },
+  };
+}
+
+const TENANT_QUOTA = { concurrency: 8, rows: 100, bytes: 100_000 };
+
+async function createTenant(base: string, tenantId: string): Promise<void> {
+  const created = await call(base, 'POST', '/tenants', {
+    tenantId,
+    displayName: tenantId,
+    quota: TENANT_QUOTA,
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+}
+
+async function createTable(
+  base: string,
+  name: string,
+  lifecycleRule?: Record<string, number | boolean>,
+): Promise<void> {
+  const response = await call(base, 'POST', '/tables', {
+    tableName: name,
+    key: { partitionKey: 'pk' },
+    ...(lifecycleRule === undefined ? {} : { lifecycleRule }),
+  });
+  assert.equal(response.status, 202, JSON.stringify(response.json));
+}
+
+async function seedRows(
+  base: string,
+  table: string,
+  rows: ReadonlyArray<{ readonly pk: string; readonly value: unknown }>,
+): Promise<number> {
+  const response = await call(base, 'POST', `/tables/${table}/items`, {
+    items: rows.map((row) => ({
+      op: 'PUT',
+      key: { partitionKey: row.pk },
+      value: row.value,
+    })),
+  });
+  assertOk(response);
+  const applied = response.json?.['applied'];
+  assert.equal(typeof applied, 'number');
+  return applied as number;
+}
+
+async function readRows(base: string, table: string): Promise<Record<string, unknown>[]> {
+  const response = await call(base, 'GET', `/tables/${table}/items?limit=100`);
+  assertOk(response);
+  const rows = resultsOf(response)['rows'];
+  assert.ok(Array.isArray(rows));
+  return rows as Record<string, unknown>[];
+}
+
+async function rowPairs(
+  base: string,
+  table: string,
+): Promise<Array<[unknown, unknown]>> {
+  const rows = await readRows(base, table);
+  return rows.map((row) => [asRecord(row['key'])['partitionKey'], row['value']]);
+}
+
+async function currentLsn(base: string, table: string): Promise<number> {
+  const response = await call(base, 'GET', `/tables/${table}`);
+  assertOk(response);
+  const applied = response.json?.['applied'];
+  assert.equal(typeof applied, 'number');
+  return applied as number;
+}
+
+async function waitFor(
+  predicate: () => Promise<boolean>,
+  timeoutMs = 3000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.fail('condition was not reached in time');
+}
+
+test('snapshot schedules capture, retain, restore point-in-time and survive restarts', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  let clockMs = BASE_MS;
+  const clock = (): number => clockMs;
+  const started = await startServer({ registry, clock, autoTickMs: null });
+  try {
+    await createTable(started.base, 'orders', { archiveRetentionSeconds: 3600 });
+    const l1 = await seedRows(started.base, 'orders', [
+      { pk: 'a', value: { n: 1 } },
+      { pk: 'b', value: { n: 2 } },
+    ]);
+    const captured = await call(started.base, 'POST', '/snapshots', {
+      table: 'orders',
+      lsn: l1,
+      chunks: 1,
+    });
+    assertOk(captured);
+    assert.equal(resultsOf(captured)['snapshotId'], 's1');
+    const l2 = await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 10 } }]);
+    const l3 = (await call(started.base, 'POST', '/tables/orders/items', {
+      items: [
+        { op: 'DELETE', key: { partitionKey: 'b' } },
+        { op: 'PUT', key: { partitionKey: 'c' }, value: { n: 30 } },
+      ],
+    })).json?.['applied'];
+    assert.equal(typeof l3, 'number');
+    const l4 = await seedRows(started.base, 'orders', [
+      { pk: 'a', value: { n: 100 } },
+      { pk: 'd', value: { n: 40 } },
+    ]);
+
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/s1/restore', { targetLsn: l1 - 1 }),
+      409,
+      'E_SNAPSHOT_PITR_TARGET_INVALID',
+    );
+    const currentBefore = await currentLsn(started.base, 'orders');
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/s1/restore', { targetLsn: currentBefore + 1 }),
+      409,
+      'E_SNAPSHOT_PITR_TARGET_INVALID',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/s1/restore', { targetLsn: 'bad' }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    const atL2 = await call(started.base, 'POST', '/snapshots/s1/restore', { targetLsn: l2 });
+    assertOk(atL2);
+    assert.equal(resultsOf(atL2)['targetLsn'], l2);
+    assert.equal(resultsOf(atL2)['replayedRecords'], 1);
+    assert.deepEqual(await rowPairs(started.base, 'orders'), [
+      ['a', { n: 10 }],
+      ['b', { n: 2 }],
+    ]);
+
+    const atL3 = await call(started.base, 'POST', '/snapshots/s1/restore', { targetLsn: l3 });
+    assertOk(atL3);
+    assert.equal(resultsOf(atL3)['replayedRecords'], 2);
+    assert.deepEqual(await rowPairs(started.base, 'orders'), [
+      ['a', { n: 10 }],
+      ['c', { n: 30 }],
+    ]);
+
+    const atL1 = await call(started.base, 'POST', '/snapshots/s1/restore', { targetLsn: l1 });
+    assertOk(atL1);
+    assert.equal(resultsOf(atL1)['targetLsn'], l1);
+    assert.equal(resultsOf(atL1)['replayedRecords'], 0);
+    assert.deepEqual(await rowPairs(started.base, 'orders'), [
+      ['a', { n: 1 }],
+      ['b', { n: 2 }],
+    ]);
+
+    const atL4 = await call(started.base, 'POST', '/snapshots/s1/restore', { targetLsn: l4 });
+    assertOk(atL4);
+    assert.equal(resultsOf(atL4)['replayedRecords'], 3);
+    assert.deepEqual(await rowPairs(started.base, 'orders'), [
+      ['a', { n: 100 }],
+      ['c', { n: 30 }],
+      ['d', { n: 40 }],
+    ]);
+
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 2, maxAgeSeconds: 60 },
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['scheduleId'], 'c1');
+    assert.equal(resultsOf(created)['lastStatus'], 'pending');
+    assert.equal(resultsOf(created)['nextRunAt'], new Date(BASE_MS + 60_000).toISOString());
+    const listed = await call(started.base, 'GET', '/snapshots/schedules');
+    assertOk(listed);
+    assert.equal((resultsOf(listed)['schedules'] as unknown[]).length, 1);
+    const readback = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(readback);
+    assert.equal(resultsOf(readback)['table'], 'orders');
+
+    await createTenant(started.base, 'beta');
+    const beta = { 'x-nova-tenant': 'beta' };
+    assert.deepEqual(resultsOf(await call(started.base, 'GET', '/snapshots/schedules', undefined, beta))['schedules'], []);
+    assertProblem(await call(started.base, 'GET', '/snapshots/schedules/c1', undefined, beta), 404, 'E_NOT_FOUND');
+    assertProblem(await call(started.base, 'DELETE', '/snapshots/schedules/c1', undefined, beta), 404, 'E_NOT_FOUND');
+    assertProblem(await call(started.base, 'POST', '/snapshots/schedules/c1/run', {}, beta), 404, 'E_NOT_FOUND');
+    const betaTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {}, beta);
+    assertOk(betaTick);
+    assert.deepEqual(resultsOf(betaTick)['runs'], []);
+
+    assert.deepEqual(resultsOf(await call(started.base, 'POST', '/snapshots/schedules/tick', {}))['runs'], []);
+    clockMs = BASE_MS + 60_000;
+    const tick1 = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(tick1);
+    const runs1 = resultsOf(tick1)['runs'] as Record<string, unknown>[];
+    assert.equal(runs1.length, 1);
+    assert.equal(runs1[0]!['status'], 'captured');
+    assert.equal(runs1[0]!['snapshotId'], 's2');
+    assert.deepEqual(runs1[0]!['retention'], { deleted: [], skippedLocked: [] });
+    assert.equal(runs1[0]!['error'], null);
+    const afterTick = resultsOf(await call(started.base, 'GET', '/snapshots/schedules/c1'));
+    assert.equal(afterTick['lastStatus'], 'captured');
+    assert.equal(afterTick['lastSnapshotId'], 's2');
+    assert.equal(afterTick['lastRunAt'], new Date(BASE_MS + 60_000).toISOString());
+    assert.equal(afterTick['nextRunAt'], new Date(BASE_MS + 120_000).toISOString());
+    assert.deepEqual(resultsOf(await call(started.base, 'POST', '/snapshots/schedules/tick', {}))['runs'], []);
+
+    clockMs = BASE_MS + 120_000;
+    const tick2 = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(tick2);
+    const runs2 = resultsOf(tick2)['runs'] as Record<string, unknown>[];
+    assert.equal(runs2[0]!['snapshotId'], 's3');
+    assert.deepEqual(runs2[0]!['retention'], { deleted: ['s1'], skippedLocked: [] });
+    clockMs = BASE_MS + 180_000;
+    const tick3 = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(tick3);
+    const runs3 = resultsOf(tick3)['runs'] as Record<string, unknown>[];
+    assert.equal(runs3[0]!['snapshotId'], 's4');
+    assert.deepEqual(runs3[0]!['retention'], { deleted: ['s2'], skippedLocked: [] });
+    assertProblem(await call(started.base, 'GET', '/snapshots/s1'), 404, 'E_NOT_FOUND');
+    assertProblem(await call(started.base, 'GET', '/snapshots/s2'), 404, 'E_NOT_FOUND');
+    assertOk(await call(started.base, 'GET', '/snapshots/s3'));
+    assertOk(await call(started.base, 'GET', '/snapshots/s4'));
+
+    const locked = await call(started.base, 'POST', '/snapshots/s3/lock', { seconds: 3600 });
+    assertOk(locked);
+    assert.equal(resultsOf(locked)['extended'], true);
+    const lockedRetention = await call(started.base, 'POST', '/snapshots/retention', {
+      table: 'orders',
+      retention: { keepLast: 1, maxAgeSeconds: 1 },
+    });
+    assertOk(lockedRetention);
+    assert.deepEqual(resultsOf(lockedRetention)['deleted'], []);
+    assert.deepEqual(resultsOf(lockedRetention)['skippedLocked'], ['s3']);
+
+    const manual = await call(started.base, 'POST', '/snapshots', {
+      table: 'orders',
+      lsn: await currentLsn(started.base, 'orders'),
+      chunks: 1,
+    });
+    assertOk(manual);
+    assert.equal(resultsOf(manual)['snapshotId'], 's5');
+    const pruned = await call(started.base, 'POST', '/snapshots/retention', {
+      table: 'orders',
+      retention: { keepLast: 1, maxAgeSeconds: null },
+    });
+    assertOk(pruned);
+    assert.deepEqual(resultsOf(pruned)['deleted'], ['s4']);
+    assert.deepEqual(resultsOf(pruned)['skippedLocked'], ['s3']);
+    assertProblem(await call(started.base, 'GET', '/snapshots/s4'), 404, 'E_NOT_FOUND');
+    assertOk(await call(started.base, 'GET', '/snapshots/s3'));
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/retention', { table: 'missing', retention: { keepLast: 1 } }),
+      404,
+      'E_TABLE_NOT_FOUND',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/retention', { table: 'orders', retention: { keepLast: 0 } }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    assertOk(await call(started.base, 'DELETE', '/snapshots/schedules/c1', {}));
+    assertProblem(await call(started.base, 'GET', '/snapshots/schedules/c1'), 404, 'E_NOT_FOUND');
+    assertProblem(await call(started.base, 'DELETE', '/snapshots/schedules/c1'), 404, 'E_NOT_FOUND');
+    const removed = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 30,
+      retention: { keepLast: 1 },
+    });
+    assertOk(removed);
+    assert.equal(resultsOf(removed)['scheduleId'], 'c2');
+    assert.equal(resultsOf(removed)['nextRunAt'], new Date(BASE_MS + 210_000).toISOString());
+
+    await started.closeKeep();
+    clockMs = BASE_MS + 210_000;
+    const restarted = await startServer({
+      registry: new ObjectStoreRegistry([registration(inner)]),
+      root: started.root,
+      clock,
+      autoTickMs: null,
+    });
+    try {
+      const reloaded = await call(restarted.base, 'GET', '/snapshots/schedules/c2');
+      assertOk(reloaded);
+      assert.equal(resultsOf(reloaded)['lastStatus'], 'pending');
+      const ticked = await call(restarted.base, 'POST', '/snapshots/schedules/tick', {});
+      assertOk(ticked);
+      const runs = resultsOf(ticked)['runs'] as Record<string, unknown>[];
+      assert.equal(runs.length, 1);
+      assert.equal(runs[0]!['status'], 'captured');
+      assert.equal(runs[0]!['snapshotId'], 's6');
+      const next = await call(restarted.base, 'POST', '/snapshots/schedules', {
+        table: 'orders',
+        intervalSeconds: 30,
+        retention: { keepLast: 1 },
+      });
+      assertOk(next);
+      assert.equal(resultsOf(next)['scheduleId'], 'c3');
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await started.close();
+  }
+});
+
+test('snapshot schedules validate input, report backend failures and handle in-flight deletion', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new HookBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(backend)]);
+  let clockMs = BASE_MS;
+  const clock = (): number => clockMs;
+  const started = await startServer({ registry, clock, autoTickMs: null });
+  try {
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules', {
+        table: 'orders',
+        intervalSeconds: 60,
+        retention: { keepLast: 1 },
+        extra: true,
+      }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules', {
+        table: 'missing',
+        intervalSeconds: 60,
+        retention: { keepLast: 1 },
+      }),
+      404,
+      'E_TABLE_NOT_FOUND',
+    );
+    assertProblem(await call(started.base, 'GET', '/snapshots/schedules/c99'), 404, 'E_NOT_FOUND');
+    assertProblem(await call(started.base, 'DELETE', '/snapshots/schedules/c99'), 404, 'E_NOT_FOUND');
+    assertProblem(await call(started.base, 'POST', '/snapshots/schedules/c99/run'), 404, 'E_NOT_FOUND');
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/tick', { extra: true }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['scheduleId'], 'c1');
+    clockMs = BASE_MS + 60_000;
+    backend.failUpload = true;
+    const failedTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(failedTick);
+    const failedRuns = resultsOf(failedTick)['runs'] as Record<string, unknown>[];
+    assert.equal(failedRuns.length, 1);
+    assert.equal(failedRuns[0]!['status'], 'failed');
+    assert.equal(failedRuns[0]!['snapshotId'], null);
+    assert.equal(failedRuns[0]!['retention'], null);
+    const failure = asRecord(failedRuns[0]!['error']);
+    assert.equal(failure['code'], 'E_SNAPSHOT_WRITE_FAILED');
+    assert.match(String(failure['message']), /simulated upload failure/);
+    const failedSchedule = resultsOf(await call(started.base, 'GET', '/snapshots/schedules/c1'));
+    assert.equal(failedSchedule['lastStatus'], 'failed');
+    assert.equal(failedSchedule['lastSnapshotId'], null);
+    assert.match(String(failedSchedule['lastError']), /E_SNAPSHOT_WRITE_FAILED/);
+    assert.deepEqual(resultsOf(await call(started.base, 'POST', '/snapshots/schedules/tick', {}))['runs'], []);
+
+    backend.failUpload = false;
+    const retried = await call(started.base, 'POST', '/snapshots/schedules/c1/run', {});
+    assertOk(retried);
+    assert.equal(resultsOf(retried)['status'], 'captured');
+    assert.ok(typeof resultsOf(retried)['snapshotId'] === 'string');
+    const recovered = resultsOf(await call(started.base, 'GET', '/snapshots/schedules/c1'));
+    assert.equal(recovered['lastStatus'], 'captured');
+    assert.equal(recovered['lastError'], null);
+
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 2 } }]);
+    const c2 = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+    });
+    assertOk(c2);
+    assert.equal(resultsOf(c2)['scheduleId'], 'c2');
+    backend.onUpload = async () => {
+      const response = await call(started.base, 'DELETE', '/snapshots/schedules/c2');
+      assertOk(response);
+    };
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c2/run', {}),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(await call(started.base, 'GET', '/snapshots/schedules/c2'), 404, 'E_NOT_FOUND');
+    backend.onUpload = null;
+
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 3 } }]);
+    const c3 = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+    });
+    assertOk(c3);
+    assert.equal(resultsOf(c3)['scheduleId'], 'c3');
+    backend.onUpload = async () => {
+      await call(started.base, 'DELETE', '/snapshots/schedules/c3');
+    };
+    clockMs = BASE_MS + 120_000;
+    const tickWithDelete = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(tickWithDelete);
+    const tickedRuns = resultsOf(tickWithDelete)['runs'] as Record<string, unknown>[];
+    assert.equal(
+      tickedRuns.some((run) => run['scheduleId'] === 'c3'),
+      false,
+    );
+    assertProblem(await call(started.base, 'GET', '/snapshots/schedules/c3'), 404, 'E_NOT_FOUND');
+    backend.onUpload = null;
+  } finally {
+    await started.close();
+  }
+});
+
+test('point-in-time restore rejects corrupt WAL and malformed targets', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  let clockMs = BASE_MS;
+  const started = await startServer({ registry, clock: () => clockMs, autoTickMs: null });
+  try {
+    await createTenant(started.base, 'beta');
+    await createTable(started.base, 'orders');
+    const l1 = await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const captured = await call(started.base, 'POST', '/snapshots', {
+      table: 'orders',
+      lsn: l1,
+      chunks: 1,
+    });
+    assertOk(captured);
+    const l2 = await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 2 } }]);
+    appendFileSync(join(started.root, 'wal.log'), Buffer.from([0, 0, 0, 9, 0, 0, 0, 0, 1]));
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/s1/restore', { targetLsn: l2 }),
+      502,
+      'E_SNAPSHOT_READ_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/s1/restore', { targetLsn: l1 - 1 }),
+      409,
+      'E_SNAPSHOT_PITR_TARGET_INVALID',
+    );
+    const current = await currentLsn(started.base, 'orders');
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/s1/restore', { targetLsn: current + 1 }),
+      409,
+      'E_SNAPSHOT_PITR_TARGET_INVALID',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/s1/restore', { targetLsn: '1' }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/s99/restore', { targetLsn: 1 }),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/s1/restore', { targetLsn: 1 }, { 'x-nova-tenant': 'beta' }),
+      404,
+      'E_NOT_FOUND',
+    );
+  } finally {
+    await started.close();
+  }
+});
+
+test('background tick captures due schedules and survives a failing clock tick', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  let clockValue: number = BASE_MS;
+  const clock = (): number => clockValue;
+  const started = await startServer({ registry, clock, autoTickMs: 50 });
+  try {
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 1,
+      retention: { keepLast: 1 },
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['scheduleId'], 'c1');
+    clockValue = BASE_MS + 1000;
+    await waitFor(async () => {
+      const listed = await call(started.base, 'GET', '/snapshots/schedules/c1');
+      if (listed.status !== 200) return false;
+      return resultsOf(listed)['lastStatus'] === 'captured';
+    });
+    const snapshots = await call(started.base, 'GET', '/snapshots');
+    assertOk(snapshots);
+    assert.equal((resultsOf(snapshots)['snapshots'] as unknown[]).length, 1);
+
+    clockValue = Number.NaN;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const alive = await call(started.base, 'GET', '/snapshots/schedules');
+    assertOk(alive);
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/tick', {}),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+  } finally {
+    await started.close();
+  }
+});
+
+test('createNovaServer rejects invalid snapshot scheduling options', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-snapshot-schedules-config-'));
+  try {
+    const config = parseUserConfig({
+      dataDir: root,
+      listen: { host: '127.0.0.1', port: 0 },
+      storage: { fsync: false },
+    });
+    assert.throws(
+      () =>
+        createNovaServer(config, {
+          snapshotSchedules: { autoTickMs: 1 },
+        }),
+      (error: unknown) => error instanceof ConfigError && error.path === 'snapshotSchedules.autoTickMs',
+    );
+    assert.throws(
+      () =>
+        createNovaServer(config, {
+          snapshotSchedules: { unknown: true } as never,
+        }),
+      (error: unknown) => error instanceof ConfigError && error.path === 'snapshotSchedules',
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

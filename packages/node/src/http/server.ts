@@ -69,9 +69,11 @@ import {
   snapshotRetentionSeconds,
   splitSnapshotChunks,
   type SnapshotChunkRecord,
+  type SnapshotCreateRequest,
   type SnapshotDescriptor,
 } from './storage-snapshots.ts';
 import {
+  DEFAULT_SNAPSHOT_CHUNKING,
   chunkSnapshotDocument,
   snapshotChunkReferenceKey,
   snapshotContentKey,
@@ -81,6 +83,27 @@ import {
   nextSnapshotLockUntil,
   parseSnapshotLockBody,
 } from './storage-snapshot-lock.ts';
+import {
+  SNAPSHOT_SCHEDULES_FILE,
+  SnapshotScheduleCatalog,
+  applySnapshotRetention,
+  describeSnapshotScheduleFailure,
+  parseSnapshotRetentionBody,
+  parseSnapshotScheduleCreateBody,
+  parseSnapshotSchedulesOptions,
+  type SnapshotSchedule,
+  type SnapshotScheduleRunError,
+  type SnapshotScheduleRunOutcome,
+  type SnapshotScheduleRunResult,
+  type SnapshotSchedulesOptions,
+} from './storage-snapshot-schedules.ts';
+import {
+  assertSnapshotPitrTarget,
+  describeSnapshotPitrFailure,
+  parseSnapshotRestoreBody,
+  planSnapshotPointInTime,
+} from './storage-snapshot-pitr.ts';
+import { readWalFile } from '../store/wal.ts';
 import {
   STORAGE_UPLOADS_FILE,
   UploadCatalog,
@@ -912,6 +935,13 @@ export interface NovaServerOptions {
    * `dataDir`.
    */
   readonly storageUploads?: StorageUploadsOptions;
+  /**
+   * Scheduled archive snapshot capture and retention scheduling: optional
+   * clock returning epoch milliseconds for deterministic tests and an optional
+   * background tick interval (default 30 seconds, `null` disables the timer;
+   * `POST /snapshots/schedules/tick` always runs due schedules on demand).
+   */
+  readonly snapshotSchedules?: SnapshotSchedulesOptions;
   /** Optional tuning for the monitor metrics-index snapshot store. */
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
@@ -1156,8 +1186,14 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
               }),
         });
   const storageUploads = parseStorageUploadsOptions(options.storageUploads);
+  const snapshotSchedules = parseSnapshotSchedulesOptions(options.snapshotSchedules);
+  const snapshotNow = snapshotSchedules.nowMs;
   const snapshotCatalog = new SnapshotCatalog({
     file: join(config.dataDir, STORAGE_SNAPSHOTS_FILE),
+    now: () => new Date(snapshotNow()).toISOString(),
+  });
+  const scheduleCatalog = new SnapshotScheduleCatalog({
+    file: join(config.dataDir, SNAPSHOT_SCHEDULES_FILE),
   });
   const uploadCatalog = new UploadCatalog({
     file: join(config.dataDir, STORAGE_UPLOADS_FILE),
@@ -1265,6 +1301,204 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     }
     return { document, definition };
   };
+  const captureSnapshot = async (tenant: string, request: SnapshotCreateRequest) => {
+    const currentLsn = engine.lsn;
+    if (request.lsn !== currentLsn) {
+      throw new NovaError(
+        'E_SNAPSHOT_LSN_MISMATCH',
+        `requested lsn ${request.lsn} does not match applied lsn ${currentLsn}`,
+        { requested: request.lsn, applied: currentLsn },
+      );
+    }
+    const definition = engine.getTable(request.table, tenant);
+    const entries = engine.readAll(request.table, tenant);
+    const revision = engine.tableRevision(request.table, tenant);
+    const target = resolveSnapshotTarget(definition, objectStoreRegistry, storageTiers);
+    const document = buildSnapshotDocument(definition, entries, request.lsn, revision);
+    let parentSnapshotId: string | null;
+    if (request.parentSnapshotId === null) {
+      parentSnapshotId = null;
+    } else if (request.parentSnapshotId !== undefined) {
+      const parent = snapshotCatalog.active(tenant, request.parentSnapshotId);
+      if (parent === null || parent.table !== definition.name) {
+        throw new NovaError(
+          'E_SNAPSHOT_PARENT_INVALID',
+          `parent snapshot ${request.parentSnapshotId} is not an active snapshot of table ${definition.name}`,
+          { snapshotId: request.parentSnapshotId, table: definition.name },
+        );
+      }
+      parentSnapshotId = parent.snapshotId;
+    } else {
+      parentSnapshotId =
+        snapshotCatalog.latestActive(tenant, definition.name)?.snapshotId ?? null;
+    }
+    const { snapshotId, sequence } = snapshotCatalog.nextSnapshotId();
+    const location = formatSnapshotLocation(target.parsed, snapshotId);
+    const documentBytes = Buffer.from(document, 'utf8');
+    const chunks =
+      request.chunking === 'cdc'
+        ? chunkSnapshotDocument(documentBytes)
+        : splitSnapshotChunks(documentBytes, request.chunks!);
+    const tempDir = mkdtempSync(join(tmpdir(), 'novadb-snapshot-'));
+    const records: SnapshotChunkRecord[] = [];
+    const uploadedKeys = new Set<string>();
+    let reusedChunks = 0;
+    try {
+      for (let index = 0; index < chunks.length; index += 1) {
+        const encoded = encodeSnapshotChunk(chunks[index]!, snapshotCodec, snapshotId, index);
+        const sha256 = createHash('sha256').update(encoded.data).digest('hex');
+        const key = snapshotContentKey(target.parsed, sha256);
+        const reused =
+          snapshotCatalog.hasObject(target.backendId, key) || uploadedKeys.has(key);
+        if (reused) {
+          reusedChunks += 1;
+        } else {
+          const sourcePath = join(tempDir, `chunk-${index}.json`);
+          writeFileSync(sourcePath, encoded.data);
+          try {
+            await target.backend.upload(sourcePath, key);
+          } catch (error) {
+            for (const uploaded of uploadedKeys) {
+              try {
+                await target.backend.delete(uploaded);
+              } catch {
+                // Best-effort rollback of chunks uploaded by this request only.
+              }
+            }
+            const detail = error instanceof Error ? error.message : String(error);
+            throw new NovaError(
+              'E_SNAPSHOT_WRITE_FAILED',
+              `snapshot chunk ${index} upload failed: ${detail}`,
+              { snapshotId, chunk: index },
+            );
+          }
+          uploadedKeys.add(key);
+        }
+        records.push(
+          Object.freeze({
+            index,
+            key,
+            bytes: encoded.data.length,
+            sha256,
+            ...(encoded.iv === null ? {} : { iv: encoded.iv }),
+            ...(encoded.tag === null ? {} : { tag: encoded.tag }),
+          }),
+        );
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+    const descriptor: SnapshotDescriptor = Object.freeze({
+      snapshotId,
+      tenant,
+      table: definition.name,
+      lsn: request.lsn,
+      revision,
+      location,
+      backendId: target.backendId,
+      fencingToken: `${sequence}:${request.lsn}`,
+      compression: snapshotCodec.compression,
+      encryption: snapshotCodec.encryption,
+      chunking: request.chunking,
+      parentSnapshotId,
+      reusedChunks,
+      lockedUntil: null,
+      chunks: Object.freeze(records),
+      bytes: records.reduce((total, chunk) => total + chunk.bytes, 0),
+      createdAt: snapshotCatalog.timestamp(),
+      retentionSeconds: snapshotRetentionSeconds(definition),
+    });
+    snapshotCatalog.add(descriptor);
+    return {
+      snapshotId,
+      location,
+      applied: request.lsn,
+      chunking: request.chunking,
+      parentSnapshotId,
+      chunks: records.length,
+      uploadedChunks: records.length - reusedChunks,
+      reusedChunks,
+      bytes: descriptor.bytes,
+    };
+  };
+  const runSnapshotSchedule = async (
+    schedule: SnapshotSchedule,
+    nowMs: number,
+  ): Promise<SnapshotScheduleRunResult | null> => {
+    let snapshotId: string | null = null;
+    let retention: {
+      readonly deleted: readonly string[];
+      readonly skippedLocked: readonly string[];
+    } | null = null;
+    let failure: SnapshotScheduleRunError | null = null;
+    try {
+      const captured = await captureSnapshot(schedule.tenant, {
+        table: schedule.table,
+        lsn: engine.lsn,
+        chunks: null,
+        chunking: DEFAULT_SNAPSHOT_CHUNKING,
+        parentSnapshotId: undefined,
+      });
+      snapshotId = captured.snapshotId;
+      retention = applySnapshotRetention(
+        snapshotCatalog,
+        schedule.tenant,
+        schedule.table,
+        schedule.retention,
+        nowMs,
+      );
+    } catch (error) {
+      failure = describeSnapshotScheduleFailure(error);
+    }
+    const outcome: SnapshotScheduleRunOutcome =
+      failure === null
+        ? { snapshotId: snapshotId! }
+        : { error: `${failure.code}: ${failure.message}` };
+    const updated = scheduleCatalog.recordRun(
+      schedule.tenant,
+      schedule.scheduleId,
+      nowMs,
+      outcome,
+    );
+    if (updated === null) return null;
+    const status: 'captured' | 'failed' = failure === null ? 'captured' : 'failed';
+    return Object.freeze({
+      scheduleId: schedule.scheduleId,
+      table: schedule.table,
+      status,
+      snapshotId,
+      retention,
+      error: failure,
+      nextRunAt: updated.nextRunAt,
+    });
+  };
+  let scheduleTickTail: Promise<void> = Promise.resolve();
+  const executeDueSnapshotSchedules = (
+    tenant?: string,
+  ): Promise<readonly SnapshotScheduleRunResult[]> => {
+    const run = scheduleTickTail.then(async () => {
+      const nowMs = snapshotNow();
+      const due = scheduleCatalog.due(nowMs, tenant);
+      const results: SnapshotScheduleRunResult[] = [];
+      for (const schedule of due) {
+        const result = await runSnapshotSchedule(schedule, nowMs);
+        if (result !== null) results.push(result);
+      }
+      return Object.freeze(results);
+    });
+    scheduleTickTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+  const snapshotSchedulerTimer =
+    snapshotSchedules.autoTickMs === null
+      ? null
+      : setInterval(() => {
+          void executeDueSnapshotSchedules().catch(() => undefined);
+        }, snapshotSchedules.autoTickMs);
+  if (snapshotSchedulerTimer !== null) snapshotSchedulerTimer.unref();
   const extensionLifecycle =
     extensionLifecycleSettings === null || options.extensionLifecycle === undefined
       ? null
@@ -1816,128 +2050,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   router.add('POST', '/snapshots', async (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const request = parseSnapshotsCreateBody(ctx.body);
-    const currentLsn = engine.lsn;
-    if (request.lsn !== currentLsn) {
-      throw new NovaError(
-        'E_SNAPSHOT_LSN_MISMATCH',
-        `requested lsn ${request.lsn} does not match applied lsn ${currentLsn}`,
-        { requested: request.lsn, applied: currentLsn },
-      );
-    }
-    const definition = engine.getTable(request.table, ctx.tenant);
-    const entries = engine.readAll(request.table, ctx.tenant);
-    const revision = engine.tableRevision(request.table, ctx.tenant);
-    const target = resolveSnapshotTarget(definition, objectStoreRegistry, storageTiers);
-    const document = buildSnapshotDocument(definition, entries, request.lsn, revision);
-    let parentSnapshotId: string | null;
-    if (request.parentSnapshotId === null) {
-      parentSnapshotId = null;
-    } else if (request.parentSnapshotId !== undefined) {
-      const parent = snapshotCatalog.active(ctx.tenant, request.parentSnapshotId);
-      if (parent === null || parent.table !== definition.name) {
-        throw new NovaError(
-          'E_SNAPSHOT_PARENT_INVALID',
-          `parent snapshot ${request.parentSnapshotId} is not an active snapshot of table ${definition.name}`,
-          { snapshotId: request.parentSnapshotId, table: definition.name },
-        );
-      }
-      parentSnapshotId = parent.snapshotId;
-    } else {
-      parentSnapshotId =
-        snapshotCatalog.latestActive(ctx.tenant, definition.name)?.snapshotId ?? null;
-    }
-    const { snapshotId, sequence } = snapshotCatalog.nextSnapshotId();
-    const location = formatSnapshotLocation(target.parsed, snapshotId);
-    const documentBytes = Buffer.from(document, 'utf8');
-    const chunks =
-      request.chunking === 'cdc'
-        ? chunkSnapshotDocument(documentBytes)
-        : splitSnapshotChunks(documentBytes, request.chunks!);
-    const tempDir = mkdtempSync(join(tmpdir(), 'novadb-snapshot-'));
-    const records: SnapshotChunkRecord[] = [];
-    const uploadedKeys = new Set<string>();
-    let reusedChunks = 0;
-    try {
-      for (let index = 0; index < chunks.length; index += 1) {
-        const encoded = encodeSnapshotChunk(chunks[index]!, snapshotCodec, snapshotId, index);
-        const sha256 = createHash('sha256').update(encoded.data).digest('hex');
-        const key = snapshotContentKey(target.parsed, sha256);
-        const reused =
-          snapshotCatalog.hasObject(target.backendId, key) || uploadedKeys.has(key);
-        if (reused) {
-          reusedChunks += 1;
-        } else {
-          const sourcePath = join(tempDir, `chunk-${index}.json`);
-          writeFileSync(sourcePath, encoded.data);
-          try {
-            await target.backend.upload(sourcePath, key);
-          } catch (error) {
-            for (const uploaded of uploadedKeys) {
-              try {
-                await target.backend.delete(uploaded);
-              } catch {
-                // Best-effort rollback of chunks uploaded by this request only.
-              }
-            }
-            const detail = error instanceof Error ? error.message : String(error);
-            throw new NovaError(
-              'E_SNAPSHOT_WRITE_FAILED',
-              `snapshot chunk ${index} upload failed: ${detail}`,
-              { snapshotId, chunk: index },
-            );
-          }
-          uploadedKeys.add(key);
-        }
-        records.push(
-          Object.freeze({
-            index,
-            key,
-            bytes: encoded.data.length,
-            sha256,
-            ...(encoded.iv === null ? {} : { iv: encoded.iv }),
-            ...(encoded.tag === null ? {} : { tag: encoded.tag }),
-          }),
-        );
-      }
-    } finally {
-      rmSync(tempDir, { recursive: true, force: true });
-    }
-    const descriptor: SnapshotDescriptor = Object.freeze({
-      snapshotId,
-      tenant: ctx.tenant,
-      table: definition.name,
-      lsn: request.lsn,
-      revision,
-      location,
-      backendId: target.backendId,
-      fencingToken: `${sequence}:${request.lsn}`,
-      compression: snapshotCodec.compression,
-      encryption: snapshotCodec.encryption,
-      chunking: request.chunking,
-      parentSnapshotId,
-      reusedChunks,
-      lockedUntil: null,
-      chunks: Object.freeze(records),
-      bytes: records.reduce((total, chunk) => total + chunk.bytes, 0),
-      createdAt: snapshotCatalog.timestamp(),
-      retentionSeconds: snapshotRetentionSeconds(definition),
-    });
-    snapshotCatalog.add(descriptor);
-    return {
-      status: 200,
-      results: {
-        snapshotId,
-        location,
-        applied: request.lsn,
-        chunking: request.chunking,
-        parentSnapshotId,
-        chunks: records.length,
-        uploadedChunks: records.length - reusedChunks,
-        reusedChunks,
-        bytes: descriptor.bytes,
-      },
-      applied: engine.lsn,
-    };
+    const results = await captureSnapshot(ctx.tenant, request);
+    return { status: 200, results, applied: engine.lsn };
   });
 
   router.add('GET', '/snapshots', (_params, ctx) => {
@@ -1947,6 +2061,112 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       results: { snapshots: snapshotCatalog.list(ctx.tenant) },
       applied: engine.lsn,
     };
+  });
+
+  router.add('POST', '/snapshots/retention', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    void params;
+    const request = parseSnapshotRetentionBody(ctx.body);
+    engine.getTable(request.table, ctx.tenant);
+    const result = applySnapshotRetention(
+      snapshotCatalog,
+      ctx.tenant,
+      request.table,
+      request.policy,
+      snapshotNow(),
+    );
+    return {
+      status: 200,
+      results: {
+        table: request.table,
+        deleted: result.deleted,
+        skippedLocked: result.skippedLocked,
+      },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/snapshots/schedules', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    void params;
+    const request = parseSnapshotScheduleCreateBody(ctx.body);
+    engine.getTable(request.table, ctx.tenant);
+    const nowMs = snapshotNow();
+    const { scheduleId } = scheduleCatalog.nextScheduleId();
+    const createdAt = new Date(nowMs).toISOString();
+    const schedule: SnapshotSchedule = Object.freeze({
+      scheduleId,
+      tenant: ctx.tenant,
+      table: request.table,
+      intervalSeconds: request.intervalSeconds,
+      retention: request.retention,
+      createdAt,
+      nextRunAt: new Date(nowMs + request.intervalSeconds * 1000).toISOString(),
+      lastRunAt: null,
+      lastSnapshotId: null,
+      lastStatus: 'pending',
+      lastError: null,
+    });
+    scheduleCatalog.add(schedule);
+    return { status: 200, results: schedule, applied: engine.lsn };
+  });
+
+  router.add('GET', '/snapshots/schedules', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    void params;
+    return {
+      status: 200,
+      results: { schedules: scheduleCatalog.list(ctx.tenant) },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/snapshots/schedules/tick', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    void params;
+    requireEmptyBody(ctx.body);
+    const runs = await executeDueSnapshotSchedules(ctx.tenant);
+    return { status: 200, results: { runs }, applied: engine.lsn };
+  });
+
+  router.add('GET', '/snapshots/schedules/:id', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const scheduleId = params.id!;
+    const schedule = scheduleCatalog.get(ctx.tenant, scheduleId);
+    if (schedule === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
+    }
+    return { status: 200, results: schedule, applied: engine.lsn };
+  });
+
+  router.add('DELETE', '/snapshots/schedules/:id', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const scheduleId = params.id!;
+    const removed = scheduleCatalog.remove(ctx.tenant, scheduleId);
+    if (removed === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
+    }
+    return {
+      status: 200,
+      results: { scheduleId, deleted: true },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/snapshots/schedules/:id/run', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const scheduleId = params.id!;
+    const schedule = scheduleCatalog.get(ctx.tenant, scheduleId);
+    if (schedule === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
+    }
+    const run = await runSnapshotSchedule(schedule, snapshotNow());
+    if (run === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
+    }
+    return { status: 200, results: run, applied: engine.lsn };
   });
 
   router.add('GET', '/snapshots/:id', (params, ctx) => {
@@ -1961,7 +2181,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   router.add('POST', '/snapshots/recycle', async (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     requireEmptyBody(ctx.body);
-    const due = snapshotCatalog.expired(Date.now(), ctx.tenant);
+    const due = snapshotCatalog.expired(snapshotNow(), ctx.tenant);
     const dueIds = new Set(due.map((descriptor) => descriptor.snapshotId));
     const retainedRefs = new Set<string>();
     for (const descriptor of snapshotCatalog.allDescriptors()) {
@@ -2064,7 +2284,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     if (descriptor === null) {
       throw new NovaError('E_NOT_FOUND', `snapshot ${snapshotId} not found`);
     }
-    const outcome = nextSnapshotLockUntil(descriptor.lockedUntil, Date.now(), request.seconds);
+    const outcome = nextSnapshotLockUntil(descriptor.lockedUntil, snapshotNow(), request.seconds);
     const updated = outcome.extended
       ? snapshotCatalog.lock(ctx.tenant, snapshotId, outcome.lockedUntil)
       : descriptor;
@@ -2084,15 +2304,40 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
 
   router.add('POST', '/snapshots/:id/restore', async (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    requireEmptyBody(ctx.body);
+    const request = parseSnapshotRestoreBody(ctx.body);
     const snapshotId = params.id!;
     const descriptor = snapshotCatalog.active(ctx.tenant, snapshotId);
     if (descriptor === null) {
       throw new NovaError('E_NOT_FOUND', `snapshot ${snapshotId} not found`);
     }
-    const { document, definition } = await loadSnapshotDocument(descriptor, ctx.tenant);
+    const { document } = await loadSnapshotDocument(descriptor, ctx.tenant);
+    let entries = document.entries;
+    let replayedRecords = 0;
+    let targetLsn = descriptor.lsn;
+    if (request.targetLsn !== null) {
+      assertSnapshotPitrTarget(request.targetLsn, descriptor.lsn, engine.lsn);
+      targetLsn = request.targetLsn;
+      if (targetLsn > descriptor.lsn) {
+        let records;
+        try {
+          records = readWalFile(join(config.dataDir, 'wal.log'));
+        } catch (error) {
+          throw describeSnapshotPitrFailure(error);
+        }
+        const plan = planSnapshotPointInTime(
+          document.entries,
+          records,
+          ctx.tenant,
+          descriptor.table,
+          descriptor.lsn,
+          targetLsn,
+        );
+        entries = plan.entries;
+        replayedRecords = plan.replayedRecords;
+      }
+    }
     const current = engine.readAll(descriptor.table, ctx.tenant);
-    const mutations = planSnapshotRestore(document.entries, current);
+    const mutations = planSnapshotRestore(entries, current);
     let applied = engine.lsn;
     const batchLimit = config.limits.maxBatchItems;
     for (let offset = 0; offset < mutations.length; offset += batchLimit) {
@@ -2105,7 +2350,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       );
       applied = outcome.applied;
     }
-    return { status: 200, results: { applied, restoredTier: 'hot' }, applied };
+    return {
+      status: 200,
+      results: { applied, restoredTier: 'hot', targetLsn, replayedRecords },
+      applied,
+    };
   });
 
   router.add('DELETE', '/snapshots/:id', (params, ctx) => {
@@ -2113,7 +2362,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     requireEmptyBody(ctx.body);
     const snapshotId = params.id!;
     const active = snapshotCatalog.active(ctx.tenant, snapshotId);
-    if (active !== null && isSnapshotLocked(active.lockedUntil, Date.now())) {
+    if (active !== null && isSnapshotLocked(active.lockedUntil, snapshotNow())) {
       throw new NovaError(
         'E_SNAPSHOT_LOCKED',
         `snapshot ${snapshotId} is locked until ${active.lockedUntil}`,
@@ -4533,6 +4782,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const closeOnce = (): Promise<void> => {
     if (closing !== null) return closing;
     closing = (async (): Promise<void> => {
+      if (snapshotSchedulerTimer !== null) clearInterval(snapshotSchedulerTimer);
       extensionLifecycle?.close();
       extensionUpgrades?.close();
       await new Promise<void>((resolve) => {

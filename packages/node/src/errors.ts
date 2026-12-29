@@ -72,6 +72,10 @@ export type NovaErrorCode =
   | 'E_SNAPSHOT_KEY_UNAVAILABLE'
   | 'E_SNAPSHOT_PARENT_INVALID'
   | 'E_SNAPSHOT_LOCKED'
+  | 'E_SNAPSHOT_SCHEDULE_LIMIT'
+  | 'E_SNAPSHOT_SCHEDULE_STATE_FAILED'
+  | 'E_SNAPSHOT_SCHEDULE_STATE_CORRUPT'
+  | 'E_SNAPSHOT_PITR_TARGET_INVALID'
   | 'E_UPLOAD_UNSUPPORTED_MEDIA'
   | 'E_UPLOAD_CHECKSUM_MISMATCH'
   | 'E_UPLOAD_INCOMPLETE'
@@ -449,6 +453,26 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_SNAPSHOT_LOCKED: {
     status: 409,
     title: 'Snapshot is locked by an immutability window',
+    retryable: false,
+  },
+  E_SNAPSHOT_SCHEDULE_LIMIT: {
+    status: 409,
+    title: 'Snapshot schedule catalog is full',
+    retryable: false,
+  },
+  E_SNAPSHOT_SCHEDULE_STATE_FAILED: {
+    status: 500,
+    title: 'Snapshot schedule state could not be persisted',
+    retryable: true,
+  },
+  E_SNAPSHOT_SCHEDULE_STATE_CORRUPT: {
+    status: 500,
+    title: 'Snapshot schedule state file is corrupt',
+    retryable: false,
+  },
+  E_SNAPSHOT_PITR_TARGET_INVALID: {
+    status: 409,
+    title: 'Snapshot point-in-time target is out of range',
     retryable: false,
   },
   E_UPLOAD_UNSUPPORTED_MEDIA: {
