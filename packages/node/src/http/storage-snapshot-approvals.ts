@@ -185,6 +185,22 @@ export const MIN_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS = 1_000;
 /** Largest accepted claim lease duration in milliseconds. */
 export const MAX_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS = 3_600_000;
 
+/** Delivery priorities of outbox entries, ordered from lowest to highest. */
+export const SNAPSHOT_APPROVAL_OUTBOX_PRIORITIES = Object.freeze([
+  'low',
+  'normal',
+  'high',
+] as const);
+
+/** Priority assigned to outbox entries whose event has no configured priority. */
+export const DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_PRIORITY = 'normal';
+
+/** Smallest accepted delivery time-to-live of an outbox entry in milliseconds. */
+export const MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS = 1_000;
+
+/** Largest accepted delivery time-to-live of an outbox entry in milliseconds. */
+export const MAX_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS = 86_400_000;
+
 /** Smallest accepted inbound callback signing secret length. */
 export const SNAPSHOT_APPROVAL_CALLBACK_SECRET_MIN_LENGTH = 16;
 
@@ -353,6 +369,8 @@ const OUTBOX_KEYS: readonly string[] = Object.freeze([
   'breakerFailureThreshold',
   'breakerCooldownMs',
   'claimLeaseMs',
+  'deliveryTtlMs',
+  'eventPriorities',
 ]);
 const STATE_KEYS: readonly string[] = Object.freeze(['schema', 'nextSequence', 'approvals']);
 const FAILURE_KEYS: readonly string[] = Object.freeze(['code', 'message']);
@@ -535,6 +553,22 @@ export interface ResolvedSnapshotApprovalNotifyOptions {
 /** Approval events mirrored to a configured webhook. */
 export type SnapshotApprovalNotifyEvent = (typeof SNAPSHOT_APPROVAL_NOTIFY_EVENTS)[number];
 
+/** Delivery priority of one outbox entry. */
+export type SnapshotApprovalOutboxPriority = (typeof SNAPSHOT_APPROVAL_OUTBOX_PRIORITIES)[number];
+
+/** Event-to-priority mapping applied when no explicit priority is configured. */
+export const DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES: Readonly<
+  Record<SnapshotApprovalNotifyEvent, SnapshotApprovalOutboxPriority>
+> = Object.freeze({
+  requested: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_PRIORITY,
+  voted: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_PRIORITY,
+  completed: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_PRIORITY,
+  failed: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_PRIORITY,
+  rejected: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_PRIORITY,
+  reminder: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_PRIORITY,
+  expired: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_PRIORITY,
+});
+
 /** Outcome of one webhook event delivery. */
 export interface SnapshotApprovalNotification {
   readonly event: SnapshotApprovalNotifyEvent;
@@ -568,6 +602,12 @@ export interface SnapshotApprovalOutboxOptions {
   readonly breakerCooldownMs?: number;
   /** Lease duration of an in-flight delivery claim in milliseconds. */
   readonly claimLeaseMs?: number;
+  /** Lifetime of a delivery in milliseconds before it expires undelivered, or `null` for no expiry. */
+  readonly deliveryTtlMs?: number | null;
+  /** Per-event delivery priorities; omitted events default to `normal`. */
+  readonly eventPriorities?: Partial<
+    Record<SnapshotApprovalNotifyEvent, SnapshotApprovalOutboxPriority>
+  >;
 }
 
 /** Validated outbox policy with defaults resolved. */
@@ -580,6 +620,10 @@ export interface ResolvedSnapshotApprovalOutboxOptions {
   readonly breakerFailureThreshold: number;
   readonly breakerCooldownMs: number;
   readonly claimLeaseMs: number;
+  readonly deliveryTtlMs: number | null;
+  readonly eventPriorities: Readonly<
+    Record<SnapshotApprovalNotifyEvent, SnapshotApprovalOutboxPriority>
+  >;
 }
 
 /** Approval options accepted by `createNovaServer`. */
@@ -1495,6 +1539,51 @@ function parseSnapshotApprovalOutboxOptions(
     }
     claimLeaseMs = rawLease;
   }
+  let deliveryTtlMs: number | null = null;
+  const rawTtl = raw['deliveryTtlMs'];
+  if (rawTtl !== undefined && rawTtl !== null) {
+    if (
+      !isIntegerInRange(
+        rawTtl,
+        MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS,
+        MAX_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS,
+      )
+    ) {
+      throw new ConfigError(
+        'snapshotApprovals.outbox.deliveryTtlMs',
+        `must be null or an integer in [${MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS}, ${MAX_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS}]`,
+      );
+    }
+    deliveryTtlMs = rawTtl;
+  }
+  const eventPriorities: Record<SnapshotApprovalNotifyEvent, SnapshotApprovalOutboxPriority> = {
+    ...DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
+  };
+  const rawPriorities = raw['eventPriorities'];
+  if (rawPriorities !== undefined) {
+    if (!isPlainObject(rawPriorities)) {
+      throw new ConfigError('snapshotApprovals.outbox.eventPriorities', 'must be an object');
+    }
+    for (const [event, priority] of Object.entries(rawPriorities)) {
+      if (!(SNAPSHOT_APPROVAL_NOTIFY_EVENTS as readonly string[]).includes(event)) {
+        throw new ConfigError(
+          'snapshotApprovals.outbox.eventPriorities',
+          `event ${event} is not supported`,
+        );
+      }
+      if (
+        typeof priority !== 'string' ||
+        !(SNAPSHOT_APPROVAL_OUTBOX_PRIORITIES as readonly string[]).includes(priority)
+      ) {
+        throw new ConfigError(
+          `snapshotApprovals.outbox.eventPriorities.${event}`,
+          `must be one of ${SNAPSHOT_APPROVAL_OUTBOX_PRIORITIES.join(', ')}`,
+        );
+      }
+      eventPriorities[event as SnapshotApprovalNotifyEvent] =
+        priority as SnapshotApprovalOutboxPriority;
+    }
+  }
   return Object.freeze({
     maxAttempts,
     retryBaseMs,
@@ -1504,6 +1593,8 @@ function parseSnapshotApprovalOutboxOptions(
     breakerFailureThreshold,
     breakerCooldownMs,
     claimLeaseMs,
+    deliveryTtlMs,
+    eventPriorities: Object.freeze(eventPriorities),
   });
 }
 

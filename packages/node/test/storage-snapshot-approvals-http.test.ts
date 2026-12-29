@@ -1702,6 +1702,18 @@ test('snapshot approval outbox endpoints stay inert without the outbox policy', 
       400,
       'E_VALIDATION_FAILED',
     );
+    assertProblem(
+      await call(plain.base, 'GET', '/snapshots/approvals/outbox?priority=urgent'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    const plainPolicy = await call(plain.base, 'GET', '/snapshots/approvals/outbox/policy');
+    assertOk(plainPolicy);
+    assert.deepEqual(resultsOf(plainPolicy), {
+      enabled: false,
+      deliveryTtlMs: null,
+      eventPriorities: null,
+    });
   } finally {
     await plain.close();
   }
@@ -1752,10 +1764,18 @@ test('snapshot approval outbox endpoints stay inert without the outbox policy', 
       pending: 0,
       delivered: 0,
       dead: 0,
+      expired: 0,
       due: 0,
       inFlight: 0,
       latency: null,
       oldestPendingAgeMs: null,
+    });
+    const inlinePolicy = await call(inline.base, 'GET', '/snapshots/approvals/outbox/policy');
+    assertOk(inlinePolicy);
+    assert.deepEqual(resultsOf(inlinePolicy), {
+      enabled: false,
+      deliveryTtlMs: null,
+      eventPriorities: null,
     });
   } finally {
     await inline.close();
@@ -2128,6 +2148,7 @@ test('snapshot approval outbox serializes scheduled flushes and exposes delivery
       pending: 1,
       delivered: 0,
       dead: 0,
+      expired: 0,
       due: 1,
       inFlight: 1,
       latency: null,
@@ -2156,6 +2177,7 @@ test('snapshot approval outbox serializes scheduled flushes and exposes delivery
       pending: 0,
       delivered: 1,
       dead: 0,
+      expired: 0,
       due: 0,
       inFlight: 0,
       latency: { minMs: 100, maxMs: 100, averageMs: 100 },
@@ -2268,6 +2290,7 @@ test('snapshot approval webhook delivery stays off the approval lock and enforce
       pending: 3,
       delivered: 0,
       dead: 0,
+      expired: 0,
       due: 3,
       inFlight: 1,
       latency: null,
@@ -2318,6 +2341,7 @@ test('snapshot approval webhook delivery stays off the approval lock and enforce
       pending: 0,
       delivered: 3,
       dead: 0,
+      expired: 0,
       due: 0,
       inFlight: 0,
       latency: { minMs: 100, maxMs: 100, averageMs: 100 },
@@ -2504,5 +2528,151 @@ test('snapshot approval decisions require signed callbacks when configured', asy
     }
   } finally {
     await started.close();
+  }
+});
+
+test('snapshot approval outbox applies event priorities and delivery expiry', async () => {
+  const hook = await startFlakyWebhook(500);
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  let clockMs = BASE_MS;
+  const clock = (): number => clockMs;
+  const started = await startServer({
+    registry,
+    clock,
+    approvals: {
+      operations: ['recycle'],
+      requiredApprovals: 2,
+      approvers: ['ops@acme', 'lead@acme'],
+      notify: { url: hook.url, timeoutMs: 2_000, maxAttempts: 4 },
+      outbox: {
+        maxAttempts: 4,
+        retryBaseMs: 5_000,
+        retryMaxDelayMs: 10_000,
+        eventPriorities: { completed: 'high', reminder: 'low' },
+        deliveryTtlMs: 1_000,
+        breakerFailureThreshold: 4,
+      },
+      now: clock,
+    },
+  });
+  const iso = (offsetMs: number): string => new Date(BASE_MS + offsetMs).toISOString();
+  try {
+    const policy = await call(started.base, 'GET', '/snapshots/approvals/outbox/policy');
+    assertOk(policy);
+    const policyResults = resultsOf(policy);
+    assert.equal(policyResults['enabled'], true);
+    assert.equal(policyResults['deliveryTtlMs'], 1_000);
+    const priorities = asRecord(policyResults['eventPriorities']);
+    assert.equal(priorities['completed'], 'high');
+    assert.equal(priorities['reminder'], 'low');
+    assert.equal(priorities['requested'], 'normal');
+    assert.equal(priorities['voted'], 'normal');
+
+    const gated = await call(started.base, 'POST', '/snapshots/recycle', {});
+    assertOk(gated, 202);
+    const approvalId = String(approvalOf(gated)['approvalId']);
+    assertOk(
+      await call(
+        started.base,
+        'POST',
+        `/snapshots/approvals/${approvalId}/approve`,
+        {},
+        { 'x-nova-principal': 'ops@acme' },
+      ),
+    );
+    const completed = await call(
+      started.base,
+      'POST',
+      `/snapshots/approvals/${approvalId}/approve`,
+      {},
+      { 'x-nova-principal': 'lead@acme' },
+    );
+    assertOk(completed);
+    assert.equal(approvalOf(completed)['state'], 'completed');
+
+    const listed = await call(started.base, 'GET', '/snapshots/approvals/outbox?state=pending');
+    assertOk(listed);
+    const deliveries = outboxDeliveriesOf(listed);
+    assert.deepEqual(
+      deliveries.map((entry) => [
+        entry.deliveryId,
+        entry.event,
+        entry.priority,
+        entry.state,
+        entry.expiresAt,
+        entry.expiredAt,
+      ]),
+      [
+        ['d1', 'requested', 'normal', 'pending', iso(1_000), null],
+        ['d2', 'voted', 'normal', 'pending', iso(1_000), null],
+        ['d3', 'completed', 'high', 'pending', iso(1_000), null],
+      ],
+    );
+    const high = await call(started.base, 'GET', '/snapshots/approvals/outbox?priority=high');
+    assertOk(high);
+    assert.deepEqual(
+      outboxDeliveriesOf(high).map((entry) => entry.deliveryId),
+      ['d3'],
+    );
+    const normal = await call(started.base, 'GET', '/snapshots/approvals/outbox?priority=normal');
+    assertOk(normal);
+    assert.deepEqual(
+      outboxDeliveriesOf(normal).map((entry) => entry.deliveryId),
+      ['d1', 'd2'],
+    );
+    const low = await call(started.base, 'GET', '/snapshots/approvals/outbox?priority=low');
+    assertOk(low);
+    assert.deepEqual(outboxDeliveriesOf(low), []);
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/approvals/outbox?priority=urgent'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    clockMs = BASE_MS + 1_000;
+    const expired = await call(started.base, 'GET', '/snapshots/approvals/outbox?state=expired');
+    assertOk(expired);
+    const expiredEntries = outboxDeliveriesOf(expired);
+    assert.deepEqual(
+      expiredEntries.map((entry) => [entry.deliveryId, entry.state, entry.expiredAt]),
+      [
+        ['d1', 'expired', iso(1_000)],
+        ['d2', 'expired', iso(1_000)],
+        ['d3', 'expired', iso(1_000)],
+      ],
+    );
+    const metrics = await call(started.base, 'GET', '/snapshots/approvals/outbox/metrics');
+    assertOk(metrics);
+    assert.deepEqual(resultsOf(metrics), {
+      total: 3,
+      pending: 0,
+      delivered: 0,
+      dead: 0,
+      expired: 3,
+      due: 0,
+      inFlight: 0,
+      latency: null,
+      oldestPendingAgeMs: null,
+    });
+    const flushed = await call(started.base, 'POST', '/snapshots/approvals/outbox/flush', {});
+    assertOk(flushed);
+    assert.deepEqual(resultsOf(flushed), { attempted: 0, delivered: 0, retried: 0, dead: 0 });
+    assert.equal(hook.received.length, 3);
+
+    hook.setStatus(200);
+    const replayed = await call(started.base, 'POST', '/snapshots/approvals/outbox/d1/replay', {});
+    assertOk(replayed);
+    const replayedResults = resultsOf(replayed);
+    const delivery = asRecord(replayedResults['delivery']);
+    assert.equal(delivery['state'], 'delivered');
+    assert.equal(delivery['priority'], 'normal');
+    assert.equal(delivery['expiredAt'], null);
+    assert.equal(delivery['expiresAt'], iso(2_000));
+    assert.equal(asRecord(replayedResults['notification'])['delivered'], true);
+    assert.equal(hook.received.length, 4);
+  } finally {
+    await started.close();
+    await hook.close();
   }
 });

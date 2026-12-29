@@ -30,6 +30,15 @@
  * pending age for one tenant at the current clock instant, and
  * `inFlightForEndpoint(endpointId)` reports the active claim count of one
  * endpoint.
+ *
+ * Every entry carries the delivery `priority` of its approval event and an
+ * optional `expiresAt` derived from the outbox `deliveryTtlMs`. Due deliveries
+ * are ordered by priority (high before normal before low) and then by
+ * delivery identifier, so urgent approval outcomes are attempted first. A
+ * pending entry whose `expiresAt` has passed moves to the terminal `expired`
+ * state on the next read or claim instead of being sent late; an expired
+ * delivery can still be re-armed explicitly with `replay`, which grants a
+ * fresh attempt budget and a new expiry window.
  */
 import { createHmac } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -38,15 +47,19 @@ import { NovaError } from '../errors.ts';
 import {
   DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ENDPOINT_ID,
   DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS,
+  DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_PRIORITY,
   MAX_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT,
   MAX_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS,
+  MAX_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS,
   MIN_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS,
+  MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS,
   SNAPSHOT_APPROVAL_ID_PATTERN,
   SNAPSHOT_APPROVAL_NOTIFY_DELIVERY_HEADER,
   SNAPSHOT_APPROVAL_NOTIFY_ENDPOINT_ID_PATTERN,
   SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER,
   SNAPSHOT_APPROVAL_NOTIFY_EVENTS,
   SNAPSHOT_APPROVAL_NOTIFY_SIGNATURE_HEADER,
+  SNAPSHOT_APPROVAL_OUTBOX_PRIORITIES,
   buildSnapshotApprovalWebhookPayload,
   snapshotApprovalFailure,
   type ResolvedSnapshotApprovalNotifyEndpoint,
@@ -54,17 +67,20 @@ import {
   type ResolvedSnapshotApprovalOutboxOptions,
   type SnapshotApprovalNotification,
   type SnapshotApprovalNotifyEvent,
+  type SnapshotApprovalOutboxPriority,
   type SnapshotApprovalRecord,
 } from './storage-snapshot-approvals.ts';
+
+export type { SnapshotApprovalOutboxPriority } from './storage-snapshot-approvals.ts';
 
 /** Metadata file written under the data directory. */
 export const SNAPSHOT_APPROVAL_OUTBOX_FILE = 'snapshot-approval-outbox.json';
 
 /** Schema version written to the outbox document. */
-export const SNAPSHOT_APPROVAL_OUTBOX_SCHEMA = 2;
+export const SNAPSHOT_APPROVAL_OUTBOX_SCHEMA = 3;
 
 /** Schema versions accepted when loading an existing outbox document. */
-export const SNAPSHOT_APPROVAL_OUTBOX_READABLE_SCHEMAS = Object.freeze([1, 2] as const);
+export const SNAPSHOT_APPROVAL_OUTBOX_READABLE_SCHEMAS = Object.freeze([1, 2, 3] as const);
 
 /** Upper bound on outbox entries kept in one ledger. */
 export const MAX_SNAPSHOT_APPROVAL_OUTBOX_ENTRIES = 256;
@@ -74,6 +90,7 @@ export const SNAPSHOT_APPROVAL_OUTBOX_STATES = Object.freeze([
   'pending',
   'delivered',
   'dead',
+  'expired',
 ] as const);
 
 /** State filters accepted by outbox listings. */
@@ -82,6 +99,7 @@ export const SNAPSHOT_APPROVAL_OUTBOX_LIST_STATES = Object.freeze([
   'pending',
   'delivered',
   'dead',
+  'expired',
 ] as const);
 
 /** Delivery identifiers are sequential `d<number>` values. */
@@ -117,11 +135,15 @@ export interface SnapshotApprovalOutboxEntry {
   readonly lastStatus: number | null;
   readonly lastError: string | null;
   readonly deliveredAt: string | null;
+  readonly priority: SnapshotApprovalOutboxPriority;
+  readonly expiresAt: string | null;
+  readonly expiredAt: string | null;
 }
 
 /** Filter and cursor accepted by the outbox listing. */
 export interface SnapshotApprovalOutboxQuery {
   readonly state?: SnapshotApprovalOutboxListState;
+  readonly priority?: SnapshotApprovalOutboxPriority;
   readonly limit?: number;
   readonly before?: string;
 }
@@ -153,6 +175,10 @@ export interface SnapshotApprovalOutboxEnqueueInput {
   readonly body: string;
   /** Webhook endpoint receiving the delivery; omitted targets `default`. */
   readonly endpointId?: string;
+  /** Delivery priority; omitted defaults to `normal`. */
+  readonly priority?: SnapshotApprovalOutboxPriority;
+  /** Delivery lifetime in milliseconds before expiry, or `null` for no expiry. */
+  readonly ttlMs?: number | null;
 }
 
 /** Input for settling one delivery attempt. */
@@ -233,6 +259,7 @@ export interface SnapshotApprovalOutboxMetrics {
   readonly pending: number;
   readonly delivered: number;
   readonly dead: number;
+  readonly expired: number;
   readonly due: number;
   readonly inFlight: number;
   readonly latency: SnapshotApprovalOutboxLatencySummary | null;
@@ -245,6 +272,7 @@ export const EMPTY_SNAPSHOT_APPROVAL_OUTBOX_METRICS: SnapshotApprovalOutboxMetri
   pending: 0,
   delivered: 0,
   dead: 0,
+  expired: 0,
   due: 0,
   inFlight: 0,
   latency: null,
@@ -284,7 +312,15 @@ const ENTRY_KEYS: readonly string[] = Object.freeze([
   'lastStatus',
   'lastError',
   'deliveredAt',
+  'priority',
+  'expiresAt',
+  'expiredAt',
 ]);
+const PRIORITY_RANK: Readonly<Record<SnapshotApprovalOutboxPriority, number>> = Object.freeze({
+  low: 0,
+  normal: 1,
+  high: 2,
+});
 const MAX_TENANT_LENGTH = 64;
 const DIGEST_PATTERN = /^[0-9a-f]{64}$/;
 const MIN_HTTP_STATUS = 100;
@@ -354,6 +390,20 @@ function isOutboxState(value: unknown): value is SnapshotApprovalOutboxState {
   );
 }
 
+function isOutboxPriority(value: unknown): value is SnapshotApprovalOutboxPriority {
+  return (
+    typeof value === 'string' &&
+    (SNAPSHOT_APPROVAL_OUTBOX_PRIORITIES as readonly string[]).includes(value)
+  );
+}
+
+function isOutboxListState(value: unknown): value is SnapshotApprovalOutboxListState {
+  return (
+    typeof value === 'string' &&
+    (SNAPSHOT_APPROVAL_OUTBOX_LIST_STATES as readonly string[]).includes(value)
+  );
+}
+
 function parseStoredEntry(raw: unknown, schema: number): SnapshotApprovalOutboxEntry {
   if (!isPlainObject(raw)) outboxCorrupt('outbox entry must be an object');
   for (const key of Object.keys(raw)) {
@@ -363,6 +413,12 @@ function parseStoredEntry(raw: unknown, schema: number): SnapshotApprovalOutboxE
   }
   for (const key of ENTRY_KEYS) {
     if (key === 'endpointId' && schema === 1) continue;
+    if (
+      (key === 'priority' || key === 'expiresAt' || key === 'expiredAt') &&
+      schema < 3
+    ) {
+      continue;
+    }
     if (!(key in raw)) outboxCorrupt(`outbox entry.${key} is required`);
   }
   let endpointId: string;
@@ -433,7 +489,37 @@ function parseStoredEntry(raw: unknown, schema: number): SnapshotApprovalOutboxE
   if (!isNullableIsoTimestamp(deliveredAt)) {
     outboxCorrupt('outbox entry.deliveredAt must be null or an ISO timestamp');
   }
+  const rawPriority = raw['priority'];
+  let priority: SnapshotApprovalOutboxPriority;
+  if (rawPriority === undefined) {
+    priority = DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_PRIORITY;
+  } else if (isOutboxPriority(rawPriority)) {
+    priority = rawPriority;
+  } else {
+    outboxCorrupt('outbox entry.priority is not a supported delivery priority');
+  }
+  const rawExpiresAt = raw['expiresAt'];
+  let expiresAt: string | null;
+  if (rawExpiresAt === undefined) {
+    expiresAt = null;
+  } else if (isNullableIsoTimestamp(rawExpiresAt)) {
+    expiresAt = rawExpiresAt;
+  } else {
+    outboxCorrupt('outbox entry.expiresAt must be null or an ISO timestamp');
+  }
+  const rawExpiredAt = raw['expiredAt'];
+  let expiredAt: string | null;
+  if (rawExpiredAt === undefined) {
+    expiredAt = null;
+  } else if (isNullableIsoTimestamp(rawExpiredAt)) {
+    expiredAt = rawExpiredAt;
+  } else {
+    outboxCorrupt('outbox entry.expiredAt must be null or an ISO timestamp');
+  }
   const createdMs = Date.parse(createdAt);
+  if (expiresAt !== null && Date.parse(expiresAt) < createdMs) {
+    outboxCorrupt('outbox entry expiresAt precedes createdAt');
+  }
   if (state === 'pending') {
     if (nextAttemptAt === null) {
       outboxCorrupt('pending outbox entry requires nextAttemptAt');
@@ -443,6 +529,9 @@ function parseStoredEntry(raw: unknown, schema: number): SnapshotApprovalOutboxE
     }
     if (deliveredAt !== null) {
       outboxCorrupt('pending outbox entry must not have deliveredAt');
+    }
+    if (expiredAt !== null) {
+      outboxCorrupt('pending outbox entry must not have expiredAt');
     }
   } else if (state === 'delivered') {
     if (deliveredAt === null) {
@@ -457,6 +546,25 @@ function parseStoredEntry(raw: unknown, schema: number): SnapshotApprovalOutboxE
     if (Date.parse(deliveredAt) < createdMs) {
       outboxCorrupt('delivered outbox entry deliveredAt precedes createdAt');
     }
+    if (expiredAt !== null) {
+      outboxCorrupt('delivered outbox entry must not have expiredAt');
+    }
+  } else if (state === 'expired') {
+    if (expiredAt === null) {
+      outboxCorrupt('expired outbox entry requires expiredAt');
+    }
+    if (nextAttemptAt !== null) {
+      outboxCorrupt('expired outbox entry must not have nextAttemptAt');
+    }
+    if (deliveredAt !== null) {
+      outboxCorrupt('expired outbox entry must not have deliveredAt');
+    }
+    if (Date.parse(expiredAt) < createdMs) {
+      outboxCorrupt('expired outbox entry expiredAt precedes createdAt');
+    }
+    if (expiresAt !== null && Date.parse(expiredAt) < Date.parse(expiresAt)) {
+      outboxCorrupt('expired outbox entry expiredAt precedes expiresAt');
+    }
   } else {
     if (deliveredAt !== null) {
       outboxCorrupt('dead outbox entry must not have deliveredAt');
@@ -466,6 +574,9 @@ function parseStoredEntry(raw: unknown, schema: number): SnapshotApprovalOutboxE
     }
     if (attempts === 0) {
       outboxCorrupt('dead outbox entry requires at least one attempt');
+    }
+    if (expiredAt !== null) {
+      outboxCorrupt('dead outbox entry must not have expiredAt');
     }
   }
   return Object.freeze({
@@ -484,6 +595,9 @@ function parseStoredEntry(raw: unknown, schema: number): SnapshotApprovalOutboxE
     lastStatus,
     lastError,
     deliveredAt,
+    priority,
+    expiresAt,
+    expiredAt,
   });
 }
 
@@ -652,7 +766,28 @@ export class SnapshotApprovalOutbox {
     ) {
       invalid('outbox endpointId must be an endpoint identifier');
     }
-    const createdAt = new Date(this.#nowMs()).toISOString();
+    const priority = input.priority ?? DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_PRIORITY;
+    if (!isOutboxPriority(priority)) {
+      invalid(
+        `outbox priority must be one of ${SNAPSHOT_APPROVAL_OUTBOX_PRIORITIES.join(', ')}`,
+      );
+    }
+    const ttlMs = input.ttlMs ?? null;
+    if (
+      ttlMs !== null &&
+      !isIntegerInRange(
+        ttlMs,
+        MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS,
+        MAX_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS,
+      )
+    ) {
+      invalid(
+        `outbox ttlMs must be null or an integer in [${MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS}, ${MAX_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS}]`,
+      );
+    }
+    const createdMs = this.#nowMs();
+    const createdAt = new Date(createdMs).toISOString();
+    const expiresAt = ttlMs === null ? null : new Date(createdMs + ttlMs).toISOString();
     let evicted: SnapshotApprovalOutboxEntry | null = null;
     if (this.#entries.size >= MAX_SNAPSHOT_APPROVAL_OUTBOX_ENTRIES) {
       const oldest = [...this.#entries.values()].sort(
@@ -680,6 +815,9 @@ export class SnapshotApprovalOutbox {
       lastStatus: null,
       lastError: null,
       deliveredAt: null,
+      priority,
+      expiresAt,
+      expiredAt: null,
     });
     this.#entries.set(entry.deliveryId, entry);
     try {
@@ -696,6 +834,7 @@ export class SnapshotApprovalOutbox {
   /** One delivery visible to `tenant`, or `null`. */
   get(tenant: string, deliveryId: string): SnapshotApprovalOutboxEntry | null {
     if (!isDeliveryId(deliveryId)) return null;
+    this.#expireOverdue(this.#nowMs());
     const entry = this.#entries.get(deliveryId);
     if (entry === undefined) return null;
     if (entry.tenant !== tenant) return null;
@@ -713,9 +852,14 @@ export class SnapshotApprovalOutbox {
       invalid('outbox tenant must be a non-empty string');
     }
     const state = query.state ?? 'all';
-    if (!(SNAPSHOT_APPROVAL_OUTBOX_LIST_STATES as readonly string[]).includes(state)) {
+    if (!isOutboxListState(state)) {
       invalid(`outbox state filter ${String(state)} is not supported`);
     }
+    const priority = query.priority;
+    if (priority !== undefined && !isOutboxPriority(priority)) {
+      invalid(`outbox priority filter ${String(priority)} is not supported`);
+    }
+    this.#expireOverdue(this.#nowMs());
     const limit = query.limit;
     if (
       limit !== undefined &&
@@ -738,6 +882,7 @@ export class SnapshotApprovalOutbox {
         continue;
       }
       if (state !== 'all' && entry.state !== state) continue;
+      if (priority !== undefined && entry.priority !== priority) continue;
       records.push(entry);
     }
     records.sort(
@@ -765,6 +910,7 @@ export class SnapshotApprovalOutbox {
 
   #dueWhere(predicate: (entry: SnapshotApprovalOutboxEntry) => boolean): readonly SnapshotApprovalOutboxEntry[] {
     const nowMs = this.#nowMs();
+    this.#expireOverdue(nowMs);
     const entries = [...this.#entries.values()]
       .filter(
         (entry) =>
@@ -773,10 +919,12 @@ export class SnapshotApprovalOutbox {
           entry.nextAttemptAt !== null &&
           Date.parse(entry.nextAttemptAt) <= nowMs,
       )
-      .sort(
-        (left, right) =>
-          Number(left.deliveryId.slice(1)) - Number(right.deliveryId.slice(1)),
-      );
+      .sort((left, right) => {
+        const byPriority =
+          PRIORITY_RANK[right.priority] - PRIORITY_RANK[left.priority];
+        if (byPriority !== 0) return byPriority;
+        return Number(left.deliveryId.slice(1)) - Number(right.deliveryId.slice(1));
+      });
     return Object.freeze(entries);
   }
 
@@ -790,6 +938,7 @@ export class SnapshotApprovalOutbox {
     if (!isBoundedString(input.tenant, MAX_TENANT_LENGTH)) {
       invalid('outbox tenant must be a non-empty string');
     }
+    this.#expireOverdue(this.#nowMs());
     const entry = this.#requireEntry(input.tenant, input.deliveryId);
     if (entry.state !== 'pending') {
       throw new NovaError(
@@ -892,10 +1041,25 @@ export class SnapshotApprovalOutbox {
     tenant: string,
     deliveryId: string,
     endpointIds?: readonly string[],
+    ttlMs: number | null = null,
   ): SnapshotApprovalOutboxEntry {
     if (!isBoundedString(tenant, MAX_TENANT_LENGTH)) {
       invalid('outbox tenant must be a non-empty string');
     }
+    if (
+      ttlMs !== null &&
+      !isIntegerInRange(
+        ttlMs,
+        MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS,
+        MAX_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS,
+      )
+    ) {
+      invalid(
+        `outbox ttlMs must be null or an integer in [${MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS}, ${MAX_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS}]`,
+      );
+    }
+    const nowMs = this.#nowMs();
+    this.#expireOverdue(nowMs);
     const entry = this.#requireEntry(tenant, deliveryId);
     if (endpointIds !== undefined && !endpointIds.includes(entry.endpointId)) {
       throw new NovaError(
@@ -911,7 +1075,7 @@ export class SnapshotApprovalOutbox {
         { deliveryId, state: entry.state },
       );
     }
-    const nowIso = new Date(this.#nowMs()).toISOString();
+    const nowIso = new Date(nowMs).toISOString();
     const next: SnapshotApprovalOutboxEntry = Object.freeze({
       ...entry,
       state: 'pending' as const,
@@ -921,6 +1085,8 @@ export class SnapshotApprovalOutbox {
       lastStatus: null,
       lastError: null,
       deliveredAt: null,
+      expiresAt: ttlMs === null ? null : new Date(nowMs + ttlMs).toISOString(),
+      expiredAt: null,
     });
     this.#entries.set(deliveryId, next);
     try {
@@ -965,6 +1131,7 @@ export class SnapshotApprovalOutbox {
       );
     }
     const nowMs = this.#nowMs();
+    this.#expireOverdue(nowMs);
     this.#pruneInFlight(nowMs);
     const entry = this.#entries.get(deliveryId);
     if (entry === undefined || entry.tenant !== tenant) return null;
@@ -1019,10 +1186,12 @@ export class SnapshotApprovalOutbox {
       invalid('outbox tenant must be a non-empty string');
     }
     const nowMs = this.#nowMs();
+    this.#expireOverdue(nowMs);
     this.#pruneInFlight(nowMs);
     let pending = 0;
     let delivered = 0;
     let dead = 0;
+    let expired = 0;
     let due = 0;
     let inFlight = 0;
     let oldestPendingAgeMs: number | null = null;
@@ -1043,15 +1212,18 @@ export class SnapshotApprovalOutbox {
         if (latency < minMs) minMs = latency;
         if (latency > maxMs) maxMs = latency;
         sumMs += latency;
+      } else if (entry.state === 'expired') {
+        expired += 1;
       } else {
         dead += 1;
       }
     }
     return Object.freeze({
-      total: pending + delivered + dead,
+      total: pending + delivered + dead + expired,
       pending,
       delivered,
       dead,
+      expired,
       due,
       inFlight,
       latency:
@@ -1105,6 +1277,45 @@ export class SnapshotApprovalOutbox {
   #pruneInFlight(nowMs: number): void {
     for (const [deliveryId, expiresAtMs] of this.#inFlight) {
       if (expiresAtMs <= nowMs) this.#inFlight.delete(deliveryId);
+    }
+  }
+
+  /**
+   * Move pending deliveries whose `expiresAt` has passed into the `expired`
+   * terminal state and persist the transition once. A failed write rolls every
+   * transitioned entry back so memory matches the durable document.
+   */
+  #expireOverdue(nowMs: number): void {
+    const nowIso = new Date(nowMs).toISOString();
+    const transitions: Array<{
+      readonly previous: SnapshotApprovalOutboxEntry;
+      readonly next: SnapshotApprovalOutboxEntry;
+    }> = [];
+    for (const entry of this.#entries.values()) {
+      if (entry.state !== 'pending') continue;
+      if (entry.expiresAt === null) continue;
+      if (Date.parse(entry.expiresAt) > nowMs) continue;
+      transitions.push({
+        previous: entry,
+        next: Object.freeze({
+          ...entry,
+          state: 'expired' as const,
+          nextAttemptAt: null,
+          expiredAt: nowIso,
+        }),
+      });
+    }
+    if (transitions.length === 0) return;
+    for (const transition of transitions) {
+      this.#entries.set(transition.next.deliveryId, transition.next);
+    }
+    try {
+      this.#persist();
+    } catch (thrown) {
+      for (const transition of transitions) {
+        this.#entries.set(transition.previous.deliveryId, transition.previous);
+      }
+      throw thrown;
     }
   }
 
@@ -1245,12 +1456,14 @@ export async function sendSnapshotApprovalWebhook(
 export function enqueueSnapshotApprovalEventToEndpoints(
   outbox: SnapshotApprovalOutbox,
   notify: ResolvedSnapshotApprovalNotifyOptions,
+  policy: ResolvedSnapshotApprovalOutboxOptions,
   event: SnapshotApprovalNotifyEvent,
   record: SnapshotApprovalRecord,
 ): readonly SnapshotApprovalOutboxQueuedDelivery[] {
   const subscribed = notify.endpoints.filter((endpoint) => endpoint.events.includes(event));
   if (subscribed.length === 0) return Object.freeze([]);
   const payload = buildSnapshotApprovalWebhookPayload(event, record);
+  const priority = policy.eventPriorities[event];
   const queued: SnapshotApprovalOutboxQueuedDelivery[] = [];
   for (const endpoint of subscribed) {
     const entry = outbox.enqueue({
@@ -1260,6 +1473,8 @@ export function enqueueSnapshotApprovalEventToEndpoints(
       digest: payload.digest,
       body: payload.body,
       endpointId: endpoint.id,
+      priority,
+      ttlMs: policy.deliveryTtlMs,
     });
     queued.push(Object.freeze({ entry, endpointId: endpoint.id }));
   }
@@ -1329,6 +1544,18 @@ export async function attemptSnapshotApprovalDelivery(
       }),
     });
   }
+  if (entry.state === 'expired') {
+    return Object.freeze({
+      entry,
+      notification: Object.freeze({
+        event: entry.event,
+        delivered: false,
+        attempts: 0,
+        status: null,
+        error: `delivery ${deliveryId} expired`,
+      }),
+    });
+  }
   const claimed = outbox.claim(tenant, deliveryId, endpoint.maxConcurrent);
   if (claimed === null) {
     return Object.freeze({
@@ -1378,6 +1605,8 @@ async function deliverSnapshotApprovalEventToEndpoint(
     digest: payload.digest,
     body: payload.body,
     endpointId: endpoint.id,
+    priority: policy.eventPriorities[event],
+    ttlMs: policy.deliveryTtlMs,
   });
   return attemptSnapshotApprovalDelivery(outbox, notify, policy, record.tenant, entry.deliveryId);
 }
@@ -1420,7 +1649,7 @@ export async function deliverSnapshotApprovalEventToEndpoints(
   event: SnapshotApprovalNotifyEvent,
   record: SnapshotApprovalRecord,
 ): Promise<readonly SnapshotApprovalOutboxDeliveryResult[]> {
-  const queued = enqueueSnapshotApprovalEventToEndpoints(outbox, notify, event, record);
+  const queued = enqueueSnapshotApprovalEventToEndpoints(outbox, notify, policy, event, record);
   const results: SnapshotApprovalOutboxDeliveryResult[] = [];
   for (const delivery of queued) {
     results.push(
@@ -1527,6 +1756,7 @@ export async function replaySnapshotApprovalOutboxDelivery(
     tenant,
     deliveryId,
     notify.endpoints.map((endpoint) => endpoint.id),
+    policy.deliveryTtlMs,
   );
   const attempted = await attemptSnapshotApprovalDelivery(
     outbox,

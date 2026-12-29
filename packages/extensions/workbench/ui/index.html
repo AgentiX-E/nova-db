@@ -177,6 +177,7 @@
             <option value="pending">pending</option>
             <option value="delivered">delivered</option>
             <option value="dead">dead</option>
+            <option value="expired">expired</option>
           </select>
         </div>
         <button id="storage-outbox-flush" type="button">Flush deliveries</button>
@@ -184,6 +185,7 @@
         <p id="storage-outbox-scheduler" role="status" aria-live="polite">Auto flush: disabled.</p>
         <p id="storage-outbox-breakers" role="status" aria-live="polite">Breakers: unavailable.</p>
         <p id="storage-outbox-concurrency" role="status" aria-live="polite">Concurrency: unavailable.</p>
+        <p id="storage-outbox-policy" role="status" aria-live="polite">Policy: unavailable.</p>
         <p id="storage-outbox-metrics" role="status" aria-live="polite">Metrics: unavailable.</p>
         <ul id="storage-outbox" aria-labelledby="storage-outbox-heading"></ul>
       </section>

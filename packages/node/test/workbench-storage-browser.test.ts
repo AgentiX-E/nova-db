@@ -930,7 +930,7 @@ test('workbench storage approval deliveries observe flush and replay dead letter
     );
     assert.equal(
       await page.locator('#storage-outbox-metrics').textContent(),
-      'Metrics: 1 pending, 0 due, 0 in flight, 0 delivered, 0 dead | oldest pending 0 ms',
+      'Metrics: 1 pending, 0 due, 0 in flight, 0 delivered, 0 dead, 0 expired | oldest pending 0 ms',
     );
     assert.equal(await page.locator('#storage-outbox-older').isDisabled(), true);
     assert.equal(await page.locator('button[data-outbox-delivery-id="d1"]').count(), 0);
@@ -942,7 +942,7 @@ test('workbench storage approval deliveries observe flush and replay dead letter
     await waitStatus('Delivery flush completed: 1 delivered, 0 retried, 0 dead.');
     assert.equal(
       await page.locator('#storage-outbox-metrics').textContent(),
-      'Metrics: 0 pending, 0 due, 0 in flight, 1 delivered, 0 dead | latency avg 1000 ms (min 1000, max 1000)',
+      'Metrics: 0 pending, 0 due, 0 in flight, 1 delivered, 0 dead, 0 expired | latency avg 1000 ms (min 1000, max 1000)',
     );
     assert.match(
       await deliveriesText(),
@@ -1110,6 +1110,10 @@ test('workbench storage approval deliveries display automatic flush scheduler st
       await page.locator('#storage-approval-callback').textContent(),
       'Callback verification: disabled.',
     );
+    assert.equal(
+      await page.locator('#storage-outbox-policy').textContent(),
+      'Policy: delivery ttl disabled | priorities all normal.',
+    );
     assert.match(
       (await page.locator('#storage-outbox').textContent()) ?? '',
       /d1 \| requested \| a1 \| pending \| attempts 1/,
@@ -1183,6 +1187,7 @@ test('workbench storage approval deliveries display automatic flush scheduler st
             pending: 2,
             delivered: 2,
             dead: 1,
+            expired: 1,
             due: 1,
             inFlight: 1,
             latency: { minMs: 120, maxMs: 480, averageMs: 300 },
@@ -1196,6 +1201,62 @@ test('workbench storage approval deliveries display automatic flush scheduler st
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({ code: 'OK', results: { enabled: true, maxSkewMs: 5000 } }),
+      });
+    });
+    await page.route('**/snapshots/approvals/outbox/policy', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          code: 'OK',
+          results: {
+            enabled: true,
+            deliveryTtlMs: 60000,
+            eventPriorities: {
+              requested: 'normal',
+              voted: 'normal',
+              completed: 'high',
+              failed: 'normal',
+              rejected: 'normal',
+              reminder: 'low',
+              expired: 'normal',
+            },
+          },
+        }),
+      });
+    });
+    await page.route('**/snapshots/approvals/outbox?*', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          code: 'OK',
+          results: {
+            deliveries: [
+              {
+                deliveryId: 'd7',
+                tenant: 'default',
+                approvalId: 'a7',
+                endpointId: 'default',
+                event: 'completed',
+                digest: 'a'.repeat(64),
+                body: '{}',
+                state: 'expired',
+                attempts: 1,
+                createdAt: '2026-12-29T00:00:00.000Z',
+                nextAttemptAt: null,
+                lastAttemptAt: '2026-12-29T00:00:01.000Z',
+                lastStatus: 500,
+                lastError: 'HTTP 500',
+                deliveredAt: null,
+                priority: 'high',
+                expiresAt: '2026-12-29T00:01:00.000Z',
+                expiredAt: '2026-12-29T00:01:00.000Z',
+              },
+            ],
+            nextBefore: null,
+          },
+        }),
       });
     });
     await page.click('#storage-refresh');
@@ -1214,11 +1275,19 @@ test('workbench storage approval deliveries display automatic flush scheduler st
     );
     assert.equal(
       await page.locator('#storage-outbox-metrics').textContent(),
-      'Metrics: 2 pending, 1 due, 1 in flight, 2 delivered, 1 dead | latency avg 300 ms (min 120, max 480) | oldest pending 900 ms',
+      'Metrics: 2 pending, 1 due, 1 in flight, 2 delivered, 1 dead, 1 expired | latency avg 300 ms (min 120, max 480) | oldest pending 900 ms',
     );
     assert.equal(
       await page.locator('#storage-approval-callback').textContent(),
       'Callback verification: enabled (max skew 5000 ms).',
+    );
+    assert.equal(
+      await page.locator('#storage-outbox-policy').textContent(),
+      'Policy: delivery ttl 60000 ms | priorities completed=high, reminder=low.',
+    );
+    assert.match(
+      (await page.locator('#storage-outbox').textContent()) ?? '',
+      /d7 \| completed \| a7 \| expired \| attempts 1 \| status 500 \| error HTTP 500 \| priority high \| expires 2026-12-29T00:01:00\.000Z \| expired 2026-12-29T00:01:00\.000Z/,
     );
 
     await page.route('**/snapshots/approvals/outbox/metrics', async (route) => {
@@ -1235,6 +1304,13 @@ test('workbench storage approval deliveries display automatic flush scheduler st
         body: JSON.stringify({ code: 'OK', results: null }),
       });
     });
+    await page.route('**/snapshots/approvals/outbox/policy', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 'OK', results: null }),
+      });
+    });
     await page.click('#storage-refresh');
     await page.waitForSelector('#storage-status[data-state="ready"]');
     assert.equal(
@@ -1245,7 +1321,13 @@ test('workbench storage approval deliveries display automatic flush scheduler st
       await page.locator('#storage-approval-callback').textContent(),
       'Callback verification: unavailable.',
     );
+    assert.equal(
+      await page.locator('#storage-outbox-policy').textContent(),
+      'Policy: unavailable.',
+    );
     await page.unroute('**/snapshots/approvals/outbox/metrics');
+    await page.unroute('**/snapshots/approvals/outbox/policy');
+    await page.unroute('**/snapshots/approvals/outbox?*');
 
     await page.route('**/snapshots/approvals/outbox/scheduler', async (route) => {
       await route.fulfill({

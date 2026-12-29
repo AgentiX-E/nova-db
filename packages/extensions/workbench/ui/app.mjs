@@ -37,6 +37,7 @@ const storageOutboxOlderEl = document.querySelector('#storage-outbox-older');
 const storageOutboxSchedulerEl = document.querySelector('#storage-outbox-scheduler');
 const storageOutboxBreakersEl = document.querySelector('#storage-outbox-breakers');
 const storageOutboxConcurrencyEl = document.querySelector('#storage-outbox-concurrency');
+const storageOutboxPolicyEl = document.querySelector('#storage-outbox-policy');
 const storageOutboxMetricsEl = document.querySelector('#storage-outbox-metrics');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
@@ -2073,9 +2074,26 @@ function storageApprovalCallbackLabel(callback) {
   return 'Callback verification: disabled.';
 }
 
+function storageOutboxPolicyLabel(policy) {
+  if (policy === null || typeof policy !== 'object') return 'Policy: unavailable.';
+  if (policy.enabled !== true) return 'Policy: disabled.';
+  const ttl =
+    policy.deliveryTtlMs === null
+      ? 'delivery ttl disabled'
+      : `delivery ttl ${policy.deliveryTtlMs} ms`;
+  const priorities =
+    policy.eventPriorities !== null && typeof policy.eventPriorities === 'object'
+      ? Object.entries(policy.eventPriorities)
+          .filter(([, priority]) => priority !== 'normal')
+          .map(([event, priority]) => `${event}=${priority}`)
+      : [];
+  return `Policy: ${ttl} | priorities ${priorities.length === 0 ? 'all normal' : priorities.join(', ')}.`;
+}
+
 function storageOutboxMetricsLabel(metrics) {
   if (metrics === null || typeof metrics !== 'object') return 'Metrics: unavailable.';
-  let text = `Metrics: ${metrics.pending} pending, ${metrics.due} due, ${metrics.inFlight} in flight, ${metrics.delivered} delivered, ${metrics.dead} dead`;
+  const expired = typeof metrics.expired === 'number' ? metrics.expired : 0;
+  let text = `Metrics: ${metrics.pending} pending, ${metrics.due} due, ${metrics.inFlight} in flight, ${metrics.delivered} delivered, ${metrics.dead} dead, ${expired} expired`;
   if (metrics.latency !== null && typeof metrics.latency === 'object') {
     text += ` | latency avg ${metrics.latency.averageMs} ms (min ${metrics.latency.minMs}, max ${metrics.latency.maxMs})`;
   }
@@ -2091,6 +2109,15 @@ function snapshotDeliveryLabel(delivery) {
   if (delivery.deliveredAt !== null) text += ` | delivered ${delivery.deliveredAt}`;
   if (delivery.lastStatus !== null) text += ` | status ${delivery.lastStatus}`;
   if (delivery.lastError !== null) text += ` | error ${delivery.lastError}`;
+  if (delivery.priority !== undefined && delivery.priority !== 'normal') {
+    text += ` | priority ${delivery.priority}`;
+  }
+  if (delivery.expiresAt !== undefined && delivery.expiresAt !== null) {
+    text += ` | expires ${delivery.expiresAt}`;
+  }
+  if (delivery.expiredAt !== undefined && delivery.expiredAt !== null) {
+    text += ` | expired ${delivery.expiredAt}`;
+  }
   return text;
 }
 
@@ -2218,6 +2245,9 @@ function renderStorage(results) {
   storageOutboxConcurrencyEl.textContent = storageOutboxConcurrencyLabel(
     results.outboxScheduler?.concurrency ?? null,
   );
+  storageOutboxPolicyEl.textContent = storageOutboxPolicyLabel(
+    results.outboxPolicy ?? null,
+  );
   storageOutboxMetricsEl.textContent = storageOutboxMetricsLabel(
     results.outboxMetrics ?? null,
   );
@@ -2239,6 +2269,7 @@ async function readStorageResults(tenant) {
     fetch('/snapshots/approvals/outbox/scheduler', { headers }),
     fetch('/snapshots/approvals/outbox/metrics', { headers }),
     fetch('/snapshots/approvals/callback', { headers }),
+    fetch('/snapshots/approvals/outbox/policy', { headers }),
   ]);
   const payloads = await Promise.all(
     responses.map(async (response) => {
@@ -2258,6 +2289,7 @@ async function readStorageResults(tenant) {
     outboxScheduler: payloads[5] ?? null,
     outboxMetrics: payloads[6] ?? null,
     approvalCallback: payloads[7] ?? null,
+    outboxPolicy: payloads[8] ?? null,
   };
 }
 

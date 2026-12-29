@@ -16,6 +16,11 @@ import { ConfigError, NovaError } from '../src/errors.ts';
 import {
   DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT,
   DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_CLAIM_LEASE_MS,
+  DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
+  SNAPSHOT_APPROVAL_OUTBOX_PRIORITIES,
+  DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_PRIORITY,
+  MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS,
+  MAX_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS,
   DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT,
   DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS,
   DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_RETRY_BASE_MS,
@@ -156,7 +161,7 @@ const POLICY: ResolvedSnapshotApprovalOutboxOptions = Object.freeze({
   retryBaseMs: 1_000,
   retryMaxDelayMs: 5_000,
   autoFlushMs: null,
-  retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000,
+  retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
 });
 
 function attemptInput(
@@ -214,6 +219,9 @@ function validEntry(overrides: Record<string, unknown> = {}): Record<string, unk
     lastStatus: null,
     lastError: null,
     deliveredAt: null,
+    priority: 'normal',
+    expiresAt: null,
+    expiredAt: null,
     ...overrides,
   };
 }
@@ -306,7 +314,7 @@ test('parseSnapshotApprovalsOptions validates the outbox policy matrix', () => {
     retryBaseMs: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_RETRY_BASE_MS,
     retryMaxDelayMs: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_RETRY_MAX_DELAY_MS,
     autoFlushMs: null,
-    retryJitterPercent: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000,
+    retryJitterPercent: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
   });
   const explicit = parseSnapshotApprovalsOptions({
     notify: { url: 'http://127.0.0.1:1/hook' },
@@ -315,7 +323,7 @@ test('parseSnapshotApprovalsOptions validates the outbox policy matrix', () => {
       retryBaseMs: 500,
       retryMaxDelayMs: 10_000,
       autoFlushMs: 250,
-      retryJitterPercent: 25, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000,
+      retryJitterPercent: 25, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
     },
   }).outbox;
   assert.deepEqual(explicit, {
@@ -323,7 +331,7 @@ test('parseSnapshotApprovalsOptions validates the outbox policy matrix', () => {
     retryBaseMs: 500,
     retryMaxDelayMs: 10_000,
     autoFlushMs: 250,
-    retryJitterPercent: 25, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000,
+    retryJitterPercent: 25, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
   });
   assert.equal(
     parseSnapshotApprovalsOptions({
@@ -622,7 +630,7 @@ test('SnapshotApprovalOutbox pages and filters deliveries per tenant', () => {
     catalog.enqueue(enqueueInput({ tenant: index < 4 ? 'acme' : 'other', approvalId: `a${index + 1}` }));
   }
   catalog.recordAttempt(attemptInput()); // d1 delivered
-  catalog.recordAttempt(attemptInput({ deliveryId: 'd2', ok: false, status: 500, error: 'HTTP 500', policy: { maxAttempts: 1, retryBaseMs: 1_000, retryMaxDelayMs: 5_000, autoFlushMs: null, retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000 } })); // d2 dead
+  catalog.recordAttempt(attemptInput({ deliveryId: 'd2', ok: false, status: 500, error: 'HTTP 500', policy: { maxAttempts: 1, retryBaseMs: 1_000, retryMaxDelayMs: 5_000, autoFlushMs: null, retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES } })); // d2 dead
   const all = catalog.page('acme');
   assert.deepEqual(all.deliveries.map((entry) => entry.deliveryId), ['d1', 'd2', 'd3', 'd4']);
   assert.equal(all.nextBefore, null);
@@ -669,7 +677,7 @@ test('SnapshotApprovalOutbox escalates retries with exponential backoff and dead
     retryBaseMs: 100,
     retryMaxDelayMs: 250,
     autoFlushMs: null,
-    retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000,
+    retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
   };
   const first = catalog.recordAttempt(
     attemptInput({ ok: false, status: 500, error: null, policy }),
@@ -768,7 +776,7 @@ test('SnapshotApprovalOutbox replays settled deliveries and rolls back write fai
         ok: false,
         status: 500,
         error: 'HTTP 500',
-        policy: { maxAttempts: 1, retryBaseMs: 1_000, retryMaxDelayMs: 5_000, autoFlushMs: null, retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000 },
+        policy: { maxAttempts: 1, retryBaseMs: 1_000, retryMaxDelayMs: 5_000, autoFlushMs: null, retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES },
       }),
     );
     assert.equal(catalog.get('acme', 'd1')?.state, 'dead');
@@ -1088,7 +1096,7 @@ test('deliverSnapshotApprovalEvent signs retries and flush dispatches due delive
     retryBaseMs: 1_000,
     retryMaxDelayMs: 5_000,
     autoFlushMs: null,
-    retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000,
+    retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
   };
   try {
     const record = makeRecord();
@@ -1150,7 +1158,7 @@ test('deliverSnapshotApprovalEvent signs retries and flush dispatches due delive
     const deadEntry = await deliverSnapshotApprovalEvent(
       outbox,
       notify,
-      { maxAttempts: 2, retryBaseMs: 10, retryMaxDelayMs: 100, autoFlushMs: null, retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000 },
+      { maxAttempts: 2, retryBaseMs: 10, retryMaxDelayMs: 100, autoFlushMs: null, retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES },
       'expired',
       makeRecord({ approvalId: 'a3' }),
     );
@@ -1159,7 +1167,7 @@ test('deliverSnapshotApprovalEvent signs retries and flush dispatches due delive
     const deadFlush = await flushSnapshotApprovalOutbox(
       outbox,
       notify,
-      { maxAttempts: 2, retryBaseMs: 10, retryMaxDelayMs: 100, autoFlushMs: null, retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000 },
+      { maxAttempts: 2, retryBaseMs: 10, retryMaxDelayMs: 100, autoFlushMs: null, retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES },
       'acme',
     );
     assert.deepEqual(deadFlush, { attempted: 1, delivered: 0, retried: 0, dead: 1 });
@@ -1169,7 +1177,7 @@ test('deliverSnapshotApprovalEvent signs retries and flush dispatches due delive
     const replayed = await replaySnapshotApprovalOutboxDelivery(
       outbox,
       notify,
-      { maxAttempts: 2, retryBaseMs: 10, retryMaxDelayMs: 100, autoFlushMs: null, retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000 },
+      { maxAttempts: 2, retryBaseMs: 10, retryMaxDelayMs: 100, autoFlushMs: null, retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES },
       'acme',
       'd3',
     );
@@ -1225,7 +1233,7 @@ test('deliverSnapshotApprovalEvent signs retries and flush dispatches due delive
     const retryFlush = await flushSnapshotApprovalOutbox(
       outbox,
       notifyOptions(hook.url, null, 1_000, 1),
-      { maxAttempts: 3, retryBaseMs: 10, retryMaxDelayMs: 100, autoFlushMs: null, retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000 },
+      { maxAttempts: 3, retryBaseMs: 10, retryMaxDelayMs: 100, autoFlushMs: null, retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES },
       'acme',
     );
     assert.equal(retryFlush.attempted, 0);
@@ -1233,7 +1241,7 @@ test('deliverSnapshotApprovalEvent signs retries and flush dispatches due delive
     const deferred = await flushSnapshotApprovalOutbox(
       outbox,
       notifyOptions(hook.url, null, 1_000, 1),
-      { maxAttempts: 3, retryBaseMs: 10, retryMaxDelayMs: 100, autoFlushMs: null, retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000 },
+      { maxAttempts: 3, retryBaseMs: 10, retryMaxDelayMs: 100, autoFlushMs: null, retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES },
       'acme',
     );
     assert.equal(deferred.attempted, 1);
@@ -1297,7 +1305,7 @@ test('SnapshotApprovalOutbox jitters retry delays deterministically', () => {
     retryBaseMs: 1_000,
     retryMaxDelayMs: 5_000,
     autoFlushMs: null,
-    retryJitterPercent: 20, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000,
+    retryJitterPercent: 20, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
   };
   const first = outbox.recordAttempt(
     attemptInput({ ok: false, status: 500, error: 'HTTP 500', policy: jitterPolicy }),
@@ -1328,7 +1336,7 @@ test('SnapshotApprovalOutbox jitters retry delays deterministically', () => {
         retryBaseMs: 4_000,
         retryMaxDelayMs: 5_000,
         autoFlushMs: null,
-        retryJitterPercent: 50, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000,
+        retryJitterPercent: 50, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
       },
     }),
   );
@@ -1352,7 +1360,7 @@ test('SnapshotApprovalOutbox jitters retry delays deterministically', () => {
         retryBaseMs: 1_000,
         retryMaxDelayMs: 5_000,
         autoFlushMs: null,
-        retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000,
+        retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
       },
     }),
   );
@@ -1376,7 +1384,7 @@ test('SnapshotApprovalOutbox jitters retry delays deterministically', () => {
               retryBaseMs: 1_000,
               retryMaxDelayMs: 5_000,
               autoFlushMs: null,
-              retryJitterPercent: 10, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000,
+              retryJitterPercent: 10, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
             },
           }),
         ),
@@ -1396,7 +1404,7 @@ test('flushDueSnapshotApprovalOutbox drains due deliveries across tenants in id 
     retryBaseMs: 1_000,
     retryMaxDelayMs: 5_000,
     autoFlushMs: 50,
-    retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000,
+    retryJitterPercent: 0, breakerFailureThreshold: 3, breakerCooldownMs: 30_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
   });
   try {
     const acme = makeRecord({ tenant: 'acme', approvalId: 'a1' });
@@ -1459,7 +1467,7 @@ test('SnapshotApprovalOutbox routes deliveries per endpoint and opens circuit br
     autoFlushMs: null,
     retryJitterPercent: 0,
     breakerFailureThreshold: 2,
-    breakerCooldownMs: 5_000, claimLeaseMs: 60_000,
+    breakerCooldownMs: 5_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
   });
   const notify: ResolvedSnapshotApprovalNotifyOptions = Object.freeze({
     url: primaryHook.url,
@@ -1642,7 +1650,7 @@ test('SnapshotApprovalOutbox persists breakers and reads legacy schema 1 documen
     autoFlushMs: null,
     retryJitterPercent: 0,
     breakerFailureThreshold: 1,
-    breakerCooldownMs: 5_000, claimLeaseMs: 60_000,
+    breakerCooldownMs: 5_000, claimLeaseMs: 60_000, deliveryTtlMs: null, eventPriorities: DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
   });
   const notify: ResolvedSnapshotApprovalNotifyOptions = Object.freeze({
     url: hook.url,
@@ -1813,6 +1821,7 @@ test('SnapshotApprovalOutbox claims in-flight deliveries and reports tenant metr
     pending: 2,
     delivered: 0,
     dead: 0,
+    expired: 0,
     due: 2,
     inFlight: 1,
     latency: null,
@@ -1823,6 +1832,7 @@ test('SnapshotApprovalOutbox claims in-flight deliveries and reports tenant metr
     pending: 1,
     delivered: 0,
     dead: 0,
+    expired: 0,
     due: 1,
     inFlight: 0,
     latency: null,
@@ -1857,6 +1867,7 @@ test('SnapshotApprovalOutbox claims in-flight deliveries and reports tenant metr
     pending: 0,
     delivered: 2,
     dead: 1,
+    expired: 0,
     due: 0,
     inFlight: 0,
     latency: { minMs: 500, maxMs: 1_000, averageMs: 750 },
@@ -1887,6 +1898,7 @@ test('concurrent flushes claim due deliveries once and skip stale snapshots', as
       pending: 0,
       delivered: 2,
       dead: 0,
+      expired: 0,
       due: 0,
       inFlight: 0,
       latency: { minMs: 0, maxMs: 0, averageMs: 0 },
@@ -2057,14 +2069,14 @@ test('enqueueSnapshotApprovalEventToEndpoints queues without sending and concurr
   const outbox = new SnapshotApprovalOutbox({ nowMs: () => BASE_MS });
   const record = makeRecord();
   try {
-    const queued = enqueueSnapshotApprovalEventToEndpoints(outbox, notify, 'requested', record);
+    const queued = enqueueSnapshotApprovalEventToEndpoints(outbox, notify, POLICY, 'requested', record);
     assert.deepEqual(
       queued.map((item) => [item.endpointId, item.entry.deliveryId]),
       [['default', 'd1']],
     );
     assert.equal(hook.received.length, 0);
-    assert.deepEqual(enqueueSnapshotApprovalEventToEndpoints(outbox, narrow, 'requested', record), []);
-    const queuedBoth = enqueueSnapshotApprovalEventToEndpoints(outbox, notify, 'completed', record);
+    assert.deepEqual(enqueueSnapshotApprovalEventToEndpoints(outbox, narrow, POLICY, 'requested', record), []);
+    const queuedBoth = enqueueSnapshotApprovalEventToEndpoints(outbox, notify, POLICY, 'completed', record);
     assert.deepEqual(
       queuedBoth.map((item) => [item.endpointId, item.entry.deliveryId]),
       [['default', 'd2'], ['ops', 'd3']],
@@ -2135,6 +2147,476 @@ test('enqueueSnapshotApprovalEventToEndpoints queues without sending and concurr
       400,
     );
     assert.equal(DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_MAX_CONCURRENT, 4);
+  } finally {
+    await hook.close();
+  }
+});
+
+test('parseSnapshotApprovalsOptions resolves outbox delivery ttl and event priorities', () => {
+  assert.deepEqual([...SNAPSHOT_APPROVAL_OUTBOX_PRIORITIES], ['low', 'normal', 'high']);
+  assert.equal(DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_PRIORITY, 'normal');
+  const base = parseSnapshotApprovalsOptions({
+    notify: { url: 'http://127.0.0.1:1/hook' },
+    outbox: {},
+  }).outbox;
+  assert.equal(base?.deliveryTtlMs, null);
+  assert.deepEqual(base?.eventPriorities, DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES);
+  assert.deepEqual(Object.keys(base?.eventPriorities ?? {}), [...SNAPSHOT_APPROVAL_NOTIFY_EVENTS]);
+  assert.equal(
+    parseSnapshotApprovalsOptions({
+      notify: { url: 'http://127.0.0.1:1/hook' },
+      outbox: { deliveryTtlMs: null },
+    }).outbox?.deliveryTtlMs,
+    null,
+  );
+  assert.equal(
+    parseSnapshotApprovalsOptions({
+      notify: { url: 'http://127.0.0.1:1/hook' },
+      outbox: { deliveryTtlMs: MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS },
+    }).outbox?.deliveryTtlMs,
+    MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS,
+  );
+  assert.equal(
+    parseSnapshotApprovalsOptions({
+      notify: { url: 'http://127.0.0.1:1/hook' },
+      outbox: { deliveryTtlMs: MAX_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS },
+    }).outbox?.deliveryTtlMs,
+    MAX_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS,
+  );
+  for (const deliveryTtlMs of [
+    MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS - 1,
+    MAX_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS + 1,
+    'x',
+    1.5,
+  ]) {
+    expectConfigError(
+      () =>
+        parseSnapshotApprovalsOptions({
+          notify: { url: 'http://127.0.0.1:1/hook' },
+          outbox: { deliveryTtlMs },
+        }),
+      'snapshotApprovals.outbox.deliveryTtlMs',
+    );
+  }
+  const prioritized = parseSnapshotApprovalsOptions({
+    notify: { url: 'http://127.0.0.1:1/hook' },
+    outbox: { eventPriorities: { completed: 'high', reminder: 'low', failed: 'normal' } },
+  }).outbox;
+  assert.deepEqual(prioritized?.eventPriorities, {
+    ...DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
+    completed: 'high',
+    reminder: 'low',
+  });
+  for (const eventPriorities of ['x', [], null, 5]) {
+    expectConfigError(
+      () =>
+        parseSnapshotApprovalsOptions({
+          notify: { url: 'http://127.0.0.1:1/hook' },
+          outbox: { eventPriorities },
+        }),
+      'snapshotApprovals.outbox.eventPriorities',
+    );
+  }
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        notify: { url: 'http://127.0.0.1:1/hook' },
+        outbox: { eventPriorities: { requested: 'high', unknown: 'high' } },
+      }),
+    'snapshotApprovals.outbox.eventPriorities',
+  );
+  for (const priority of ['urgent', '', 5, null]) {
+    expectConfigError(
+      () =>
+        parseSnapshotApprovalsOptions({
+          notify: { url: 'http://127.0.0.1:1/hook' },
+          outbox: { eventPriorities: { completed: priority } },
+        }),
+      'snapshotApprovals.outbox.eventPriorities.completed',
+    );
+  }
+});
+
+test('SnapshotApprovalOutbox orders due deliveries by priority and expires overdue entries', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-outbox-priority-'));
+  try {
+    const file = join(root, SNAPSHOT_APPROVAL_OUTBOX_FILE);
+    let clockMs = BASE_MS;
+    const outbox = new SnapshotApprovalOutbox({ file, nowMs: () => clockMs });
+    const low = outbox.enqueue(enqueueInput({ priority: 'low' }));
+    const normal = outbox.enqueue(enqueueInput());
+    const high = outbox.enqueue(enqueueInput({ priority: 'high' }));
+    const highSecond = outbox.enqueue(enqueueInput({ priority: 'high' }));
+    const expiring = outbox.enqueue(
+      enqueueInput({ ttlMs: MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS }),
+    );
+    assert.equal(low.priority, 'low');
+    assert.equal(normal.priority, 'normal');
+    assert.equal(normal.expiresAt, null);
+    assert.equal(normal.expiredAt, null);
+    assert.equal(expiring.priority, 'normal');
+    assert.equal(expiring.expiresAt, iso(MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS));
+    assert.equal(expiring.expiredAt, null);
+    assert.deepEqual(
+      outbox.due('acme').map((entry) => entry.deliveryId),
+      ['d3', 'd4', 'd2', 'd5', 'd1'],
+    );
+    assert.deepEqual(
+      outbox.dueAll().map((entry) => entry.deliveryId),
+      ['d3', 'd4', 'd2', 'd5', 'd1'],
+    );
+    expectSyncError(
+      () => outbox.enqueue(enqueueInput({ priority: 'urgent' as unknown as 'high' })),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+    for (const ttlMs of [
+      MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS - 1,
+      MAX_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS + 1,
+      'x' as unknown as number,
+      1.5,
+    ]) {
+      expectSyncError(
+        () => outbox.enqueue(enqueueInput({ ttlMs })),
+        'E_VALIDATION_FAILED',
+        400,
+      );
+    }
+
+    clockMs = BASE_MS + MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS;
+    const expired = outbox.get('acme', 'd5');
+    assert.equal(expired?.state, 'expired');
+    assert.equal(expired?.expiredAt, iso(MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS));
+    assert.equal(expired?.nextAttemptAt, null);
+    assert.equal(expired?.attempts, 0);
+    assert.deepEqual(
+      outbox.due('acme').map((entry) => entry.deliveryId),
+      ['d3', 'd4', 'd2', 'd1'],
+    );
+    assert.equal(outbox.claim('acme', 'd5'), null);
+    expectSyncError(
+      () => outbox.recordAttempt(attemptInput({ deliveryId: 'd5' })),
+      'E_SNAPSHOT_APPROVAL_OUTBOX_STATE',
+      409,
+    );
+    assert.deepEqual(outbox.metrics('acme'), {
+      total: 5,
+      pending: 4,
+      delivered: 0,
+      dead: 0,
+      expired: 1,
+      due: 4,
+      inFlight: 0,
+      latency: null,
+      oldestPendingAgeMs: MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS,
+    });
+    assert.deepEqual(
+      outbox.page('acme', { state: 'expired' }).deliveries.map((entry) => entry.deliveryId),
+      ['d5'],
+    );
+    assert.deepEqual(
+      outbox.page('acme', { priority: 'high' }).deliveries.map((entry) => entry.deliveryId),
+      ['d3', 'd4'],
+    );
+    assert.deepEqual(
+      outbox.page('acme', { priority: 'low' }).deliveries.map((entry) => entry.deliveryId),
+      ['d1'],
+    );
+    expectSyncError(
+      () => outbox.page('acme', { priority: 'urgent' as unknown as 'high' }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+    const stored = JSON.parse(readFileSync(file, 'utf8')) as {
+      schema: number;
+      entries: Array<Record<string, unknown>>;
+    };
+    assert.equal(stored.schema, SNAPSHOT_APPROVAL_OUTBOX_SCHEMA);
+    const storedExpired = stored.entries.find((entry) => entry['deliveryId'] === 'd5');
+    assert.equal(storedExpired?.['state'], 'expired');
+    assert.equal(storedExpired?.['expiredAt'], iso(MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS));
+    assert.equal(storedExpired?.['expiresAt'], iso(MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS));
+    const reloaded = new SnapshotApprovalOutbox({ file, nowMs: () => clockMs });
+    assert.equal(reloaded.get('acme', 'd5')?.state, 'expired');
+    assert.equal(reloaded.get('acme', 'd3')?.priority, 'high');
+
+    const replayed = outbox.replay('acme', 'd5', undefined, 2_000);
+    assert.equal(replayed.state, 'pending');
+    assert.equal(replayed.attempts, 0);
+    assert.equal(replayed.expiredAt, null);
+    assert.equal(replayed.expiresAt, iso(MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS + 2_000));
+    assert.equal(outbox.metrics('acme').expired, 0);
+    expectSyncError(
+      () => outbox.replay('acme', 'd1', undefined, 999),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+    clockMs = BASE_MS + MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS + 2_000;
+    assert.equal(outbox.get('acme', 'd5')?.state, 'expired');
+    const forever = outbox.replay('acme', 'd5');
+    assert.equal(forever.state, 'pending');
+    assert.equal(forever.expiresAt, null);
+    assert.equal(forever.expiredAt, null);
+    assert.equal(outbox.get('acme', 'd5')?.state, 'pending');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SnapshotApprovalOutbox loads schema 2 documents without priority and expiry fields', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-outbox-schema2-'));
+  try {
+    const file = join(root, SNAPSHOT_APPROVAL_OUTBOX_FILE);
+    const legacyEntry: Record<string, unknown> = validEntry();
+    delete legacyEntry['priority'];
+    delete legacyEntry['expiresAt'];
+    delete legacyEntry['expiredAt'];
+    writeFileSync(
+      file,
+      JSON.stringify({ schema: 2, nextSequence: 2, entries: [legacyEntry], breakers: [] }),
+      { mode: 0o600 },
+    );
+    const outbox = new SnapshotApprovalOutbox({ file, nowMs: () => BASE_MS });
+    const loaded = outbox.get('acme', 'd1');
+    assert.equal(loaded?.priority, 'normal');
+    assert.equal(loaded?.expiresAt, null);
+    assert.equal(loaded?.expiredAt, null);
+    outbox.enqueue(enqueueInput({ approvalId: 'a2' }));
+    const stored = JSON.parse(readFileSync(file, 'utf8')) as {
+      schema: number;
+      entries: Array<Record<string, unknown>>;
+    };
+    assert.equal(stored.schema, SNAPSHOT_APPROVAL_OUTBOX_SCHEMA);
+    assert.equal(stored.entries[0]?.['priority'], 'normal');
+    assert.equal(stored.entries[0]?.['expiresAt'], null);
+    assert.equal(stored.entries[0]?.['expiredAt'], null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SnapshotApprovalOutbox rejects invalid priority expiry and expired documents', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-outbox-invalid-priority-'));
+  try {
+    const file = join(root, SNAPSHOT_APPROVAL_OUTBOX_FILE);
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ['invalid priority', validEntry({ priority: 'urgent' })],
+      ['invalid expiresAt type', validEntry({ expiresAt: 5 })],
+      ['expiresAt before createdAt', validEntry({ expiresAt: iso(-1) })],
+      ['pending with expiredAt', validEntry({ expiredAt: BASE_ISO })],
+      [
+        'delivered with expiredAt',
+        validEntry({
+          state: 'delivered',
+          attempts: 1,
+          nextAttemptAt: null,
+          deliveredAt: BASE_ISO,
+          expiredAt: BASE_ISO,
+        }),
+      ],
+      ['expired without expiredAt', validEntry({ state: 'expired', nextAttemptAt: null })],
+      [
+        'expiredAt before createdAt',
+        validEntry({
+          state: 'expired',
+          nextAttemptAt: null,
+          expiresAt: BASE_ISO,
+          expiredAt: iso(-1),
+        }),
+      ],
+      [
+        'expiredAt before expiresAt',
+        validEntry({
+          state: 'expired',
+          nextAttemptAt: null,
+          expiresAt: iso(5_000),
+          expiredAt: iso(4_999),
+        }),
+      ],
+      [
+        'expired with nextAttemptAt',
+        validEntry({
+          state: 'expired',
+          nextAttemptAt: BASE_ISO,
+          expiredAt: BASE_ISO,
+        }),
+      ],
+      [
+        'expired with deliveredAt',
+        validEntry({
+          state: 'expired',
+          nextAttemptAt: null,
+          deliveredAt: BASE_ISO,
+          expiredAt: BASE_ISO,
+        }),
+      ],
+      [
+        'dead with expiredAt',
+        validEntry({
+          state: 'dead',
+          attempts: 1,
+          nextAttemptAt: null,
+          expiredAt: BASE_ISO,
+        }),
+      ],
+      ['invalid expiredAt type', validEntry({ expiredAt: 5 })],
+    ];
+    for (const [label, entry] of cases) {
+      writeFileSync(file, JSON.stringify(validDoc([entry])), { mode: 0o600 });
+      const error = expectSyncError(
+        () => new SnapshotApprovalOutbox({ file, nowMs: () => BASE_MS }),
+        'E_SNAPSHOT_APPROVAL_OUTBOX_STORE_CORRUPT',
+      );
+      assert.ok(error.message.length > 0, label);
+    }
+    const validExpired = validEntry({
+      state: 'expired',
+      nextAttemptAt: null,
+      expiresAt: iso(5_000),
+      expiredAt: iso(5_000),
+    });
+    writeFileSync(file, JSON.stringify(validDoc([validExpired])), { mode: 0o600 });
+    const loaded = new SnapshotApprovalOutbox({ file, nowMs: () => BASE_MS });
+    assert.equal(loaded.get('acme', 'd1')?.state, 'expired');
+    assert.equal(loaded.get('acme', 'd1')?.expiredAt, iso(5_000));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SnapshotApprovalOutbox rolls back expiry transitions when the write fails', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-outbox-expiry-rollback-'));
+  try {
+    const file = join(root, SNAPSHOT_APPROVAL_OUTBOX_FILE);
+    let clockMs = BASE_MS;
+    const outbox = new SnapshotApprovalOutbox({ file, nowMs: () => clockMs });
+    outbox.enqueue(enqueueInput({ ttlMs: MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS }));
+    outbox.enqueue(enqueueInput({ ttlMs: MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS }));
+    clockMs = BASE_MS + MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS;
+    rmSync(root, { recursive: true, force: true });
+    expectSyncError(
+      () => outbox.metrics('acme'),
+      'E_SNAPSHOT_APPROVAL_OUTBOX_STORE_FAILED',
+    );
+    expectSyncError(
+      () => outbox.due('acme'),
+      'E_SNAPSHOT_APPROVAL_OUTBOX_STORE_FAILED',
+    );
+    expectSyncError(
+      () => outbox.get('acme', 'd1'),
+      'E_SNAPSHOT_APPROVAL_OUTBOX_STORE_FAILED',
+    );
+    const inMemory = new SnapshotApprovalOutbox({ nowMs: () => BASE_MS });
+    inMemory.enqueue(enqueueInput({ ttlMs: MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS }));
+    const brokenClock = new SnapshotApprovalOutbox({ nowMs: () => BASE_MS });
+    brokenClock.enqueue(enqueueInput({ ttlMs: MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS }));
+    assert.equal(brokenClock.get('acme', 'd1')?.state, 'pending');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('approval deliveries apply policy priorities expiry and expire before sending', async () => {
+  const hook = await startWebhook(200);
+  try {
+    const ttl = MIN_SNAPSHOT_APPROVAL_OUTBOX_DELIVERY_TTL_MS;
+    const policy: ResolvedSnapshotApprovalOutboxOptions = {
+      ...POLICY,
+      deliveryTtlMs: ttl,
+      eventPriorities: {
+        ...DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_EVENT_PRIORITIES,
+        completed: 'high',
+        reminder: 'low',
+      },
+    };
+    const notify = notifyOptions(hook.url, null, 2_000, 1);
+    let clockMs = BASE_MS;
+    const outbox = new SnapshotApprovalOutbox({ nowMs: () => clockMs });
+    const record = makeRecord();
+    const queuedRequested = enqueueSnapshotApprovalEventToEndpoints(
+      outbox,
+      notify,
+      policy,
+      'requested',
+      record,
+    );
+    assert.equal(queuedRequested[0]?.entry.priority, 'normal');
+    assert.equal(queuedRequested[0]?.entry.expiresAt, iso(ttl));
+    const queuedCompleted = enqueueSnapshotApprovalEventToEndpoints(
+      outbox,
+      notify,
+      policy,
+      'completed',
+      record,
+    );
+    assert.equal(queuedCompleted[0]?.entry.priority, 'high');
+    const queuedReminder = enqueueSnapshotApprovalEventToEndpoints(
+      outbox,
+      notify,
+      policy,
+      'reminder',
+      record,
+    );
+    assert.equal(queuedReminder[0]?.entry.priority, 'low');
+    assert.deepEqual(
+      outbox.due('acme').map((entry) => entry.deliveryId),
+      ['d2', 'd1', 'd3'],
+    );
+    assert.deepEqual(await flushSnapshotApprovalOutbox(outbox, notify, policy, 'acme'), {
+      attempted: 3,
+      delivered: 3,
+      retried: 0,
+      dead: 0,
+    });
+    assert.deepEqual(
+      hook.received.map((item) => item.headers['x-nova-event']),
+      ['completed', 'requested', 'reminder'],
+    );
+
+    const queuedExpire = enqueueSnapshotApprovalEventToEndpoints(
+      outbox,
+      notify,
+      policy,
+      'requested',
+      record,
+    );
+    const expiringId = queuedExpire[0]!.entry.deliveryId;
+    clockMs = BASE_MS + ttl;
+    const attempt = await attemptSnapshotApprovalDelivery(
+      outbox,
+      notify,
+      policy,
+      'acme',
+      expiringId,
+    );
+    assert.equal(attempt.entry.state, 'expired');
+    assert.equal(attempt.notification.delivered, false);
+    assert.equal(attempt.notification.attempts, 0);
+    assert.equal(attempt.notification.error, `delivery ${expiringId} expired`);
+    assert.equal(hook.received.length, 3);
+
+    const replayed = await replaySnapshotApprovalOutboxDelivery(
+      outbox,
+      notify,
+      policy,
+      'acme',
+      expiringId,
+    );
+    assert.equal(replayed.delivery.state, 'delivered');
+    assert.equal(replayed.delivery.expiredAt, null);
+    assert.equal(replayed.delivery.expiresAt, iso(ttl * 2));
+    assert.equal(hook.received.length, 4);
+
+    const delivered = await deliverSnapshotApprovalEvent(
+      outbox,
+      notify,
+      policy,
+      'completed',
+      record,
+    );
+    assert.equal(delivered.entry.priority, 'high');
+    assert.equal(delivered.entry.expiresAt, iso(ttl * 2));
+    assert.equal(delivered.entry.state, 'delivered');
   } finally {
     await hook.close();
   }
