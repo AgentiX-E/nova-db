@@ -13005,6 +13005,52 @@ document faces over committed ontology records, with an `ontology` startup block
   D-O3 gates, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
   publication also remain open.
 
+## D-N7t corrections (storage activity queue byte defaults and Prometheus metrics)
+
+- **Scope.** `packages/node/src/http/storage-events.ts` adds `STORAGE_EVENT_METRICS_FORMATS`
+  (`json`, `prometheus`), `STORAGE_EVENT_METRICS_QUERY_KEYS` (`format`),
+  `parseStorageEventMetricsFormat`, `formatStorageEventMetricsPrometheus`,
+  `validateStorageEventStreamQueueMaxBytes`, the `StorageEventMetricsFormat` type and the
+  `StorageEventStreamRequestDefaults` type; `parseStorageEventStreamRequest` accepts an optional third
+  defaults argument. `packages/node/src/config.ts` and `packages/specs/src/core/config.ts` add
+  `limits.storageEventStreamQueueMaxBytes`; `packages/node/src/http/server.ts` adds the
+  `storageEvents.queueMaxBytes` option, passes the resolved default into the stream parser and serves
+  `format=prometheus` from `GET /snapshots/events/metrics`; `index.ts` re-exports the new surface.
+- **Semantics and boundaries.** `limits.storageEventStreamQueueMaxBytes` defaults to `0` (frame-count
+  bound only) or accepts 256..4194304; 1..255 and values above the maximum raise `ConfigError`. The
+  server option is validated by `validateStorageEventStreamQueueMaxBytes` during construction and an
+  invalid value raises `E_VALIDATION_FAILED`. A stream request that omits `queueMaxBytes` uses the
+  resolved default; an explicit `queueMaxBytes` (including `0`, which disables the byte bound) still wins,
+  and an invalid default passed directly to `parseStorageEventStreamRequest` raises
+  `E_VALIDATION_FAILED`. `GET /snapshots/events/metrics` keeps `format=json` as the default envelope and
+  answers `format=prometheus` with `text/plain; version=0.0.4; charset=utf-8`; the text exposes
+  `novadb_storage_event_streams_opened_total`, `novadb_storage_event_streams_active` (gauge),
+  `novadb_storage_event_streams_closed_total{reason="max_events|timeout|slow_consumer|disconnect"}`,
+  `novadb_storage_event_stream_dropped_frames_total` and
+  `novadb_storage_event_stream_dropped_bytes_total`, always emitting every close-reason series and ending
+  with a newline. Unknown formats, empty values and unknown query keys answer 400 `E_VALIDATION_FAILED`.
+  The journal remains single-node, un-replicated and without a cross-process writer lock; there is no
+  measurement-side logic.
+- **Tests.** `storage-events.test.ts` reports 24 tests, adding `format` parsing and rejection plus exact
+  Prometheus exposition text (all counters, labels, zero values and trailing newline) and stream request
+  defaults, explicit override, explicit zero and invalid-default rejection. `storage-events-http.test.ts`
+  reports 11 tests, adding an invalid server-option rejection and a default-bounded stream, and extending
+  the real-server metrics test with `format=prometheus` content type and values before and after
+  frame-budget and disconnect closes plus 400 for an invalid format. `config.test.ts` reports 18 tests
+  with `limits.storageEventStreamQueueMaxBytes` bounds (255, 4194305, 0, 256 and 4194304). `npm run verify`
+  exits 0 with **1967** tests (1966 pass, 1 `psql` skip, 0 fail), 191/191 files at or above 95 percent on
+  all four dimensions (150 at 100 percent; `storage-events.ts` 100/100/100/100, `server.ts`
+  99.52/99.52/100/98.39, `config.ts` 100/100/100/100), total lines 99.85 / statements 99.85 / functions
+  99.95 / branches 99.38 percent, lint 460 modules clean, layout gate 11 packages with zero deviations and
+  docs gate OK.
+- **Honest remaining.** The journal is still single-node, un-replicated and without a cross-process writer
+  lock; NATS-style token-segmented topic matching (`.`-separated `*`/`>`), durable job ids and retry
+  timelines, and remaining D-O3 gates remain open. Cross-node nonce caching, KMS/HSM key custody,
+  OIDC/SAML/SCIM directories, multi-stage approvals, ticket/IM adapters, schedule editing, WAL archiving
+  and point-in-time restore, protocol object-store multipart/conditional PUT, zstd/CDC benchmarks,
+  real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm publication also
+  remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
