@@ -13085,6 +13085,62 @@ document faces over committed ontology records, with an `ontology` startup block
   benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
   publication remain open.
 
+## D-N7w corrections (automatic exponential backoff retry scheduling for snapshot schedules)
+
+- **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
+  document to schema 3 with readable schemas `[1, 2, 3]`; schema 1 and 2 documents load with
+  `retryPolicy: null` and `nextRetryAt: null` and are rewritten as schema 3 on the next mutation.
+  It adds `SnapshotScheduleRetryPolicy`, `SnapshotScheduleDueRetry`,
+  `MIN/MAX_SNAPSHOT_SCHEDULE_RETRY_MAX_RETRIES` (1/9),
+  `MIN/MAX_SNAPSHOT_SCHEDULE_RETRY_BASE_DELAY_SECONDS` (1/3600),
+  `MIN/MAX_SNAPSHOT_SCHEDULE_RETRY_MAX_DELAY_SECONDS` (1/86400), the optional `retryPolicy` field on
+  `SnapshotScheduleCreateRequest` and `SnapshotSchedule`, the `nextRetryAt` field on
+  `SnapshotScheduleJob`, the `auto` trigger, `snapshotScheduleRetryDelayMs`,
+  `SnapshotScheduleCatalog.dueRetries`, and `nextRetryAt` on `SnapshotScheduleRunResult`.
+  `POST /snapshots/schedules` validates the optional closed `{ maxRetries, baseDelaySeconds,
+  maxDelaySeconds }` policy (`maxDelaySeconds >= baseDelaySeconds`, omitted or `null` disables
+  automatic retry). `index.ts` re-exports the new surface. Workbench adds
+  `#storage-action-retry-max`, `#storage-action-retry-base-seconds`,
+  `#storage-action-retry-max-delay-seconds`, a `Retry policy` table column and a `next retry`
+  suffix in schedule job rows.
+- **Semantics and boundaries.** The backoff delay is
+  `min(maxDelaySeconds * 1000, baseDelaySeconds * 1000 * 2^(attempt - 1))` milliseconds measured
+  from `finishedAt`. A failed job under a policy with `attempt <= maxRetries` records
+  `nextRetryAt`; `dueRetries(nowMs, tenant?)` lists pending jobs at or before `nowMs` ordered by
+  due time and job id. Ticks and the background timer execute due schedules first and then due
+  automatic retries as `trigger: "auto"` jobs (`attempt + 1`, `retryOf` set), skipping a parent
+  that is no longer retryable after a concurrent manual retry. Retry and automatic retry jobs
+  clear the parent's `nextRetryAt` and leave the schedule's `nextRunAt`, `lastRunAt`, `lastStatus`
+  and `lastSnapshotId` untouched, preserving `nextRunAt > lastRunAt`. Deleting a schedule cascades
+  its jobs and therefore pending retries. Loading rejects malformed retry policies, pending
+  retries on non-failed jobs, pending retries without a policy or beyond `maxRetries`, pending
+  retries with a child, equal duplicate job ids, or a `nextRetryAt` that disagrees with the
+  computed backoff with `E_SNAPSHOT_SCHEDULE_STATE_CORRUPT`.
+- **Tests.** `storage-snapshot-schedules.test.ts` reports 15 tests, adding retry backoff caps and
+  attempt validation, exponential automatic retry chains with `dueRetries` filtering and parent
+  clearing, schema 2 migration and a corrupt pending-retry matrix.
+  `storage-snapshot-schedules-http.test.ts` reports 7 tests, adding a real HTTP test for policy
+  creation, 10 s/15 s capped backoff, manual retry cancelling a pending automatic retry,
+  tenant-scoped ticks, restart persistence of a pending retry and retry exhaustion.
+  `workbench-storage-browser.test.ts` reports 7 tests: the schedule form creates a policy-bearing
+  schedule, the schedules table renders it and the failed job timeline shows `next retry` before
+  the manual retry clears it, with zero axe violations and zero page errors. `npm run verify`
+  exits 0 with **1978** tests (1977 pass, 1 `psql` skip, 0 fail), 191/191 files at or above 95
+  percent on all four dimensions (150 at 100 percent; `storage-snapshot-schedules.ts`
+  100/100/100/100, `server.ts` 99.23/99.23/100/98.21), total lines 99.83 / statements 99.83 /
+  functions 99.95 / branches 99.38 percent, lint 460 modules clean, layout gate 11 packages with
+  zero deviations and docs gate OK.
+- **Honest remaining.** Automatic retries are still driven by ticks in a single node with no
+  cross-node job ledger replication or cross-process write lock; manual retry remains allowed up
+  to the global 10-attempt cap independent of the policy, there is no explicit cancel endpoint
+  beyond manual retry or schedule deletion, jobs have no per-trigger concurrency policy, and job
+  history is not cursor paginated. Cross-node activity replication, persistent engine job
+  ids/retry timelines, cross-node nonce caching, KMS/HSM key custody, OIDC/SAML/SCIM directories,
+  multi-stage approvals, ticket/IM adapters, schedule editing, WAL archiving and point-in-time
+  restore, protocol object-store multipart/conditional PUT, zstd/CDC benchmarks, real-endpoint
+  ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm publication remain
+  open.
+
 ## D-N7v corrections (durable snapshot schedule jobs and retry timeline)
 
 - **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` adds
