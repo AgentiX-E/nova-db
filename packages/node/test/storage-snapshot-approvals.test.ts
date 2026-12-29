@@ -1,24 +1,40 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash, createHmac } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ConfigError, NovaError } from '../src/errors.ts';
 import {
+  DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
+  DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+  DEFAULT_SNAPSHOT_APPROVAL_QUORUM,
   DEFAULT_SNAPSHOT_APPROVAL_TTL_MS,
+  MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
+  MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+  MAX_SNAPSHOT_APPROVAL_QUORUM,
   MAX_SNAPSHOT_APPROVAL_TTL_MS,
   MAX_SNAPSHOT_APPROVALS,
+  MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
   MIN_SNAPSHOT_APPROVAL_TTL_MS,
   SNAPSHOT_APPROVALS_FILE,
   SNAPSHOT_APPROVALS_SCHEMA,
+  SNAPSHOT_APPROVAL_NOTIFY_DELIVERY_HEADER,
+  SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER,
+  SNAPSHOT_APPROVAL_NOTIFY_SIGNATURE_HEADER,
+  SNAPSHOT_APPROVAL_NOTIFY_SECRET_MAX_LENGTH,
   SnapshotApprovalCatalog,
   assertSnapshotApprovalDecider,
+  dispatchSnapshotApprovalNotification,
   parseSnapshotApprovalDecideBody,
   parseSnapshotApprovalsOptions,
   projectSnapshotApproval,
   snapshotApprovalFailure,
   snapshotApprovalRequestDigest,
+  type ResolvedSnapshotApprovalNotifyOptions,
   type SnapshotApprovalDecideInput,
+  type SnapshotApprovalNotifyEvent,
   type SnapshotApprovalRecord,
   type SnapshotApprovalsOptions,
   type SnapshotApprovalSettlement,
@@ -107,6 +123,23 @@ function validRecord(overrides: Record<string, unknown> = {}): Record<string, un
 
 function validDoc(records: unknown[]): Record<string, unknown> {
   return { schema: 1, nextSequence: 2, approvals: records };
+}
+
+function validVote(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { principal: 'ops@acme', reason: 'checked', decidedAt: BASE_ISO, ...overrides };
+}
+
+function validRecordV2(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    ...validRecord(),
+    requiredApprovals: 1,
+    votes: [],
+    ...overrides,
+  };
+}
+
+function validDocV2(records: unknown[], nextSequence = 2): Record<string, unknown> {
+  return { schema: 2, nextSequence, approvals: records };
 }
 
 test('parseSnapshotApprovalDecideBody validates the closed decide body', () => {
@@ -219,6 +252,603 @@ test('parseSnapshotApprovalsOptions resolves defaults and validates bounds', () 
   );
 });
 
+test('parseSnapshotApprovalsOptions resolves quorum and webhook options', () => {
+  const defaults = parseSnapshotApprovalsOptions(undefined);
+  assert.equal(defaults.requiredApprovals, DEFAULT_SNAPSHOT_APPROVAL_QUORUM);
+  assert.equal(defaults.notify, null);
+  const resolved = parseSnapshotApprovalsOptions({
+    operations: ['restore'],
+    approvers: ['ops@acme', 'lead@acme'],
+    requiredApprovals: 2,
+    notify: {
+      url: 'http://127.0.0.1:9/hook',
+      secret: 'shared-secret',
+      timeoutMs: MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+      maxAttempts: 1,
+    },
+  });
+  assert.equal(resolved.requiredApprovals, 2);
+  assert.deepEqual(resolved.notify, {
+    url: 'http://127.0.0.1:9/hook',
+    secret: 'shared-secret',
+    timeoutMs: MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+    maxAttempts: 1,
+  });
+  const minimal = parseSnapshotApprovalsOptions({
+    notify: { url: 'https://hooks.example.com/approvals' },
+  });
+  assert.deepEqual(minimal.notify, {
+    url: 'https://hooks.example.com/approvals',
+    secret: null,
+    timeoutMs: DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+    maxAttempts: DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
+  });
+  assert.deepEqual(
+    parseSnapshotApprovalsOptions({ notify: null }).notify,
+    null,
+  );
+  assert.deepEqual(
+    parseSnapshotApprovalsOptions({
+      notify: {
+        url: 'https://hooks.example.com/a',
+        secret: null,
+        timeoutMs: MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+        maxAttempts: MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
+      },
+    }).notify,
+    {
+      url: 'https://hooks.example.com/a',
+      secret: null,
+      timeoutMs: MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+      maxAttempts: MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS,
+    },
+  );
+  assert.equal(
+    parseSnapshotApprovalsOptions({ requiredApprovals: MAX_SNAPSHOT_APPROVAL_QUORUM }).requiredApprovals,
+    MAX_SNAPSHOT_APPROVAL_QUORUM,
+  );
+  expectConfigError(
+    () => parseSnapshotApprovalsOptions({ requiredApprovals: 0 }),
+    'snapshotApprovals.requiredApprovals',
+  );
+  expectConfigError(
+    () => parseSnapshotApprovalsOptions({ requiredApprovals: MAX_SNAPSHOT_APPROVAL_QUORUM + 1 }),
+    'snapshotApprovals.requiredApprovals',
+  );
+  expectConfigError(
+    () => parseSnapshotApprovalsOptions({ requiredApprovals: 1.5 }),
+    'snapshotApprovals.requiredApprovals',
+  );
+  expectConfigError(
+    () => parseSnapshotApprovalsOptions({ approvers: ['ops@acme'], requiredApprovals: 2 }),
+    'snapshotApprovals.requiredApprovals',
+  );
+  expectConfigError(
+    () => parseSnapshotApprovalsOptions({ notify: 'http://127.0.0.1:9/hook' }),
+    'snapshotApprovals.notify',
+  );
+  expectConfigError(
+    () => parseSnapshotApprovalsOptions({ notify: { url: 'http://127.0.0.1:9/hook', extra: 1 } }),
+    'snapshotApprovals.notify',
+  );
+  expectConfigError(
+    () => parseSnapshotApprovalsOptions({ notify: {} }),
+    'snapshotApprovals.notify.url',
+  );
+  expectConfigError(
+    () => parseSnapshotApprovalsOptions({ notify: { url: '' } }),
+    'snapshotApprovals.notify.url',
+  );
+  expectConfigError(
+    () => parseSnapshotApprovalsOptions({ notify: { url: 'not a url' } }),
+    'snapshotApprovals.notify.url',
+  );
+  expectConfigError(
+    () => parseSnapshotApprovalsOptions({ notify: { url: 'ftp://hooks.example.com' } }),
+    'snapshotApprovals.notify.url',
+  );
+  expectConfigError(
+    () => parseSnapshotApprovalsOptions({ notify: { url: 'http://127.0.0.1:9/hook', secret: '' } }),
+    'snapshotApprovals.notify.secret',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        notify: {
+          url: 'http://127.0.0.1:9/hook',
+          secret: 'x'.repeat(SNAPSHOT_APPROVAL_NOTIFY_SECRET_MAX_LENGTH + 1),
+        },
+      }),
+    'snapshotApprovals.notify.secret',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        notify: { url: 'http://127.0.0.1:9/hook', secret: 5 as unknown as string },
+      }),
+    'snapshotApprovals.notify.secret',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        notify: { url: 'http://127.0.0.1:9/hook', timeoutMs: MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS - 1 },
+      }),
+    'snapshotApprovals.notify.timeoutMs',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        notify: { url: 'http://127.0.0.1:9/hook', timeoutMs: MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS + 1 },
+      }),
+    'snapshotApprovals.notify.timeoutMs',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        notify: { url: 'http://127.0.0.1:9/hook', timeoutMs: 1.5 },
+      }),
+    'snapshotApprovals.notify.timeoutMs',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        notify: { url: 'http://127.0.0.1:9/hook', maxAttempts: 0 },
+      }),
+    'snapshotApprovals.notify.maxAttempts',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        notify: { url: 'http://127.0.0.1:9/hook', maxAttempts: MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS + 1 },
+      }),
+    'snapshotApprovals.notify.maxAttempts',
+  );
+  expectConfigError(
+    () =>
+      parseSnapshotApprovalsOptions({
+        notify: { url: 'http://127.0.0.1:9/hook', maxAttempts: 1.5 },
+      }),
+    'snapshotApprovals.notify.maxAttempts',
+  );
+});
+
+test('SnapshotApprovalCatalog collects votes to the configured quorum', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-approvals-quorum-'));
+  try {
+    const file = join(root, SNAPSHOT_APPROVALS_FILE);
+    let clockMs = BASE_MS;
+    const catalog = new SnapshotApprovalCatalog({
+      file,
+      nowMs: () => clockMs,
+      requiredApprovals: 2,
+    });
+    expectConfigError(
+      () => new SnapshotApprovalCatalog({ requiredApprovals: 0 }),
+      'snapshotApprovalCatalog.requiredApprovals',
+    );
+    expectConfigError(
+      () => new SnapshotApprovalCatalog({ requiredApprovals: 1.5 }),
+      'snapshotApprovalCatalog.requiredApprovals',
+    );
+    expectConfigError(
+      () => new SnapshotApprovalCatalog({ requiredApprovals: MAX_SNAPSHOT_APPROVAL_QUORUM + 1 }),
+      'snapshotApprovalCatalog.requiredApprovals',
+    );
+
+    const pending = catalog.create(createInput());
+    assert.equal(pending.requiredApprovals, 2);
+    assert.deepEqual(pending.votes, []);
+    const early = expectSyncError(
+      () =>
+        catalog.decide({
+          tenant: 'acme',
+          approvalId: pending.approvalId,
+          actor: 'ops@acme',
+          reason: null,
+          settlement: { decision: 'approve', result: { applied: 5, restoredTier: 'hot', targetLsn: 3, replayedRecords: 1 } },
+        }),
+      'E_VALIDATION_FAILED',
+    );
+    assert.match(early.message, /quorum/);
+
+    expectSyncError(
+      () => catalog.vote({ tenant: 'acme', approvalId: 'a999', actor: 'ops@acme', reason: null }),
+      'E_NOT_FOUND',
+      404,
+    );
+    expectSyncError(
+      () => catalog.vote({ tenant: 'acme', approvalId: 'a1', actor: '', reason: null }),
+      'E_VALIDATION_FAILED',
+    );
+    expectSyncError(
+      () => catalog.vote({ tenant: 'acme', approvalId: 'a1', actor: 'ops@acme', reason: '' }),
+      'E_VALIDATION_FAILED',
+    );
+    clockMs = BASE_MS + 500;
+    const voted = catalog.vote({
+      tenant: 'acme',
+      approvalId: 'a1',
+      actor: 'ops@acme',
+      reason: 'looks good',
+    });
+    assert.equal(voted.state, 'pending');
+    assert.deepEqual(voted.votes, [
+      { principal: 'ops@acme', reason: 'looks good', decidedAt: iso(500) },
+    ]);
+    const duplicate = expectSyncError(
+      () => catalog.vote({ tenant: 'acme', approvalId: 'a1', actor: 'ops@acme', reason: null }),
+      'E_SNAPSHOT_APPROVAL_STATE',
+      409,
+    );
+    assert.deepEqual(duplicate.context, { approvalId: 'a1', state: 'pending', actor: 'ops@acme' });
+    assert.match(duplicate.message, /already approved/);
+    const persisted = JSON.parse(readFileSync(file, 'utf8')) as {
+      schema: number;
+      approvals: Array<Record<string, unknown>>;
+    };
+    assert.equal(persisted.schema, SNAPSHOT_APPROVALS_SCHEMA);
+    assert.equal((persisted.approvals[0]?.['votes'] as unknown[]).length, 1);
+    assert.equal(persisted.approvals[0]?.['requiredApprovals'], 2);
+
+    const reloaded = new SnapshotApprovalCatalog({
+      file,
+      nowMs: () => clockMs,
+      requiredApprovals: 2,
+    });
+    assert.equal(reloaded.get('acme', 'a1')?.votes.length, 1);
+
+    const duplicateDecide = expectSyncError(
+      () =>
+        catalog.decide({
+          tenant: 'acme',
+          approvalId: 'a1',
+          actor: 'ops@acme',
+          reason: null,
+          settlement: { decision: 'approve', result: { applied: 5, restoredTier: 'hot', targetLsn: 3, replayedRecords: 1 } },
+        }),
+      'E_SNAPSHOT_APPROVAL_STATE',
+      409,
+    );
+    assert.equal(duplicateDecide.context?.['actor'], 'ops@acme');
+
+    clockMs = BASE_MS + 1_000;
+    const completed = catalog.decide({
+      tenant: 'acme',
+      approvalId: 'a1',
+      actor: 'lead@acme',
+      reason: 'approved',
+      settlement: { decision: 'approve', result: { applied: 5, restoredTier: 'hot', targetLsn: 3, replayedRecords: 1 } },
+    });
+    assert.equal(completed.state, 'completed');
+    assert.equal(completed.decidedBy, 'lead@acme');
+    assert.equal(completed.reason, 'approved');
+    assert.deepEqual(
+      completed.votes.map((vote) => vote.principal),
+      ['ops@acme', 'lead@acme'],
+    );
+    assert.equal(completed.votes[1]?.decidedAt, iso(1_000));
+    assert.deepEqual(completed.result, restoreResult());
+
+    const rejected = catalog.create(createInput({ operation: 'recycle', snapshotId: null, targetLsn: null }));
+    assert.equal(rejected.approvalId, 'a2');
+    catalog.vote({ tenant: 'acme', approvalId: 'a2', actor: 'ops@acme', reason: null });
+    const rejection = catalog.decide({
+      tenant: 'acme',
+      approvalId: 'a2',
+      actor: 'lead@acme',
+      reason: 'denied',
+      settlement: { decision: 'reject' },
+    });
+    assert.equal(rejection.state, 'rejected');
+    assert.equal(rejection.votes.length, 1);
+
+    const finalVote = catalog.create(createInput({ operation: 'recycle', snapshotId: null, targetLsn: null }));
+    assert.equal(finalVote.approvalId, 'a3');
+    catalog.vote({ tenant: 'acme', approvalId: 'a3', actor: 'ops@acme', reason: null });
+    const directFinal = expectSyncError(
+      () => catalog.vote({ tenant: 'acme', approvalId: 'a3', actor: 'lead@acme', reason: null }),
+      'E_VALIDATION_FAILED',
+    );
+    assert.match(directFinal.message, /quorum/);
+    expectSyncError(
+      () =>
+        catalog.vote({
+          tenant: 'acme',
+          approvalId: 'a1',
+          actor: 'ops@acme',
+          reason: null,
+        }),
+      'E_SNAPSHOT_APPROVAL_STATE',
+      409,
+    );
+
+    const failing = catalog.create(createInput({ operation: 'recycle', snapshotId: null, targetLsn: null }));
+    assert.equal(failing.approvalId, 'a4');
+    catalog.vote({ tenant: 'acme', approvalId: 'a4', actor: 'ops@acme', reason: null });
+    const failingOutcome = catalog.decide({
+      tenant: 'acme',
+      approvalId: 'a4',
+      actor: 'lead@acme',
+      reason: null,
+      settlement: { decision: 'approve', failure: { code: 'E_SNAPSHOT_READ_FAILED', message: 'down' } },
+    });
+    assert.equal(failingOutcome.state, 'failed');
+    assert.equal(failingOutcome.votes.length, 2);
+
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SnapshotApprovalCatalog rejects partial votes hitting validation and persistence failures', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-approvals-vote-rollback-'));
+  try {
+    const file = join(root, SNAPSHOT_APPROVALS_FILE);
+    const catalog = new SnapshotApprovalCatalog({
+      file,
+      nowMs: () => BASE_MS,
+      requiredApprovals: 3,
+    });
+    catalog.create(createInput());
+    const first = catalog.vote({ tenant: 'acme', approvalId: 'a1', actor: 'ops@acme', reason: null });
+    assert.equal(first.votes.length, 1);
+    // A clock returning NaN fails a vote before anything changes.
+    let calls = 0;
+    const nanCatalog = new SnapshotApprovalCatalog({
+      nowMs: () => {
+        calls += 1;
+        return calls === 1 ? BASE_MS : Number.NaN;
+      },
+      requiredApprovals: 3,
+    });
+    const nanRecord = nanCatalog.create(createInput());
+    assert.equal(nanRecord.approvalId, 'a1');
+    expectSyncError(
+      () => nanCatalog.vote({ tenant: 'acme', approvalId: 'a1', actor: 'ops@acme', reason: null }),
+      'E_VALIDATION_FAILED',
+    );
+    assert.deepEqual(nanCatalog.get('acme', 'a1')?.votes, []);
+    // A removed directory makes persistence fail and restores the pending votes.
+    rmSync(root, { recursive: true, force: true });
+    expectSyncError(
+      () => catalog.vote({ tenant: 'acme', approvalId: 'a1', actor: 'lead@acme', reason: null }),
+      'E_SNAPSHOT_APPROVAL_STORE_FAILED',
+      500,
+    );
+    assert.equal(catalog.get('acme', 'a1')?.votes.length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SnapshotApprovalCatalog upgrades legacy ledgers and validates quorum records', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-approvals-legacy-'));
+  try {
+    const file = join(root, SNAPSHOT_APPROVALS_FILE);
+    const legacy = {
+      schema: 1,
+      nextSequence: 6,
+      approvals: [
+        validRecord({ approvalId: 'a1' }),
+        validRecord({
+          approvalId: 'a2',
+          state: 'completed',
+          decidedAt: BASE_ISO,
+          decidedBy: 'ops@acme',
+          reason: 'ok',
+          result: restoreResult(),
+        }),
+        validRecord({
+          approvalId: 'a3',
+          operation: 'delete',
+          snapshotId: 's1',
+          targetLsn: null,
+          state: 'failed',
+          decidedAt: BASE_ISO,
+          decidedBy: 'ops@acme',
+          error: { code: 'X', message: 'm' },
+        }),
+        validRecord({
+          approvalId: 'a4',
+          operation: 'recycle',
+          snapshotId: null,
+          targetLsn: null,
+          state: 'rejected',
+          decidedAt: BASE_ISO,
+          decidedBy: 'ops@acme',
+        }),
+        validRecord({
+          approvalId: 'a5',
+          operation: 'recycle',
+          snapshotId: null,
+          targetLsn: null,
+        }),
+      ],
+    };
+    writeFileSync(file, JSON.stringify(legacy));
+    const catalog = new SnapshotApprovalCatalog({ file, nowMs: () => BASE_MS });
+    const pending = catalog.get('acme', 'a1');
+    assert.equal(pending?.requiredApprovals, 1);
+    assert.deepEqual(pending?.votes, []);
+    const completed = catalog.get('acme', 'a2');
+    assert.deepEqual(completed?.votes, [
+      { principal: 'ops@acme', reason: 'ok', decidedAt: BASE_ISO },
+    ]);
+    const failed = catalog.get('acme', 'a3');
+    assert.deepEqual(failed?.votes, [{ principal: 'ops@acme', reason: null, decidedAt: BASE_ISO }]);
+    assert.deepEqual(catalog.get('acme', 'a4')?.votes, []);
+    const decided = catalog.decide({
+      tenant: 'acme',
+      approvalId: 'a1',
+      actor: 'ops@acme',
+      reason: null,
+      settlement: { decision: 'approve', result: { applied: 5, restoredTier: 'hot', targetLsn: 3, replayedRecords: 1 } },
+    });
+    assert.equal(decided.state, 'completed');
+    const rewritten = JSON.parse(readFileSync(file, 'utf8')) as { schema: number };
+    assert.equal(rewritten.schema, SNAPSHOT_APPROVALS_SCHEMA);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('dispatchSnapshotApprovalNotification signs canonical payloads and retries failures', async () => {
+  const received: Array<{
+    headers: IncomingMessage['headers'];
+    body: string;
+    event: string;
+  }> = [];
+  let respond: (requestIndex: number, res: ServerResponse, body: string) => void = (_, res) => {
+    res.writeHead(200).end('ok');
+  };
+  let receivedCount = 0;
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      received.push({ headers: req.headers, body, event: String(req.headers[SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER]) });
+      receivedCount += 1;
+      respond(receivedCount, res, body);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address !== null && typeof address === 'object');
+  const url = `http://127.0.0.1:${String(address.port)}/approvals`;
+  const catalog = new SnapshotApprovalCatalog({ nowMs: () => BASE_MS });
+  const record = catalog.create(createInput());
+  try {
+    assert.equal(
+      await dispatchSnapshotApprovalNotification(null, 'requested', record),
+      null,
+    );
+
+    const secret = 'shared-secret';
+    const notify: ResolvedSnapshotApprovalNotifyOptions = {
+      url,
+      secret,
+      timeoutMs: 1_000,
+      maxAttempts: 2,
+    };
+    const event: SnapshotApprovalNotifyEvent = 'requested';
+    const delivered = await dispatchSnapshotApprovalNotification(notify, event, record);
+    assert.deepEqual(delivered, {
+      event,
+      delivered: true,
+      attempts: 1,
+      status: 200,
+      error: null,
+    });
+    assert.equal(received.length, 1);
+    const first = received[0]!;
+    assert.equal(first.event, event);
+    const expectedSignature = createHmac('sha256', secret).update(first.body, 'utf8').digest('hex');
+    assert.equal(
+      first.headers[SNAPSHOT_APPROVAL_NOTIFY_SIGNATURE_HEADER],
+      `sha256=${expectedSignature}`,
+    );
+    const expectedDelivery = sha256Hex(`${event}\n${first.body}`);
+    assert.equal(
+      first.headers[SNAPSHOT_APPROVAL_NOTIFY_DELIVERY_HEADER],
+      expectedDelivery,
+    );
+    const payload = JSON.parse(first.body) as Record<string, unknown>;
+    assert.equal(payload['schema'], 1);
+    assert.equal(payload['event'], event);
+    assert.deepEqual(asRecord(payload['approval'])['approvalId'], 'a1');
+
+    receivedCount = 0;
+    received.length = 0;
+    respond = (index, res) => {
+      if (index < 4) {
+        res.writeHead(503).end('unavailable');
+        return;
+      }
+      res.writeHead(201).end('created');
+    };
+    const retried = await dispatchSnapshotApprovalNotification(
+      { url, secret: null, timeoutMs: 1_000, maxAttempts: 4 },
+      'voted',
+      record,
+    );
+    assert.deepEqual(retried, {
+      event: 'voted',
+      delivered: true,
+      attempts: 4,
+      status: 201,
+      error: null,
+    });
+    assert.equal(received.length, 4);
+    const deliveryIds = new Set(
+      received.map((entry) => entry.headers[SNAPSHOT_APPROVAL_NOTIFY_DELIVERY_HEADER]),
+    );
+    assert.equal(deliveryIds.size, 1);
+    for (const entry of received) {
+      assert.equal(entry.headers[SNAPSHOT_APPROVAL_NOTIFY_SIGNATURE_HEADER], undefined);
+    }
+
+    receivedCount = 0;
+    received.length = 0;
+    respond = (_index, res) => {
+      res.writeHead(502).end('bad gateway');
+    };
+    const failed = await dispatchSnapshotApprovalNotification(
+      { url, secret, timeoutMs: 1_000, maxAttempts: 2 },
+      'failed',
+      record,
+    );
+    assert.deepEqual(failed, {
+      event: 'failed',
+      delivered: false,
+      attempts: 2,
+      status: 502,
+      error: 'HTTP 502',
+    });
+
+    receivedCount = 0;
+    respond = (_index, res) => {
+      setTimeout(() => {
+        res.writeHead(200).end('late');
+      }, 250);
+    };
+    const timedOut = await dispatchSnapshotApprovalNotification(
+      { url, secret: null, timeoutMs: MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS, maxAttempts: 1 },
+      'completed',
+      record,
+    );
+    assert.equal(timedOut?.delivered, false);
+    assert.equal(timedOut?.attempts, 1);
+    assert.equal(timedOut?.status, null);
+    assert.equal(typeof timedOut?.error, 'string');
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+  const refused = await dispatchSnapshotApprovalNotification(
+    {
+      url: 'http://127.0.0.1:1/approvals',
+      secret: null,
+      timeoutMs: 200,
+      maxAttempts: 1,
+    },
+    'rejected',
+    record,
+  );
+  assert.equal(refused?.delivered, false);
+  assert.equal(refused?.status, null);
+  assert.equal(typeof refused?.error, 'string');
+});
+
+function sha256Hex(input: string): string {
+  return createHash('sha256').update(input, 'utf8').digest('hex');
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  assert.ok(typeof value === 'object' && value !== null && !Array.isArray(value));
+  return value as Record<string, unknown>;
+}
+
 test('snapshotApprovalRequestDigest binds operation tenant snapshot and target', () => {
   const base = snapshotApprovalRequestDigest('restore', 'acme', 's1', 4);
   assert.match(base, /^[0-9a-f]{64}$/);
@@ -276,6 +906,8 @@ test('assertSnapshotApprovalDecider enforces allowlist and self-approval rules',
     reason: null,
     error: null,
     result: null,
+    requiredApprovals: DEFAULT_SNAPSHOT_APPROVAL_QUORUM,
+    votes: [],
   };
   const open = parseSnapshotApprovalsOptions(undefined);
   assert.doesNotThrow(() => assertSnapshotApprovalDecider(record, 'anyone@acme', open));
@@ -733,8 +1365,102 @@ test('SnapshotApprovalCatalog rejects corrupt ledgers across the validation matr
   corruptDoc([], 'array document');
   corruptDoc('x', 'string document');
   corruptDoc({ ...validDoc([validRecord()]), extra: 1 }, 'unknown state key');
-  corruptDoc({ ...validDoc([validRecord()]), schema: 2 }, 'unsupported schema');
+  corruptDoc({ ...validDoc([validRecord()]), schema: 3 }, 'unsupported schema');
   corruptDoc({ ...validDoc([validRecord()]), schema: '1' }, 'string schema');
+  corruptDoc(
+    { ...validDocV2([validRecordV2()], 2), approvals: [{ ...validRecordV2(), requiredApprovals: undefined }] },
+    'v2 missing requiredApprovals',
+  );
+  corruptDoc(
+    validDocV2([{ ...validRecordV2(), votes: undefined }]),
+    'v2 missing votes',
+  );
+  corruptDoc(validDocV2([validRecord()]), 'v2 document with legacy record');
+  corruptDoc(validDocV2([validRecordV2({ extra: 1 })]), 'v2 unknown record key');
+  corruptDoc(validDocV2([validRecordV2({ requiredApprovals: 0 })]), 'quorum below one');
+  corruptDoc(
+    validDocV2([validRecordV2({ requiredApprovals: MAX_SNAPSHOT_APPROVAL_QUORUM + 1 })]),
+    'quorum above cap',
+  );
+  corruptDoc(validDocV2([validRecordV2({ requiredApprovals: 1.5 })]), 'fractional quorum');
+  corruptDoc(validDocV2([validRecordV2({ requiredApprovals: '2' })]), 'string quorum');
+  corruptDoc(validDocV2([validRecordV2({ votes: 'x' })]), 'non-array votes');
+  corruptDoc(validDocV2([validRecordV2({ votes: [null] })]), 'non-object vote');
+  corruptDoc(
+    validDocV2([validRecordV2({ votes: [{ principal: 'ops@acme', reason: null }] })]),
+    'vote missing decidedAt',
+  );
+  corruptDoc(validDocV2([validRecordV2({ votes: [validVote({ extra: 1 })] })]), 'unknown vote key');
+  corruptDoc(validDocV2([validRecordV2({ votes: [validVote({ principal: 5 })] })]), 'numeric vote principal');
+  corruptDoc(validDocV2([validRecordV2({ votes: [validVote({ principal: '' })] })]), 'empty vote principal');
+  corruptDoc(
+    validDocV2([validRecordV2({ votes: [validVote({ principal: 'x'.repeat(257) })] })]),
+    'overlong vote principal',
+  );
+  corruptDoc(validDocV2([validRecordV2({ votes: [validVote({ reason: 5 })] })]), 'numeric vote reason');
+  corruptDoc(validDocV2([validRecordV2({ votes: [validVote({ reason: '' })] })]), 'empty vote reason');
+  corruptDoc(
+    validDocV2([validRecordV2({ votes: [validVote({ reason: 'x'.repeat(513) })] })]),
+    'overlong vote reason',
+  );
+  corruptDoc(validDocV2([validRecordV2({ votes: [validVote({ decidedAt: 'nope' })] })]), 'invalid vote decidedAt');
+  corruptDoc(
+    validDocV2([validRecordV2({ votes: [validVote({ decidedAt: iso(-1) })] })]),
+    'vote decidedAt before createdAt',
+  );
+  corruptDoc(
+    validDocV2([validRecordV2({ requiredApprovals: 2, votes: [validVote(), validVote({ reason: null })] })]),
+    'duplicate vote principal',
+  );
+  corruptDoc(
+    validDocV2([validRecordV2({ votes: [validVote(), validVote({ principal: 'lead@acme' })] })]),
+    'votes exceed quorum',
+  );
+  corruptDoc(
+    validDocV2([validRecordV2({ requiredApprovals: 2, votes: [validVote(), validVote({ principal: 'lead@acme' })] })]),
+    'pending approval at quorum',
+  );
+  corruptDoc(
+    validDocV2([
+      validRecordV2({
+        state: 'completed',
+        decidedAt: BASE_ISO,
+        decidedBy: 'ops@acme',
+        result: restoreResult(),
+      }),
+    ]),
+    'completed without quorum votes',
+  );
+  corruptDoc(
+    validDocV2([
+      validRecordV2({
+        state: 'failed',
+        decidedAt: BASE_ISO,
+        decidedBy: 'ops@acme',
+        error: { code: 'X', message: 'm' },
+        requiredApprovals: 2,
+        votes: [validVote()],
+      }),
+    ]),
+    'failed below quorum votes',
+  );
+  expectValidDoc(
+    fileOf(validDocV2([validRecordV2({ requiredApprovals: 2, votes: [validVote()] })])),
+  );
+  expectValidDoc(
+    fileOf(
+      validDocV2([
+        validRecordV2({
+          requiredApprovals: 2,
+          votes: [validVote(), validVote({ principal: 'lead@acme', reason: null })],
+          state: 'completed',
+          decidedAt: BASE_ISO,
+          decidedBy: 'lead@acme',
+          result: restoreResult(),
+        }),
+      ]),
+    ),
+  );
   corruptDoc({ ...validDoc([validRecord()]), nextSequence: 0 }, 'zero nextSequence');
   corruptDoc({ ...validDoc([validRecord()]), nextSequence: -1 }, 'negative nextSequence');
   corruptDoc({ ...validDoc([validRecord()]), nextSequence: 1.5 }, 'fractional nextSequence');

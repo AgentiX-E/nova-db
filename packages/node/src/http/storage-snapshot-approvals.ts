@@ -18,6 +18,19 @@
  * `E_SNAPSHOT_APPROVAL_STATE`. An optional approver allowlist and a
  * self-approval ban keep the requester from approving its own request.
  *
+ * When `snapshotApprovals.requiredApprovals` is greater than one, a record
+ * collects distinct approver votes until it reaches that quorum. Each partial
+ * vote is persisted and counted once; the vote that reaches the quorum
+ * executes the operation and settles the record in the same atomic write, so
+ * a crash never leaves a pending record at or above its quorum. A rejection
+ * settles immediately regardless of the votes already cast.
+ *
+ * A deployment can also register a signed webhook to mirror approval events
+ * (`requested`, `voted`, `completed`, `failed`, `rejected`) into ticketing or
+ * paging systems. Each delivery carries canonical JSON, a SHA-256 delivery
+ * digest and an optional HMAC-SHA256 signature over the body; delivery is
+ * best-effort with bounded attempts and never changes the recorded outcome.
+ *
  * The ledger keeps insertion order by identifier sequence. When it reaches
  * its record cap the oldest already-settled or expired record is evicted; a
  * ledger full of pending records refuses a new request with
@@ -28,7 +41,7 @@
  * unreadable file fails construction instead of silently forgetting which
  * operations were approved.
  */
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { canonicalJson, isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError } from '../errors.ts';
@@ -38,13 +51,58 @@ import { SNAPSHOT_ID_PATTERN } from './storage-snapshots.ts';
 export const SNAPSHOT_APPROVALS_FILE = 'snapshot-approvals.json';
 
 /** Schema version written to the approval ledger document. */
-export const SNAPSHOT_APPROVALS_SCHEMA = 1;
+export const SNAPSHOT_APPROVALS_SCHEMA = 2;
 
 /** Schema versions accepted when loading an existing approval ledger. */
-export const SNAPSHOT_APPROVALS_READABLE_SCHEMAS = Object.freeze([1] as const);
+export const SNAPSHOT_APPROVALS_READABLE_SCHEMAS = Object.freeze([1, 2] as const);
 
 /** Upper bound on approval records kept in one ledger. */
 export const MAX_SNAPSHOT_APPROVALS = 128;
+
+/** Default number of distinct approvals required to execute a gated operation. */
+export const DEFAULT_SNAPSHOT_APPROVAL_QUORUM = 1;
+
+/** Largest accepted quorum of distinct approvers. */
+export const MAX_SNAPSHOT_APPROVAL_QUORUM = 8;
+
+/** Largest accepted webhook signing secret length. */
+export const SNAPSHOT_APPROVAL_NOTIFY_SECRET_MAX_LENGTH = 256;
+
+/** Default per-attempt webhook timeout in milliseconds. */
+export const DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS = 2_000;
+
+/** Smallest accepted per-attempt webhook timeout in milliseconds. */
+export const MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS = 10;
+
+/** Largest accepted per-attempt webhook timeout in milliseconds. */
+export const MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS = 30_000;
+
+/** Default number of webhook delivery attempts. */
+export const DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS = 3;
+
+/** Largest accepted number of webhook delivery attempts. */
+export const MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS = 5;
+
+/** Schema version of the signed webhook payload. */
+export const SNAPSHOT_APPROVAL_NOTIFY_SCHEMA = 1;
+
+/** Header carrying the approval event name. */
+export const SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER = 'x-nova-event';
+
+/** Header carrying the stable delivery digest of one event payload. */
+export const SNAPSHOT_APPROVAL_NOTIFY_DELIVERY_HEADER = 'x-nova-delivery';
+
+/** Header carrying the optional HMAC-SHA256 body signature. */
+export const SNAPSHOT_APPROVAL_NOTIFY_SIGNATURE_HEADER = 'x-nova-signature';
+
+/** Approval events mirrored to a configured webhook. */
+export const SNAPSHOT_APPROVAL_NOTIFY_EVENTS = Object.freeze([
+  'requested',
+  'voted',
+  'completed',
+  'failed',
+  'rejected',
+] as const);
 
 /** Operations that can require human approval before execution. */
 export const SNAPSHOT_APPROVAL_OPERATIONS = Object.freeze([
@@ -98,7 +156,7 @@ export const SNAPSHOT_APPROVAL_LIST_STATES = Object.freeze([
   'expired',
 ] as const);
 
-const RECORD_KEYS: readonly string[] = Object.freeze([
+const LEGACY_RECORD_KEYS: readonly string[] = Object.freeze([
   'approvalId',
   'tenant',
   'operation',
@@ -114,6 +172,18 @@ const RECORD_KEYS: readonly string[] = Object.freeze([
   'reason',
   'error',
   'result',
+]);
+const RECORD_KEYS: readonly string[] = Object.freeze([
+  ...LEGACY_RECORD_KEYS,
+  'requiredApprovals',
+  'votes',
+]);
+const VOTE_KEYS: readonly string[] = Object.freeze(['principal', 'reason', 'decidedAt']);
+const NOTIFY_KEYS: readonly string[] = Object.freeze([
+  'url',
+  'secret',
+  'timeoutMs',
+  'maxAttempts',
 ]);
 const STATE_KEYS: readonly string[] = Object.freeze(['schema', 'nextSequence', 'approvals']);
 const FAILURE_KEYS: readonly string[] = Object.freeze(['code', 'message']);
@@ -173,6 +243,13 @@ export type SnapshotApprovalOutcome =
       readonly failed: readonly SnapshotRecycleFailure[];
     };
 
+/** One persisted approver vote on a pending approval. */
+export interface SnapshotApprovalVote {
+  readonly principal: string;
+  readonly reason: string | null;
+  readonly decidedAt: string;
+}
+
 /** Persisted snapshot approval record. */
 export interface SnapshotApprovalRecord {
   readonly approvalId: string;
@@ -190,6 +267,40 @@ export interface SnapshotApprovalRecord {
   readonly reason: string | null;
   readonly error: SnapshotApprovalFailure | null;
   readonly result: SnapshotApprovalOutcome | null;
+  readonly requiredApprovals: number;
+  readonly votes: readonly SnapshotApprovalVote[];
+}
+
+/** Signed webhook options for approval lifecycle notifications. */
+export interface SnapshotApprovalNotifyOptions {
+  /** HTTP or HTTPS endpoint that receives canonical JSON event payloads. */
+  readonly url: string;
+  /** Optional HMAC-SHA256 signing secret for `x-nova-signature`. */
+  readonly secret?: string | null;
+  /** Per-attempt timeout in milliseconds. */
+  readonly timeoutMs?: number;
+  /** Total delivery attempts before giving up. */
+  readonly maxAttempts?: number;
+}
+
+/** Validated webhook options with defaults resolved. */
+export interface ResolvedSnapshotApprovalNotifyOptions {
+  readonly url: string;
+  readonly secret: string | null;
+  readonly timeoutMs: number;
+  readonly maxAttempts: number;
+}
+
+/** Approval events mirrored to a configured webhook. */
+export type SnapshotApprovalNotifyEvent = (typeof SNAPSHOT_APPROVAL_NOTIFY_EVENTS)[number];
+
+/** Outcome of one webhook event delivery. */
+export interface SnapshotApprovalNotification {
+  readonly event: SnapshotApprovalNotifyEvent;
+  readonly delivered: boolean;
+  readonly attempts: number;
+  readonly status: number | null;
+  readonly error: string | null;
 }
 
 /** Approval options accepted by `createNovaServer`. */
@@ -202,6 +313,10 @@ export interface SnapshotApprovalsOptions {
   readonly approvers?: readonly string[];
   /** Refuse a decision by the actor that requested the approval. */
   readonly forbidSelfApproval?: boolean;
+  /** Distinct approvals required to execute a gated operation. */
+  readonly requiredApprovals?: number;
+  /** Optional webhook mirrored for approval lifecycle events. */
+  readonly notify?: SnapshotApprovalNotifyOptions | null;
   /** Clock returning epoch milliseconds, injectable for deterministic tests. */
   readonly now?: () => number;
 }
@@ -212,6 +327,8 @@ export interface ResolvedSnapshotApprovalsOptions {
   readonly ttlMs: number | null;
   readonly approvers: ReadonlySet<string> | null;
   readonly forbidSelfApproval: boolean;
+  readonly requiredApprovals: number;
+  readonly notify: ResolvedSnapshotApprovalNotifyOptions | null;
   readonly nowMs: () => number;
 }
 
@@ -221,6 +338,8 @@ export interface SnapshotApprovalCatalogOptions {
   readonly file?: string | null;
   /** Clock used for creation, expiry projection and decisions. */
   readonly nowMs?: () => number;
+  /** Distinct approvals required before an approval can settle. */
+  readonly requiredApprovals?: number;
 }
 
 /** Validated `POST /snapshots/approvals/:id/{approve,reject}` request body. */
@@ -251,6 +370,14 @@ export interface SnapshotApprovalDecideInput {
   readonly actor: string;
   readonly reason: string | null;
   readonly settlement: SnapshotApprovalSettlement;
+}
+
+/** Input for recording one partial approver vote below the quorum. */
+export interface SnapshotApprovalVoteInput {
+  readonly tenant: string;
+  readonly approvalId: string;
+  readonly actor: string;
+  readonly reason: string | null;
 }
 
 /** Filter accepted by `SnapshotApprovalCatalog.list`. */
@@ -425,15 +552,62 @@ function matchesOperationShape(
   return targetLsn === null || isNonNegativeSafeInteger(targetLsn);
 }
 
+function parsePersistedVote(
+  raw: unknown,
+  path: string,
+  createdAt: string,
+  fail: (detail: string) => never,
+): SnapshotApprovalVote {
+  if (!isPlainObject(raw)) fail(`${path} must be an object`);
+  rejectUnknownFields(raw, VOTE_KEYS, path, fail);
+  requireAllFields(raw, VOTE_KEYS, path, fail);
+  const principal = raw['principal'];
+  if (!isBoundedString(principal, MAX_ACTOR_LENGTH)) {
+    fail(`${path}.principal must be a non-empty string`);
+  }
+  const reason = raw['reason'];
+  if (reason !== null && !isBoundedString(reason, SNAPSHOT_APPROVAL_REASON_MAX_LENGTH)) {
+    fail(`${path}.reason must be a non-empty bounded string or null`);
+  }
+  const decidedAt = raw['decidedAt'];
+  if (!isIsoTimestamp(decidedAt) || Date.parse(decidedAt) < Date.parse(createdAt)) {
+    fail(`${path}.decidedAt must be an ISO timestamp at or after createdAt`);
+  }
+  return Object.freeze({ principal, reason, decidedAt });
+}
+
+function parsePersistedVotes(
+  raw: unknown,
+  path: string,
+  createdAt: string,
+  requiredApprovals: number,
+  fail: (detail: string) => never,
+): readonly SnapshotApprovalVote[] {
+  if (!Array.isArray(raw)) fail(`${path} must be an array`);
+  if (raw.length > requiredApprovals) fail(`${path} must not exceed the required quorum`);
+  const votes: SnapshotApprovalVote[] = [];
+  const principals = new Set<string>();
+  for (let index = 0; index < raw.length; index += 1) {
+    const vote = parsePersistedVote(raw[index], `${path}[${index}]`, createdAt, fail);
+    if (principals.has(vote.principal)) {
+      fail(`${path} contains a duplicate vote from ${vote.principal}`);
+    }
+    principals.add(vote.principal);
+    votes.push(vote);
+  }
+  return Object.freeze(votes);
+}
+
 function parsePersistedRecord(
   raw: unknown,
   position: number,
   nextSequence: number,
+  schema: number,
 ): SnapshotApprovalRecord {
   const path = `approvals[${position}]`;
   if (!isPlainObject(raw)) stateCorrupt(`${path} must be an object`);
-  rejectUnknownFields(raw, RECORD_KEYS, path, stateCorrupt);
-  requireAllFields(raw, RECORD_KEYS, path, stateCorrupt);
+  rejectUnknownFields(raw, schema === 1 ? LEGACY_RECORD_KEYS : RECORD_KEYS, path, stateCorrupt);
+  requireAllFields(raw, schema === 1 ? LEGACY_RECORD_KEYS : RECORD_KEYS, path, stateCorrupt);
   const approvalId = raw['approvalId'];
   if (
     typeof approvalId !== 'string' ||
@@ -526,6 +700,34 @@ function parsePersistedRecord(
       stateCorrupt(`${path} rejected approval must not carry a result`);
     }
   }
+  let requiredApprovals = DEFAULT_SNAPSHOT_APPROVAL_QUORUM;
+  let votes: readonly SnapshotApprovalVote[] = [];
+  if (schema === 2) {
+    const rawRequired = raw['requiredApprovals'];
+    if (!isIntegerInRange(rawRequired, 1, MAX_SNAPSHOT_APPROVAL_QUORUM)) {
+      stateCorrupt(
+        `${path}.requiredApprovals must be an integer in [1, ${MAX_SNAPSHOT_APPROVAL_QUORUM}]`,
+      );
+    }
+    requiredApprovals = rawRequired;
+    votes = parsePersistedVotes(
+      raw['votes'],
+      `${path}.votes`,
+      createdAt,
+      requiredApprovals,
+      stateCorrupt,
+    );
+  } else if (state === 'completed' || state === 'failed') {
+    votes = Object.freeze([
+      Object.freeze({ principal: decidedBy!, reason, decidedAt: decidedAt! }),
+    ]);
+  }
+  if (state === 'pending' && votes.length >= requiredApprovals) {
+    stateCorrupt(`${path} pending approval must be below its quorum`);
+  }
+  if ((state === 'completed' || state === 'failed') && votes.length !== requiredApprovals) {
+    stateCorrupt(`${path} ${state} approval requires a full quorum of votes`);
+  }
   return Object.freeze({
     approvalId,
     tenant,
@@ -542,6 +744,8 @@ function parsePersistedRecord(
     reason,
     error,
     result,
+    requiredApprovals,
+    votes,
   });
 }
 
@@ -571,7 +775,7 @@ function parseApprovalStateDocument(raw: unknown): ParsedApprovalState {
   const parsed: SnapshotApprovalRecord[] = [];
   const identities = new Set<string>();
   for (let index = 0; index < approvals.length; index += 1) {
-    const approval = parsePersistedRecord(approvals[index], index, nextSequence);
+    const approval = parsePersistedRecord(approvals[index], index, nextSequence, schema);
     if (identities.has(approval.approvalId)) {
       stateCorrupt(`approval state contains duplicate ${approval.approvalId}`);
     }
@@ -594,6 +798,73 @@ export function parseSnapshotApprovalDecideBody(body: unknown): SnapshotApproval
   return Object.freeze({ reason });
 }
 
+function parseSnapshotApprovalNotifyOptions(
+  raw: unknown,
+): ResolvedSnapshotApprovalNotifyOptions | null {
+  if (raw === undefined || raw === null) return null;
+  if (!isPlainObject(raw)) throw new ConfigError('snapshotApprovals.notify', 'must be an object');
+  for (const key of Object.keys(raw)) {
+    if (!NOTIFY_KEYS.includes(key)) {
+      throw new ConfigError('snapshotApprovals.notify', `option ${key} is not supported`);
+    }
+  }
+  const rawUrl = raw['url'];
+  let protocol = '';
+  if (typeof rawUrl === 'string' && rawUrl.length > 0) {
+    try {
+      protocol = new URL(rawUrl).protocol;
+    } catch {
+      protocol = '';
+    }
+  }
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    throw new ConfigError(
+      'snapshotApprovals.notify.url',
+      'must be an http or https URL',
+    );
+  }
+  let secret: string | null = null;
+  const rawSecret = raw['secret'];
+  if (rawSecret !== undefined && rawSecret !== null) {
+    if (!isBoundedString(rawSecret, SNAPSHOT_APPROVAL_NOTIFY_SECRET_MAX_LENGTH)) {
+      throw new ConfigError(
+        'snapshotApprovals.notify.secret',
+        'must be null or a non-empty bounded string',
+      );
+    }
+    secret = rawSecret;
+  }
+  let timeoutMs = DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS;
+  const rawTimeout = raw['timeoutMs'];
+  if (rawTimeout !== undefined) {
+    if (
+      !isIntegerInRange(
+        rawTimeout,
+        MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+        MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS,
+      )
+    ) {
+      throw new ConfigError(
+        'snapshotApprovals.notify.timeoutMs',
+        `must be an integer in [${MIN_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS}, ${MAX_SNAPSHOT_APPROVAL_NOTIFY_TIMEOUT_MS}]`,
+      );
+    }
+    timeoutMs = rawTimeout;
+  }
+  let maxAttempts = DEFAULT_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS;
+  const rawAttempts = raw['maxAttempts'];
+  if (rawAttempts !== undefined) {
+    if (!isIntegerInRange(rawAttempts, 1, MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS)) {
+      throw new ConfigError(
+        'snapshotApprovals.notify.maxAttempts',
+        `must be an integer in [1, ${MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS}]`,
+      );
+    }
+    maxAttempts = rawAttempts;
+  }
+  return Object.freeze({ url: rawUrl as string, secret, timeoutMs, maxAttempts });
+}
+
 /** Validate server approval options and resolve defaults. */
 export function parseSnapshotApprovalsOptions(value: unknown): ResolvedSnapshotApprovalsOptions {
   if (value === undefined) {
@@ -602,11 +873,13 @@ export function parseSnapshotApprovalsOptions(value: unknown): ResolvedSnapshotA
       ttlMs: DEFAULT_SNAPSHOT_APPROVAL_TTL_MS,
       approvers: null,
       forbidSelfApproval: false,
+      requiredApprovals: DEFAULT_SNAPSHOT_APPROVAL_QUORUM,
+      notify: null,
       nowMs: () => Date.now(),
     });
   }
   if (!isPlainObject(value)) throw new ConfigError('snapshotApprovals', 'must be an object');
-  const allowed = ['operations', 'ttlMs', 'approvers', 'forbidSelfApproval', 'now'];
+  const allowed = ['operations', 'ttlMs', 'approvers', 'forbidSelfApproval', 'requiredApprovals', 'notify', 'now'];
   for (const key of Object.keys(value)) {
     if (!allowed.includes(key)) {
       throw new ConfigError('snapshotApprovals', `option ${key} is not supported`);
@@ -683,7 +956,33 @@ export function parseSnapshotApprovalsOptions(value: unknown): ResolvedSnapshotA
     }
     nowMs = rawNow as () => number;
   }
-  return Object.freeze({ operations, ttlMs, approvers, forbidSelfApproval, nowMs });
+  let requiredApprovals = DEFAULT_SNAPSHOT_APPROVAL_QUORUM;
+  const rawRequired = value['requiredApprovals'];
+  if (rawRequired !== undefined) {
+    if (!isIntegerInRange(rawRequired, 1, MAX_SNAPSHOT_APPROVAL_QUORUM)) {
+      throw new ConfigError(
+        'snapshotApprovals.requiredApprovals',
+        `must be an integer in [1, ${MAX_SNAPSHOT_APPROVAL_QUORUM}]`,
+      );
+    }
+    requiredApprovals = rawRequired;
+  }
+  if (approvers !== null && requiredApprovals > approvers.size) {
+    throw new ConfigError(
+      'snapshotApprovals.requiredApprovals',
+      'must not exceed the approver allowlist size',
+    );
+  }
+  const notify = parseSnapshotApprovalNotifyOptions(value['notify']);
+  return Object.freeze({
+    operations,
+    ttlMs,
+    approvers,
+    forbidSelfApproval,
+    requiredApprovals,
+    notify,
+    nowMs,
+  });
 }
 
 /** Stable SHA-256 digest binding an approval to its exact request parameters. */
@@ -731,6 +1030,16 @@ export function assertSnapshotApprovalDecider(
   }
 }
 
+function assertSnapshotVoteAllowed(record: SnapshotApprovalRecord, actor: string): void {
+  if (record.votes.some((vote) => vote.principal === actor)) {
+    throw new NovaError(
+      'E_SNAPSHOT_APPROVAL_STATE',
+      `snapshot approval ${record.approvalId} was already approved by ${actor}`,
+      { approvalId: record.approvalId, state: record.state, actor },
+    );
+  }
+}
+
 /**
  * Persistent ledger of snapshot operation approvals. Metadata is written
  * atomically with mode `0600`; malformed state is refused at construction.
@@ -739,11 +1048,20 @@ export class SnapshotApprovalCatalog {
   readonly #approvals = new Map<string, SnapshotApprovalRecord>();
   readonly #file: string | null;
   readonly #nowMs: () => number;
+  readonly #requiredApprovals: number;
   #nextSequence = 1;
 
   constructor(options: SnapshotApprovalCatalogOptions = {}) {
     this.#file = options.file ?? null;
     this.#nowMs = options.nowMs ?? (() => Date.now());
+    const requiredApprovals = options.requiredApprovals ?? DEFAULT_SNAPSHOT_APPROVAL_QUORUM;
+    if (!isIntegerInRange(requiredApprovals, 1, MAX_SNAPSHOT_APPROVAL_QUORUM)) {
+      throw new ConfigError(
+        'snapshotApprovalCatalog.requiredApprovals',
+        `must be an integer in [1, ${MAX_SNAPSHOT_APPROVAL_QUORUM}]`,
+      );
+    }
+    this.#requiredApprovals = requiredApprovals;
     if (this.#file !== null) this.#load(this.#file);
   }
 
@@ -808,6 +1126,8 @@ export class SnapshotApprovalCatalog {
       reason: null,
       error: null,
       result: null,
+      requiredApprovals: this.#requiredApprovals,
+      votes: Object.freeze([]),
     });
     this.#approvals.set(approvalId, record);
     try {
@@ -860,9 +1180,71 @@ export class SnapshotApprovalCatalog {
   }
 
   /**
+   * Record one approver vote below the quorum. The vote is persisted before
+   * memory changes; callers must use `decide` for the vote that reaches the
+   * quorum so the vote and the settlement share one atomic write.
+   */
+  vote(input: SnapshotApprovalVoteInput): SnapshotApprovalRecord {
+    if (!isBoundedString(input.actor, MAX_ACTOR_LENGTH)) {
+      invalid('approval actor must be a non-empty string');
+    }
+    if (
+      input.reason !== null &&
+      !isBoundedString(input.reason, SNAPSHOT_APPROVAL_REASON_MAX_LENGTH)
+    ) {
+      invalid('approval reason must be a non-empty bounded string or null');
+    }
+    const record = this.#requirePending(input.tenant, input.approvalId);
+    assertSnapshotVoteAllowed(record, input.actor);
+    if (record.votes.length + 1 >= record.requiredApprovals) {
+      invalid('approval vote reaches the quorum and must be settled with decide');
+    }
+    const nowMs = this.#nowMs();
+    if (!Number.isFinite(nowMs)) invalid('approval clock must be a finite millisecond value');
+    const updated: SnapshotApprovalRecord = Object.freeze({
+      ...record,
+      votes: Object.freeze([
+        ...record.votes,
+        Object.freeze({
+          principal: input.actor,
+          reason: input.reason,
+          decidedAt: new Date(nowMs).toISOString(),
+        }),
+      ]),
+    });
+    this.#approvals.set(input.approvalId, updated);
+    try {
+      this.#persist();
+    } catch (thrown) {
+      this.#approvals.set(input.approvalId, record);
+      throw thrown;
+    }
+    return updated;
+  }
+
+  #requirePending(tenant: string, approvalId: string): SnapshotApprovalRecord {
+    const record = this.get(tenant, approvalId);
+    if (record === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot approval ${approvalId} not found`, {
+        approvalId,
+      });
+    }
+    if (record.state !== 'pending') {
+      throw new NovaError(
+        'E_SNAPSHOT_APPROVAL_STATE',
+        `snapshot approval ${approvalId} is ${record.state}`,
+        { approvalId, state: record.state },
+      );
+    }
+    return record;
+  }
+
+  /**
    * Settle a pending approval exactly once. A missing or foreign approval
-   * answers `E_NOT_FOUND`; an expired or already-decided one answers
-   * `E_SNAPSHOT_APPROVAL_STATE` with the projected state in context.
+   * answers `E_NOT_FOUND`; an expired, already-decided or off-quorum one
+   * answers `E_SNAPSHOT_APPROVAL_STATE` with the projected state in context.
+   * An approval settlement records the deciding actor's vote and requires the
+   * full quorum of distinct approvers; a rejection settles immediately.
    */
   decide(input: SnapshotApprovalDecideInput): SnapshotApprovalRecord {
     if (!isBoundedString(input.actor, MAX_ACTOR_LENGTH)) {
@@ -874,32 +1256,35 @@ export class SnapshotApprovalCatalog {
     ) {
       invalid('approval reason must be a non-empty bounded string or null');
     }
-    const record = this.get(input.tenant, input.approvalId);
-    if (record === null) {
-      throw new NovaError('E_NOT_FOUND', `snapshot approval ${input.approvalId} not found`, {
-        approvalId: input.approvalId,
-      });
-    }
-    if (record.state !== 'pending') {
-      throw new NovaError(
-        'E_SNAPSHOT_APPROVAL_STATE',
-        `snapshot approval ${input.approvalId} is ${record.state}`,
-        { approvalId: input.approvalId, state: record.state },
-      );
-    }
+    const record = this.#requirePending(input.tenant, input.approvalId);
     const nowMs = this.#nowMs();
     if (!Number.isFinite(nowMs)) invalid('approval clock must be a finite millisecond value');
     let state: SnapshotApprovalState;
     let error: SnapshotApprovalFailure | null = null;
     let result: SnapshotApprovalOutcome | null = null;
+    let votes = record.votes;
     if (input.settlement.decision === 'reject') {
       state = 'rejected';
-    } else if ('failure' in input.settlement) {
-      state = 'failed';
-      error = parseFailure(input.settlement.failure, 'failure', invalid);
     } else {
-      state = 'completed';
-      result = parseOutcome(input.settlement.result, record.operation, 'result', invalid);
+      assertSnapshotVoteAllowed(record, input.actor);
+      if (record.votes.length + 1 < record.requiredApprovals) {
+        invalid('approval quorum is not reached');
+      }
+      votes = Object.freeze([
+        ...record.votes,
+        Object.freeze({
+          principal: input.actor,
+          reason: input.reason,
+          decidedAt: new Date(nowMs).toISOString(),
+        }),
+      ]);
+      if ('failure' in input.settlement) {
+        state = 'failed';
+        error = parseFailure(input.settlement.failure, 'failure', invalid);
+      } else {
+        state = 'completed';
+        result = parseOutcome(input.settlement.result, record.operation, 'result', invalid);
+      }
     }
     const updated: SnapshotApprovalRecord = Object.freeze({
       ...record,
@@ -909,6 +1294,7 @@ export class SnapshotApprovalCatalog {
       reason: input.reason,
       error,
       result,
+      votes,
     });
     const previous = this.#approvals.get(input.approvalId)!;
     this.#approvals.set(input.approvalId, updated);
@@ -992,5 +1378,72 @@ export function snapshotApprovalFailure(error: unknown): SnapshotApprovalFailure
   return Object.freeze({
     code: 'E_INTERNAL',
     message: error instanceof Error ? error.message : String(error),
+  });
+}
+
+/**
+ * Deliver one approval lifecycle event to the configured webhook. The body is
+ * canonical JSON, each attempt repeats the same delivery digest and optional
+ * HMAC-SHA256 signature, and failures after the configured attempts resolve to
+ * an undelivered notification instead of throwing.
+ */
+export async function dispatchSnapshotApprovalNotification(
+  notify: ResolvedSnapshotApprovalNotifyOptions | null,
+  event: SnapshotApprovalNotifyEvent,
+  record: SnapshotApprovalRecord,
+): Promise<SnapshotApprovalNotification | null> {
+  if (notify === null) return null;
+  const body = canonicalJson({
+    schema: SNAPSHOT_APPROVAL_NOTIFY_SCHEMA,
+    event,
+    approval: record,
+  });
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    [SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER]: event,
+    [SNAPSHOT_APPROVAL_NOTIFY_DELIVERY_HEADER]: createHash('sha256')
+      .update(`${event}\n${body}`, 'utf8')
+      .digest('hex'),
+  };
+  if (notify.secret !== null) {
+    headers[SNAPSHOT_APPROVAL_NOTIFY_SIGNATURE_HEADER] = `sha256=${createHmac(
+      'sha256',
+      notify.secret,
+    )
+      .update(body, 'utf8')
+      .digest('hex')}`;
+  }
+  let status: number | null = null;
+  let error: string | null = null;
+  for (let attempt = 1; attempt <= notify.maxAttempts; attempt += 1) {
+    status = null;
+    error = null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), notify.timeoutMs);
+    try {
+      const response = await fetch(notify.url, {
+        method: 'POST',
+        headers,
+        body,
+        signal: controller.signal,
+      });
+      status = response.status;
+      await response.text();
+      if (response.ok) {
+        return Object.freeze({ event, delivered: true, attempts: attempt, status, error: null });
+      }
+      error = `HTTP ${response.status}`;
+    } catch (thrown) {
+      error = snapshotApprovalFailure(thrown).message;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return Object.freeze({
+    event,
+    delivered: false,
+    attempts: notify.maxAttempts,
+    status,
+    error,
   });
 }

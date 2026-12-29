@@ -1969,6 +1969,14 @@ function snapshotApprovalLabel(approval) {
   const target = approval.targetLsn === null ? '' : ` @ LSN ${approval.targetLsn}`;
   const subject = approval.snapshotId === null ? 'tenant snapshots' : approval.snapshotId;
   let text = `${approval.approvalId} | ${approval.operation} ${subject}${target} | ${approval.state} | requested by ${approval.requestedBy} | expires ${approval.expiresAt ?? 'never'}`;
+  const required = typeof approval.requiredApprovals === 'number' ? approval.requiredApprovals : 1;
+  const votes = Array.isArray(approval.votes) ? approval.votes : [];
+  if (required > 1 || votes.length > 0) {
+    text += ` | approvals ${votes.length}/${required}`;
+    if (votes.length > 0) {
+      text += ` (${votes.map((vote) => vote.principal).join(', ')})`;
+    }
+  }
   if (approval.decidedBy !== null) text += ` | decided by ${approval.decidedBy}`;
   if (approval.reason !== null) text += ` | reason: ${approval.reason}`;
   if (approval.error !== null) text += ` | error ${approval.error.code}: ${approval.error.message}`;
@@ -2095,11 +2103,13 @@ async function loadStorage() {
     renderStorage(results);
     storageStatusEl.dataset.state = 'ready';
     storageStatusEl.textContent = `Storage observed: ${results.snapshots.length} active snapshots, ${results.schedules.length} schedules, ${results.approvals.length} approvals.`;
+    return true;
   } catch (error) {
     storageStatusEl.dataset.state = 'error';
     storageStatusEl.textContent = 'Storage observation failed.';
     storageErrorEl.hidden = false;
     storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
+    return false;
   }
 }
 
@@ -2124,7 +2134,14 @@ async function decideSnapshotApproval(approvalId, decision) {
     );
     const body = await response.json();
     if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
-    await loadStorage();
+    const approval = body.results?.approval;
+    const refreshed = await loadStorage();
+    if (refreshed && approval !== undefined && approval.state === 'pending') {
+      const required = typeof approval.requiredApprovals === 'number' ? approval.requiredApprovals : 1;
+      const votes = Array.isArray(approval.votes) ? approval.votes.length : 0;
+      storageStatusEl.dataset.state = 'ready';
+      storageStatusEl.textContent = `Approval recorded: ${approval.approvalId} (${votes} of ${required} approvals).`;
+    }
   } catch (error) {
     storageStatusEl.dataset.state = 'error';
     storageStatusEl.textContent = 'Storage approval failed.';

@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash, createHmac } from 'node:crypto';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { InMemoryStorageBackend } from '@agentix-e/db-node/backup';
@@ -245,6 +247,9 @@ test('snapshot approvals gate restore delete and recycle until approved', async 
     assert.equal(a1['expiresAt'], new Date(BASE_MS + 86_400_000).toISOString());
     assert.equal(a1['error'], null);
     assert.equal(a1['result'], null);
+    assert.equal(a1['requiredApprovals'], 1);
+    assert.deepEqual(a1['votes'], []);
+    assert.equal(resultsOf(gatedRestore)['notification'], null);
     assert.match(String(a1['requestDigest']), /^[0-9a-f]{64}$/);
     assert.deepEqual(await rowPairs(started.base, 'orders'), [
       ['a', { n: 10 }],
@@ -738,6 +743,30 @@ test('createNovaServer rejects invalid snapshot approval options without touchin
         return true;
       },
     );
+    assert.throws(
+      () =>
+        createNovaServer(config, {
+          objectStoreRegistry: registry,
+          snapshotApprovals: { requiredApprovals: 2, approvers: ['ops@acme'] },
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof ConfigError);
+        assert.equal(error.path, 'snapshotApprovals.requiredApprovals');
+        return true;
+      },
+    );
+    assert.throws(
+      () =>
+        createNovaServer(config, {
+          objectStoreRegistry: registry,
+          snapshotApprovals: { notify: { url: 'ftp://hooks.example.com' } },
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof ConfigError);
+        assert.equal(error.path, 'snapshotApprovals.notify.url');
+        return true;
+      },
+    );
     const entries: string[] = [];
     for (const entry of (await import('node:fs')).readdirSync(root)) entries.push(entry);
     assert.deepEqual(entries.filter((entry) => entry.endsWith('.json')), []);
@@ -773,5 +802,317 @@ test('snapshot operations execute immediately when no approval gate is configure
     assert.deepEqual(resultsOf(approvals)['approvals'], []);
   } finally {
     await started.close();
+  }
+});
+
+interface WebhookRecord {
+  readonly headers: Record<string, string | string[] | undefined>;
+  readonly body: string;
+}
+
+async function startWebhook(
+  status: number,
+): Promise<{ url: string; received: WebhookRecord[]; close(): Promise<void> }> {
+  const received: WebhookRecord[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      received.push({ headers: req.headers, body: Buffer.concat(chunks).toString('utf8') });
+      res.writeHead(status).end(status === 200 ? 'ok' : 'failed');
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address !== null && typeof address === 'object');
+  return {
+    url: `http://127.0.0.1:${String(address.port)}/webhook`,
+    received,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+function webhookHeader(entry: WebhookRecord, name: string): string {
+  const value = entry.headers[name];
+  assert.equal(typeof value, 'string', `missing header ${name}`);
+  return value as string;
+}
+
+test('snapshot approvals require quorum votes and mirror signed webhook events', async () => {
+  const hook = await startWebhook(200);
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const secret = 'approval-hook-secret';
+  let clockMs = BASE_MS;
+  const clock = (): number => clockMs;
+  const started = await startServer({
+    registry,
+    clock,
+    approvals: {
+      operations: ['restore', 'delete', 'recycle'],
+      ttlMs: null,
+      approvers: ['ops@acme', 'lead@acme'],
+      forbidSelfApproval: true,
+      requiredApprovals: 2,
+      notify: { url: hook.url, secret, timeoutMs: 2_000, maxAttempts: 1 },
+      now: clock,
+    },
+  });
+  const opsHeaders = { 'x-nova-principal': 'ops@acme' };
+  const leadHeaders = { 'x-nova-principal': 'lead@acme' };
+  try {
+    await createTable(started.base, 'orders');
+    const l1 = await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const captured = await call(started.base, 'POST', '/snapshots', {
+      table: 'orders',
+      lsn: l1,
+      chunks: 1,
+    });
+    assertOk(captured);
+
+    const gated = await call(started.base, 'DELETE', '/snapshots/s1');
+    assertOk(gated, 202);
+    const a1 = approvalOf(gated);
+    assert.equal(a1['approvalId'], 'a1');
+    assert.equal(a1['requiredApprovals'], 2);
+    assert.deepEqual(a1['votes'], []);
+    const requestedNotification = asRecord(resultsOf(gated)['notification']);
+    assert.equal(requestedNotification['event'], 'requested');
+    assert.equal(requestedNotification['delivered'], true);
+    assert.equal(requestedNotification['attempts'], 1);
+    assert.equal(requestedNotification['status'], 200);
+
+    clockMs += 1_000;
+    const first = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'first ok' },
+      opsHeaders,
+    );
+    assertOk(first);
+    const partial = approvalOf(first);
+    assert.equal(partial['state'], 'pending');
+    assert.equal(partial['decidedBy'], null);
+    assert.equal(asRecord(resultsOf(first)['notification'])['event'], 'voted');
+    const partialVotes = partial['votes'] as Array<Record<string, unknown>>;
+    assert.deepEqual(partialVotes, [
+      {
+        principal: 'ops@acme',
+        reason: 'first ok',
+        decidedAt: new Date(BASE_MS + 1_000).toISOString(),
+      },
+    ]);
+    assertOk(await call(started.base, 'GET', '/snapshots/s1'));
+
+    const duplicate = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      {},
+      opsHeaders,
+    );
+    assertProblem(duplicate, 409, 'E_SNAPSHOT_APPROVAL_STATE');
+    assert.equal(asRecord(duplicate.json?.['context'])['actor'], 'ops@acme');
+
+    const listedPending = await call(started.base, 'GET', '/snapshots/approvals?state=pending');
+    assertOk(listedPending);
+    const pendingList = resultsOf(listedPending)['approvals'] as Array<Record<string, unknown>>;
+    assert.equal(pendingList.length, 1);
+    assert.equal((pendingList[0]?.['votes'] as unknown[]).length, 1);
+
+    clockMs += 1_000;
+    const second = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'second ok' },
+      leadHeaders,
+    );
+    assertOk(second);
+    const completed = approvalOf(second);
+    assert.equal(completed['state'], 'completed');
+    assert.equal(completed['decidedBy'], 'lead@acme');
+    assert.equal(completed['reason'], 'second ok');
+    assert.equal(asRecord(resultsOf(second)['notification'])['event'], 'completed');
+    assert.deepEqual(
+      (completed['votes'] as Array<Record<string, unknown>>).map((vote) => vote['principal']),
+      ['ops@acme', 'lead@acme'],
+    );
+    assertProblem(await call(started.base, 'GET', '/snapshots/s1'), 404, 'E_NOT_FOUND');
+
+    const s2 = await call(started.base, 'POST', '/snapshots', {
+      table: 'orders',
+      lsn: await currentLsn(started.base, 'orders'),
+      chunks: 1,
+    });
+    assertOk(s2);
+    assert.equal(resultsOf(s2)['snapshotId'], 's2');
+    const gatedDelete = await call(started.base, 'DELETE', '/snapshots/s2');
+    assertOk(gatedDelete, 202);
+    const a2 = approvalOf(gatedDelete);
+    assert.equal(a2['approvalId'], 'a2');
+    const partialVote = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a2/approve',
+      {},
+      opsHeaders,
+    );
+    assertOk(partialVote);
+    const rejected = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a2/reject',
+      { reason: 'stop' },
+      leadHeaders,
+    );
+    assertOk(rejected);
+    const rejection = approvalOf(rejected);
+    assert.equal(rejection['state'], 'rejected');
+    assert.equal((rejection['votes'] as unknown[]).length, 1);
+    assert.equal(asRecord(resultsOf(rejected)['notification'])['event'], 'rejected');
+    assertOk(await call(started.base, 'GET', '/snapshots/s2'));
+
+    assert.deepEqual(
+      hook.received.map((entry) => webhookHeader(entry, 'x-nova-event')),
+      ['requested', 'voted', 'completed', 'requested', 'voted', 'rejected'],
+    );
+    for (const entry of hook.received) {
+      const expectedSignature = createHmac('sha256', secret)
+        .update(entry.body, 'utf8')
+        .digest('hex');
+      assert.equal(webhookHeader(entry, 'x-nova-signature'), `sha256=${expectedSignature}`);
+      const expectedDelivery = createHash('sha256')
+        .update(`${webhookHeader(entry, 'x-nova-event')}\n${entry.body}`, 'utf8')
+        .digest('hex');
+      assert.equal(webhookHeader(entry, 'x-nova-delivery'), expectedDelivery);
+    }
+    const lastPayload = JSON.parse(hook.received[hook.received.length - 1]!.body) as Record<
+      string,
+      unknown
+    >;
+    assert.equal(lastPayload['schema'], 1);
+    assert.equal(lastPayload['event'], 'rejected');
+    assert.equal(asRecord(lastPayload['approval'])['approvalId'], 'a2');
+  } finally {
+    await started.close();
+    await hook.close();
+  }
+});
+
+test('snapshot approval webhook failures are reported without blocking decisions', async () => {
+  const hook = await startWebhook(500);
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const started = await startServer({
+    registry,
+    approvals: {
+      operations: ['delete'],
+      ttlMs: null,
+      notify: { url: hook.url, timeoutMs: 2_000, maxAttempts: 1 },
+    },
+  });
+  try {
+    await createTable(started.base, 'orders');
+    const l1 = await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const captured = await call(started.base, 'POST', '/snapshots', {
+      table: 'orders',
+      lsn: l1,
+      chunks: 1,
+    });
+    assertOk(captured);
+    const gated = await call(started.base, 'DELETE', '/snapshots/s1');
+    assertOk(gated, 202);
+    const requested = asRecord(resultsOf(gated)['notification']);
+    assert.equal(requested['delivered'], false);
+    assert.equal(requested['attempts'], 1);
+    assert.equal(requested['status'], 500);
+    assert.equal(requested['error'], 'HTTP 500');
+    assert.equal(approvalOf(gated)['state'], 'pending');
+    const approved = await call(started.base, 'POST', '/snapshots/approvals/a1/approve', {});
+    assertOk(approved);
+    assert.equal(approvalOf(approved)['state'], 'completed');
+    const completedNotification = asRecord(resultsOf(approved)['notification']);
+    assert.equal(completedNotification['delivered'], false);
+    assert.equal(completedNotification['event'], 'completed');
+    assert.equal(hook.received.length, 2);
+    assert.equal(hook.received[1]?.headers['x-nova-signature'], undefined);
+    assertProblem(await call(started.base, 'GET', '/snapshots/s1'), 404, 'E_NOT_FOUND');
+  } finally {
+    await started.close();
+    await hook.close();
+  }
+});
+
+test('snapshot approval quorum votes survive restarts', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const root = mkdtempSync(join(tmpdir(), 'novadb-snapshot-approvals-quorum-restart-'));
+  const approvals: SnapshotApprovalsOptions = {
+    operations: ['delete'],
+    ttlMs: null,
+    approvers: ['ops@acme', 'lead@acme'],
+    requiredApprovals: 2,
+  };
+  let started: TestServer | null = null;
+  try {
+    started = await startServer({ registry, root, keep: true, approvals });
+    await createTable(started.base, 'orders');
+    const l1 = await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const captured = await call(started.base, 'POST', '/snapshots', {
+      table: 'orders',
+      lsn: l1,
+      chunks: 1,
+    });
+    assertOk(captured);
+    const gated = await call(started.base, 'DELETE', '/snapshots/s1', undefined, {
+      'x-nova-principal': 'ops@acme',
+    });
+    assertOk(gated, 202);
+    const voted = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      { reason: 'first' },
+      { 'x-nova-principal': 'ops@acme' },
+    );
+    assertOk(voted);
+    assert.equal(approvalOf(voted)['state'], 'pending');
+    await started.closeKeep();
+
+    started = await startServer({ registry, root, keep: true, approvals });
+    const reloaded = await call(started.base, 'GET', '/snapshots/approvals/a1');
+    assertOk(reloaded);
+    const record = approvalOf(reloaded);
+    assert.equal(record['state'], 'pending');
+    assert.equal(record['requiredApprovals'], 2);
+    assert.equal((record['votes'] as unknown[]).length, 1);
+    const replay = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      {},
+      { 'x-nova-principal': 'ops@acme' },
+    );
+    assertProblem(replay, 409, 'E_SNAPSHOT_APPROVAL_STATE');
+    const completed = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/a1/approve',
+      {},
+      { 'x-nova-principal': 'lead@acme' },
+    );
+    assertOk(completed);
+    assert.equal(approvalOf(completed)['state'], 'completed');
+    assertProblem(await call(started.base, 'GET', '/snapshots/s1'), 404, 'E_NOT_FOUND');
+    await started.closeKeep();
+  } finally {
+    if (started !== null) await started.closeKeep().catch(() => undefined);
+    rmSync(root, { recursive: true, force: true });
   }
 });

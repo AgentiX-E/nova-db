@@ -109,10 +109,13 @@ import {
   SNAPSHOT_APPROVAL_LIST_STATES,
   SnapshotApprovalCatalog,
   assertSnapshotApprovalDecider,
+  dispatchSnapshotApprovalNotification,
   parseSnapshotApprovalDecideBody,
   parseSnapshotApprovalsOptions,
   snapshotApprovalFailure,
   type SnapshotApprovalListQuery,
+  type SnapshotApprovalNotification,
+  type SnapshotApprovalNotifyEvent,
   type SnapshotApprovalOperation,
   type SnapshotApprovalOutcome,
   type SnapshotApprovalRecord,
@@ -1229,6 +1232,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const approvalCatalog = new SnapshotApprovalCatalog({
     file: join(config.dataDir, SNAPSHOT_APPROVALS_FILE),
     nowMs: snapshotApprovals.nowMs,
+    requiredApprovals: snapshotApprovals.requiredApprovals,
   });
   const uploadCatalog = new UploadCatalog({
     file: join(config.dataDir, STORAGE_UPLOADS_FILE),
@@ -1688,15 +1692,23 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     if (recycled.length > 0) snapshotCatalog.removeAll(recycled);
     return { recycled, failed };
   };
-  const snapshotApprovalGate = (
+  const notifySnapshotApproval = (
+    event: SnapshotApprovalNotifyEvent,
+    record: SnapshotApprovalRecord,
+  ): Promise<SnapshotApprovalNotification | null> =>
+    dispatchSnapshotApprovalNotification(snapshotApprovals.notify, event, record);
+  const snapshotApprovalGate = async (
     operation: SnapshotApprovalOperation,
     tenant: string,
     principal: string,
     snapshotId: string | null,
     targetLsn: number | null,
-  ): SnapshotApprovalRecord | null => {
+  ): Promise<{
+    readonly approval: SnapshotApprovalRecord;
+    readonly notification: SnapshotApprovalNotification | null;
+  } | null> => {
     if (!snapshotApprovals.operations.has(operation)) return null;
-    return approvalCatalog.create({
+    const approval = approvalCatalog.create({
       tenant,
       operation,
       snapshotId,
@@ -1704,6 +1716,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       requestedBy: principal,
       ttlMs: snapshotApprovals.ttlMs,
     });
+    const notification = await notifySnapshotApproval('requested', approval);
+    return { approval, notification };
   };
   let snapshotApprovalTail: Promise<void> = Promise.resolve();
   const serializeSnapshotApproval = <T>(task: () => Promise<T> | T): Promise<T> => {
@@ -2477,8 +2491,24 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const body = parseSnapshotApprovalDecideBody(ctx.body);
     const approvalId = params.id!;
-    const approval = await serializeSnapshotApproval(async () => {
+    const outcome = await serializeSnapshotApproval(async () => {
       const record = requireDecidableSnapshotApproval(ctx.tenant, approvalId, ctx.principal);
+      if (record.votes.some((vote) => vote.principal === ctx.principal)) {
+        throw new NovaError(
+          'E_SNAPSHOT_APPROVAL_STATE',
+          `snapshot approval ${approvalId} was already approved by ${ctx.principal}`,
+          { approvalId, state: record.state, actor: ctx.principal },
+        );
+      }
+      if (record.votes.length + 1 < record.requiredApprovals) {
+        const voted = approvalCatalog.vote({
+          tenant: ctx.tenant,
+          approvalId,
+          actor: ctx.principal,
+          reason: body.reason,
+        });
+        return { record: voted, event: 'voted' as SnapshotApprovalNotifyEvent };
+      }
       let settlement: SnapshotApprovalSettlement;
       try {
         settlement = {
@@ -2488,15 +2518,26 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       } catch (error) {
         settlement = { decision: 'approve', failure: snapshotApprovalFailure(error) };
       }
-      return approvalCatalog.decide({
+      const decided = approvalCatalog.decide({
         tenant: ctx.tenant,
         approvalId,
         actor: ctx.principal,
         reason: body.reason,
         settlement,
       });
+      return {
+        record: decided,
+        event: (decided.state === 'failed'
+          ? 'failed'
+          : 'completed') as SnapshotApprovalNotifyEvent,
+      };
     });
-    return { status: 200, results: { approval }, applied: engine.lsn };
+    const notification = await notifySnapshotApproval(outcome.event, outcome.record);
+    return {
+      status: 200,
+      results: { approval: outcome.record, notification },
+      applied: engine.lsn,
+    };
   });
 
   router.add('POST', '/snapshots/approvals/:id/reject', async (params, ctx) => {
@@ -2513,7 +2554,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         settlement: { decision: 'reject' },
       });
     });
-    return { status: 200, results: { approval }, applied: engine.lsn };
+    const notification = await notifySnapshotApproval('rejected', approval);
+    return {
+      status: 200,
+      results: { approval, notification },
+      applied: engine.lsn,
+    };
   });
 
   router.add('GET', '/snapshots/:id', (params, ctx) => {
@@ -2528,9 +2574,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   router.add('POST', '/snapshots/recycle', async (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     requireEmptyBody(ctx.body);
-    const approval = snapshotApprovalGate('recycle', ctx.tenant, ctx.principal, null, null);
-    if (approval !== null) {
-      return { status: 202, results: { approval }, applied: engine.lsn };
+    const gate = await snapshotApprovalGate('recycle', ctx.tenant, ctx.principal, null, null);
+    if (gate !== null) {
+      return { status: 202, results: gate, applied: engine.lsn };
     }
     const results = await executeSnapshotRecycle(ctx.tenant);
     return { status: 200, results, applied: engine.lsn };
@@ -2595,28 +2641,28 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     if (request.targetLsn !== null) {
       assertSnapshotPitrTarget(request.targetLsn, descriptor.lsn, engine.lsn);
     }
-    const approval = snapshotApprovalGate(
+    const gate = await snapshotApprovalGate(
       'restore',
       ctx.tenant,
       ctx.principal,
       snapshotId,
       request.targetLsn,
     );
-    if (approval !== null) {
-      return { status: 202, results: { approval }, applied: engine.lsn };
+    if (gate !== null) {
+      return { status: 202, results: gate, applied: engine.lsn };
     }
     const results = await executeSnapshotRestore(ctx.tenant, snapshotId, request.targetLsn);
     return { status: 200, results, applied: results.applied };
   });
 
-  router.add('DELETE', '/snapshots/:id', (params, ctx) => {
+  router.add('DELETE', '/snapshots/:id', async (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     requireEmptyBody(ctx.body);
     const snapshotId = params.id!;
     assertSnapshotDeletable(ctx.tenant, snapshotId);
-    const approval = snapshotApprovalGate('delete', ctx.tenant, ctx.principal, snapshotId, null);
-    if (approval !== null) {
-      return { status: 202, results: { approval }, applied: engine.lsn };
+    const gate = await snapshotApprovalGate('delete', ctx.tenant, ctx.principal, snapshotId, null);
+    if (gate !== null) {
+      return { status: 202, results: gate, applied: engine.lsn };
     }
     const results = executeSnapshotDelete(ctx.tenant, snapshotId);
     return { status: 200, results, applied: results.applied };

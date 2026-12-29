@@ -577,3 +577,110 @@ test('workbench storage panel observes storage state and gates snapshot deletion
     await ts.close();
   }
 });
+
+test('workbench storage approvals show quorum progress and settle on the second approver', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const ts = await startServer({
+    registry,
+    approvals: {
+      operations: ['delete'],
+      approvers: ['ops@acme', 'lead@acme'],
+      forbidSelfApproval: true,
+      requiredApprovals: 2,
+      ttlMs: null,
+    },
+  });
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    await createTable(ts.base, 'default');
+    const seeded = await call(ts.base, 'POST', '/tables/orders/items', {
+      items: [{ op: 'PUT', key: { partitionKey: 'a' }, value: { n: 1 } }],
+    });
+    assert.equal(seeded.status, 200, JSON.stringify(seeded.json));
+    const s1 = await createSnapshot(ts.base, 'default');
+    const requestedDelete = await call(ts.base, 'DELETE', `/snapshots/${s1}`);
+    assert.equal(requestedDelete.status, 202, JSON.stringify(requestedDelete.json));
+    const a1 = resultsOf(requestedDelete)['approval'] as Record<string, unknown>;
+    assert.equal(a1['approvalId'], 'a1');
+
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('#storage-status[data-state="ready"]');
+    await page.waitForSelector('#storage-snapshots-body tr');
+    const runAxe = await attachAxe(page);
+    const approvalsText = (): Promise<string | null> =>
+      page.locator('#storage-approvals').textContent();
+    assert.match((await approvalsText()) ?? '', /a1[\s\S]*pending[\s\S]*approvals 0\/2/);
+    assert.deepEqual(await runAxe(), []);
+
+    const approveA1 = page.locator(
+      'button[data-snapshot-approval-id="a1"][data-snapshot-decision="approve"]',
+    );
+    await page.fill('#storage-principal', 'ops@acme');
+    await page.fill('#storage-approval-reason', 'first ok');
+    await approveA1.click();
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-status')?.textContent ===
+        'Approval recorded: a1 (1 of 2 approvals).'
+      );
+    });
+    assert.match((await approvalsText()) ?? '', /a1[\s\S]*pending[\s\S]*approvals 1\/2 \(ops@acme\)/);
+    const afterFirst = await call(ts.base, 'GET', '/snapshots');
+    assert.equal((resultsOf(afterFirst)['snapshots'] as unknown[]).length, 1);
+
+    await approveA1.click();
+    await page.waitForSelector('#storage-status[data-state="error"]');
+    assert.match(
+      (await page.locator('#storage-error').textContent()) ?? '',
+      /E_SNAPSHOT_APPROVAL_STATE: snapshot approval a1 was already approved by ops@acme/,
+    );
+    assert.match((await approvalsText()) ?? '', /approvals 1\/2/);
+
+    await page.fill('#storage-principal', 'lead@acme');
+    await page.fill('#storage-approval-reason', 'second ok');
+    await approveA1.click();
+    await page.waitForFunction((snapshotId: string) => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null; dataset?: { state?: string } } | null;
+        };
+      };
+      const status = scope.document.querySelector('#storage-status');
+      const snapshots = scope.document.querySelector('#storage-snapshots-body')?.textContent ?? '';
+      const approvals = scope.document.querySelector('#storage-approvals')?.textContent ?? '';
+      return (
+        status?.dataset?.state === 'ready' &&
+        !snapshots.includes(snapshotId) &&
+        approvals.includes('completed') &&
+        approvals.includes('approvals 2/2 (ops@acme, lead@acme)') &&
+        approvals.includes('decided by lead@acme')
+      );
+    }, s1);
+    const settled = await call(ts.base, 'GET', '/snapshots/approvals/a1');
+    const decided = resultsOf(settled)['approval'] as Record<string, unknown>;
+    assert.equal(decided['state'], 'completed');
+    assert.equal(decided['decidedBy'], 'lead@acme');
+    assert.deepEqual(
+      (decided['votes'] as Array<Record<string, unknown>>).map((vote) => vote['principal']),
+      ['ops@acme', 'lead@acme'],
+    );
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await ts.close();
+  }
+});
