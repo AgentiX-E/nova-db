@@ -2213,7 +2213,9 @@ function scheduleJobLabel(job) {
       : `error ${job.error}`;
   const retryOf = job.retryOf === null ? '' : ` retryOf ${job.retryOf}`;
   const nextRetry = job.nextRetryAt === null ? '' : ` | next retry ${job.nextRetryAt}`;
-  return `${job.jobId} | ${job.scheduleId} | ${job.trigger} attempt ${job.attempt}${retryOf} | ${job.status} | ${outcome} | finished ${job.finishedAt}${nextRetry}`;
+  const cancelled =
+    job.retryCancelledAt === null ? '' : ` | retry cancelled ${job.retryCancelledAt}`;
+  return `${job.jobId} | ${job.scheduleId} | ${job.trigger} attempt ${job.attempt}${retryOf} | ${job.status} | ${outcome} | finished ${job.finishedAt}${nextRetry}${cancelled}`;
 }
 
 function renderStorageScheduleJobs(jobs) {
@@ -2244,6 +2246,19 @@ function renderStorageScheduleJobs(jobs) {
         button.setAttribute('aria-label', `Retry snapshot schedule job ${job.jobId}`);
         button.textContent = 'Retry';
         item.append(button);
+        if (job.nextRetryAt !== null) {
+          const cancel = document.createElement('button');
+          cancel.type = 'button';
+          cancel.className = 'schedule-job-cancel';
+          cancel.dataset.scheduleCancelId = job.jobId;
+          cancel.dataset.scheduleCancelSchedule = job.scheduleId;
+          cancel.setAttribute(
+            'aria-label',
+            `Cancel retry for snapshot schedule job ${job.jobId}`,
+          );
+          cancel.textContent = 'Cancel retry';
+          item.append(cancel);
+        }
       }
       return item;
     }),
@@ -2963,6 +2978,35 @@ async function retrySnapshotScheduleJob(scheduleId, jobId) {
   }
 }
 
+async function cancelSnapshotScheduleRetry(scheduleId, jobId) {
+  storageErrorEl.hidden = true;
+  storageErrorEl.textContent = '';
+  storageStatusEl.dataset.state = 'loading';
+  storageStatusEl.textContent = `Cancelling pending retry for schedule job ${jobId}...`;
+  try {
+    const tenant = tenantEl.value.trim() || 'default';
+    const response = await fetch(
+      `/snapshots/schedules/${encodeURIComponent(scheduleId)}/jobs/${encodeURIComponent(jobId)}/retry`,
+      {
+        method: 'DELETE',
+        headers: { 'x-nova-tenant': tenant },
+      },
+    );
+    const body = await response.json();
+    if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    const refreshed = await loadStorage();
+    if (refreshed) {
+      storageStatusEl.dataset.state = 'ready';
+      storageStatusEl.textContent = `Schedule retry cancelled: ${jobId}.`;
+    }
+  } catch (error) {
+    storageStatusEl.dataset.state = 'error';
+    storageStatusEl.textContent = 'Schedule retry cancellation failed.';
+    storageErrorEl.hidden = false;
+    storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
 async function loadOlderStorageDeliveries() {
   const before = storageDeliveriesNextBefore;
   if (before === null) return;
@@ -3588,6 +3632,12 @@ storageOutboxEl.addEventListener('click', (event) => {
 storageScheduleJobsEl.addEventListener('click', (event) => {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
+  const cancelId = target.dataset.scheduleCancelId;
+  const cancelSchedule = target.dataset.scheduleCancelSchedule;
+  if (cancelId !== undefined && cancelSchedule !== undefined) {
+    void cancelSnapshotScheduleRetry(cancelSchedule, cancelId);
+    return;
+  }
   const jobId = target.dataset.scheduleJobId;
   const scheduleId = target.dataset.scheduleJobSchedule;
   if (jobId === undefined || scheduleId === undefined) return;

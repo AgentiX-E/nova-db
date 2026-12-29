@@ -1058,6 +1058,7 @@ export {
   type SnapshotScheduleJobStatus,
   type SnapshotScheduleJobTrigger,
   type SnapshotScheduleJobsListOptions,
+  type SnapshotScheduleJobsPage,
   type SnapshotScheduleJobsQuery,
   type SnapshotScheduleRunError,
   type SnapshotScheduleRunOutcome,

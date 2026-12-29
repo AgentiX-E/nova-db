@@ -970,7 +970,7 @@ test('lifecycle surface, control routes and observation expose acknowledgements 
         base,
         'POST',
         `/control/extensions/lifecycle/approvals/${approvalId}/alarms/snooze`,
-        { kind: 'near-due', deadlineAt, snoozeMs: 50, snoozedBy: 'ops' },
+        { kind: 'near-due', deadlineAt, snoozeMs: 500, snoozedBy: 'ops' },
       );
       assert.equal(snoozed.status, 200, snoozed.text);
       const snoozedApproval = (snoozed.json?.['results'] as { approval: Record<string, unknown> })

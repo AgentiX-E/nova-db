@@ -78,6 +78,7 @@ export type NovaErrorCode =
   | 'E_SNAPSHOT_SCHEDULE_STATE_FAILED'
   | 'E_SNAPSHOT_SCHEDULE_STATE_CORRUPT'
   | 'E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE'
+  | 'E_SNAPSHOT_SCHEDULE_RETRY_NOT_PENDING'
   | 'E_SNAPSHOT_PITR_TARGET_INVALID'
   | 'E_SNAPSHOT_APPROVAL_LIMIT'
   | 'E_SNAPSHOT_APPROVAL_STATE'
@@ -489,6 +490,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE: {
     status: 409,
     title: 'Snapshot schedule job cannot be retried',
+    retryable: false,
+  },
+  E_SNAPSHOT_SCHEDULE_RETRY_NOT_PENDING: {
+    status: 409,
+    title: 'Snapshot schedule job has no pending retry',
     retryable: false,
   },
   E_SNAPSHOT_PITR_TARGET_INVALID: {

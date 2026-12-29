@@ -1092,3 +1092,207 @@ test('snapshot schedules automatically retry failures with exponential backoff a
     await started.close();
   }
 });
+
+test('snapshot schedule retries can be cancelled and job timelines paginate by cursor', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new HookBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(backend)]);
+  let clockMs = BASE_MS;
+  const started = await startServer({ registry, clock: () => clockMs, autoTickMs: null });
+  try {
+    await createTenant(started.base, 'beta');
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 20 },
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['scheduleId'], 'c1');
+
+    backend.failUpload = true;
+    clockMs = BASE_MS + 60_000;
+    const firstTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(firstTick);
+    const firstRuns = resultsOf(firstTick)['runs'] as Record<string, unknown>[];
+    assert.equal(firstRuns.length, 1);
+    assert.equal(firstRuns[0]!['jobId'], 'j1');
+    assert.equal(firstRuns[0]!['status'], 'failed');
+    assert.equal(firstRuns[0]!['nextRetryAt'], new Date(BASE_MS + 70_000).toISOString());
+
+    const listed = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=1');
+    assertOk(listed);
+    assert.deepEqual(
+      (resultsOf(listed)['jobs'] as Record<string, unknown>[]).map((job) => job['jobId']),
+      ['j1'],
+    );
+    assert.equal(resultsOf(listed)['nextBefore'], null);
+    const emptyBefore = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?before=j1');
+    assertOk(emptyBefore);
+    assert.deepEqual(resultsOf(emptyBefore)['jobs'], []);
+    assert.equal(resultsOf(emptyBefore)['nextBefore'], null);
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?before=x1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    assertProblem(
+      await call(started.base, 'DELETE', '/snapshots/schedules/c99/jobs/j1/retry'),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(started.base, 'DELETE', '/snapshots/schedules/c1/jobs/j9/retry'),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(
+        started.base,
+        'DELETE',
+        '/snapshots/schedules/c1/jobs/j1/retry',
+        undefined,
+        { 'x-nova-tenant': 'beta' },
+      ),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(started.base, 'DELETE', '/snapshots/schedules/c1/jobs/j1/retry?x=1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    clockMs = BASE_MS + 65_000;
+    const cancelled = await call(
+      started.base,
+      'DELETE',
+      '/snapshots/schedules/c1/jobs/j1/retry',
+    );
+    assertOk(cancelled);
+    assert.equal(resultsOf(cancelled)['scheduleId'], 'c1');
+    const cancelledJob = asRecord(resultsOf(cancelled)['job']);
+    assert.equal(cancelledJob['jobId'], 'j1');
+    assert.equal(cancelledJob['nextRetryAt'], null);
+    assert.equal(cancelledJob['retryCancelledAt'], new Date(BASE_MS + 65_000).toISOString());
+    assertProblem(
+      await call(started.base, 'DELETE', '/snapshots/schedules/c1/jobs/j1/retry'),
+      409,
+      'E_SNAPSHOT_SCHEDULE_RETRY_NOT_PENDING',
+    );
+    const cancelHistory = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.retry_cancelled&limit=5',
+    );
+    assertOk(cancelHistory);
+    const cancelEvents = resultsOf(cancelHistory)['events'] as Record<string, unknown>[];
+    assert.equal(cancelEvents.length, 1);
+    assert.match(String(cancelEvents[0]!['summary']), /c1 job j1 cancelled its pending retry/);
+    assert.equal(cancelEvents[0]!['subjectId'], 'c1');
+
+    clockMs = BASE_MS + 85_000;
+    const cancelledTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(cancelledTick);
+    assert.deepEqual(resultsOf(cancelledTick)['runs'], []);
+
+    clockMs = BASE_MS + 120_000;
+    const scheduledTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(scheduledTick);
+    const secondRuns = resultsOf(scheduledTick)['runs'] as Record<string, unknown>[];
+    assert.equal(secondRuns.length, 1);
+    assert.equal(secondRuns[0]!['jobId'], 'j2');
+    assert.equal(secondRuns[0]!['nextRetryAt'], new Date(BASE_MS + 130_000).toISOString());
+
+    const page1 = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=1');
+    assertOk(page1);
+    assert.deepEqual(
+      (resultsOf(page1)['jobs'] as Record<string, unknown>[]).map((job) => job['jobId']),
+      ['j2'],
+    );
+    assert.equal(resultsOf(page1)['nextBefore'], 'j2');
+    const page2 = await call(
+      started.base,
+      'GET',
+      '/snapshots/schedules/c1/jobs?limit=1&before=j2',
+    );
+    assertOk(page2);
+    const page2Jobs = resultsOf(page2)['jobs'] as Record<string, unknown>[];
+    assert.deepEqual(page2Jobs.map((job) => job['jobId']), ['j1']);
+    assert.equal(page2Jobs[0]!['retryCancelledAt'], new Date(BASE_MS + 65_000).toISOString());
+    assert.equal(resultsOf(page2)['nextBefore'], null);
+
+    clockMs = BASE_MS + 125_000;
+    const earlyTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(earlyTick);
+    assert.deepEqual(resultsOf(earlyTick)['runs'], []);
+
+    backend.failUpload = false;
+    const manualRetry = await call(
+      started.base,
+      'POST',
+      '/snapshots/schedules/c1/jobs/j2/retry',
+      {},
+    );
+    assertOk(manualRetry);
+    assert.equal(resultsOf(manualRetry)['jobId'], 'j3');
+    assert.equal(resultsOf(manualRetry)['attempt'], 2);
+    assert.equal(resultsOf(manualRetry)['status'], 'captured');
+
+    clockMs = BASE_MS + 130_000;
+    const afterRetryTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(afterRetryTick);
+    assert.deepEqual(resultsOf(afterRetryTick)['runs'], []);
+
+    const pageA = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=2');
+    assertOk(pageA);
+    assert.deepEqual(
+      (resultsOf(pageA)['jobs'] as Record<string, unknown>[]).map((job) => job['jobId']),
+      ['j3', 'j2'],
+    );
+    assert.equal(resultsOf(pageA)['nextBefore'], 'j2');
+    const pageB = await call(
+      started.base,
+      'GET',
+      '/snapshots/schedules/c1/jobs?limit=2&before=j2',
+    );
+    assertOk(pageB);
+    assert.deepEqual(
+      (resultsOf(pageB)['jobs'] as Record<string, unknown>[]).map((job) => job['jobId']),
+      ['j1'],
+    );
+    assert.equal(resultsOf(pageB)['nextBefore'], null);
+    assertProblem(
+      await call(started.base, 'DELETE', '/snapshots/schedules/c1/jobs/j2/retry'),
+      409,
+      'E_SNAPSHOT_SCHEDULE_RETRY_NOT_PENDING',
+    );
+
+    await started.closeKeep();
+    const restarted = await startServer({
+      registry: new ObjectStoreRegistry([registration(inner)]),
+      root: started.root,
+      clock: () => clockMs,
+      autoTickMs: null,
+    });
+    try {
+      const reloaded = await call(restarted.base, 'GET', '/snapshots/schedules/c1/jobs');
+      assertOk(reloaded);
+      const reloadedJobs = resultsOf(reloaded)['jobs'] as Record<string, unknown>[];
+      assert.deepEqual(reloadedJobs.map((job) => job['jobId']), ['j3', 'j2', 'j1']);
+      assert.equal(reloadedJobs[2]!['retryCancelledAt'], new Date(BASE_MS + 65_000).toISOString());
+      assertProblem(
+        await call(restarted.base, 'DELETE', '/snapshots/schedules/c1/jobs/j1/retry'),
+        409,
+        'E_SNAPSHOT_SCHEDULE_RETRY_NOT_PENDING',
+      );
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await started.close();
+  }
+});

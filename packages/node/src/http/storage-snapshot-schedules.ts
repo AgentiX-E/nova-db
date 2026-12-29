@@ -24,10 +24,10 @@ import { SNAPSHOT_ID_PATTERN, type SnapshotCatalog } from './storage-snapshots.t
 export const SNAPSHOT_SCHEDULES_FILE = 'snapshot-schedules.json';
 
 /** Schema version written to the schedule metadata document. */
-export const SNAPSHOT_SCHEDULES_SCHEMA = 3;
+export const SNAPSHOT_SCHEDULES_SCHEMA = 4;
 
 /** Schema versions accepted when loading an existing schedule document. */
-export const SNAPSHOT_SCHEDULES_READABLE_SCHEMAS = Object.freeze([1, 2, 3] as const);
+export const SNAPSHOT_SCHEDULES_READABLE_SCHEMAS = Object.freeze([1, 2, 3, 4] as const);
 
 /** Schedule job identifiers are sequential `j<number>` values. */
 export const SNAPSHOT_SCHEDULE_JOB_ID_PATTERN = /^j[1-9][0-9]{0,11}$/;
@@ -74,7 +74,7 @@ export const MIN_SNAPSHOT_SCHEDULE_RETRY_MAX_DELAY_SECONDS = 1;
 export const MAX_SNAPSHOT_SCHEDULE_RETRY_MAX_DELAY_SECONDS = 86_400;
 
 /** Closed key set of a `GET /snapshots/schedules/:id/jobs` query string. */
-export const SNAPSHOT_SCHEDULE_JOBS_QUERY_KEYS = Object.freeze(['limit'] as const);
+export const SNAPSHOT_SCHEDULE_JOBS_QUERY_KEYS = Object.freeze(['limit', 'before'] as const);
 
 /** Upper bound on capture schedules kept in one catalog. */
 export const MAX_SNAPSHOT_SCHEDULES = 64;
@@ -155,6 +155,21 @@ const JOB_KEYS_V2: readonly string[] = Object.freeze([
   'startedAt',
   'finishedAt',
 ]);
+const JOB_KEYS_V3: readonly string[] = Object.freeze([
+  'jobId',
+  'scheduleId',
+  'tenant',
+  'table',
+  'trigger',
+  'attempt',
+  'retryOf',
+  'status',
+  'snapshotId',
+  'error',
+  'startedAt',
+  'finishedAt',
+  'nextRetryAt',
+]);
 const JOB_KEYS: readonly string[] = Object.freeze([
   'jobId',
   'scheduleId',
@@ -169,6 +184,7 @@ const JOB_KEYS: readonly string[] = Object.freeze([
   'startedAt',
   'finishedAt',
   'nextRetryAt',
+  'retryCancelledAt',
 ]);
 const JOB_STATUSES: readonly string[] = Object.freeze(['captured', 'failed']);
 const SCHEDULE_KEYS_V2: readonly string[] = Object.freeze([
@@ -236,6 +252,8 @@ export interface SnapshotScheduleJob {
   readonly finishedAt: string;
   /** When the next automatic retry is due, or `null` when none is pending. */
   readonly nextRetryAt: string | null;
+  /** When a pending automatic retry was cancelled, or `null` when never cancelled. */
+  readonly retryCancelledAt: string | null;
 }
 
 /** Retry policy for automatic backoff retries of failed jobs. */
@@ -273,11 +291,23 @@ export interface SnapshotScheduleJobRecordResult {
 export interface SnapshotScheduleJobsListOptions {
   /** Maximum jobs to return, newest first; defaults to 20. */
   readonly limit?: number;
+  /** Exclusive upper job identifier cursor; omitted starts at the newest job. */
+  readonly before?: string | null;
 }
 
 /** Parsed query string of `GET /snapshots/schedules/:id/jobs`. */
 export interface SnapshotScheduleJobsQuery {
   readonly limit: number;
+  /** Exclusive upper job identifier cursor, or `null` to start at the newest job. */
+  readonly before: string | null;
+}
+
+/** One cursor page of a schedule job timeline. */
+export interface SnapshotScheduleJobsPage {
+  /** Jobs in descending identifier order, at most `limit` entries. */
+  readonly jobs: readonly SnapshotScheduleJob[];
+  /** Cursor for the next older page, or `null` when this page is the last. */
+  readonly nextBefore: string | null;
 }
 
 /** Persisted capture schedule and its latest run outcome. */
@@ -772,7 +802,12 @@ function parsePersistedJob(
 ): SnapshotScheduleJob {
   const path = `jobs[${position}]`;
   if (!isPlainObject(raw)) stateCorrupt(`${path} must be an object`);
-  rejectUnknownFields(raw, schema >= 3 ? JOB_KEYS : JOB_KEYS_V2, path, stateCorrupt);
+  rejectUnknownFields(
+    raw,
+    schema >= 4 ? JOB_KEYS : schema >= 3 ? JOB_KEYS_V3 : JOB_KEYS_V2,
+    path,
+    stateCorrupt,
+  );
   const jobId = raw['jobId'];
   if (
     typeof jobId !== 'string' ||
@@ -873,6 +908,33 @@ function parsePersistedJob(
       nextRetryAt = rawNextRetryAt;
     }
   }
+  let retryCancelledAt: string | null = null;
+  if (schema >= 4) {
+    if (!('retryCancelledAt' in raw)) {
+      stateCorrupt(`${path}.retryCancelledAt is required by schema ${schema}`);
+    }
+    const rawCancelledAt = raw['retryCancelledAt'];
+    if (rawCancelledAt !== null) {
+      if (!isIsoTimestamp(rawCancelledAt)) {
+        stateCorrupt(`${path}.retryCancelledAt must be an ISO timestamp or null`);
+      }
+      retryCancelledAt = rawCancelledAt;
+    }
+  }
+  if (retryCancelledAt !== null) {
+    if (status !== 'failed') {
+      stateCorrupt(`${path} job with a cancelled retry must be failed`);
+    }
+    if (nextRetryAt !== null) {
+      stateCorrupt(`${path} job with a cancelled retry must not keep a pending retry`);
+    }
+    if (schedule.retryPolicy === null || attempt > schedule.retryPolicy.maxRetries) {
+      stateCorrupt(`${path} job cannot cancel a retry under its policy`);
+    }
+    if (Date.parse(retryCancelledAt) < Date.parse(finishedAt)) {
+      stateCorrupt(`${path}.retryCancelledAt must not precede finishedAt`);
+    }
+  }
   return Object.freeze({
     jobId,
     scheduleId,
@@ -887,6 +949,7 @@ function parsePersistedJob(
     startedAt,
     finishedAt,
     nextRetryAt,
+    retryCancelledAt,
   });
 }
 
@@ -988,6 +1051,7 @@ function parseScheduleStateDocument(raw: unknown): ParsedScheduleState {
       } else if (
         job.status === 'failed' &&
         !retriedParents.has(job.jobId) &&
+        job.retryCancelledAt === null &&
         policy !== null &&
         job.attempt <= policy.maxRetries
       ) {
@@ -1012,22 +1076,26 @@ export function parseSnapshotScheduleJobsQuery(url: URL): SnapshotScheduleJobsQu
     }
   }
   const rawLimit = url.searchParams.get('limit');
-  if (rawLimit === null) {
-    return Object.freeze({ limit: DEFAULT_SNAPSHOT_SCHEDULE_JOB_LIMIT });
+  let limit = DEFAULT_SNAPSHOT_SCHEDULE_JOB_LIMIT;
+  if (rawLimit !== null) {
+    limit = Number(rawLimit);
+    if (
+      !/^[0-9]+$/.test(rawLimit) ||
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > MAX_SNAPSHOT_SCHEDULE_JOB_LIMIT
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `query limit must be an integer in [1, ${MAX_SNAPSHOT_SCHEDULE_JOB_LIMIT}]`,
+      );
+    }
   }
-  const limit = Number(rawLimit);
-  if (
-    !/^[0-9]+$/.test(rawLimit) ||
-    !Number.isSafeInteger(limit) ||
-    limit < 1 ||
-    limit > MAX_SNAPSHOT_SCHEDULE_JOB_LIMIT
-  ) {
-    throw new NovaError(
-      'E_VALIDATION_FAILED',
-      `query limit must be an integer in [1, ${MAX_SNAPSHOT_SCHEDULE_JOB_LIMIT}]`,
-    );
+  const rawBefore = url.searchParams.get('before');
+  if (rawBefore !== null && !SNAPSHOT_SCHEDULE_JOB_ID_PATTERN.test(rawBefore)) {
+    throw new NovaError('E_VALIDATION_FAILED', 'query before must be a schedule job identifier');
   }
-  return Object.freeze({ limit });
+  return Object.freeze({ limit, before: rawBefore });
 }
 
 /** Drop oldest jobs until both per-schedule and global caps hold. */
@@ -1188,12 +1256,12 @@ export class SnapshotScheduleCatalog {
     return null;
   }
 
-  /** Jobs of one schedule visible to `tenant`, newest first. */
-  listJobs(
+  /** One cursor page of a schedule job timeline, newest first. */
+  listJobsPage(
     tenant: string,
     scheduleId: string,
     options: SnapshotScheduleJobsListOptions = {},
-  ): readonly SnapshotScheduleJob[] {
+  ): SnapshotScheduleJobsPage {
     const limit = options.limit ?? DEFAULT_SNAPSHOT_SCHEDULE_JOB_LIMIT;
     if (
       typeof limit !== 'number' ||
@@ -1205,11 +1273,33 @@ export class SnapshotScheduleCatalog {
         `schedule job limit must be an integer in [1, ${MAX_SNAPSHOT_SCHEDULE_JOB_LIMIT}]`,
       );
     }
+    const before = options.before ?? null;
+    if (
+      before !== null &&
+      (typeof before !== 'string' || !SNAPSHOT_SCHEDULE_JOB_ID_PATTERN.test(before))
+    ) {
+      invalid('schedule job cursor must be a schedule job identifier');
+    }
     const matched = this.#jobs.filter(
-      (job) => job.tenant === tenant && job.scheduleId === scheduleId,
+      (job) =>
+        job.tenant === tenant &&
+        job.scheduleId === scheduleId &&
+        (before === null || Number(job.jobId.slice(1)) < Number(before.slice(1))),
     );
     matched.sort((left, right) => Number(right.jobId.slice(1)) - Number(left.jobId.slice(1)));
-    return Object.freeze(matched.slice(0, limit));
+    const jobs = Object.freeze(matched.slice(0, limit));
+    const nextBefore =
+      matched.length > limit ? jobs[jobs.length - 1]!.jobId : null;
+    return Object.freeze({ jobs, nextBefore });
+  }
+
+  /** Jobs of one schedule visible to `tenant`, newest first. */
+  listJobs(
+    tenant: string,
+    scheduleId: string,
+    options: SnapshotScheduleJobsListOptions = {},
+  ): readonly SnapshotScheduleJob[] {
+    return this.listJobsPage(tenant, scheduleId, options).jobs;
   }
 
   /**
@@ -1238,6 +1328,51 @@ export class SnapshotScheduleCatalog {
       jobNotRetryable(`schedule job ${jobId} reached the retry attempt limit`);
     }
     return job;
+  }
+
+  /**
+   * Cancel the pending automatic retry of one failed job. The job itself stays
+   * failed and remains manually retryable; the cancellation timestamp is
+   * persisted so the timeline shows why no automatic retry will run.
+   */
+  cancelPendingRetry(
+    tenant: string,
+    scheduleId: string,
+    jobId: string,
+    cancelledAtMs: number,
+  ): SnapshotScheduleJob {
+    if (this.get(tenant, scheduleId) === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
+    }
+    const job = this.getJob(tenant, jobId);
+    if (job === null || job.scheduleId !== scheduleId) {
+      throw new NovaError('E_NOT_FOUND', `snapshot schedule job ${jobId} not found`);
+    }
+    if (job.nextRetryAt === null) {
+      throw new NovaError(
+        'E_SNAPSHOT_SCHEDULE_RETRY_NOT_PENDING',
+        `snapshot schedule job ${jobId} has no pending retry`,
+      );
+    }
+    if (!Number.isFinite(cancelledAtMs) || cancelledAtMs < Date.parse(job.finishedAt)) {
+      invalid('schedule retry cancellation must be at or after the job finished');
+    }
+    const cancelled: SnapshotScheduleJob = Object.freeze({
+      ...job,
+      nextRetryAt: null,
+      retryCancelledAt: new Date(cancelledAtMs).toISOString(),
+    });
+    const previousJobs = this.#jobs;
+    this.#jobs = previousJobs.map((existing) =>
+      existing.jobId === jobId ? cancelled : existing,
+    );
+    try {
+      this.#persist();
+    } catch (error) {
+      this.#jobs = previousJobs;
+      throw error;
+    }
+    return cancelled;
   }
 
   /**
@@ -1336,6 +1471,7 @@ export class SnapshotScheduleCatalog {
       startedAt: new Date(runAtMs).toISOString(),
       finishedAt: new Date(finishedAtMs).toISOString(),
       nextRetryAt,
+      retryCancelledAt: null,
     });
     let updated: SnapshotSchedule = previous;
     if (trigger !== 'retry' && trigger !== 'auto') {

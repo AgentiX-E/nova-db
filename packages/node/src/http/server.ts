@@ -3005,12 +3005,45 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     if (schedule === null) {
       throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
     }
+    const page = scheduleCatalog.listJobsPage(ctx.tenant, scheduleId, {
+      limit: query.limit,
+      before: query.before,
+    });
     return {
       status: 200,
       results: {
         scheduleId,
-        jobs: scheduleCatalog.listJobs(ctx.tenant, scheduleId, { limit: query.limit }),
+        jobs: page.jobs,
+        nextBefore: page.nextBefore,
       },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('DELETE', '/snapshots/schedules/:id/jobs/:jobId/retry', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const scheduleId = params.id!;
+    const jobId = params.jobId!;
+    const schedule = scheduleCatalog.get(ctx.tenant, scheduleId);
+    if (schedule === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
+    }
+    const job = scheduleCatalog.cancelPendingRetry(
+      ctx.tenant,
+      scheduleId,
+      jobId,
+      snapshotNow(),
+    );
+    storageEvents.record({
+      type: 'schedule.retry_cancelled',
+      tenant: ctx.tenant,
+      subjectId: scheduleId,
+      summary: `Schedule ${scheduleId} job ${jobId} cancelled its pending retry`,
+    });
+    return {
+      status: 200,
+      results: { scheduleId, job },
       applied: engine.lsn,
     };
   });

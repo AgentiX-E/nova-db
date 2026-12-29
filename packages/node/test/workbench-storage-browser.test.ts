@@ -1455,6 +1455,23 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
       /j1 \| c1 \| schedule attempt 1 \| failed \| error E_SNAPSHOT_WRITE_FAILED: snapshot chunk 0 upload failed: simulated upload failure \| finished [^|]+ \| next retry /,
     );
     assert.equal(await page.locator('button[data-schedule-job-id="j1"]').count(), 1);
+    assert.equal(await page.locator('button[data-schedule-cancel-id="j1"]').count(), 1);
+    assert.deepEqual(await runAxe(), []);
+
+    await page.locator('button[data-schedule-cancel-id="j1"]').click();
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-status')?.textContent ===
+        'Schedule retry cancelled: j1.'
+      );
+    });
+    const cancelledTimeline = (await page.locator('#storage-schedule-jobs').textContent()) ?? '';
+    assert.match(cancelledTimeline, /j1 \| c1 \| schedule attempt 1 \| failed \| error [^|]+\| finished [^|]+\| retry cancelled /);
+    assert.equal(await page.locator('button[data-schedule-cancel-id="j1"]').count(), 0);
+    assert.equal(await page.locator('button[data-schedule-job-id="j1"]').count(), 1);
     assert.deepEqual(await runAxe(), []);
 
     failUpload = false;

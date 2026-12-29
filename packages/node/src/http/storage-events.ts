@@ -180,6 +180,7 @@ export const STORAGE_EVENT_TYPES = Object.freeze([
   'schedule.deleted',
   'schedule.ticked',
   'schedule.ran',
+  'schedule.retry_cancelled',
   'approval.requested',
   'approval.voted',
   'approval.approved',
