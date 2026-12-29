@@ -2506,6 +2506,8 @@ async function startStorageLive() {
   if (storageLiveAbort !== null) storageLiveAbort.abort();
   if (storageLiveTenant !== tenant) {
     storageLiveLastEventId = null;
+    storageActivityHistoryRequest += 1;
+    storageActivityHistoryEl.textContent = 'Activity history: live timeline only.';
     if (storageActivity.length > 0) {
       storageActivity = [];
       renderStorageActivity();
