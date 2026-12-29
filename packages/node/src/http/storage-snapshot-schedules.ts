@@ -24,10 +24,10 @@ import { SNAPSHOT_ID_PATTERN, type SnapshotCatalog } from './storage-snapshots.t
 export const SNAPSHOT_SCHEDULES_FILE = 'snapshot-schedules.json';
 
 /** Schema version written to the schedule metadata document. */
-export const SNAPSHOT_SCHEDULES_SCHEMA = 5;
+export const SNAPSHOT_SCHEDULES_SCHEMA = 6;
 
 /** Schema versions accepted when loading an existing schedule document. */
-export const SNAPSHOT_SCHEDULES_READABLE_SCHEMAS = Object.freeze([1, 2, 3, 4, 5] as const);
+export const SNAPSHOT_SCHEDULES_READABLE_SCHEMAS = Object.freeze([1, 2, 3, 4, 5, 6] as const);
 
 /** Schedule job identifiers are sequential `j<number>` values. */
 export const SNAPSHOT_SCHEDULE_JOB_ID_PATTERN = /^j[1-9][0-9]{0,11}$/;
@@ -35,8 +35,20 @@ export const SNAPSHOT_SCHEDULE_JOB_ID_PATTERN = /^j[1-9][0-9]{0,11}$/;
 /** Global upper bound on schedule jobs retained in the ledger. */
 export const MAX_SNAPSHOT_SCHEDULE_JOBS = 256;
 
-/** Per-schedule upper bound on retained schedule jobs. */
+/** Legacy per-schedule job cap; schema 6 replaces it with per-status quotas. */
 export const MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE = 20;
+
+/** Smallest accepted per-status job history quota. */
+export const MIN_SNAPSHOT_SCHEDULE_HISTORY_LIMIT = 0;
+
+/** Largest accepted per-status job history quota. */
+export const MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT = 20;
+
+/** Default number of successful jobs retained per schedule. */
+export const DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT = 20;
+
+/** Default number of failed jobs retained per schedule. */
+export const DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT = 20;
 
 /** Largest retry attempt accepted for a schedule job chain. */
 export const MAX_SNAPSHOT_SCHEDULE_JOB_ATTEMPTS = 10;
@@ -116,6 +128,8 @@ export const SNAPSHOT_SCHEDULE_CREATE_BODY_KEYS = Object.freeze([
   'retention',
   'retryPolicy',
   'paused',
+  'successfulJobsHistoryLimit',
+  'failedJobsHistoryLimit',
 ] as const);
 
 /** Closed key set of a `POST /snapshots/retention` request body. */
@@ -215,6 +229,21 @@ const SCHEDULE_KEYS_V4: readonly string[] = Object.freeze([
   'lastStatus',
   'lastError',
 ]);
+const SCHEDULE_KEYS_V5: readonly string[] = Object.freeze([
+  'scheduleId',
+  'tenant',
+  'table',
+  'intervalSeconds',
+  'retention',
+  'retryPolicy',
+  'createdAt',
+  'nextRunAt',
+  'lastRunAt',
+  'lastSnapshotId',
+  'lastStatus',
+  'lastError',
+  'paused',
+]);
 const SCHEDULE_KEYS: readonly string[] = Object.freeze([
   'scheduleId',
   'tenant',
@@ -229,6 +258,8 @@ const SCHEDULE_KEYS: readonly string[] = Object.freeze([
   'lastStatus',
   'lastError',
   'paused',
+  'successfulJobsHistoryLimit',
+  'failedJobsHistoryLimit',
 ]);
 const SCHEDULE_STATUSES: readonly string[] = Object.freeze(['pending', 'captured', 'failed']);
 const MAX_NAME_LENGTH = 256;
@@ -342,6 +373,10 @@ export interface SnapshotSchedule {
   readonly lastError: string | null;
   /** When true, due ticks skip this schedule and its automatic retries. */
   readonly paused: boolean;
+  /** Successful jobs retained for this schedule (0..20). */
+  readonly successfulJobsHistoryLimit: number;
+  /** Failed jobs retained for this schedule (0..20); pending retries are protected. */
+  readonly failedJobsHistoryLimit: number;
 }
 
 /** Validated `POST /snapshots/schedules` request body. */
@@ -351,6 +386,8 @@ export interface SnapshotScheduleCreateRequest {
   readonly retention: SnapshotRetentionPolicy;
   readonly retryPolicy: SnapshotScheduleRetryPolicy | null;
   readonly paused: boolean;
+  readonly successfulJobsHistoryLimit: number;
+  readonly failedJobsHistoryLimit: number;
 }
 
 /** Validated `POST /snapshots/retention` request body. */
@@ -562,6 +599,27 @@ export function snapshotScheduleRetryDelayMs(
   return Math.min(cap, policy.baseDelaySeconds * 1000 * 2 ** (attempt - 1));
 }
 
+function parseHistoryLimit(
+  raw: unknown,
+  path: string,
+  fallback: number,
+  fail: (detail: string) => never,
+): number {
+  if (raw === undefined) return fallback;
+  if (
+    !isIntegerInRange(
+      raw,
+      MIN_SNAPSHOT_SCHEDULE_HISTORY_LIMIT,
+      MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT,
+    )
+  ) {
+    fail(
+      `${path} must be an integer in [${MIN_SNAPSHOT_SCHEDULE_HISTORY_LIMIT}, ${MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT}]`,
+    );
+  }
+  return raw;
+}
+
 /** Validate the closed `POST /snapshots/schedules` request body. */
 export function parseSnapshotScheduleCreateBody(body: unknown): SnapshotScheduleCreateRequest {
   if (!isPlainObject(body)) invalid('request body must be a JSON object');
@@ -593,7 +651,27 @@ export function parseSnapshotScheduleCreateBody(body: unknown): SnapshotSchedule
     invalid('body.paused must be a boolean');
   }
   const paused = rawPaused === true;
-  return Object.freeze({ table, intervalSeconds, retention, retryPolicy, paused });
+  const successfulJobsHistoryLimit = parseHistoryLimit(
+    body['successfulJobsHistoryLimit'],
+    'body.successfulJobsHistoryLimit',
+    DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT,
+    invalid,
+  );
+  const failedJobsHistoryLimit = parseHistoryLimit(
+    body['failedJobsHistoryLimit'],
+    'body.failedJobsHistoryLimit',
+    DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT,
+    invalid,
+  );
+  return Object.freeze({
+    table,
+    intervalSeconds,
+    retention,
+    retryPolicy,
+    paused,
+    successfulJobsHistoryLimit,
+    failedJobsHistoryLimit,
+  });
 }
 
 /** Validate the closed `POST /snapshots/retention` request body. */
@@ -714,7 +792,13 @@ function parsePersistedSchedule(
   if (!isPlainObject(raw)) stateCorrupt(`${path} must be an object`);
   rejectUnknownFields(
     raw,
-    schema >= 5 ? SCHEDULE_KEYS : schema >= 3 ? SCHEDULE_KEYS_V4 : SCHEDULE_KEYS_V2,
+    schema >= 6
+      ? SCHEDULE_KEYS
+      : schema >= 5
+        ? SCHEDULE_KEYS_V5
+        : schema >= 3
+          ? SCHEDULE_KEYS_V4
+          : SCHEDULE_KEYS_V2,
     path,
     stateCorrupt,
   );
@@ -792,6 +876,28 @@ function parsePersistedSchedule(
     }
     paused = rawPaused;
   }
+  let successfulJobsHistoryLimit = DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT;
+  let failedJobsHistoryLimit = DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT;
+  if (schema >= 6) {
+    if (!('successfulJobsHistoryLimit' in raw)) {
+      stateCorrupt(`${path}.successfulJobsHistoryLimit is required by schema ${schema}`);
+    }
+    if (!('failedJobsHistoryLimit' in raw)) {
+      stateCorrupt(`${path}.failedJobsHistoryLimit is required by schema ${schema}`);
+    }
+    successfulJobsHistoryLimit = parseHistoryLimit(
+      raw['successfulJobsHistoryLimit'],
+      `${path}.successfulJobsHistoryLimit`,
+      0,
+      stateCorrupt,
+    );
+    failedJobsHistoryLimit = parseHistoryLimit(
+      raw['failedJobsHistoryLimit'],
+      `${path}.failedJobsHistoryLimit`,
+      0,
+      stateCorrupt,
+    );
+  }
   if (lastStatus === 'pending') {
     if (lastRunAt !== null || lastSnapshotId !== null || lastError !== null) {
       stateCorrupt(`${path} pending schedule must not carry a run outcome`);
@@ -831,6 +937,8 @@ function parsePersistedSchedule(
     lastStatus: lastStatus as SnapshotScheduleStatus,
     lastError,
     paused,
+    successfulJobsHistoryLimit,
+    failedJobsHistoryLimit,
   });
 }
 
@@ -1053,16 +1161,38 @@ function parseScheduleStateDocument(raw: unknown): ParsedScheduleState {
     }
     const jobIds = new Set<string>();
     const perSchedule = new Map<string, number>();
+    const perScheduleCaptured = new Map<string, number>();
+    const perScheduleFailed = new Map<string, number>();
     const parsedJobs: SnapshotScheduleJob[] = [];
     for (let index = 0; index < rawJobs.length; index += 1) {
       const job = parsePersistedJob(rawJobs[index], index, nextJobSequence, scheduleById, schema);
       if (jobIds.has(job.jobId)) stateCorrupt(`schedule state contains duplicate ${job.jobId}`);
       jobIds.add(job.jobId);
       const count = (perSchedule.get(job.scheduleId) ?? 0) + 1;
-      if (count > MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE) {
+      if (schema < 6 && count > MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE) {
         stateCorrupt(`schedule state exceeds the job limit for ${job.scheduleId}`);
       }
       perSchedule.set(job.scheduleId, count);
+      if (schema >= 6) {
+        const schedule = scheduleById.get(job.scheduleId)!;
+        if (job.status === 'captured') {
+          const captured = (perScheduleCaptured.get(job.scheduleId) ?? 0) + 1;
+          if (captured > schedule.successfulJobsHistoryLimit) {
+            stateCorrupt(
+              `schedule state exceeds the successful job history limit for ${job.scheduleId}`,
+            );
+          }
+          perScheduleCaptured.set(job.scheduleId, captured);
+        } else if (job.nextRetryAt === null) {
+          const failed = (perScheduleFailed.get(job.scheduleId) ?? 0) + 1;
+          if (failed > schedule.failedJobsHistoryLimit) {
+            stateCorrupt(
+              `schedule state exceeds the failed job history limit for ${job.scheduleId}`,
+            );
+          }
+          perScheduleFailed.set(job.scheduleId, failed);
+        }
+      }
       parsedJobs.push(job);
     }
     parsedJobs.sort((left, right) => Number(left.jobId.slice(1)) - Number(right.jobId.slice(1)));
@@ -1139,30 +1269,37 @@ export function parseSnapshotScheduleJobsQuery(url: URL): SnapshotScheduleJobsQu
   return Object.freeze({ limit, before: rawBefore });
 }
 
-/** Drop oldest jobs until both per-schedule and global caps hold. */
+/**
+ * Drop jobs until every per-status quota and the global cap hold. Jobs are
+ * ordered oldest first: each status keeps its newest quota entries, except
+ * that failed jobs with a pending automatic retry are protected. Only the
+ * global cap may evict a protected job.
+ */
 function trimScheduleJobs(
   jobs: readonly SnapshotScheduleJob[],
+  schedules: ReadonlyMap<string, SnapshotSchedule>,
 ): readonly SnapshotScheduleJob[] {
-  const kept = [...jobs];
-  const perSchedule = new Map<string, number>();
-  for (const job of kept) {
-    perSchedule.set(job.scheduleId, (perSchedule.get(job.scheduleId) ?? 0) + 1);
-  }
-  let index = 0;
-  while (index < kept.length) {
-    const job = kept[index]!;
-    const count = perSchedule.get(job.scheduleId)!;
-    if (
-      kept.length > MAX_SNAPSHOT_SCHEDULE_JOBS ||
-      count > MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE
-    ) {
-      kept.splice(index, 1);
-      perSchedule.set(job.scheduleId, count - 1);
+  const keptNewestFirst: SnapshotScheduleJob[] = [];
+  const counts = new Map<string, number>();
+  for (let index = jobs.length - 1; index >= 0; index -= 1) {
+    const job = jobs[index]!;
+    if (job.status === 'failed' && job.nextRetryAt !== null) {
+      keptNewestFirst.push(job);
       continue;
     }
-    index += 1;
+    const schedule = schedules.get(job.scheduleId)!;
+    const limit =
+      job.status === 'captured'
+        ? schedule.successfulJobsHistoryLimit
+        : schedule.failedJobsHistoryLimit;
+    const key = `${job.scheduleId}\0${job.status}`;
+    const count = counts.get(key) ?? 0;
+    if (count >= limit) continue;
+    counts.set(key, count + 1);
+    keptNewestFirst.push(job);
   }
-  return kept;
+  const kept = keptNewestFirst.reverse();
+  return kept.slice(Math.max(0, kept.length - MAX_SNAPSHOT_SCHEDULE_JOBS));
 }
 
 function jobNotRetryable(detail: string): never {
@@ -1464,9 +1601,10 @@ export class SnapshotScheduleCatalog {
       retryCancelledAt: new Date(cancelledAtMs).toISOString(),
     });
     const previousJobs = this.#jobs;
-    this.#jobs = previousJobs.map((existing) =>
+    const updatedJobs = previousJobs.map((existing) =>
       existing.jobId === jobId ? cancelled : existing,
     );
+    this.#jobs = trimScheduleJobs(updatedJobs, this.#schedules);
     try {
       this.#persist();
     } catch (error) {
@@ -1590,6 +1728,8 @@ export class SnapshotScheduleCatalog {
         lastStatus: snapshotId !== null ? 'captured' : 'failed',
         lastError,
         paused: previous.paused,
+        successfulJobsHistoryLimit: previous.successfulJobsHistoryLimit,
+        failedJobsHistoryLimit: previous.failedJobsHistoryLimit,
       });
     }
     const previousJobs = this.#jobs;
@@ -1603,7 +1743,7 @@ export class SnapshotScheduleCatalog {
               : existing,
           );
     this.#schedules.set(scheduleId, updated);
-    this.#jobs = trimScheduleJobs([...retainedJobs, job]);
+    this.#jobs = trimScheduleJobs([...retainedJobs, job], this.#schedules);
     this.#nextJobSequence = previousNextJobSequence + 1;
     try {
       this.#persist();

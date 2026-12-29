@@ -2267,7 +2267,7 @@ function renderStorageScheduleJobs(jobs) {
 
 function renderStorageSchedules(schedules) {
   if (schedules.length === 0) {
-    renderExtensionTable(storageSchedulesBodyEl, [], 'No retention schedules.', 10);
+    renderExtensionTable(storageSchedulesBodyEl, [], 'No retention schedules.', 11);
     return;
   }
   storageSchedulesBodyEl.replaceChildren(
@@ -2284,6 +2284,7 @@ function renderStorageSchedules(schedules) {
         schedule.retryPolicy === null
           ? '-'
           : `${schedule.retryPolicy.maxRetries} retries, ${schedule.retryPolicy.baseDelaySeconds}-${schedule.retryPolicy.maxDelaySeconds} s`,
+        `${schedule.successfulJobsHistoryLimit} ok / ${schedule.failedJobsHistoryLimit} failed`,
         schedule.nextRunAt,
         schedule.lastStatus,
         schedule.paused ? 'paused' : 'active',
@@ -2654,6 +2655,7 @@ async function loadStorageActivityHistory() {
 }
 
 async function exportStorageActivity() {
+  const generation = ++storageActivityHistoryRequest;
   const tenant = tenantEl.value.trim() || 'default';
   const filter = storageActivityTypeEl.value;
   const subject = storageActivitySubjectEl.value.trim();
@@ -2684,7 +2686,9 @@ async function exportStorageActivity() {
     anchor.click();
     anchor.remove();
     URL.revokeObjectURL(url);
-    storageActivityHistoryEl.textContent = `Activity export: ${exported} event(s) downloaded.`;
+    if (generation === storageActivityHistoryRequest) {
+      storageActivityHistoryEl.textContent = `Activity export: ${exported} event(s) downloaded.`;
+    }
   } catch (error) {
     storageErrorEl.hidden = false;
     storageErrorEl.textContent = error instanceof Error ? error.message : String(error);

@@ -9,13 +9,16 @@ import {
   type SnapshotDescriptor,
 } from '../src/http/storage-snapshots.ts';
 import {
+  DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT,
   DEFAULT_SNAPSHOT_SCHEDULE_JOB_LIMIT,
+  DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT,
   DEFAULT_SNAPSHOT_TICK_INTERVAL_MS,
   MAX_SNAPSHOT_INTERVAL_SECONDS,
   MAX_SNAPSHOT_KEEP_LAST,
   MAX_SNAPSHOT_MAX_AGE_SECONDS,
   MAX_SNAPSHOT_SCHEDULE_JOB_ATTEMPTS,
   MAX_SNAPSHOT_SCHEDULE_JOB_LIMIT,
+  MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT,
   MAX_SNAPSHOT_SCHEDULE_JOBS,
   MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE,
   MAX_SNAPSHOT_SCHEDULE_RETRY_BASE_DELAY_SECONDS,
@@ -25,6 +28,7 @@ import {
   MAX_SNAPSHOT_TICK_INTERVAL_MS,
   MIN_SNAPSHOT_INTERVAL_SECONDS,
   MIN_SNAPSHOT_MAX_AGE_SECONDS,
+  MIN_SNAPSHOT_SCHEDULE_HISTORY_LIMIT,
   MIN_SNAPSHOT_TICK_INTERVAL_MS,
   SNAPSHOT_SCHEDULES_FILE,
   SNAPSHOT_SCHEDULES_SCHEMA,
@@ -88,6 +92,8 @@ function scheduleRecord(overrides: Partial<SnapshotSchedule> = {}): SnapshotSche
     lastStatus: 'pending',
     lastError: null,
     paused: false,
+    successfulJobsHistoryLimit: 20,
+    failedJobsHistoryLimit: 20,
     ...overrides,
   };
 }
@@ -107,6 +113,8 @@ function rawPending(overrides: Record<string, unknown> = {}): Record<string, unk
     lastStatus: 'pending',
     lastError: null,
     paused: false,
+    successfulJobsHistoryLimit: 20,
+    failedJobsHistoryLimit: 20,
     ...overrides,
   };
 }
@@ -131,6 +139,8 @@ function rawStateV1(schedules: unknown[], nextSequence = 2): Record<string, unkn
       const copy = { ...(schedule as Record<string, unknown>) };
       delete copy['retryPolicy'];
       delete copy['paused'];
+      delete copy['successfulJobsHistoryLimit'];
+      delete copy['failedJobsHistoryLimit'];
       return copy;
     }),
   };
@@ -196,6 +206,8 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
     retention: { keepLast: 2, maxAgeSeconds: 3600 },
     retryPolicy: null,
     paused: false,
+    successfulJobsHistoryLimit: DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT,
+    failedJobsHistoryLimit: DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT,
   });
   assert.equal(
     parseSnapshotScheduleCreateBody({
@@ -206,6 +218,24 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
     }).paused,
     true,
   );
+  const quotas = parseSnapshotScheduleCreateBody({
+    table: 'orders',
+    intervalSeconds: 60,
+    retention: { keepLast: 1 },
+    successfulJobsHistoryLimit: MIN_SNAPSHOT_SCHEDULE_HISTORY_LIMIT,
+    failedJobsHistoryLimit: MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT,
+  });
+  assert.equal(quotas.successfulJobsHistoryLimit, MIN_SNAPSHOT_SCHEDULE_HISTORY_LIMIT);
+  assert.equal(quotas.failedJobsHistoryLimit, MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT);
+  const minQuotas = parseSnapshotScheduleCreateBody({
+    table: 'orders',
+    intervalSeconds: 60,
+    retention: { keepLast: 1 },
+    successfulJobsHistoryLimit: MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT,
+    failedJobsHistoryLimit: MIN_SNAPSHOT_SCHEDULE_HISTORY_LIMIT,
+  });
+  assert.equal(minQuotas.successfulJobsHistoryLimit, MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT);
+  assert.equal(minQuotas.failedJobsHistoryLimit, MIN_SNAPSHOT_SCHEDULE_HISTORY_LIMIT);
   assert.deepEqual(
     parseSnapshotScheduleCreateBody({
       table: 'orders',
@@ -230,6 +260,48 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
     { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, extra: true },
     { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, paused: 'yes' },
     { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, paused: 1 },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      successfulJobsHistoryLimit: -1,
+    },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      successfulJobsHistoryLimit: MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT + 1,
+    },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      successfulJobsHistoryLimit: 1.5,
+    },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      successfulJobsHistoryLimit: '2',
+    },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      failedJobsHistoryLimit: -1,
+    },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      failedJobsHistoryLimit: MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT + 1,
+    },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      failedJobsHistoryLimit: true,
+    },
     { table: '', intervalSeconds: 60, retention: { keepLast: 1 } },
     { table: 't'.repeat(257), intervalSeconds: 60, retention: { keepLast: 1 } },
     { table: 7, intervalSeconds: 60, retention: { keepLast: 1 } },
@@ -635,7 +707,7 @@ test('SnapshotScheduleCatalog rejects corrupt state and rolls back failed writes
     expectCorrupt(null);
     expectCorrupt([]);
     expectCorrupt({ ...rawState([]), extra: true });
-    expectCorrupt({ ...rawState([]), schema: 6 });
+    expectCorrupt({ ...rawState([]), schema: 7 });
     expectCorrupt({ ...rawState([]), schema: '1' });
     expectCorrupt({ ...rawStateV1([]), jobs: [] });
     expectCorrupt({ ...rawStateV1([]), nextJobSequence: 1 });
@@ -1270,8 +1342,35 @@ function stripPaused(schedules: unknown[]): unknown[] {
     if (typeof schedule !== 'object' || schedule === null) return schedule;
     const copy = { ...(schedule as Record<string, unknown>) };
     delete copy['paused'];
+    delete copy['successfulJobsHistoryLimit'];
+    delete copy['failedJobsHistoryLimit'];
     return copy;
   });
+}
+
+function stripHistoryQuota(schedules: unknown[]): unknown[] {
+  return schedules.map((schedule) => {
+    if (typeof schedule !== 'object' || schedule === null) return schedule;
+    const copy = { ...(schedule as Record<string, unknown>) };
+    delete copy['successfulJobsHistoryLimit'];
+    delete copy['failedJobsHistoryLimit'];
+    return copy;
+  });
+}
+
+function rawStateV5(
+  schedules: unknown[],
+  jobs: unknown[] = [],
+  nextSequence = 2,
+  nextJobSequence = 1,
+): Record<string, unknown> {
+  return {
+    schema: 5,
+    nextSequence,
+    nextJobSequence,
+    schedules: stripHistoryQuota(schedules),
+    jobs,
+  };
 }
 
 function rawStateV4(
@@ -2094,6 +2193,183 @@ test('SnapshotScheduleCatalog migrates schema 4 schedules and rejects bad pause 
       ...rawStateV4([]),
       schedules: [rawPending()],
     });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
+test('SnapshotScheduleCatalog enforces separate successful and failed job history quotas', () => {
+  const catalog = new SnapshotScheduleCatalog();
+  const created = catalog.add(
+    scheduleRecord({ successfulJobsHistoryLimit: 2, failedJobsHistoryLimit: 1 }),
+  );
+  assert.equal(created.successfulJobsHistoryLimit, 2);
+  assert.equal(created.failedJobsHistoryLimit, 1);
+  catalog.recordJobRun('acme', 'c1', BASE_MS, { snapshotId: 's1' }, { trigger: 'manual' });
+  catalog.recordJobRun('acme', 'c1', BASE_MS + 1_000, { error: 'e1' }, { trigger: 'manual' });
+  catalog.recordJobRun('acme', 'c1', BASE_MS + 2_000, { snapshotId: 's2' }, { trigger: 'manual' });
+  catalog.recordJobRun('acme', 'c1', BASE_MS + 3_000, { error: 'e2' }, { trigger: 'manual' });
+  catalog.recordJobRun('acme', 'c1', BASE_MS + 4_000, { snapshotId: 's3' }, { trigger: 'manual' });
+  catalog.recordJobRun('acme', 'c1', BASE_MS + 5_000, { error: 'e3' }, { trigger: 'manual' });
+  catalog.recordJobRun('acme', 'c1', BASE_MS + 6_000, { snapshotId: 's4' }, { trigger: 'manual' });
+  assert.deepEqual(
+    catalog.listJobs('acme', 'c1').map((job) => job.jobId),
+    ['j7', 'j6', 'j5'],
+  );
+  assert.equal(catalog.getJob('acme', 'j1'), null);
+  assert.equal(catalog.getJob('acme', 'j2'), null);
+  assert.equal(catalog.getJob('acme', 'j3'), null);
+  assert.equal(catalog.getJob('acme', 'j4'), null);
+  assert.equal(catalog.getJob('acme', 'j5')?.snapshotId, 's3');
+  assert.equal(catalog.getJob('acme', 'j6')?.error, 'e3');
+  assert.equal(catalog.getJob('acme', 'j7')?.snapshotId, 's4');
+  catalog.recordJobRun('acme', 'c1', BASE_MS + 7_000, { snapshotId: 's5' }, { trigger: 'manual' });
+  assert.deepEqual(
+    catalog.listJobs('acme', 'c1').map((job) => job.jobId),
+    ['j8', 'j7', 'j6'],
+  );
+
+  const zero = new SnapshotScheduleCatalog();
+  zero.add(scheduleRecord({ successfulJobsHistoryLimit: 0, failedJobsHistoryLimit: 0 }));
+  const captured = zero.recordJobRun(
+    'acme',
+    'c1',
+    BASE_MS,
+    { snapshotId: 's1' },
+    { trigger: 'manual' },
+  );
+  assert.equal(captured.job?.jobId, 'j1');
+  assert.equal(captured.schedule?.lastSnapshotId, 's1');
+  assert.equal(zero.getJob('acme', 'j1'), null);
+  zero.recordJobRun('acme', 'c1', BASE_MS + 1_000, { error: 'e1' }, { trigger: 'manual' });
+  assert.deepEqual(zero.listJobs('acme', 'c1'), []);
+});
+
+test('failed job history quota protects pending retries until they are cancelled', () => {
+  const catalog = new SnapshotScheduleCatalog();
+  catalog.add(
+    scheduleRecord({
+      failedJobsHistoryLimit: 1,
+      retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 60 },
+    }),
+  );
+  for (let index = 1; index <= 3; index += 1) {
+    catalog.recordJobRun(
+      'acme',
+      'c1',
+      BASE_MS + index * 1_000,
+      { error: `down ${index}` },
+      { trigger: 'schedule' },
+    );
+  }
+  assert.deepEqual(
+    catalog.listJobs('acme', 'c1').map((job) => job.jobId),
+    ['j3', 'j2', 'j1'],
+  );
+  assert.ok(catalog.getJob('acme', 'j1')?.nextRetryAt);
+  catalog.cancelPendingRetry('acme', 'c1', 'j1', BASE_MS + 10_000);
+  assert.equal(catalog.getJob('acme', 'j1')?.retryCancelledAt, iso(10_000));
+  assert.equal(catalog.getJob('acme', 'j2')?.nextRetryAt, iso(1_000 + 1_000 + 10_000));
+  catalog.cancelPendingRetry('acme', 'c1', 'j2', BASE_MS + 20_000);
+  assert.deepEqual(
+    catalog.listJobs('acme', 'c1').map((job) => job.jobId),
+    ['j3', 'j2'],
+  );
+  assert.equal(catalog.getJob('acme', 'j1'), null);
+  assert.equal(catalog.getJob('acme', 'j2')?.retryCancelledAt, iso(20_000));
+});
+
+test('SnapshotScheduleCatalog migrates schema 5 quota defaults and rejects bad quota fields', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-history-schema-'));
+  try {
+    const file = join(root, SNAPSHOT_SCHEDULES_FILE);
+    const legacy = rawStateV5([rawPending()]);
+    writeFileSync(file, JSON.stringify(legacy));
+    const migrated = new SnapshotScheduleCatalog({ file });
+    const loaded = migrated.get('acme', 'c1');
+    assert.equal(loaded?.successfulJobsHistoryLimit, DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT);
+    assert.equal(loaded?.failedJobsHistoryLimit, DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT);
+    migrated.recordJobRun('acme', 'c1', BASE_MS, { snapshotId: 's1' }, { trigger: 'manual' });
+    const doc = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(doc['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
+    const stored = (doc['schedules'] as Record<string, unknown>[])[0]!;
+    assert.equal(
+      stored['successfulJobsHistoryLimit'],
+      DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT,
+    );
+    assert.equal(stored['failedJobsHistoryLimit'], DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT);
+
+    const expectCorrupt = (state: Record<string, unknown>): void => {
+      writeFileSync(file, JSON.stringify(state));
+      expectSyncError(
+        () => new SnapshotScheduleCatalog({ file }),
+        'E_SNAPSHOT_SCHEDULE_STATE_CORRUPT',
+        500,
+      );
+    };
+    const withoutSuccessful = rawPending();
+    delete withoutSuccessful['successfulJobsHistoryLimit'];
+    expectCorrupt(rawState([withoutSuccessful]));
+    const withoutFailed = rawPending();
+    delete withoutFailed['failedJobsHistoryLimit'];
+    expectCorrupt(rawState([withoutFailed]));
+    for (const bad of [-1, 21, 1.5, '2', true, null]) {
+      expectCorrupt(rawState([rawPending({ successfulJobsHistoryLimit: bad })]));
+      expectCorrupt(rawState([rawPending({ failedJobsHistoryLimit: bad })]));
+    }
+    expectCorrupt({
+      ...rawStateV5([]),
+      schedules: [rawPending({ successfulJobsHistoryLimit: 2 })],
+    });
+    expectCorrupt({
+      ...rawStateV5([]),
+      schedules: [rawPending({ failedJobsHistoryLimit: 2 })],
+    });
+
+    const capturedJobs = (count: number): unknown[] =>
+      Array.from({ length: count }, (_, index) =>
+        rawJob({ jobId: `j${index + 1}`, snapshotId: `s${index + 1}` }),
+      );
+    const failedJobs = (count: number, offset: number): unknown[] =>
+      Array.from({ length: count }, (_, index) =>
+        rawJob({
+          jobId: `j${offset + index + 1}`,
+          status: 'failed',
+          snapshotId: null,
+          error: `boom ${index + 1}`,
+        }),
+      );
+    expectCorrupt(rawStateV5([rawPending()], [...capturedJobs(11), ...failedJobs(10, 11)], 2, 22));
+    expectCorrupt(
+      rawState([rawPending()], 2, {
+        nextJobSequence: capturedJobs(21).length + 1,
+        jobs: capturedJobs(21),
+      }),
+    );
+    expectCorrupt(
+      rawState([rawPending()], 2, {
+        nextJobSequence: failedJobs(21, 0).length + 1,
+        jobs: failedJobs(21, 0),
+      }),
+    );
+    writeFileSync(
+      file,
+      JSON.stringify(
+        rawState([rawPending()], 2, {
+          nextJobSequence: 42,
+          jobs: [...capturedJobs(20), ...failedJobs(20, 20)],
+        }),
+      ),
+    );
+    const full = new SnapshotScheduleCatalog({ file });
+    assert.equal(full.listJobs('acme', 'c1', { limit: 100 }).length, 40);
+    expectCorrupt(
+      rawState([rawPending({ successfulJobsHistoryLimit: 2, failedJobsHistoryLimit: 1 })], 2, {
+        nextJobSequence: 5,
+        jobs: [...capturedJobs(2), ...failedJobs(2, 2)],
+      }),
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -1514,3 +1514,123 @@ test('snapshot schedules can be paused and resumed without catch-up', async () =
     await started.close();
   }
 });
+
+test('snapshot schedule job history quotas trim successes and failures separately', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new HookBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(backend)]);
+  let clockMs = BASE_MS;
+  const started = await startServer({ registry, clock: () => clockMs, autoTickMs: null });
+  try {
+    await createTenant(started.base, 'beta');
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    for (const bad of [-1, 21, '2', 1.5, true]) {
+      assertProblem(
+        await call(started.base, 'POST', '/snapshots/schedules', {
+          table: 'orders',
+          intervalSeconds: 60,
+          retention: { keepLast: 1 },
+          successfulJobsHistoryLimit: bad,
+        }),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+      assertProblem(
+        await call(started.base, 'POST', '/snapshots/schedules', {
+          table: 'orders',
+          intervalSeconds: 60,
+          retention: { keepLast: 1 },
+          failedJobsHistoryLimit: bad,
+        }),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+    }
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      successfulJobsHistoryLimit: 2,
+      failedJobsHistoryLimit: 1,
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['successfulJobsHistoryLimit'], 2);
+    assert.equal(resultsOf(created)['failedJobsHistoryLimit'], 1);
+    const read = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(read);
+    assert.equal(resultsOf(read)['successfulJobsHistoryLimit'], 2);
+    assert.equal(resultsOf(read)['failedJobsHistoryLimit'], 1);
+
+    const manualRun = async (expectedJobId: string, expectedStatus: string): Promise<void> => {
+      clockMs += 1_000;
+      const run = await call(started.base, 'POST', '/snapshots/schedules/c1/run');
+      assertOk(run);
+      assert.equal(resultsOf(run)['jobId'], expectedJobId);
+      assert.equal(resultsOf(run)['status'], expectedStatus);
+    };
+    backend.failUpload = false;
+    await manualRun('j1', 'captured');
+    backend.failUpload = true;
+    await seedRows(started.base, 'orders', [{ pk: 'b', value: { n: 2 } }]);
+    await manualRun('j2', 'failed');
+    backend.failUpload = false;
+    await manualRun('j3', 'captured');
+    await manualRun('j4', 'captured');
+    backend.failUpload = true;
+    await seedRows(started.base, 'orders', [{ pk: 'c', value: { n: 3 } }]);
+    await manualRun('j5', 'failed');
+    backend.failUpload = false;
+    await manualRun('j6', 'captured');
+    await manualRun('j7', 'captured');
+
+    const pageOne = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=2');
+    assertOk(pageOne);
+    assert.deepEqual(
+      (resultsOf(pageOne)['jobs'] as Record<string, unknown>[]).map((job) => job['jobId']),
+      ['j7', 'j6'],
+    );
+    assert.equal(resultsOf(pageOne)['nextBefore'], 'j6');
+    const pageTwo = await call(
+      started.base,
+      'GET',
+      '/snapshots/schedules/c1/jobs?limit=2&before=j6',
+    );
+    assertOk(pageTwo);
+    assert.deepEqual(
+      (resultsOf(pageTwo)['jobs'] as Record<string, unknown>[]).map((job) => job['jobId']),
+      ['j5'],
+    );
+    assert.equal(resultsOf(pageTwo)['nextBefore'], null);
+    const all = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10');
+    assertOk(all);
+    assert.deepEqual(
+      (resultsOf(all)['jobs'] as Record<string, unknown>[]).map((job) => job['jobId']),
+      ['j7', 'j6', 'j5'],
+    );
+
+    await started.closeKeep();
+    const restarted = await startServer({
+      registry: new ObjectStoreRegistry([registration(inner)]),
+      root: started.root,
+      clock: () => clockMs,
+      autoTickMs: null,
+    });
+    try {
+      const reloaded = await call(restarted.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10');
+      assertOk(reloaded);
+      assert.deepEqual(
+        (resultsOf(reloaded)['jobs'] as Record<string, unknown>[]).map((job) => job['jobId']),
+        ['j7', 'j6', 'j5'],
+      );
+      const reloadedSchedule = await call(restarted.base, 'GET', '/snapshots/schedules/c1');
+      assertOk(reloadedSchedule);
+      assert.equal(resultsOf(reloadedSchedule)['successfulJobsHistoryLimit'], 2);
+      assert.equal(resultsOf(reloadedSchedule)['failedJobsHistoryLimit'], 1);
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await started.close();
+  }
+});

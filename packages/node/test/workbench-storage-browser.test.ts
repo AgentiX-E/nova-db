@@ -1463,6 +1463,10 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
       1,
     );
     assert.match((await page.locator('#storage-schedules-body tr').first().textContent()) ?? '', /active/);
+    assert.match(
+      (await page.locator('#storage-schedules-body tr').first().textContent()) ?? '',
+      /20 ok \/ 20 failed/,
+    );
     assert.deepEqual(await runAxe(), []);
 
     await page

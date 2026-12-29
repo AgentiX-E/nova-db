@@ -2919,6 +2919,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       lastStatus: 'pending',
       lastError: null,
       paused: request.paused,
+      successfulJobsHistoryLimit: request.successfulJobsHistoryLimit,
+      failedJobsHistoryLimit: request.failedJobsHistoryLimit,
     });
     scheduleCatalog.add(schedule);
     storageEvents.record({
