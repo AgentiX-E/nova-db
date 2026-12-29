@@ -12664,6 +12664,63 @@ document faces over committed ontology records, with an `ontology` startup block
   E2E CI gates, RIF entailment, the G8 leaderboard, automatic default back-feeding and the npm release remain
   open.
 
+## D-N7m corrections (Workbench storage activity stream and job timeline)
+
+- **Scope.** `packages/node/src/http/storage-events.ts` adds `StorageEventLog`, `parseStorageEventStreamRequest`,
+  `pipeStorageEventStream`, `formatStorageEventId`, `parseStorageEventId`, types `StorageEvent`,
+  `StorageEventRecordInput`, `StorageEventLogOptions`, `StorageEventStreamRequest`, `StorageEventStreamResponse` and
+  `StorageEventType`, the constants `STORAGE_EVENT_ID_PREFIX` (`storage-`), `STORAGE_EVENT_ID_PATTERN`
+  (`^storage-([1-9][0-9]*)$`), `DEFAULT_STORAGE_EVENT_CAPACITY` (256), `MAX_STORAGE_EVENT_CAPACITY` (4096),
+  `DEFAULT_STORAGE_EVENT_REPLAY_LIMIT` (50), `MAX_STORAGE_EVENT_REPLAY_LIMIT` (200),
+  `DEFAULT_STORAGE_EVENT_HEARTBEAT_MS` (15000), `MIN_STORAGE_EVENT_HEARTBEAT_MS` (100),
+  `MAX_STORAGE_EVENT_HEARTBEAT_MS` (60000), `DEFAULT_STORAGE_EVENT_MAX_EVENTS` (500),
+  `MAX_STORAGE_EVENT_MAX_EVENTS` (1000), `MIN_STORAGE_EVENT_TIMEOUT_MS` (1000),
+  `MAX_STORAGE_EVENT_TIMEOUT_MS` (600000), `STORAGE_EVENT_STREAM_QUERY_KEYS` and the closed 23-entry
+  `STORAGE_EVENT_TYPES`: `snapshot.created`, `snapshot.verified`, `snapshot.locked`, `snapshot.restored`,
+  `snapshot.deleted`, `snapshot.recycled`, `retention.applied`, `schedule.created`, `schedule.deleted`,
+  `schedule.ticked`, `schedule.ran`, `approval.requested`, `approval.voted`, `approval.approved`,
+  `approval.rejected`, `approval.failed`, `approval.swept`, `outbox.flushed`, `outbox.replayed`,
+  `upload.created`, `upload.completed`, `upload.aborted` and `upload.recycled`.
+  `packages/node/src/http/server.ts` creates the per-process log with the snapshot clock, records an event after each
+  storage state transition and adds `GET /snapshots/events` ahead of `/snapshots/:id`. `packages/node/src/index.ts`
+  re-exports the module. Workbench `index.html`, `style.css` and `app.mjs` add the Storage activity section.
+- **Semantics and boundaries.** Each tenant owns an independent sequence starting at 1 and an independent retention
+  window of `capacity` records (default 256), so event ids never disclose another tenant's activity and one busy tenant
+  cannot evict another tenant's history. A record is `{eventId, sequence, type, tenant, at, subjectId, summary}`,
+  frozen, and never contains table data, keys or secrets; `record` rejects an empty tenant, an unknown type or an
+  empty summary with `E_VALIDATION_FAILED`, and subscriber exceptions are swallowed so a failing SSE client cannot
+  fail the storage operation it observes. `GET /snapshots/events` accepts `limit` (1..200, default 50 recent records),
+  `heartbeatMs` (100..60000, default 15000), `timeoutMs` (`0` keeps the stream open, otherwise 1000..600000) and
+  `maxEvents` (1..1000, default 500); an unknown query key or invalid bound answers 400 `E_VALIDATION_FAILED`.
+  Without `Last-Event-ID` the stream replays the most recent `limit` records; with `Last-Event-ID: storage-<n>` it
+  replays every retained record after `n` (never truncated by `limit`) and then streams live records, suppressing
+  duplicates from the replay window. A malformed marker answers 400 `E_VALIDATION_FAILED`; a marker ahead of the log or
+  older than the retained window answers 409 `E_RESUME_UNAVAILABLE` with `{lastEventId, latestSequence, oldestSequence}`.
+  Frames are `id: storage-<n>\nevent: storage\ndata: <json>\n\n`, keep-alive comments are `: heartbeat\n\n`, and
+  reaching `maxEvents` or `timeoutMs` writes `event: closed` with `{"reason":"max_events"}` or `{"reason":"timeout"}`
+  before ending. Client disconnect clears timers and unsubscribes; records are in-process and volatile, not persisted
+  or replicated across nodes. In Workbench, `loadStorage()` starts the stream for the selected tenant, the list keeps
+  the 50 most recent records, a new record updates the event id and schedules a silent 120 ms debounced data refresh
+  that leaves action status text untouched, `#storage-live` pauses and resumes from the retained marker, switching
+  tenant clears the list and marker before connecting, and malformed frames are ignored while a stream error surfaces
+  in the storage error region and resets the marker.
+- **Tests.** `storage-events.test.ts` reports 6 tests (id formatting/parsing, log validation and per-tenant windows,
+  capacity eviction and resume boundaries, subscriber isolation, request parsing bounds and markers, replay/dedupe/
+  live/close behavior, frame budget/timeout/heartbeat behavior). `storage-events-http.test.ts` reports 3 tests (replay,
+  live delivery, resume, error markers, query validation and tenant isolation; restore/delete/recycle/retention/
+  schedule/upload lifecycle including a failed schedule run; approval request/vote/approval/rejection/failure/sweep and
+  outbox flush/replay). `workbench-storage-activity-browser.test.ts` reports 1 real Chromium/axe test (live timeline,
+  pause suppression, resume replay, tenant reset and axe with zero violations and no page errors). `npm run verify`
+  reports **1940** tests (1939 pass, 1 `psql` skip, 0 fail), 191/191 files at or above 95 percent on all four
+  dimensions (150 at 100 percent; `storage-events.ts` 100/100/100/100 and `server.ts` 99.51/99.51/100/98.67), total
+  lines 99.84 / statements 99.84 / functions 99.95 / branches 99.38 percent, lint 460 modules clean, layout gate 11
+  packages with zero deviations and docs gate OK.
+- **Honest remaining.** The activity log is in-process and volatile: it is not persisted across restarts, shared across
+  cluster nodes or replicated through the outbox, and capacity is not exposed through user configuration. The endpoint
+  has no server-side type filter, pagination cursor or export format, streams rely on Node's socket buffering rather
+  than an explicit backpressure queue, and the timeline correlates only by `subjectId` rather than a durable job id.
+  Durable cross-node activity replication, type filtering and activity export remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
