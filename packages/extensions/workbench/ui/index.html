@@ -190,6 +190,37 @@
         <ul id="storage-outbox" aria-labelledby="storage-outbox-heading"></ul>
         <h3 id="storage-activity-heading">Storage activity</h3>
         <button id="storage-live" type="button" aria-pressed="false">Live activity</button>
+        <div class="field">
+          <label for="storage-activity-type">Activity type</label>
+          <select id="storage-activity-type">
+            <option value="">all activity types</option>
+              <option value="snapshot.created">snapshot.created</option>
+              <option value="snapshot.verified">snapshot.verified</option>
+              <option value="snapshot.locked">snapshot.locked</option>
+              <option value="snapshot.restored">snapshot.restored</option>
+              <option value="snapshot.deleted">snapshot.deleted</option>
+              <option value="snapshot.recycled">snapshot.recycled</option>
+              <option value="retention.applied">retention.applied</option>
+              <option value="schedule.created">schedule.created</option>
+              <option value="schedule.deleted">schedule.deleted</option>
+              <option value="schedule.ticked">schedule.ticked</option>
+              <option value="schedule.ran">schedule.ran</option>
+              <option value="approval.requested">approval.requested</option>
+              <option value="approval.voted">approval.voted</option>
+              <option value="approval.approved">approval.approved</option>
+              <option value="approval.rejected">approval.rejected</option>
+              <option value="approval.failed">approval.failed</option>
+              <option value="approval.swept">approval.swept</option>
+              <option value="outbox.flushed">outbox.flushed</option>
+              <option value="outbox.replayed">outbox.replayed</option>
+              <option value="upload.created">upload.created</option>
+              <option value="upload.completed">upload.completed</option>
+              <option value="upload.aborted">upload.aborted</option>
+              <option value="upload.recycled">upload.recycled</option>
+          </select>
+        </div>
+        <button id="storage-activity-export" type="button">Export filtered activity</button>
+        <p id="storage-activity-history" role="status" aria-live="polite">Activity history: live timeline only.</p>
         <p id="storage-live-status" role="status" aria-live="polite" data-state="idle">Activity stream: idle.</p>
         <ol id="storage-activity" class="storage-activity" aria-labelledby="storage-activity-heading"></ol>
       </section>

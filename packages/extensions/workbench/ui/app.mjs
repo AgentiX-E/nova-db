@@ -41,6 +41,9 @@ const storageOutboxPolicyEl = document.querySelector('#storage-outbox-policy');
 const storageOutboxMetricsEl = document.querySelector('#storage-outbox-metrics');
 const storageLiveEl = document.querySelector('#storage-live');
 const storageLiveStatusEl = document.querySelector('#storage-live-status');
+const storageActivityTypeEl = document.querySelector('#storage-activity-type');
+const storageActivityExportEl = document.querySelector('#storage-activity-export');
+const storageActivityHistoryEl = document.querySelector('#storage-activity-history');
 const storageActivityEl = document.querySelector('#storage-activity');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
@@ -2326,12 +2329,14 @@ async function loadStorage() {
 }
 
 const STORAGE_ACTIVITY_LIMIT = 50;
+const STORAGE_ACTIVITY_EXPORT_LIMIT = 200;
 let storageActivity = [];
 let storageLiveEnabled = true;
 let storageLiveAbort = null;
 let storageLiveTenant = null;
 let storageLiveLastEventId = null;
 let storageLiveRefreshTimer = null;
+let storageActivityHistoryRequest = 0;
 
 function storageActivityLabel(event) {
   const subject =
@@ -2341,10 +2346,18 @@ function storageActivityLabel(event) {
   return `${event.at} | ${event.type}${subject} | ${event.summary}`;
 }
 
+function storageActivityMatchesFilter(event) {
+  const filter = storageActivityTypeEl.value;
+  return filter === '' || event.type === filter;
+}
+
 function renderStorageActivity() {
   if (storageActivity.length === 0) {
     const item = document.createElement('li');
-    item.textContent = 'No storage activity.';
+    item.textContent =
+      storageActivityTypeEl.value === ''
+        ? 'No storage activity.'
+        : 'No storage activity for this type.';
     storageActivityEl.replaceChildren(item);
     return;
   }
@@ -2358,6 +2371,18 @@ function renderStorageActivity() {
   );
 }
 
+function mergeStorageActivity(incoming) {
+  const byId = new Map();
+  for (const event of [...incoming, ...storageActivity]) {
+    if (!storageActivityMatchesFilter(event)) continue;
+    byId.set(event.eventId, event);
+  }
+  storageActivity = [...byId.values()]
+    .sort((left, right) => right.sequence - left.sequence)
+    .slice(0, STORAGE_ACTIVITY_LIMIT);
+  renderStorageActivity();
+}
+
 function recordStorageActivity(event) {
   if (
     event === null ||
@@ -2367,14 +2392,74 @@ function recordStorageActivity(event) {
   ) {
     return;
   }
-  storageActivity = [event, ...storageActivity].slice(0, STORAGE_ACTIVITY_LIMIT);
   storageLiveLastEventId = event.eventId;
-  renderStorageActivity();
+  if (storageActivityMatchesFilter(event)) mergeStorageActivity([event]);
   if (storageLiveRefreshTimer !== null) clearTimeout(storageLiveRefreshTimer);
   storageLiveRefreshTimer = setTimeout(() => {
     storageLiveRefreshTimer = null;
     void refreshStorageFromActivity();
   }, 120);
+}
+
+async function loadStorageActivityHistory() {
+  const generation = ++storageActivityHistoryRequest;
+  const tenant = tenantEl.value.trim() || 'default';
+  const filter = storageActivityTypeEl.value;
+  storageActivityHistoryEl.textContent = 'Activity history: loading...';
+  try {
+    const params = new URLSearchParams({ limit: String(STORAGE_ACTIVITY_LIMIT) });
+    if (filter !== '') params.set('type', filter);
+    const response = await fetch(`/snapshots/events/history?${params.toString()}`, {
+      headers: { 'x-nova-tenant': tenant },
+    });
+    const payload = await response.json();
+    if (generation !== storageActivityHistoryRequest) return;
+    if (!response.ok) {
+      throw new Error(
+        `${payload.code}: ${payload.detail ?? payload.title ?? response.status}`,
+      );
+    }
+    const results = payload.results ?? {};
+    const events = Array.isArray(results.events) ? results.events : [];
+    mergeStorageActivity(events);
+    storageActivityHistoryEl.textContent = `Activity history: ${events.length} event(s) for ${filter === '' ? 'all types' : filter}.`;
+  } catch (error) {
+    if (generation !== storageActivityHistoryRequest) return;
+    storageActivityHistoryEl.textContent = 'Activity history failed.';
+    storageErrorEl.hidden = false;
+    storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function exportStorageActivity() {
+  const tenant = tenantEl.value.trim() || 'default';
+  const filter = storageActivityTypeEl.value;
+  const params = new URLSearchParams({
+    limit: String(STORAGE_ACTIVITY_EXPORT_LIMIT),
+    format: 'ndjson',
+  });
+  if (filter !== '') params.set('type', filter);
+  try {
+    const response = await fetch(`/snapshots/events/history?${params.toString()}`, {
+      headers: { 'x-nova-tenant': tenant },
+    });
+    if (!response.ok) {
+      throw new Error(`activity export failed with HTTP ${response.status}`);
+    }
+    const text = await response.text();
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/x-ndjson' }));
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `storage-activity-${tenant}${filter === '' ? '' : `-${filter}`}.ndjson`;
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(url);
+    storageActivityHistoryEl.textContent = 'Activity export started.';
+  } catch (error) {
+    storageErrorEl.hidden = false;
+    storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
 }
 
 async function refreshStorageFromActivity() {
@@ -3199,6 +3284,12 @@ viewFormEl.addEventListener('submit', runView);
 extensionsRefreshEl.addEventListener('click', loadExtensions);
 storageRefreshEl.addEventListener('click', loadStorage);
 storageLiveEl.addEventListener('click', toggleStorageLive);
+storageActivityTypeEl.addEventListener('change', () => {
+  void loadStorageActivityHistory();
+});
+storageActivityExportEl.addEventListener('click', () => {
+  void exportStorageActivity();
+});
 storageActionFormEl.addEventListener('submit', runStorageAction);
 storageApprovalStateEl.addEventListener('change', () => {
   void loadStorage();

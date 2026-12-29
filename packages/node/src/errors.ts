@@ -51,6 +51,8 @@ export type NovaErrorCode =
   | 'E_QUORUM_UNCONFIRMED'
   | 'E_FOLLOWER_BEHIND'
   | 'E_STORAGE_EPOCH_FENCED'
+  | 'E_STORAGE_EVENT_LOG_CORRUPT'
+  | 'E_STORAGE_EVENT_LOG_FAILED'
   | 'E_LOCATION_MALFORMED'
   | 'E_BUCKET_REQUIRED'
   | 'E_SCHEME_UNKNOWN'
@@ -385,6 +387,8 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_QUORUM_UNCONFIRMED: { status: 503, title: 'Read quorum could not be confirmed', retryable: true },
   E_FOLLOWER_BEHIND: { status: 409, title: 'Replica is behind the confirmed index', retryable: true },
   E_STORAGE_EPOCH_FENCED: { status: 409, title: 'Storage epoch is fenced', retryable: false },
+  E_STORAGE_EVENT_LOG_CORRUPT: { status: 500, title: 'Storage activity journal is corrupt', retryable: false },
+  E_STORAGE_EVENT_LOG_FAILED: { status: 503, title: 'Storage activity journal is unavailable', retryable: true },
   E_LOCATION_MALFORMED: { status: 400, title: 'Storage location is malformed', retryable: false },
   E_BUCKET_REQUIRED: { status: 400, title: 'Storage location requires a bucket', retryable: false },
   E_SCHEME_UNKNOWN: { status: 400, title: 'Object store scheme is unknown', retryable: false },

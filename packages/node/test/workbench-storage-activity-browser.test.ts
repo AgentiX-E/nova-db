@@ -186,6 +186,54 @@ test('workbench storage activity streams live events, pauses, resumes and isolat
       /s1[\s\S]*orders/,
     );
 
+    await page.selectOption('#storage-activity-type', 'snapshot.locked');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-activity')?.textContent ===
+        scope.document.querySelector('#storage-activity li[data-storage-event-id="storage-3"]')?.textContent
+      );
+    });
+    const filteredVerify = await call(ts.base, 'POST', '/snapshots/s1/verify');
+    assert.equal(filteredVerify.status, 200, JSON.stringify(filteredVerify.json));
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(
+      await page.locator('#storage-activity li[data-storage-event-id="storage-4"]').count(),
+      0,
+    );
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.click('#storage-activity-export'),
+    ]);
+    assert.equal(
+      download.suggestedFilename(),
+      'storage-activity-default-snapshot.locked.ndjson',
+    );
+    const downloadPath = await download.path();
+    assert.ok(downloadPath !== null);
+    const exported = readFileSync(downloadPath, 'utf8').trim().split('\n');
+    assert.equal(exported.length, 1);
+    assert.match(exported[0]!, /"eventId":"storage-3","sequence":3,"type":"snapshot.locked"/);
+
+    await page.selectOption('#storage-activity-type', 'approval.approved');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-activity')?.textContent ===
+        'No storage activity for this type.'
+      );
+    });
+    await page.selectOption('#storage-activity-type', '');
+    await page.waitForSelector('#storage-activity li[data-storage-event-id="storage-4"]');
+    assert.equal(
+      await page.locator('#storage-activity li').count(),
+      4,
+    );
+
     const betaTenant = await call(ts.base, 'POST', '/tenants', {
       tenantId: 'beta',
       displayName: 'beta',

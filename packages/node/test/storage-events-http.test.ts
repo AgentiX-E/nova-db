@@ -108,8 +108,11 @@ async function startServer(options: {
   clock?: () => number;
   approvals?: SnapshotApprovalsOptions;
   uploadsTtlMs?: number;
+  root?: string;
+  keepRoot?: boolean;
+  storageEvents?: { capacity?: number };
 }): Promise<TestServer> {
-  const root = mkdtempSync(join(tmpdir(), 'novadb-storage-events-http-'));
+  const root = options.root ?? mkdtempSync(join(tmpdir(), 'novadb-storage-events-http-'));
   const config = parseUserConfig({
     dataDir: root,
     listen: { host: '127.0.0.1', port: 0 },
@@ -125,6 +128,7 @@ async function startServer(options: {
     ...(options.uploadsTtlMs === undefined
       ? {}
       : { storageUploads: { sessionTtlMs: options.uploadsTtlMs } }),
+    ...(options.storageEvents === undefined ? {} : { storageEvents: options.storageEvents }),
   });
   const { host, port } = await server.listen();
   return {
@@ -132,7 +136,7 @@ async function startServer(options: {
     root,
     async close(): Promise<void> {
       await server.close();
-      rmSync(root, { recursive: true, force: true });
+      if (options.keepRoot !== true) rmSync(root, { recursive: true, force: true });
     },
   };
 }
@@ -726,5 +730,202 @@ test('storage activity records approval votes, decisions, failures, sweeps and o
   } finally {
     await started.close();
     await hook.close();
+  }
+});
+
+test('storage activity history filters, paginates, exports NDJSON and survives restart', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const root = mkdtempSync(join(tmpdir(), 'novadb-storage-events-history-'));
+  let first: TestServer | null = await startServer({
+    registry,
+    root,
+    keepRoot: true,
+    storageEvents: { capacity: 3 },
+  });
+  let reopened: TestServer | null = null;
+  try {
+    await createTable(first.base, 'orders');
+    const l1 = await seedRows(first.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    assertOk(
+      await call(first.base, 'POST', '/snapshots', {
+        table: 'orders',
+        lsn: l1,
+        chunks: 1,
+      }),
+    );
+    assertOk(await call(first.base, 'POST', '/snapshots/s1/verify'));
+    assertOk(await call(first.base, 'POST', '/snapshots/s1/lock', { seconds: 300 }));
+    assertOk(
+      await call(first.base, 'POST', '/snapshots', {
+        table: 'orders',
+        lsn: await currentLsn(first.base, 'orders'),
+        chunks: 1,
+      }),
+    );
+
+    const page1 = await call(
+      first.base,
+      'GET',
+      '/snapshots/events/history?limit=2',
+      undefined,
+      { 'x-nova-tenant': 'default' },
+    );
+    assertOk(page1);
+    const results1 = resultsOf(page1);
+    assert.deepEqual(
+      (results1['events'] as StreamEvent[]).map((event) => event.eventId),
+      ['storage-3', 'storage-4'],
+    );
+    assert.equal(results1['latestSequence'], 4);
+    assert.equal(results1['oldestSequence'], 2);
+    assert.equal(results1['nextBefore'], 'storage-3');
+
+    const page2 = await call(
+      first.base,
+      'GET',
+      '/snapshots/events/history?limit=2&before=storage-3',
+      undefined,
+      { 'x-nova-tenant': 'default' },
+    );
+    assertOk(page2);
+    const results2 = resultsOf(page2);
+    assert.deepEqual(
+      (results2['events'] as StreamEvent[]).map((event) => event.eventId),
+      ['storage-2'],
+    );
+    assert.equal(results2['nextBefore'], null);
+
+    const filtered = await call(
+      first.base,
+      'GET',
+      '/snapshots/events/history?limit=1&type=snapshot.created,snapshot.locked',
+      undefined,
+      { 'x-nova-tenant': 'default' },
+    );
+    assertOk(filtered);
+    const filteredResults = resultsOf(filtered);
+    assert.deepEqual(
+      (filteredResults['events'] as StreamEvent[]).map((event) => event.eventId),
+      ['storage-4'],
+    );
+    assert.equal(filteredResults['nextBefore'], 'storage-4');
+    const filteredOlder = await call(
+      first.base,
+      'GET',
+      '/snapshots/events/history?limit=1&type=snapshot.created,snapshot.locked&before=storage-4',
+      undefined,
+      { 'x-nova-tenant': 'default' },
+    );
+    assertOk(filteredOlder);
+    assert.deepEqual(
+      (resultsOf(filteredOlder)['events'] as StreamEvent[]).map((event) => event.eventId),
+      ['storage-3'],
+    );
+
+    const ndjson = await fetch(first.base + '/snapshots/events/history?limit=2&format=ndjson', {
+      headers: { 'x-nova-tenant': 'default' },
+    });
+    assert.equal(ndjson.status, 200);
+    assert.equal(ndjson.headers.get('content-type'), 'application/x-ndjson; charset=utf-8');
+    assert.equal(
+      ndjson.headers.get('content-disposition'),
+      'attachment; filename="storage-events.ndjson"',
+    );
+    assert.equal(ndjson.headers.get('x-nova-storage-next-before'), 'storage-3');
+    const ndjsonLines = (await ndjson.text()).trimEnd().split('\n');
+    assert.deepEqual(
+      ndjsonLines.map((line) => (JSON.parse(line) as StreamEvent).eventId),
+      ['storage-3', 'storage-4'],
+    );
+
+    await createTenant(first.base, 'beta');
+    const emptyNdjson = await fetch(
+      first.base + '/snapshots/events/history?format=ndjson',
+      { headers: { 'x-nova-tenant': 'beta' } },
+    );
+    assert.equal(emptyNdjson.status, 200);
+    assert.equal(await emptyNdjson.text(), '');
+    assert.equal(emptyNdjson.headers.get('x-nova-storage-next-before'), null);
+
+    const typedStream = await fetch(
+      first.base + '/snapshots/events?type=snapshot.created&maxEvents=1&timeoutMs=5000',
+      { headers: { 'x-nova-tenant': 'default' } },
+    );
+    const typedEvents = streamEvents(await readAllFrames(typedStream));
+    assert.deepEqual(
+      typedEvents.map((event) => event.eventId),
+      ['storage-4'],
+    );
+
+    for (const query of [
+      'format=xml',
+      'type=unknown.type',
+      'before=bogus',
+      'limit=201',
+      'bogus=1',
+    ]) {
+      assertProblem(
+        await call(
+          first.base,
+          'GET',
+          `/snapshots/events/history?${query}`,
+          undefined,
+          { 'x-nova-tenant': 'default' },
+        ),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+    }
+
+    await first.close();
+    first = null;
+    reopened = await startServer({
+      registry,
+      root,
+      storageEvents: { capacity: 3 },
+    });
+    const persisted = await call(
+      reopened.base,
+      'GET',
+      '/snapshots/events/history?limit=10',
+      undefined,
+      { 'x-nova-tenant': 'default' },
+    );
+    assertOk(persisted);
+    assert.deepEqual(
+      (resultsOf(persisted)['events'] as StreamEvent[]).map((event) => event.eventId),
+      ['storage-2', 'storage-3', 'storage-4'],
+    );
+    assertOk(await call(reopened.base, 'POST', '/snapshots/s2/verify'));
+    const afterRestart = await call(
+      reopened.base,
+      'GET',
+      '/snapshots/events/history?type=snapshot.verified',
+      undefined,
+      { 'x-nova-tenant': 'default' },
+    );
+    assertOk(afterRestart);
+    const afterResults = resultsOf(afterRestart);
+    assert.deepEqual(
+      (afterResults['events'] as StreamEvent[]).map((event) => event.eventId),
+      ['storage-5'],
+    );
+    assert.equal(afterResults['latestSequence'], 5);
+    const resumeAfterRestart = await fetch(
+      reopened.base + '/snapshots/events?maxEvents=1&timeoutMs=5000',
+      {
+        headers: { 'x-nova-tenant': 'default', 'last-event-id': 'storage-4' },
+      },
+    );
+    const resumedEvents = streamEvents(await readAllFrames(resumeAfterRestart));
+    assert.deepEqual(
+      resumedEvents.map((event) => [event.eventId, event.type]),
+      [['storage-5', 'snapshot.verified']],
+    );
+  } finally {
+    if (first !== null) await first.close();
+    if (reopened !== null) await reopened.close();
+    else rmSync(root, { recursive: true, force: true });
   }
 });

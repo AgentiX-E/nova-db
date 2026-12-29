@@ -173,8 +173,11 @@ import {
   type StorageUploadsOptions,
 } from './storage-uploads.ts';
 import {
+  STORAGE_EVENT_HISTORY_QUERY_KEYS,
   STORAGE_EVENT_STREAM_QUERY_KEYS,
+  STORAGE_EVENTS_FILE,
   StorageEventLog,
+  parseStorageEventHistoryRequest,
   parseStorageEventStreamRequest,
   pipeStorageEventStream,
 } from './storage-events.ts';
@@ -1009,6 +1012,15 @@ export interface NovaServerOptions {
    */
   readonly storageUploads?: StorageUploadsOptions;
   /**
+   * Storage activity journal backing `GET /snapshots/events` and
+   * `GET /snapshots/events/history`: per-tenant retained record count
+   * (default 256, bounded to 4096). Records persist under `dataDir` in
+   * `storage-events.json` so sequences and replay windows survive restarts.
+   */
+  readonly storageEvents?: {
+    readonly capacity?: number | undefined;
+  };
+  /**
    * Scheduled archive snapshot capture and retention scheduling: optional
    * clock returning epoch milliseconds for deterministic tests and an optional
    * background tick interval (default 30 seconds, `null` disables the timer;
@@ -1274,7 +1286,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const snapshotApprovals = parseSnapshotApprovalsOptions(options.snapshotApprovals);
   const snapshotNow = snapshotSchedules.nowMs;
   const storageEvents = new StorageEventLog({
+    file: join(config.dataDir, STORAGE_EVENTS_FILE),
     now: () => new Date(snapshotNow()).toISOString(),
+    ...(options.storageEvents?.capacity === undefined
+      ? {}
+      : { capacity: options.storageEvents.capacity }),
   });
   const snapshotCatalog = new SnapshotCatalog({
     file: join(config.dataDir, STORAGE_SNAPSHOTS_FILE),
@@ -3183,8 +3199,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     );
     const initial =
       request.lastSequence === null
-        ? storageEvents.recent(ctx.tenant, request.limit)
-        : storageEvents.after(ctx.tenant, request.lastSequence);
+        ? storageEvents.recent(ctx.tenant, request.limit, request.types)
+        : storageEvents.after(ctx.tenant, request.lastSequence, request.types);
     return {
       status: 200,
       applied: engine.lsn,
@@ -3192,6 +3208,31 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         pipeStorageEventStream(storageEvents, ctx.tenant, request, initial, res);
       },
     };
+  });
+
+  router.add('GET', '/snapshots/events/history', (_params, ctx) => {
+    checkQueryKeys(ctx.url, STORAGE_EVENT_HISTORY_QUERY_KEYS);
+    const request = parseStorageEventHistoryRequest(ctx.url);
+    const page = storageEvents.history(ctx.tenant, request);
+    if (request.format === 'ndjson') {
+      const lines = page.events.map((event) => JSON.stringify(event)).join('\n');
+      return {
+        status: 200,
+        applied: engine.lsn,
+        raw: {
+          status: 200,
+          contentType: 'application/x-ndjson; charset=utf-8',
+          headers: {
+            'content-disposition': 'attachment; filename="storage-events.ndjson"',
+            ...(page.nextBefore === null
+              ? {}
+              : { 'x-nova-storage-next-before': page.nextBefore }),
+          },
+          body: lines.length === 0 ? '' : `${lines}\n`,
+        },
+      };
+    }
+    return { status: 200, results: page, applied: engine.lsn };
   });
 
   router.add('GET', '/snapshots/:id', (params, ctx) => {
