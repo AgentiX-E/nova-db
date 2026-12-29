@@ -103,6 +103,24 @@ import {
   parseSnapshotRestoreBody,
   planSnapshotPointInTime,
 } from './storage-snapshot-pitr.ts';
+import {
+  MAX_SNAPSHOT_APPROVALS,
+  SNAPSHOT_APPROVALS_FILE,
+  SNAPSHOT_APPROVAL_LIST_STATES,
+  SnapshotApprovalCatalog,
+  assertSnapshotApprovalDecider,
+  parseSnapshotApprovalDecideBody,
+  parseSnapshotApprovalsOptions,
+  snapshotApprovalFailure,
+  type SnapshotApprovalListQuery,
+  type SnapshotApprovalOperation,
+  type SnapshotApprovalOutcome,
+  type SnapshotApprovalRecord,
+  type SnapshotApprovalSettlement,
+  type SnapshotApprovalState,
+  type SnapshotApprovalsOptions,
+  type SnapshotRecycleFailure,
+} from './storage-snapshot-approvals.ts';
 import { readWalFile } from '../store/wal.ts';
 import {
   STORAGE_UPLOADS_FILE,
@@ -316,6 +334,7 @@ const ITEMS_QUERY_KEYS = new Set(['partitionValue', 'sortFrom', 'sortTo', 'order
 const LIST_TABLES_QUERY_KEYS = new Set(['cursor', 'limit']);
 const ITEM_QUERY_KEYS = new Set(['sortKey']);
 const NO_QUERY_KEYS: ReadonlySet<string> = new Set();
+const SNAPSHOT_APPROVAL_LIST_QUERY_KEYS: ReadonlySet<string> = new Set(['state', 'limit']);
 const FREEZE_WINDOW_ARCHIVE_QUERY_KEYS: ReadonlySet<string> = new Set(['archivedBy', 'reason']);
 const VIEW_LIST_QUERY_KEYS = new Set(['cursor', 'limit']);
 const CANDIDATES_QUERY_KEYS = new Set(['cursor', 'limit']);
@@ -942,6 +961,17 @@ export interface NovaServerOptions {
    * `POST /snapshots/schedules/tick` always runs due schedules on demand).
    */
   readonly snapshotSchedules?: SnapshotSchedulesOptions;
+  /**
+   * Human-in-the-loop approval gates for destructive snapshot operations.
+   * `operations` names which of `restore`, `delete` and `recycle` open a
+   * pending approval record and answer `202` instead of executing
+   * immediately; approving the record executes the bound operation once.
+   * Optional `ttlMs` bounds the pending lifetime (`null` disables expiry),
+   * `approvers` narrows who may decide, `forbidSelfApproval` blocks the
+   * requester from deciding and `now` injects the clock. Pending approvals
+   * persist under `dataDir`.
+   */
+  readonly snapshotApprovals?: SnapshotApprovalsOptions;
   /** Optional tuning for the monitor metrics-index snapshot store. */
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
@@ -1187,6 +1217,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         });
   const storageUploads = parseStorageUploadsOptions(options.storageUploads);
   const snapshotSchedules = parseSnapshotSchedulesOptions(options.snapshotSchedules);
+  const snapshotApprovals = parseSnapshotApprovalsOptions(options.snapshotApprovals);
   const snapshotNow = snapshotSchedules.nowMs;
   const snapshotCatalog = new SnapshotCatalog({
     file: join(config.dataDir, STORAGE_SNAPSHOTS_FILE),
@@ -1194,6 +1225,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   });
   const scheduleCatalog = new SnapshotScheduleCatalog({
     file: join(config.dataDir, SNAPSHOT_SCHEDULES_FILE),
+  });
+  const approvalCatalog = new SnapshotApprovalCatalog({
+    file: join(config.dataDir, SNAPSHOT_APPROVALS_FILE),
+    nowMs: snapshotApprovals.nowMs,
   });
   const uploadCatalog = new UploadCatalog({
     file: join(config.dataDir, STORAGE_UPLOADS_FILE),
@@ -1499,6 +1534,252 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           void executeDueSnapshotSchedules().catch(() => undefined);
         }, snapshotSchedules.autoTickMs);
   if (snapshotSchedulerTimer !== null) snapshotSchedulerTimer.unref();
+  const requireActiveSnapshot = (tenant: string, snapshotId: string): SnapshotDescriptor => {
+    const descriptor = snapshotCatalog.active(tenant, snapshotId);
+    if (descriptor === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot ${snapshotId} not found`);
+    }
+    return descriptor;
+  };
+  const assertSnapshotDeletable = (tenant: string, snapshotId: string): SnapshotDescriptor => {
+    const active = requireActiveSnapshot(tenant, snapshotId);
+    if (isSnapshotLocked(active.lockedUntil, snapshotNow())) {
+      throw new NovaError(
+        'E_SNAPSHOT_LOCKED',
+        `snapshot ${snapshotId} is locked until ${active.lockedUntil}`,
+        { snapshotId, lockedUntil: active.lockedUntil },
+      );
+    }
+    return active;
+  };
+  const executeSnapshotRestore = async (
+    tenant: string,
+    snapshotId: string,
+    requestedTargetLsn: number | null,
+  ): Promise<{
+    readonly applied: number;
+    readonly restoredTier: 'hot';
+    readonly targetLsn: number;
+    readonly replayedRecords: number;
+  }> => {
+    const descriptor = requireActiveSnapshot(tenant, snapshotId);
+    const { document } = await loadSnapshotDocument(descriptor, tenant);
+    let entries = document.entries;
+    let replayedRecords = 0;
+    let targetLsn = descriptor.lsn;
+    if (requestedTargetLsn !== null) {
+      assertSnapshotPitrTarget(requestedTargetLsn, descriptor.lsn, engine.lsn);
+      targetLsn = requestedTargetLsn;
+      if (targetLsn > descriptor.lsn) {
+        let records;
+        try {
+          records = readWalFile(join(config.dataDir, 'wal.log'));
+        } catch (error) {
+          throw describeSnapshotPitrFailure(error);
+        }
+        const plan = planSnapshotPointInTime(
+          document.entries,
+          records,
+          tenant,
+          descriptor.table,
+          descriptor.lsn,
+          targetLsn,
+        );
+        entries = plan.entries;
+        replayedRecords = plan.replayedRecords;
+      }
+    }
+    const current = engine.readAll(descriptor.table, tenant);
+    const mutations = planSnapshotRestore(entries, current);
+    let applied = engine.lsn;
+    const batchLimit = config.limits.maxBatchItems;
+    for (let offset = 0; offset < mutations.length; offset += batchLimit) {
+      const batch = mutations.slice(offset, offset + batchLimit);
+      const outcome = engine.batchWrite(
+        descriptor.table,
+        { mutations: batch, conditions: [] },
+        undefined,
+        tenant,
+      );
+      applied = outcome.applied;
+    }
+    return { applied, restoredTier: 'hot', targetLsn, replayedRecords };
+  };
+  const executeSnapshotDelete = (
+    tenant: string,
+    snapshotId: string,
+  ): { readonly applied: number; readonly physicalRecycle: false } => {
+    assertSnapshotDeletable(tenant, snapshotId);
+    snapshotCatalog.tombstone(tenant, snapshotId);
+    return { applied: engine.lsn, physicalRecycle: false };
+  };
+  const executeSnapshotRecycle = async (
+    tenant: string,
+  ): Promise<{
+    readonly recycled: readonly string[];
+    readonly failed: readonly SnapshotRecycleFailure[];
+  }> => {
+    const due = snapshotCatalog.expired(snapshotNow(), tenant);
+    const dueIds = new Set(due.map((descriptor) => descriptor.snapshotId));
+    const retainedRefs = new Set<string>();
+    for (const descriptor of snapshotCatalog.allDescriptors()) {
+      const retained =
+        !dueIds.has(descriptor.snapshotId) ||
+        objectStoreRegistry.backend(descriptor.backendId) === null;
+      if (!retained) continue;
+      for (const chunk of descriptor.chunks) {
+        retainedRefs.add(snapshotChunkReferenceKey(descriptor.backendId, chunk.key));
+      }
+    }
+    const deletions = new Map<string, { backendId: string; key: string }>();
+    const failed: { snapshotId: string; code: string; message: string }[] = [];
+    const ready: SnapshotDescriptor[] = [];
+    for (const descriptor of due) {
+      if (objectStoreRegistry.backend(descriptor.backendId) === null) {
+        failed.push({
+          snapshotId: descriptor.snapshotId,
+          code: 'E_SNAPSHOT_BACKEND_UNAVAILABLE',
+          message: `object store backend ${descriptor.backendId} is not registered`,
+        });
+        continue;
+      }
+      ready.push(descriptor);
+      for (const chunk of descriptor.chunks) {
+        const identity = snapshotChunkReferenceKey(descriptor.backendId, chunk.key);
+        if (retainedRefs.has(identity)) continue;
+        if (!deletions.has(identity)) {
+          deletions.set(identity, { backendId: descriptor.backendId, key: chunk.key });
+        }
+      }
+    }
+    const deleteFailures = new Map<string, string>();
+    for (const [identity, target] of [...deletions.entries()].sort(([left], [right]) =>
+      left.localeCompare(right, 'en'),
+    )) {
+      const backend = objectStoreRegistry.backend(target.backendId);
+      if (backend === null) continue;
+      try {
+        await backend.delete(target.key);
+      } catch (error) {
+        deleteFailures.set(identity, error instanceof Error ? error.message : String(error));
+      }
+    }
+    const recycled: string[] = [];
+    for (const descriptor of ready) {
+      let failure: string | null = null;
+      for (const chunk of descriptor.chunks) {
+        const identity = snapshotChunkReferenceKey(descriptor.backendId, chunk.key);
+        const detail = deleteFailures.get(identity);
+        if (detail !== undefined) {
+          failure = detail;
+          break;
+        }
+      }
+      if (failure !== null) {
+        failed.push({
+          snapshotId: descriptor.snapshotId,
+          code: 'E_SNAPSHOT_RECYCLE_FAILED',
+          message: failure,
+        });
+        continue;
+      }
+      recycled.push(descriptor.snapshotId);
+    }
+    if (recycled.length > 0) snapshotCatalog.removeAll(recycled);
+    return { recycled, failed };
+  };
+  const snapshotApprovalGate = (
+    operation: SnapshotApprovalOperation,
+    tenant: string,
+    principal: string,
+    snapshotId: string | null,
+    targetLsn: number | null,
+  ): SnapshotApprovalRecord | null => {
+    if (!snapshotApprovals.operations.has(operation)) return null;
+    return approvalCatalog.create({
+      tenant,
+      operation,
+      snapshotId,
+      targetLsn,
+      requestedBy: principal,
+      ttlMs: snapshotApprovals.ttlMs,
+    });
+  };
+  let snapshotApprovalTail: Promise<void> = Promise.resolve();
+  const serializeSnapshotApproval = <T>(task: () => Promise<T> | T): Promise<T> => {
+    const run = snapshotApprovalTail.then(task);
+    snapshotApprovalTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+  const requireDecidableSnapshotApproval = (
+    tenant: string,
+    approvalId: string,
+    actor: string,
+  ): SnapshotApprovalRecord => {
+    const record = approvalCatalog.get(tenant, approvalId);
+    if (record === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot approval ${approvalId} not found`, {
+        approvalId,
+      });
+    }
+    if (record.state !== 'pending') {
+      throw new NovaError(
+        'E_SNAPSHOT_APPROVAL_STATE',
+        `snapshot approval ${approvalId} is ${record.state}`,
+        { approvalId, state: record.state },
+      );
+    }
+    assertSnapshotApprovalDecider(record, actor, snapshotApprovals);
+    return record;
+  };
+  const executeSnapshotApproval = async (
+    tenant: string,
+    record: SnapshotApprovalRecord,
+  ): Promise<SnapshotApprovalOutcome> => {
+    if (record.operation === 'restore') {
+      return executeSnapshotRestore(tenant, record.snapshotId!, record.targetLsn);
+    }
+    if (record.operation === 'delete') {
+      return executeSnapshotDelete(tenant, record.snapshotId!);
+    }
+    return executeSnapshotRecycle(tenant);
+  };
+  const parseSnapshotApprovalListQuery = (url: URL): SnapshotApprovalListQuery => {
+    const state = url.searchParams.get('state');
+    if (
+      state !== null &&
+      !(SNAPSHOT_APPROVAL_LIST_STATES as readonly string[]).includes(state)
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `query state must be one of ${SNAPSHOT_APPROVAL_LIST_STATES.join(', ')}`,
+      );
+    }
+    const rawLimit = url.searchParams.get('limit');
+    let limit: number | undefined;
+    if (rawLimit !== null) {
+      const value = Number(rawLimit);
+      if (
+        !/^[0-9]+$/.test(rawLimit) ||
+        !Number.isSafeInteger(value) ||
+        value < 1 ||
+        value > MAX_SNAPSHOT_APPROVALS
+      ) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          `query limit must be an integer in [1, ${MAX_SNAPSHOT_APPROVALS}]`,
+        );
+      }
+      limit = value;
+    }
+    return {
+      ...(state === null ? {} : { state: state as SnapshotApprovalState | 'all' }),
+      ...(limit === undefined ? {} : { limit }),
+    };
+  };
   const extensionLifecycle =
     extensionLifecycleSettings === null || options.extensionLifecycle === undefined
       ? null
@@ -2169,6 +2450,72 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 200, results: run, applied: engine.lsn };
   });
 
+  router.add('GET', '/snapshots/approvals', (params, ctx) => {
+    checkQueryKeys(ctx.url, SNAPSHOT_APPROVAL_LIST_QUERY_KEYS);
+    void params;
+    const query = parseSnapshotApprovalListQuery(ctx.url);
+    return {
+      status: 200,
+      results: { approvals: approvalCatalog.list(ctx.tenant, query) },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/snapshots/approvals/:id', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const approvalId = params.id!;
+    const approval = approvalCatalog.get(ctx.tenant, approvalId);
+    if (approval === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot approval ${approvalId} not found`, {
+        approvalId,
+      });
+    }
+    return { status: 200, results: { approval }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/snapshots/approvals/:id/approve', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const body = parseSnapshotApprovalDecideBody(ctx.body);
+    const approvalId = params.id!;
+    const approval = await serializeSnapshotApproval(async () => {
+      const record = requireDecidableSnapshotApproval(ctx.tenant, approvalId, ctx.principal);
+      let settlement: SnapshotApprovalSettlement;
+      try {
+        settlement = {
+          decision: 'approve',
+          result: await executeSnapshotApproval(ctx.tenant, record),
+        };
+      } catch (error) {
+        settlement = { decision: 'approve', failure: snapshotApprovalFailure(error) };
+      }
+      return approvalCatalog.decide({
+        tenant: ctx.tenant,
+        approvalId,
+        actor: ctx.principal,
+        reason: body.reason,
+        settlement,
+      });
+    });
+    return { status: 200, results: { approval }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/snapshots/approvals/:id/reject', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const body = parseSnapshotApprovalDecideBody(ctx.body);
+    const approvalId = params.id!;
+    const approval = await serializeSnapshotApproval(() => {
+      requireDecidableSnapshotApproval(ctx.tenant, approvalId, ctx.principal);
+      return approvalCatalog.decide({
+        tenant: ctx.tenant,
+        approvalId,
+        actor: ctx.principal,
+        reason: body.reason,
+        settlement: { decision: 'reject' },
+      });
+    });
+    return { status: 200, results: { approval }, applied: engine.lsn };
+  });
+
   router.add('GET', '/snapshots/:id', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const descriptor = snapshotCatalog.active(ctx.tenant, params.id!);
@@ -2181,74 +2528,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   router.add('POST', '/snapshots/recycle', async (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     requireEmptyBody(ctx.body);
-    const due = snapshotCatalog.expired(snapshotNow(), ctx.tenant);
-    const dueIds = new Set(due.map((descriptor) => descriptor.snapshotId));
-    const retainedRefs = new Set<string>();
-    for (const descriptor of snapshotCatalog.allDescriptors()) {
-      const retained =
-        !dueIds.has(descriptor.snapshotId) ||
-        objectStoreRegistry.backend(descriptor.backendId) === null;
-      if (!retained) continue;
-      for (const chunk of descriptor.chunks) {
-        retainedRefs.add(snapshotChunkReferenceKey(descriptor.backendId, chunk.key));
-      }
+    const approval = snapshotApprovalGate('recycle', ctx.tenant, ctx.principal, null, null);
+    if (approval !== null) {
+      return { status: 202, results: { approval }, applied: engine.lsn };
     }
-    const deletions = new Map<string, { backendId: string; key: string }>();
-    const failed: { snapshotId: string; code: string; message: string }[] = [];
-    const ready: SnapshotDescriptor[] = [];
-    for (const descriptor of due) {
-      if (objectStoreRegistry.backend(descriptor.backendId) === null) {
-        failed.push({
-          snapshotId: descriptor.snapshotId,
-          code: 'E_SNAPSHOT_BACKEND_UNAVAILABLE',
-          message: `object store backend ${descriptor.backendId} is not registered`,
-        });
-        continue;
-      }
-      ready.push(descriptor);
-      for (const chunk of descriptor.chunks) {
-        const identity = snapshotChunkReferenceKey(descriptor.backendId, chunk.key);
-        if (retainedRefs.has(identity)) continue;
-        if (!deletions.has(identity)) {
-          deletions.set(identity, { backendId: descriptor.backendId, key: chunk.key });
-        }
-      }
-    }
-    const deleteFailures = new Map<string, string>();
-    for (const [identity, target] of [...deletions.entries()].sort(([left], [right]) =>
-      left.localeCompare(right, 'en'),
-    )) {
-      const backend = objectStoreRegistry.backend(target.backendId);
-      if (backend === null) continue;
-      try {
-        await backend.delete(target.key);
-      } catch (error) {
-        deleteFailures.set(identity, error instanceof Error ? error.message : String(error));
-      }
-    }
-    const recycled: string[] = [];
-    for (const descriptor of ready) {
-      let failure: string | null = null;
-      for (const chunk of descriptor.chunks) {
-        const identity = snapshotChunkReferenceKey(descriptor.backendId, chunk.key);
-        const detail = deleteFailures.get(identity);
-        if (detail !== undefined) {
-          failure = detail;
-          break;
-        }
-      }
-      if (failure !== null) {
-        failed.push({
-          snapshotId: descriptor.snapshotId,
-          code: 'E_SNAPSHOT_RECYCLE_FAILED',
-          message: failure,
-        });
-        continue;
-      }
-      recycled.push(descriptor.snapshotId);
-    }
-    if (recycled.length > 0) snapshotCatalog.removeAll(recycled);
-    return { status: 200, results: { recycled, failed }, applied: engine.lsn };
+    const results = await executeSnapshotRecycle(ctx.tenant);
+    return { status: 200, results, applied: engine.lsn };
   });
 
   router.add('POST', '/snapshots/:id/verify', async (params, ctx) => {
@@ -2306,78 +2591,35 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const request = parseSnapshotRestoreBody(ctx.body);
     const snapshotId = params.id!;
-    const descriptor = snapshotCatalog.active(ctx.tenant, snapshotId);
-    if (descriptor === null) {
-      throw new NovaError('E_NOT_FOUND', `snapshot ${snapshotId} not found`);
-    }
-    const { document } = await loadSnapshotDocument(descriptor, ctx.tenant);
-    let entries = document.entries;
-    let replayedRecords = 0;
-    let targetLsn = descriptor.lsn;
+    const descriptor = requireActiveSnapshot(ctx.tenant, snapshotId);
     if (request.targetLsn !== null) {
       assertSnapshotPitrTarget(request.targetLsn, descriptor.lsn, engine.lsn);
-      targetLsn = request.targetLsn;
-      if (targetLsn > descriptor.lsn) {
-        let records;
-        try {
-          records = readWalFile(join(config.dataDir, 'wal.log'));
-        } catch (error) {
-          throw describeSnapshotPitrFailure(error);
-        }
-        const plan = planSnapshotPointInTime(
-          document.entries,
-          records,
-          ctx.tenant,
-          descriptor.table,
-          descriptor.lsn,
-          targetLsn,
-        );
-        entries = plan.entries;
-        replayedRecords = plan.replayedRecords;
-      }
     }
-    const current = engine.readAll(descriptor.table, ctx.tenant);
-    const mutations = planSnapshotRestore(entries, current);
-    let applied = engine.lsn;
-    const batchLimit = config.limits.maxBatchItems;
-    for (let offset = 0; offset < mutations.length; offset += batchLimit) {
-      const batch = mutations.slice(offset, offset + batchLimit);
-      const outcome = engine.batchWrite(
-        descriptor.table,
-        { mutations: batch, conditions: [] },
-        undefined,
-        ctx.tenant,
-      );
-      applied = outcome.applied;
+    const approval = snapshotApprovalGate(
+      'restore',
+      ctx.tenant,
+      ctx.principal,
+      snapshotId,
+      request.targetLsn,
+    );
+    if (approval !== null) {
+      return { status: 202, results: { approval }, applied: engine.lsn };
     }
-    return {
-      status: 200,
-      results: { applied, restoredTier: 'hot', targetLsn, replayedRecords },
-      applied,
-    };
+    const results = await executeSnapshotRestore(ctx.tenant, snapshotId, request.targetLsn);
+    return { status: 200, results, applied: results.applied };
   });
 
   router.add('DELETE', '/snapshots/:id', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     requireEmptyBody(ctx.body);
     const snapshotId = params.id!;
-    const active = snapshotCatalog.active(ctx.tenant, snapshotId);
-    if (active !== null && isSnapshotLocked(active.lockedUntil, snapshotNow())) {
-      throw new NovaError(
-        'E_SNAPSHOT_LOCKED',
-        `snapshot ${snapshotId} is locked until ${active.lockedUntil}`,
-        { snapshotId, lockedUntil: active.lockedUntil },
-      );
+    assertSnapshotDeletable(ctx.tenant, snapshotId);
+    const approval = snapshotApprovalGate('delete', ctx.tenant, ctx.principal, snapshotId, null);
+    if (approval !== null) {
+      return { status: 202, results: { approval }, applied: engine.lsn };
     }
-    const descriptor = snapshotCatalog.tombstone(ctx.tenant, snapshotId);
-    if (descriptor === null) {
-      throw new NovaError('E_NOT_FOUND', `snapshot ${snapshotId} not found`);
-    }
-    return {
-      status: 200,
-      results: { applied: engine.lsn, physicalRecycle: false },
-      applied: engine.lsn,
-    };
+    const results = executeSnapshotDelete(ctx.tenant, snapshotId);
+    return { status: 200, results, applied: results.applied };
   });
 
   const groundingTableExists = (tenant: string): boolean =>

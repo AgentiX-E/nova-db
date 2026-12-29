@@ -76,6 +76,11 @@ export type NovaErrorCode =
   | 'E_SNAPSHOT_SCHEDULE_STATE_FAILED'
   | 'E_SNAPSHOT_SCHEDULE_STATE_CORRUPT'
   | 'E_SNAPSHOT_PITR_TARGET_INVALID'
+  | 'E_SNAPSHOT_APPROVAL_LIMIT'
+  | 'E_SNAPSHOT_APPROVAL_STATE'
+  | 'E_SNAPSHOT_APPROVAL_FORBIDDEN'
+  | 'E_SNAPSHOT_APPROVAL_STORE_CORRUPT'
+  | 'E_SNAPSHOT_APPROVAL_STORE_FAILED'
   | 'E_UPLOAD_UNSUPPORTED_MEDIA'
   | 'E_UPLOAD_CHECKSUM_MISMATCH'
   | 'E_UPLOAD_INCOMPLETE'
@@ -474,6 +479,31 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     status: 409,
     title: 'Snapshot point-in-time target is out of range',
     retryable: false,
+  },
+  E_SNAPSHOT_APPROVAL_LIMIT: {
+    status: 409,
+    title: 'Snapshot approval catalog is full of pending requests',
+    retryable: false,
+  },
+  E_SNAPSHOT_APPROVAL_STATE: {
+    status: 409,
+    title: 'Snapshot approval is not pending',
+    retryable: false,
+  },
+  E_SNAPSHOT_APPROVAL_FORBIDDEN: {
+    status: 403,
+    title: 'Actor is not allowed to decide this snapshot approval',
+    retryable: false,
+  },
+  E_SNAPSHOT_APPROVAL_STORE_CORRUPT: {
+    status: 500,
+    title: 'Snapshot approval state file is corrupt',
+    retryable: false,
+  },
+  E_SNAPSHOT_APPROVAL_STORE_FAILED: {
+    status: 500,
+    title: 'Snapshot approval state could not be persisted',
+    retryable: true,
   },
   E_UPLOAD_UNSUPPORTED_MEDIA: {
     status: 415,
