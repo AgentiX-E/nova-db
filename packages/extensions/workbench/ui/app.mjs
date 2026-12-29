@@ -44,6 +44,7 @@ const storageLiveStatusEl = document.querySelector('#storage-live-status');
 const storageActivityTypeEl = document.querySelector('#storage-activity-type');
 const storageActivitySubjectEl = document.querySelector('#storage-activity-subject');
 const storageActivityPatternEl = document.querySelector('#storage-activity-pattern');
+const storageActivityTopicEl = document.querySelector('#storage-activity-topic');
 const storageActivityExportEl = document.querySelector('#storage-activity-export');
 const storageActivityHistoryEl = document.querySelector('#storage-activity-history');
 const storageActivityMetricsEl = document.querySelector('#storage-activity-metrics');
@@ -2399,16 +2400,38 @@ function storageActivitySubjectMatchesPattern(pattern, subject) {
   return patternIndex === pattern.length;
 }
 
+function storageActivitySubjectMatchesTopic(topic, subject) {
+  const patternTokens = topic.split('.');
+  const subjectTokens = subject.split('.');
+  const trailing = patternTokens[patternTokens.length - 1] === '>';
+  if (
+    trailing
+      ? subjectTokens.length < patternTokens.length
+      : subjectTokens.length !== patternTokens.length
+  ) {
+    return false;
+  }
+  const fixed = trailing ? patternTokens.length - 1 : patternTokens.length;
+  for (let index = 0; index < fixed; index += 1) {
+    const token = patternTokens[index];
+    if (token !== '*' && token !== subjectTokens[index]) return false;
+  }
+  return true;
+}
+
 function storageActivityMatchesFilter(event) {
   const filter = storageActivityTypeEl.value;
   const subject = storageActivitySubjectEl.value.trim();
   const pattern = storageActivityPatternEl.value.trim();
+  const topic = storageActivityTopicEl.value.trim();
   const subjectId = typeof event.subjectId === 'string' ? event.subjectId : null;
   return (
     (filter === '' || event.type === filter) &&
     (subject === '' || event.subjectId === subject) &&
     (pattern === '' ||
-      (subjectId !== null && storageActivitySubjectMatchesPattern(pattern, subjectId)))
+      (subjectId !== null && storageActivitySubjectMatchesPattern(pattern, subjectId))) &&
+    (topic === '' ||
+      (subjectId !== null && storageActivitySubjectMatchesTopic(topic, subjectId)))
   );
 }
 
@@ -2416,7 +2439,9 @@ function renderStorageActivity() {
   if (storageActivity.length === 0) {
     const item = document.createElement('li');
     item.textContent =
-      storageActivitySubjectEl.value.trim() !== '' || storageActivityPatternEl.value.trim() !== ''
+      storageActivitySubjectEl.value.trim() !== '' ||
+      storageActivityPatternEl.value.trim() !== '' ||
+      storageActivityTopicEl.value.trim() !== ''
         ? 'No storage activity for this filter.'
         : storageActivityTypeEl.value === ''
           ? 'No storage activity.'
@@ -2470,12 +2495,14 @@ async function loadStorageActivityHistory() {
   const filter = storageActivityTypeEl.value;
   const subject = storageActivitySubjectEl.value.trim();
   const pattern = storageActivityPatternEl.value.trim();
+  const topic = storageActivityTopicEl.value.trim();
   storageActivityHistoryEl.textContent = 'Activity history: loading...';
   try {
     const params = new URLSearchParams({ limit: String(STORAGE_ACTIVITY_LIMIT) });
     if (filter !== '') params.set('type', filter);
     if (subject !== '') params.set('subject', subject);
     if (pattern !== '') params.set('subjectPattern', pattern);
+    if (topic !== '') params.set('subjectTopic', topic);
     const response = await fetch(`/snapshots/events/history?${params.toString()}`, {
       headers: { 'x-nova-tenant': tenant },
     });
@@ -2494,9 +2521,11 @@ async function loadStorageActivityHistory() {
         ? `${filter === '' ? 'all types' : filter} subject ${subject}`
         : pattern !== ''
           ? `${filter === '' ? 'all types' : filter} subject matching ${pattern}`
-          : filter === ''
-            ? 'all types'
-            : filter;
+          : topic !== ''
+            ? `${filter === '' ? 'all types' : filter} subject topic ${topic}`
+            : filter === ''
+              ? 'all types'
+              : filter;
     storageActivityHistoryEl.textContent = `Activity history: ${events.length} event(s) for ${scope}.`;
     void loadStorageActivityMetrics();
   } catch (error) {
@@ -2512,10 +2541,12 @@ async function exportStorageActivity() {
   const filter = storageActivityTypeEl.value;
   const subject = storageActivitySubjectEl.value.trim();
   const pattern = storageActivityPatternEl.value.trim();
+  const topic = storageActivityTopicEl.value.trim();
   const params = new URLSearchParams();
   if (filter !== '') params.set('type', filter);
   if (subject !== '') params.set('subject', subject);
   if (pattern !== '') params.set('subjectPattern', pattern);
+  if (topic !== '') params.set('subjectTopic', topic);
   const query = params.toString();
   try {
     const response = await fetch(`/snapshots/events/export${query === '' ? '' : `?${query}`}`, {
@@ -2530,7 +2561,8 @@ async function exportStorageActivity() {
     const anchor = document.createElement('a');
     anchor.href = url;
     const patternSegment = pattern.replace(/[^A-Za-z0-9._-]/g, '_');
-    anchor.download = `storage-activity-${tenant}${filter === '' ? '' : `-${filter}`}${subject === '' ? '' : `-subject-${subject}`}${patternSegment === '' ? '' : `-pattern-${patternSegment}`}.ndjson`;
+    const topicSegment = topic.replace(/[^A-Za-z0-9._-]/g, '_');
+    anchor.download = `storage-activity-${tenant}${filter === '' ? '' : `-${filter}`}${subject === '' ? '' : `-subject-${subject}`}${patternSegment === '' ? '' : `-pattern-${patternSegment}`}${topicSegment === '' ? '' : `-topic-${topicSegment}`}.ndjson`;
     document.body.append(anchor);
     anchor.click();
     anchor.remove();
@@ -3378,6 +3410,9 @@ storageActivitySubjectEl.addEventListener('change', () => {
   void loadStorageActivityHistory();
 });
 storageActivityPatternEl.addEventListener('change', () => {
+  void loadStorageActivityHistory();
+});
+storageActivityTopicEl.addEventListener('change', () => {
   void loadStorageActivityHistory();
 });
 storageActivityExportEl.addEventListener('click', () => {

@@ -33,6 +33,7 @@ import {
   parseStorageEventStreamRequest,
   parseStorageEventSubjectFilter,
   parseStorageEventSubjectPatternFilter,
+  parseStorageEventSubjectTopicFilter,
   parseStorageEventTimeRange,
   parseStorageEventTypeFilter,
   pipeStorageEventExport,
@@ -115,6 +116,7 @@ function streamRequest(
     types: null,
     subject: null,
     subjectPattern: null,
+    subjectTopic: null,
     fromMs: null,
     toMs: null,
     heartbeatMs: 60_000,
@@ -283,6 +285,7 @@ test('storage event stream request parses bounds and resume markers', () => {
     types: null,
     subject: null,
     subjectPattern: null,
+    subjectTopic: null,
     fromMs: null,
     toMs: null,
     heartbeatMs: DEFAULT_STORAGE_EVENT_HEARTBEAT_MS,
@@ -304,6 +307,7 @@ test('storage event stream request parses bounds and resume markers', () => {
     types: ['snapshot.created', 'approval.approved'],
     subject: 's1',
     subjectPattern: null,
+    subjectTopic: null,
     fromMs: Date.parse('2026-12-29T00:00:00Z'),
     toMs: Date.parse('2026-12-29T00:00:05.500Z'),
     heartbeatMs: 100,
@@ -724,6 +728,7 @@ test('storage event type filters apply to replay, resume and history pages', () 
     types: null,
     subject: null,
     subjectPattern: null,
+    subjectTopic: null,
     beforeSequence: null,
     afterSequence: null,
     fromMs: null,
@@ -740,6 +745,7 @@ test('storage event type filters apply to replay, resume and history pages', () 
     types: ['snapshot.created', 'upload.completed'],
     subject: 's1',
     subjectPattern: null,
+    subjectTopic: null,
     beforeSequence: 5,
     afterSequence: null,
     fromMs: Date.parse('2026-12-29T00:00:00Z'),
@@ -786,6 +792,7 @@ test('storage event type filters apply to replay, resume and history pages', () 
     types: null,
     subject: null,
     subjectPattern: null,
+    subjectTopic: null,
     beforeSequence: null,
     afterSequence: null,
     fromMs: null,
@@ -1058,6 +1065,7 @@ test('storage event time range parsing and inclusive filters', () => {
     types: null,
     subject: null,
     subjectPattern: null,
+    subjectTopic: null,
     beforeSequence: null,
     afterSequence: null,
     fromMs: null,
@@ -1071,6 +1079,7 @@ test('storage event time range parsing and inclusive filters', () => {
     types: null,
     subject: null,
     subjectPattern: null,
+    subjectTopic: null,
     fromMs: null,
     toMs: null,
     afterSequence: null,
@@ -1201,6 +1210,7 @@ test('storage event history forward cursor and export matching enforce cursor bo
       types: null,
       subject: null,
       subjectPattern: null,
+      subjectTopic: null,
       fromMs: null,
       toMs: null,
       afterSequence: null,
@@ -1251,6 +1261,7 @@ test('storage event history forward cursor and export matching enforce cursor bo
     types: null,
     subject: null,
     subjectPattern: null,
+    subjectTopic: null,
     beforeSequence: null,
     afterSequence: null,
     fromMs: null,
@@ -1299,6 +1310,7 @@ test('storage event history forward cursor and export matching enforce cursor bo
     types: null,
     subject: null,
     subjectPattern: null,
+    subjectTopic: null,
     fromMs: null,
     toMs: null,
     afterSequence: null,
@@ -1573,6 +1585,7 @@ test('storage event subject filters parse and apply to replay, forward pages and
     types: null,
     subject: null,
     subjectPattern: null,
+    subjectTopic: null,
     beforeSequence: null,
     afterSequence: null,
     fromMs: null,
@@ -1598,6 +1611,7 @@ test('storage event subject filters parse and apply to replay, forward pages and
     types: null,
     subject: null,
     subjectPattern: null,
+    subjectTopic: null,
     fromMs: null,
     toMs: null,
     afterSequence: null,
@@ -2376,6 +2390,7 @@ test('storage event subject patterns parse and filter replays, pages, exports an
     types: null,
     subject: null,
     subjectPattern: null,
+    subjectTopic: null,
     beforeSequence: null,
     afterSequence: null,
     fromMs: null,
@@ -2401,6 +2416,7 @@ test('storage event subject patterns parse and filter replays, pages, exports an
     types: null,
     subject: null,
     subjectPattern: null,
+    subjectTopic: null,
     fromMs: null,
     toMs: null,
     afterSequence: null,
@@ -2430,5 +2446,169 @@ test('storage event subject patterns parse and filter replays, pages, exports an
   assert.equal(response.chunks.length, 2);
   log.record({ type: 'snapshot.verified', tenant: 'alpha', subjectId: 'invoices-2027', summary: 'ignored' });
   assert.equal(response.chunks.length, 2);
+  response.emitClose();
+});
+
+test('storage event subject topics parse NATS-style tokens and filter replays, pages, exports and streams', () => {
+  assert.equal(parseStorageEventSubjectTopicFilter(null), null);
+  for (const valid of ['orders.created', '*', '>', 'orders.*', 'orders.>', 'a.*.b', 'a.b.c.>']) {
+    assert.equal(parseStorageEventSubjectTopicFilter(valid), valid);
+  }
+  assert.equal(
+    parseStorageEventSubjectTopicFilter('a'.repeat(MAX_STORAGE_EVENT_SUBJECT_LENGTH)),
+    'a'.repeat(MAX_STORAGE_EVENT_SUBJECT_LENGTH),
+  );
+  for (const raw of [
+    '',
+    'a'.repeat(MAX_STORAGE_EVENT_SUBJECT_LENGTH + 1),
+    'a\nb',
+    'a\u0000b',
+    'a\u007fb',
+    'orders..created',
+    '.orders',
+    'orders.',
+    'orders.>.created',
+    'a.>.>',
+    'a.*x',
+    'a.>x',
+    'a.x>',
+    '>.*',
+    'a.b.*>',
+  ]) {
+    assert.throws(
+      () => parseStorageEventSubjectTopicFilter(raw),
+      { code: 'E_VALIDATION_FAILED' },
+      JSON.stringify(raw),
+    );
+  }
+  assert.equal(
+    parseStorageEventStreamRequest(
+      new URL('http://localhost/snapshots/events?subjectTopic=orders.*'),
+      undefined,
+    ).subjectTopic,
+    'orders.*',
+  );
+  assert.equal(
+    parseStorageEventHistoryRequest(
+      new URL('http://localhost/snapshots/events/history?subjectTopic=orders.>'),
+    ).subjectTopic,
+    'orders.>',
+  );
+  assert.equal(
+    parseStorageEventExportRequest(
+      new URL('http://localhost/snapshots/events/export?subjectTopic=*.created'),
+    ).subjectTopic,
+    '*.created',
+  );
+
+  let nowMs = BASE_MS;
+  const log = new StorageEventLog({ now: () => new Date(nowMs).toISOString() });
+  const subjects: Array<string | null> = [
+    'orders.created',
+    'orders.created.v1',
+    'orders',
+    'invoices.created',
+    null,
+    'standalone',
+  ];
+  for (const [index, subjectId] of subjects.entries()) {
+    log.record({
+      type: 'snapshot.created',
+      tenant: 'alpha',
+      ...(subjectId === null ? {} : { subjectId }),
+      summary: `event-${index + 1}`,
+    });
+    nowMs += 1_000;
+  }
+
+  const ids = (events: readonly StorageEvent[]): number[] => events.map((event) => event.sequence);
+  assert.deepEqual(ids(log.recent('alpha', 10, null, null, null, null, 'orders.*')), [1]);
+  assert.deepEqual(ids(log.recent('alpha', 10, null, null, null, null, 'orders.>')), [1, 2]);
+  assert.deepEqual(ids(log.recent('alpha', 10, null, null, null, null, '>')), [1, 2, 3, 4, 6]);
+  assert.deepEqual(ids(log.recent('alpha', 10, null, null, null, null, '*')), [3, 6]);
+  assert.deepEqual(ids(log.recent('alpha', 10, null, null, null, null, '*.created')), [1, 4]);
+  assert.deepEqual(ids(log.recent('alpha', 10, null, null, null, null, 'orders.*.v1')), [2]);
+  assert.deepEqual(ids(log.recent('alpha', 10, null, null, null, null, 'orders.created')), [1]);
+  assert.deepEqual(ids(log.recent('alpha', 10, null, null, null, null, 'invoices.>')), [4]);
+  assert.deepEqual(ids(log.recent('alpha', 10, null, null, null, null, 'orders.*')), [1]);
+  // Exact subject, wildcard pattern and topic are conjunctive.
+  assert.deepEqual(
+    ids(log.recent('alpha', 10, null, null, 'orders.created', 'orders*', 'orders.*')),
+    [1],
+  );
+  assert.deepEqual(
+    ids(log.recent('alpha', 10, null, null, 'orders.created.v1', null, 'orders.>')),
+    [2],
+  );
+  assert.deepEqual(
+    ids(log.recent('alpha', 10, null, null, null, 'orders*', 'invoices.>')),
+    [],
+  );
+  assert.deepEqual(ids(log.after('alpha', 1, null, null, null, null, 'orders.>')), [2]);
+
+  const historyRequest = (overrides: Partial<StorageEventHistoryRequest> = {}): StorageEventHistoryRequest => ({
+    limit: 10,
+    types: null,
+    subject: null,
+    subjectPattern: null,
+    subjectTopic: null,
+    beforeSequence: null,
+    afterSequence: null,
+    fromMs: null,
+    toMs: null,
+    format: 'json',
+    ...overrides,
+  });
+  assert.deepEqual(
+    ids(log.history('alpha', historyRequest({ subjectTopic: 'orders.>' })).events),
+    [1, 2],
+  );
+  assert.deepEqual(
+    ids(
+      log.history(
+        'alpha',
+        historyRequest({ subjectTopic: 'orders.*', afterSequence: 1, limit: 5 }),
+      ).events,
+    ),
+    [],
+  );
+
+  const exportRequest = (overrides: Partial<StorageEventExportRequest> = {}): StorageEventExportRequest => ({
+    types: null,
+    subject: null,
+    subjectPattern: null,
+    subjectTopic: null,
+    fromMs: null,
+    toMs: null,
+    afterSequence: null,
+    beforeSequence: null,
+    ...overrides,
+  });
+  assert.deepEqual(ids(log.matching('alpha', exportRequest({ subjectTopic: '*.created' }))), [1, 4]);
+
+  const response = fakeResponse();
+  pipeStorageEventStream(
+    log,
+    'alpha',
+    streamRequest({ subjectTopic: 'orders.>', maxEvents: 10 }),
+    log.recent('alpha', 10),
+    response,
+  );
+  assert.equal(response.chunks.length, 2);
+  assert.match(response.chunks[0]!, /^id: storage-1\n/);
+  log.record({
+    type: 'snapshot.verified',
+    tenant: 'alpha',
+    subjectId: 'orders.shipped',
+    summary: 'live',
+  });
+  assert.equal(response.chunks.length, 3);
+  log.record({
+    type: 'snapshot.verified',
+    tenant: 'alpha',
+    subjectId: 'standalone.other',
+    summary: 'ignored',
+  });
+  assert.equal(response.chunks.length, 3);
   response.emitClose();
 });

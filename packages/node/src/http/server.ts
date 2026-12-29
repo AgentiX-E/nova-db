@@ -3250,6 +3250,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             range,
             request.subject,
             request.subjectPattern,
+            request.subjectTopic,
           )
         : storageEvents.after(
             ctx.tenant,
@@ -3258,6 +3259,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             range,
             request.subject,
             request.subjectPattern,
+            request.subjectTopic,
           );
     return {
       status: 200,

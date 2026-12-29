@@ -119,6 +119,7 @@ export const STORAGE_EVENT_STREAM_QUERY_KEYS: ReadonlySet<string> = new Set([
   'type',
   'subject',
   'subjectPattern',
+  'subjectTopic',
   'from',
   'to',
   'heartbeatMs',
@@ -134,6 +135,7 @@ export const STORAGE_EVENT_HISTORY_QUERY_KEYS: ReadonlySet<string> = new Set([
   'type',
   'subject',
   'subjectPattern',
+  'subjectTopic',
   'before',
   'after',
   'from',
@@ -146,6 +148,7 @@ export const STORAGE_EVENT_EXPORT_QUERY_KEYS: ReadonlySet<string> = new Set([
   'type',
   'subject',
   'subjectPattern',
+  'subjectTopic',
   'from',
   'to',
   'after',
@@ -303,6 +306,8 @@ export interface StorageEventStreamRequest {
   readonly subject: string | null;
   /** Wildcard affected-resource pattern (`*` and `?`) to deliver, or `null` for every subject. */
   readonly subjectPattern: string | null;
+  /** Dot-tokenized topic filter (`*` one token, trailing `>`) to deliver, or `null`. */
+  readonly subjectTopic: string | null;
   /** Inclusive lower timestamp bound in epoch milliseconds, or `null`. */
   readonly fromMs: number | null;
   /** Inclusive upper timestamp bound in epoch milliseconds, or `null`. */
@@ -333,6 +338,8 @@ export interface StorageEventHistoryRequest {
   readonly subject: string | null;
   /** Wildcard affected-resource pattern (`*` and `?`) to include, or `null` for every subject. */
   readonly subjectPattern: string | null;
+  /** Dot-tokenized topic filter (`*` one token, trailing `>`) to include, or `null`. */
+  readonly subjectTopic: string | null;
   /** Exclusive upper sequence bound, or `null` for the newest records. */
   readonly beforeSequence: number | null;
   /** Exclusive lower sequence bound for forward paging, or `null`. */
@@ -367,6 +374,8 @@ export interface StorageEventExportRequest {
   readonly subject: string | null;
   /** Wildcard affected-resource pattern (`*` and `?`) to include, or `null` for every subject. */
   readonly subjectPattern: string | null;
+  /** Dot-tokenized topic filter (`*` one token, trailing `>`) to include, or `null`. */
+  readonly subjectTopic: string | null;
   /** Inclusive lower timestamp bound in epoch milliseconds, or `null`. */
   readonly fromMs: number | null;
   /** Inclusive upper timestamp bound in epoch milliseconds, or `null`. */
@@ -457,7 +466,7 @@ export function parseStorageEventTypeFilter(
 
 function parseStorageEventSubjectValue(
   raw: string | null,
-  parameter: 'subject' | 'subjectPattern',
+  parameter: 'subject' | 'subjectPattern' | 'subjectTopic',
 ): string | null {
   if (raw === null) return null;
   if (
@@ -491,6 +500,46 @@ export function parseStorageEventSubjectFilter(raw: string | null): string | nul
  */
 export function parseStorageEventSubjectPatternFilter(raw: string | null): string | null {
   return parseStorageEventSubjectValue(raw, 'subjectPattern');
+}
+
+/**
+ * Parse the NATS-style dot-tokenized `subjectTopic` filter. Dots separate
+ * tokens, `*` matches exactly one token and a trailing `>` matches one or more
+ * trailing tokens (so `orders.>` covers `orders.created` and
+ * `orders.created.v1`, while `orders.*` covers only `orders.created`). Tokens
+ * mixing wildcards with literal text, empty tokens and a `>` outside the final
+ * token are rejected with `E_VALIDATION_FAILED`, as are empty, over-long or
+ * control-character values.
+ */
+export function parseStorageEventSubjectTopicFilter(raw: string | null): string | null {
+  const topic = parseStorageEventSubjectValue(raw, 'subjectTopic');
+  if (topic === null) return null;
+  const tokens = topic.split('.');
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    if (token.length === 0) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'query subjectTopic must not contain empty tokens',
+      );
+    }
+    if (token === '*' || token === '>') {
+      if (token === '>' && index !== tokens.length - 1) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          'query subjectTopic may only use ">" as its final token',
+        );
+      }
+      continue;
+    }
+    if (token.includes('*') || token.includes('>')) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'query subjectTopic wildcards must occupy a whole token',
+      );
+    }
+  }
+  return topic;
 }
 
 /**
@@ -589,6 +638,26 @@ function storageEventSubjectMatchesPattern(pattern: string, value: string): bool
   return patternIndex === pattern.length;
 }
 
+/** Dot-tokenized topic match (`*` one token, trailing `>` one or more tokens). */
+function storageEventSubjectMatchesTopic(pattern: string, value: string): boolean {
+  const patternTokens = pattern.split('.');
+  const valueTokens = value.split('.');
+  const trailing = patternTokens[patternTokens.length - 1] === '>';
+  if (
+    trailing
+      ? valueTokens.length < patternTokens.length
+      : valueTokens.length !== patternTokens.length
+  ) {
+    return false;
+  }
+  const fixed = trailing ? patternTokens.length - 1 : patternTokens.length;
+  for (let index = 0; index < fixed; index += 1) {
+    const token = patternTokens[index]!;
+    if (token !== '*' && token !== valueTokens[index]) return false;
+  }
+  return true;
+}
+
 function badQueryInteger(name: string, min: number, max: number): NovaError {
   return new NovaError(
     'E_VALIDATION_FAILED',
@@ -642,12 +711,19 @@ function storageEventMatchesFilter(
   range: StorageEventTimeRange | null,
   subject: string | null = null,
   subjectPattern: string | null = null,
+  subjectTopic: string | null = null,
 ): boolean {
   if (types !== null && !types.includes(event.type)) return false;
   if (subject !== null && event.subjectId !== subject) return false;
   if (
     subjectPattern !== null &&
     (event.subjectId === null || !storageEventSubjectMatchesPattern(subjectPattern, event.subjectId))
+  ) {
+    return false;
+  }
+  if (
+    subjectTopic !== null &&
+    (event.subjectId === null || !storageEventSubjectMatchesTopic(subjectTopic, event.subjectId))
   ) {
     return false;
   }
@@ -708,6 +784,9 @@ export function parseStorageEventStreamRequest(
   const subject = parseStorageEventSubjectFilter(url.searchParams.get('subject'));
   const subjectPattern = parseStorageEventSubjectPatternFilter(
     url.searchParams.get('subjectPattern'),
+  );
+  const subjectTopic = parseStorageEventSubjectTopicFilter(
+    url.searchParams.get('subjectTopic'),
   );
   const { fromMs, toMs } = parseStorageEventTimeRange(url);
   const heartbeatMs = parseQueryInteger(
@@ -777,6 +856,7 @@ export function parseStorageEventStreamRequest(
     types,
     subject,
     subjectPattern,
+    subjectTopic,
     fromMs,
     toMs,
     heartbeatMs,
@@ -810,6 +890,9 @@ export function parseStorageEventHistoryRequest(
   const subject = parseStorageEventSubjectFilter(url.searchParams.get('subject'));
   const subjectPattern = parseStorageEventSubjectPatternFilter(
     url.searchParams.get('subjectPattern'),
+  );
+  const subjectTopic = parseStorageEventSubjectTopicFilter(
+    url.searchParams.get('subjectTopic'),
   );
   const { fromMs, toMs } = parseStorageEventTimeRange(url);
   let beforeSequence: number | null = null;
@@ -851,6 +934,7 @@ export function parseStorageEventHistoryRequest(
     types,
     subject,
     subjectPattern,
+    subjectTopic,
     beforeSequence,
     afterSequence,
     fromMs,
@@ -873,6 +957,9 @@ export function parseStorageEventExportRequest(
   const subjectPattern = parseStorageEventSubjectPatternFilter(
     url.searchParams.get('subjectPattern'),
   );
+  const subjectTopic = parseStorageEventSubjectTopicFilter(
+    url.searchParams.get('subjectTopic'),
+  );
   const { fromMs, toMs } = parseStorageEventTimeRange(url);
   const parseCursor = (name: 'after' | 'before'): number | null => {
     const raw = url.searchParams.get(name);
@@ -893,6 +980,7 @@ export function parseStorageEventExportRequest(
     types,
     subject,
     subjectPattern,
+    subjectTopic,
     fromMs,
     toMs,
     afterSequence,
@@ -1392,6 +1480,7 @@ export class StorageEventLog {
     range: StorageEventTimeRange | null = null,
     subject: string | null = null,
     subjectPattern: string | null = null,
+    subjectTopic: string | null = null,
   ): readonly StorageEvent[] {
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_STORAGE_EVENT_REPLAY_LIMIT) {
       throw new NovaError(
@@ -1402,7 +1491,7 @@ export class StorageEventLog {
     const state = this.#tenants.get(tenant);
     if (state === undefined) return Object.freeze([]);
     const source = state.events.filter((event) =>
-      storageEventMatchesFilter(event, types, range, subject, subjectPattern),
+      storageEventMatchesFilter(event, types, range, subject, subjectPattern, subjectTopic),
     );
     return Object.freeze(source.slice(-limit));
   }
@@ -1421,6 +1510,7 @@ export class StorageEventLog {
     range: StorageEventTimeRange | null = null,
     subject: string | null = null,
     subjectPattern: string | null = null,
+    subjectTopic: string | null = null,
   ): readonly StorageEvent[] {
     if (!Number.isSafeInteger(afterSequence) || afterSequence < 0) {
       throw new NovaError(
@@ -1443,7 +1533,7 @@ export class StorageEventLog {
     const retained = state.events.filter(
       (event) =>
         event.sequence > afterSequence &&
-        storageEventMatchesFilter(event, types, range, subject, subjectPattern),
+        storageEventMatchesFilter(event, types, range, subject, subjectPattern, subjectTopic),
     );
     return Object.freeze(retained);
   }
@@ -1527,6 +1617,7 @@ export class StorageEventLog {
             range,
             request.subject,
             request.subjectPattern,
+            request.subjectTopic,
           ),
       );
       const page = matching.slice(0, request.limit);
@@ -1548,6 +1639,7 @@ export class StorageEventLog {
           range,
           request.subject,
           request.subjectPattern,
+          request.subjectTopic,
         ),
     );
     const page = matching.slice(-request.limit);
@@ -1606,6 +1698,7 @@ export class StorageEventLog {
           range,
           request.subject,
           request.subjectPattern,
+          request.subjectTopic,
         ),
     );
     return Object.freeze(events);
@@ -1711,6 +1804,7 @@ export function pipeStorageEventStream(
       range,
       request.subject,
       request.subjectPattern,
+      request.subjectTopic,
     );
   const clearTimers = (): void => {
     if (heartbeatTimer !== null) {

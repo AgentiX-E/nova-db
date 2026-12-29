@@ -1319,6 +1319,7 @@ export {
   validateStorageEventStreamQueueMaxBytes,
   parseStorageEventSubjectFilter,
   parseStorageEventSubjectPatternFilter,
+  parseStorageEventSubjectTopicFilter,
   parseStorageEventTimeRange,
   parseStorageEventTypeFilter,
   pipeStorageEventExport,

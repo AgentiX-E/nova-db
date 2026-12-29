@@ -304,6 +304,62 @@ test('workbench storage activity streams live events, pauses, resumes and isolat
       );
     });
     assert.equal(await page.locator('#storage-activity li').count(), 4);
+
+    await page.fill('#storage-activity-topic', 's1');
+    await page.dispatchEvent('#storage-activity-topic', 'change');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-activity-history')?.textContent ===
+        'Activity history: 4 event(s) for all types subject topic s1.'
+      );
+    });
+    assert.equal(await page.locator('#storage-activity li').count(), 4);
+    const [topicDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.click('#storage-activity-export'),
+    ]);
+    assert.equal(topicDownload.suggestedFilename(), 'storage-activity-default-topic-s1.ndjson');
+    const topicPath = await topicDownload.path();
+    assert.ok(topicPath !== null);
+    assert.equal(readFileSync(topicPath, 'utf8').trim().split('\n').length, 4);
+    await page.fill('#storage-activity-topic', 'missing.>');
+    await page.dispatchEvent('#storage-activity-topic', 'change');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-activity')?.textContent ===
+        'No storage activity for this filter.'
+      );
+    });
+    await page.fill('#storage-activity-topic', '*');
+    await page.dispatchEvent('#storage-activity-topic', 'change');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-activity-history')?.textContent ===
+        'Activity history: 4 event(s) for all types subject topic *.'
+      );
+    });
+    assert.equal(await page.locator('#storage-activity li').count(), 4);
+    await page.fill('#storage-activity-topic', '');
+    await page.dispatchEvent('#storage-activity-topic', 'change');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-activity-history')?.textContent ===
+        'Activity history: 4 event(s) for all types.'
+      );
+    });
+    assert.equal(await page.locator('#storage-activity li').count(), 4);
     await page.waitForFunction(() => {
       const scope = globalThis as unknown as {
         document: { querySelector(selector: string): { textContent: string | null } | null };

@@ -1690,6 +1690,22 @@ test('storage activity wildcard subject patterns filter history, export and stre
       'storage-1',
       'storage-3',
     ]);
+    assert.deepEqual(await historyIds('subjectTopic=*'), [
+      'storage-1',
+      'storage-2',
+      'storage-3',
+      'storage-4',
+    ]);
+    assert.deepEqual(await historyIds('subjectTopic=s1'), ['storage-1', 'storage-3']);
+    assert.deepEqual(await historyIds('subjectTopic=s%3F'), []);
+    assert.deepEqual(await historyIds('subjectTopic=%3E&type=snapshot.created'), [
+      'storage-1',
+      'storage-2',
+    ]);
+    assert.deepEqual(await historyIds('subject=s1&subjectTopic=*'), [
+      'storage-1',
+      'storage-3',
+    ]);
     const subjectExport = await fetch(
       `${server.base}/snapshots/events/export?subjectPattern=s1*`,
       { headers },
@@ -1712,11 +1728,39 @@ test('storage activity wildcard subject patterns filter history, export and stre
       streamEvents(await readAllFrames(subjectStream)).map((event) => event.eventId),
       ['storage-2', 'storage-4'],
     );
+    const topicExport = await fetch(
+      `${server.base}/snapshots/events/export?subjectTopic=s2`,
+      { headers },
+    );
+    assert.equal(topicExport.status, 200);
+    assert.equal(topicExport.headers.get('x-nova-storage-exported'), '2');
+    assert.deepEqual(
+      (await topicExport.text())
+        .trimEnd()
+        .split('\n')
+        .map((line) => (JSON.parse(line) as StreamEvent).eventId),
+      ['storage-2', 'storage-4'],
+    );
+    const topicStream = await fetch(
+      `${server.base}/snapshots/events?subjectTopic=s1&maxEvents=2&timeoutMs=5000&queueLimit=1`,
+      { headers },
+    );
+    assert.equal(topicStream.status, 200);
+    assert.deepEqual(
+      streamEvents(await readAllFrames(topicStream)).map((event) => event.eventId),
+      ['storage-1', 'storage-3'],
+    );
 
     for (const query of [
       'subjectPattern=',
       'subjectPattern=a%0Ab',
       `subjectPattern=${'a'.repeat(257)}`,
+      'subjectTopic=',
+      'subjectTopic=a..b',
+      'subjectTopic=a.%3E.b',
+      'subjectTopic=a*b',
+      'subjectTopic=a%0Ab',
+      `subjectTopic=${'a'.repeat(257)}`,
     ]) {
       assertProblem(
         await call(server.base, 'GET', `/snapshots/events/history?${query}`, undefined, headers),
