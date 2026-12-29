@@ -928,6 +928,10 @@ test('workbench storage approval deliveries observe flush and replay dead letter
       await page.locator('#storage-outbox-scheduler').textContent(),
       'Auto flush: disabled.',
     );
+    assert.equal(
+      await page.locator('#storage-outbox-metrics').textContent(),
+      'Metrics: 1 pending, 0 due, 0 in flight, 0 delivered, 0 dead | oldest pending 0 ms',
+    );
     assert.equal(await page.locator('#storage-outbox-older').isDisabled(), true);
     assert.equal(await page.locator('button[data-outbox-delivery-id="d1"]').count(), 0);
     assert.deepEqual(await runAxe(), []);
@@ -936,6 +940,10 @@ test('workbench storage approval deliveries observe flush and replay dead letter
     clockMs += 1_000;
     await page.click('#storage-outbox-flush');
     await waitStatus('Delivery flush completed: 1 delivered, 0 retried, 0 dead.');
+    assert.equal(
+      await page.locator('#storage-outbox-metrics').textContent(),
+      'Metrics: 0 pending, 0 due, 0 in flight, 1 delivered, 0 dead | latency avg 1000 ms (min 1000, max 1000)',
+    );
     assert.match(
       await deliveriesText(),
       /d1 \| requested \| a1 \| delivered \| attempts 2 \| delivered /,
@@ -1152,6 +1160,25 @@ test('workbench storage approval deliveries display automatic flush scheduler st
         }),
       });
     });
+    await page.route('**/snapshots/approvals/outbox/metrics', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          code: 'OK',
+          results: {
+            total: 5,
+            pending: 2,
+            delivered: 2,
+            dead: 1,
+            due: 1,
+            inFlight: 1,
+            latency: { minMs: 120, maxMs: 480, averageMs: 300 },
+            oldestPendingAgeMs: 900,
+          },
+        }),
+      });
+    });
     await page.click('#storage-refresh');
     await page.waitForSelector('#storage-status[data-state="ready"]');
     assert.match(
@@ -1162,6 +1189,25 @@ test('workbench storage approval deliveries display automatic flush scheduler st
       await page.locator('#storage-outbox-breakers').textContent(),
       'Breakers: audit: healthy | ops: closed (2 consecutive failures) | legacy: open until 2026-12-29T00:00:05.000Z (4 consecutive failures)',
     );
+    assert.equal(
+      await page.locator('#storage-outbox-metrics').textContent(),
+      'Metrics: 2 pending, 1 due, 1 in flight, 2 delivered, 1 dead | latency avg 300 ms (min 120, max 480) | oldest pending 900 ms',
+    );
+
+    await page.route('**/snapshots/approvals/outbox/metrics', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 'OK', results: null }),
+      });
+    });
+    await page.click('#storage-refresh');
+    await page.waitForSelector('#storage-status[data-state="ready"]');
+    assert.equal(
+      await page.locator('#storage-outbox-metrics').textContent(),
+      'Metrics: unavailable.',
+    );
+    await page.unroute('**/snapshots/approvals/outbox/metrics');
 
     await page.route('**/snapshots/approvals/outbox/scheduler', async (route) => {
       await route.fulfill({

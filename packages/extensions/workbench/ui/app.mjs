@@ -35,6 +35,7 @@ const storageOutboxFlushEl = document.querySelector('#storage-outbox-flush');
 const storageOutboxOlderEl = document.querySelector('#storage-outbox-older');
 const storageOutboxSchedulerEl = document.querySelector('#storage-outbox-scheduler');
 const storageOutboxBreakersEl = document.querySelector('#storage-outbox-breakers');
+const storageOutboxMetricsEl = document.querySelector('#storage-outbox-metrics');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
 const extensionsRefreshEl = document.querySelector('#extensions-refresh');
@@ -2051,6 +2052,18 @@ function storageOutboxBreakersLabel(breakers) {
   return `Breakers: ${parts.join(' | ')}`;
 }
 
+function storageOutboxMetricsLabel(metrics) {
+  if (metrics === null || typeof metrics !== 'object') return 'Metrics: unavailable.';
+  let text = `Metrics: ${metrics.pending} pending, ${metrics.due} due, ${metrics.inFlight} in flight, ${metrics.delivered} delivered, ${metrics.dead} dead`;
+  if (metrics.latency !== null && typeof metrics.latency === 'object') {
+    text += ` | latency avg ${metrics.latency.averageMs} ms (min ${metrics.latency.minMs}, max ${metrics.latency.maxMs})`;
+  }
+  if (metrics.oldestPendingAgeMs !== null) {
+    text += ` | oldest pending ${metrics.oldestPendingAgeMs} ms`;
+  }
+  return text;
+}
+
 function snapshotDeliveryLabel(delivery) {
   let text = `${delivery.deliveryId} | ${delivery.event} | ${delivery.approvalId} | ${delivery.state} | attempts ${delivery.attempts}`;
   if (delivery.nextAttemptAt !== null) text += ` | next ${delivery.nextAttemptAt}`;
@@ -2181,6 +2194,9 @@ function renderStorage(results) {
   storageOutboxBreakersEl.textContent = storageOutboxBreakersLabel(
     results.outboxScheduler?.breakers ?? null,
   );
+  storageOutboxMetricsEl.textContent = storageOutboxMetricsLabel(
+    results.outboxMetrics ?? null,
+  );
 }
 
 async function readStorageResults(tenant) {
@@ -2194,6 +2210,7 @@ async function readStorageResults(tenant) {
     fetch('/admin/storage/backends', { headers }),
     fetch(`/snapshots/approvals/outbox?${outboxQuery.toString()}`, { headers }),
     fetch('/snapshots/approvals/outbox/scheduler', { headers }),
+    fetch('/snapshots/approvals/outbox/metrics', { headers }),
   ]);
   const payloads = await Promise.all(
     responses.map(async (response) => {
@@ -2211,6 +2228,7 @@ async function readStorageResults(tenant) {
     deliveries: payloads[4].deliveries ?? [],
     deliveriesNextBefore: payloads[4].nextBefore ?? null,
     outboxScheduler: payloads[5] ?? null,
+    outboxMetrics: payloads[6] ?? null,
   };
 }
 

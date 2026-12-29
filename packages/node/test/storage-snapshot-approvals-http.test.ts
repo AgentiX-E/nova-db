@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { InMemoryStorageBackend } from '@agentix-e/db-node/backup';
@@ -1374,6 +1374,43 @@ async function startFlakyWebhook(status: number): Promise<FlakyWebhook> {
   };
 }
 
+
+interface GatedWebhook {
+  readonly url: string;
+  count(): number;
+  respond(status: number): void;
+  close(): Promise<void>;
+}
+
+async function startGatedWebhook(): Promise<GatedWebhook> {
+  let received = 0;
+  const pending: ServerResponse[] = [];
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      received += 1;
+      pending.push(res);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address !== null && typeof address === 'object');
+  return {
+    url: `http://127.0.0.1:${String(address.port)}/webhook`,
+    count: () => received,
+    respond(status: number): void {
+      const response = pending.shift();
+      assert.ok(response !== undefined, 'no gated webhook request is pending');
+      response.writeHead(status).end(status === 200 ? 'ok' : 'failed');
+    },
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}
+
 function outboxDeliveriesOf(result: HttpResult): SnapshotApprovalOutboxEntry[] {
   return resultsOf(result)['deliveries'] as SnapshotApprovalOutboxEntry[];
 }
@@ -1696,10 +1733,24 @@ test('snapshot approval outbox endpoints stay inert without the outbox policy', 
     assert.deepEqual(resultsOf(scheduler), {
       autoFlushMs: null,
       runs: 0,
+      running: false,
+      inFlight: [],
       lastRunAt: null,
       lastResult: null,
       lastError: null,
       breakers: [],
+    });
+    const metrics = await call(inline.base, 'GET', '/snapshots/approvals/outbox/metrics');
+    assertOk(metrics);
+    assert.deepEqual(resultsOf(metrics), {
+      total: 0,
+      pending: 0,
+      delivered: 0,
+      dead: 0,
+      due: 0,
+      inFlight: 0,
+      latency: null,
+      oldestPendingAgeMs: null,
     });
   } finally {
     await inline.close();
@@ -1999,5 +2050,115 @@ test('snapshot approval outbox routes multiple webhook endpoints and exposes bre
     await started.close();
     await healthy.close();
     await flaky.close();
+  }
+});
+
+test('snapshot approval outbox serializes scheduled flushes and exposes delivery metrics', async () => {
+  const hook = await startGatedWebhook();
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  let clockMs = BASE_MS;
+  const clock = (): number => clockMs;
+  const started = await startServer({
+    registry,
+    clock,
+    approvals: {
+      operations: ['recycle'],
+      notify: { url: hook.url, timeoutMs: 2_000, maxAttempts: 1 },
+      outbox: {
+        maxAttempts: 3,
+        retryBaseMs: 100,
+        retryMaxDelayMs: 500,
+        autoFlushMs: 50,
+        retryJitterPercent: 0,
+      },
+      now: clock,
+    },
+  });
+  try {
+    const gatedPromise = call(started.base, 'POST', '/snapshots/recycle', {});
+    await waitFor(() => hook.count() === 1);
+    const heldNotification = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+    assertOk(heldNotification);
+    assert.deepEqual(resultsOf(heldNotification)['inFlight'], ['d1']);
+    hook.respond(500);
+    const gated = await gatedPromise;
+    assertOk(gated, 202);
+    const notification = asRecord(resultsOf(gated)['notification']);
+    assert.equal(notification['delivered'], false);
+    assert.equal(notification['attempts'], 1);
+    const pending = await call(started.base, 'GET', '/snapshots/approvals/outbox');
+    assertOk(pending);
+    assert.equal(outboxDeliveriesOf(pending)[0]!.state, 'pending');
+    assert.equal(outboxDeliveriesOf(pending)[0]!.nextAttemptAt, new Date(BASE_MS + 100).toISOString());
+
+    clockMs = BASE_MS + 100;
+    await waitFor(() => hook.count() === 2);
+    await waitFor(async () => {
+      const polled = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+      const state = resultsOf(polled);
+      return (
+        state['running'] === true &&
+        Array.isArray(state['inFlight']) &&
+        (state['inFlight'] as string[]).includes('d1')
+      );
+    });
+    const blocked = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+    assertOk(blocked);
+    const runsWhileBlocked = resultsOf(blocked)['runs'] as number;
+    await new Promise<void>((resolve) => setTimeout(resolve, 180));
+    const stillBlocked = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+    assertOk(stillBlocked);
+    assert.equal(resultsOf(stillBlocked)['running'], true);
+    assert.equal(resultsOf(stillBlocked)['runs'], runsWhileBlocked);
+    assert.deepEqual(resultsOf(stillBlocked)['inFlight'], ['d1']);
+    const pendingMetrics = await call(started.base, 'GET', '/snapshots/approvals/outbox/metrics');
+    assertOk(pendingMetrics);
+    assert.deepEqual(resultsOf(pendingMetrics), {
+      total: 1,
+      pending: 1,
+      delivered: 0,
+      dead: 0,
+      due: 1,
+      inFlight: 1,
+      latency: null,
+      oldestPendingAgeMs: 100,
+    });
+
+    hook.respond(200);
+    await waitFor(async () => {
+      const polled = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+      const state = resultsOf(polled);
+      return (
+        state['running'] === false &&
+        Array.isArray(state['inFlight']) &&
+        (state['inFlight'] as string[]).length === 0
+      );
+    });
+    const settled = await call(started.base, 'GET', '/snapshots/approvals/outbox');
+    assertOk(settled);
+    assert.equal(outboxDeliveriesOf(settled)[0]!.state, 'delivered');
+    assert.equal(outboxDeliveriesOf(settled)[0]!.attempts, 2);
+    assert.equal(hook.count(), 2);
+    const metrics = await call(started.base, 'GET', '/snapshots/approvals/outbox/metrics');
+    assertOk(metrics);
+    assert.deepEqual(resultsOf(metrics), {
+      total: 1,
+      pending: 0,
+      delivered: 1,
+      dead: 0,
+      due: 0,
+      inFlight: 0,
+      latency: { minMs: 100, maxMs: 100, averageMs: 100 },
+      oldestPendingAgeMs: null,
+    });
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/approvals/outbox/metrics?limit=1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+  } finally {
+    await started.close();
+    await hook.close();
   }
 });

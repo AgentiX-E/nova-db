@@ -128,6 +128,7 @@ import {
   type SnapshotRecycleFailure,
 } from './storage-snapshot-approvals.ts';
 import {
+  EMPTY_SNAPSHOT_APPROVAL_OUTBOX_METRICS,
   MAX_SNAPSHOT_APPROVAL_OUTBOX_ENTRIES,
   SNAPSHOT_APPROVAL_OUTBOX_FILE,
   SNAPSHOT_APPROVAL_OUTBOX_ID_PATTERN,
@@ -1806,6 +1807,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     dead: 0,
   });
   let approvalOutboxSchedulerRuns = 0;
+  let approvalOutboxSchedulerRunning = false;
   let approvalOutboxSchedulerLastRunAt: string | null = null;
   let approvalOutboxSchedulerLastResult: SnapshotApprovalOutboxFlushResult | null = null;
   let approvalOutboxSchedulerLastError: string | null = null;
@@ -1820,6 +1822,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const approvalOutboxSchedulerStatus = (): {
     readonly autoFlushMs: number | null;
     readonly runs: number;
+    readonly running: boolean;
+    readonly inFlight: readonly string[];
     readonly lastRunAt: string | null;
     readonly lastResult: SnapshotApprovalOutboxFlushResult | null;
     readonly lastError: string | null;
@@ -1829,6 +1833,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       autoFlushMs:
         approvalOutboxRuntime === null ? null : approvalOutboxRuntime.policy.autoFlushMs,
       runs: approvalOutboxSchedulerRuns,
+      running: approvalOutboxSchedulerRunning,
+      inFlight:
+        approvalOutboxRuntime === null
+          ? Object.freeze([])
+          : approvalOutboxRuntime.outbox.inFlight(),
       lastRunAt: approvalOutboxSchedulerLastRunAt,
       lastResult: approvalOutboxSchedulerLastResult,
       lastError: approvalOutboxSchedulerLastError,
@@ -1837,6 +1846,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const runScheduledApprovalOutboxFlush = async (
     runtime: NonNullable<typeof approvalOutboxRuntime>,
   ): Promise<void> => {
+    // A scheduled tick that fires while the previous flush still runs is
+    // skipped instead of queueing behind it, so slow endpoints never pile up
+    // an unbounded run backlog.
+    if (approvalOutboxSchedulerRunning) return;
+    approvalOutboxSchedulerRunning = true;
     approvalOutboxSchedulerRuns += 1;
     approvalOutboxSchedulerLastRunAt = new Date(snapshotApprovals.nowMs()).toISOString();
     try {
@@ -1847,6 +1861,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       approvalOutboxSchedulerLastError = null;
     } catch (thrown) {
       approvalOutboxSchedulerLastError = snapshotApprovalFailure(thrown).message;
+    } finally {
+      approvalOutboxSchedulerRunning = false;
     }
   };
   const approvalOutboxTimer = (() => {
@@ -2698,6 +2714,18 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   router.add('GET', '/snapshots/approvals/outbox/scheduler', (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     return { status: 200, results: approvalOutboxSchedulerStatus(), applied: engine.lsn };
+  });
+
+  router.add('GET', '/snapshots/approvals/outbox/metrics', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return {
+      status: 200,
+      results:
+        approvalOutbox === null
+          ? EMPTY_SNAPSHOT_APPROVAL_OUTBOX_METRICS
+          : approvalOutbox.metrics(ctx.tenant),
+      applied: engine.lsn,
+    };
   });
 
   router.add('GET', '/snapshots/approvals/outbox', (_params, ctx) => {

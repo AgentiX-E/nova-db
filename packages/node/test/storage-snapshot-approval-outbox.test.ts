@@ -40,6 +40,7 @@ import {
   type SnapshotApprovalRecord,
 } from '../src/http/storage-snapshot-approvals.ts';
 import {
+  EMPTY_SNAPSHOT_APPROVAL_OUTBOX_METRICS,
   MAX_SNAPSHOT_APPROVAL_OUTBOX_ENTRIES,
   SNAPSHOT_APPROVAL_OUTBOX_BODY_MAX_LENGTH,
   SNAPSHOT_APPROVAL_OUTBOX_ERROR_MAX_LENGTH,
@@ -1742,5 +1743,165 @@ test('SnapshotApprovalOutbox rolls back breaker changes when a write fails', () 
     assert.equal(fresh.get('acme', 'd1')?.attempts, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SnapshotApprovalOutbox claims in-flight deliveries and reports tenant metrics', () => {
+  let clockMs = BASE_MS;
+  const outbox = new SnapshotApprovalOutbox({ nowMs: () => clockMs });
+  assert.deepEqual(outbox.metrics('acme'), EMPTY_SNAPSHOT_APPROVAL_OUTBOX_METRICS);
+  assert.deepEqual(outbox.inFlight(), []);
+  expectSyncError(() => outbox.claim('', 'd1'), 'E_VALIDATION_FAILED', 400);
+  expectSyncError(() => outbox.claim('acme', 'x1'), 'E_VALIDATION_FAILED', 400);
+  expectSyncError(() => outbox.release('x1'), 'E_VALIDATION_FAILED', 400);
+  expectSyncError(() => outbox.metrics(''), 'E_VALIDATION_FAILED', 400);
+  assert.equal(outbox.claim('acme', 'd1'), null);
+  outbox.enqueue(enqueueInput());
+  outbox.enqueue(enqueueInput({ tenant: 'other', approvalId: 'a2' }));
+  outbox.enqueue(enqueueInput({ approvalId: 'a3', endpointId: 'ops' }));
+  assert.equal(outbox.claim('other', 'd1'), null);
+  assert.equal(outbox.claim('acme', 'd2'), null);
+  const claimed = outbox.claim('acme', 'd1');
+  assert.ok(claimed !== null);
+  assert.equal(claimed.deliveryId, 'd1');
+  assert.equal(outbox.claim('acme', 'd1'), null);
+  assert.deepEqual(outbox.inFlight(), ['d1']);
+  assert.deepEqual(outbox.metrics('acme'), {
+    total: 2,
+    pending: 2,
+    delivered: 0,
+    dead: 0,
+    due: 2,
+    inFlight: 1,
+    latency: null,
+    oldestPendingAgeMs: 0,
+  });
+  assert.deepEqual(outbox.metrics('other'), {
+    total: 1,
+    pending: 1,
+    delivered: 0,
+    dead: 0,
+    due: 1,
+    inFlight: 0,
+    latency: null,
+    oldestPendingAgeMs: 0,
+  });
+  clockMs = BASE_MS + 500;
+  assert.equal(outbox.metrics('acme').oldestPendingAgeMs, 500);
+  outbox.release('d1');
+  outbox.release('d1');
+  assert.deepEqual(outbox.inFlight(), []);
+  outbox.recordAttempt(attemptInput());
+  assert.equal(outbox.claim('acme', 'd1'), null);
+  const retried = outbox.recordAttempt(
+    attemptInput({ deliveryId: 'd3', ok: false, status: 500, error: 'HTTP 500' }),
+  );
+  assert.equal(retried.nextAttemptAt, iso(1_500));
+  assert.equal(outbox.claim('acme', 'd3'), null);
+  clockMs = BASE_MS + 1_500;
+  const dueClaim = outbox.claim('acme', 'd3');
+  assert.ok(dueClaim !== null);
+  outbox.release('d3');
+  const dead = outbox.recordAttempt({
+    ...attemptInput({ deliveryId: 'd3', ok: false, status: 500, error: 'HTTP 500' }),
+    policy: { ...POLICY, maxAttempts: 2 },
+  });
+  assert.equal(dead.state, 'dead');
+  outbox.enqueue(enqueueInput({ approvalId: 'a4' }));
+  clockMs = BASE_MS + 2_500;
+  outbox.recordAttempt(attemptInput({ deliveryId: 'd4' }));
+  assert.deepEqual(outbox.metrics('acme'), {
+    total: 3,
+    pending: 0,
+    delivered: 2,
+    dead: 1,
+    due: 0,
+    inFlight: 0,
+    latency: { minMs: 500, maxMs: 1_000, averageMs: 750 },
+    oldestPendingAgeMs: null,
+  });
+  assert.deepEqual(outbox.metrics('unknown'), EMPTY_SNAPSHOT_APPROVAL_OUTBOX_METRICS);
+});
+
+test('concurrent flushes claim due deliveries once and skip stale snapshots', async () => {
+  const hook = await startWebhook(200);
+  const outbox = new SnapshotApprovalOutbox({ nowMs: () => BASE_MS });
+  const notify = notifyOptions(hook.url, null, 2_000, 3);
+  try {
+    outbox.enqueue(enqueueInput({ approvalId: 'a1' }));
+    outbox.enqueue(enqueueInput({ approvalId: 'a2' }));
+    const [first, second] = await Promise.all([
+      flushDueSnapshotApprovalOutbox(outbox, notify, POLICY),
+      flushDueSnapshotApprovalOutbox(outbox, notify, POLICY),
+    ]);
+    assert.deepEqual([first, second], [
+      { attempted: 1, delivered: 1, retried: 0, dead: 0 },
+      { attempted: 1, delivered: 1, retried: 0, dead: 0 },
+    ]);
+    assert.equal(hook.received.length, 2);
+    assert.deepEqual(outbox.inFlight(), []);
+    assert.deepEqual(outbox.metrics('acme'), {
+      total: 2,
+      pending: 0,
+      delivered: 2,
+      dead: 0,
+      due: 0,
+      inFlight: 0,
+      latency: { minMs: 0, maxMs: 0, averageMs: 0 },
+      oldestPendingAgeMs: null,
+    });
+    outbox.enqueue(enqueueInput({ approvalId: 'a3' }));
+    assert.ok(outbox.claim('acme', 'd3') !== null);
+    assert.deepEqual(await flushDueSnapshotApprovalOutbox(outbox, notify, POLICY), {
+      attempted: 0,
+      delivered: 0,
+      retried: 0,
+      dead: 0,
+    });
+    outbox.release('d3');
+    assert.deepEqual(await flushDueSnapshotApprovalOutbox(outbox, notify, POLICY), {
+      attempted: 1,
+      delivered: 1,
+      retried: 0,
+      dead: 0,
+    });
+    assert.equal(hook.received.length, 3);
+  } finally {
+    await hook.close();
+  }
+});
+
+test('concurrent flushes settle a failing delivery once and retry after its delay', async () => {
+  const hook = await startWebhook(500);
+  let clockMs = BASE_MS;
+  const outbox = new SnapshotApprovalOutbox({ nowMs: () => clockMs });
+  const notify = notifyOptions(hook.url, null, 2_000, 3);
+  try {
+    outbox.enqueue(enqueueInput());
+    const results = await Promise.all([
+      flushDueSnapshotApprovalOutbox(outbox, notify, POLICY),
+      flushDueSnapshotApprovalOutbox(outbox, notify, POLICY),
+    ]);
+    assert.deepEqual(results, [
+      { attempted: 1, delivered: 0, retried: 1, dead: 0 },
+      { attempted: 0, delivered: 0, retried: 0, dead: 0 },
+    ]);
+    assert.equal(hook.received.length, 1);
+    const entry = outbox.get('acme', 'd1');
+    assert.equal(entry?.attempts, 1);
+    assert.equal(entry?.nextAttemptAt, iso(1_000));
+    assert.deepEqual(outbox.inFlight(), []);
+    assert.equal(outbox.claim('acme', 'd1'), null);
+    clockMs = BASE_MS + 1_000;
+    hook.setStatus(200);
+    assert.deepEqual(await flushDueSnapshotApprovalOutbox(outbox, notify, POLICY), {
+      attempted: 1,
+      delivered: 1,
+      retried: 0,
+      dead: 0,
+    });
+    assert.equal(hook.received.length, 2);
+  } finally {
+    await hook.close();
   }
 });

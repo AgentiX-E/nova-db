@@ -18,6 +18,14 @@
  * failed write rolls the in-memory change back and a restart keeps pending
  * retries, dead letters and their attempt history. A malformed or unreadable
  * file fails construction instead of silently forgetting undelivered events.
+ *
+ * Every delivery attempt first claims its delivery (`claim`) so overlapping
+ * flushes, replays and immediate notifications never send the same pending
+ * delivery twice, and a stale flush snapshot cannot re-send an entry whose
+ * retry moved into the future. Claims are process-local and released when the
+ * attempt settles. `metrics(tenant)` summarizes delivery counts, due backlog,
+ * in-flight attempts, delivery latency and the oldest pending age for one
+ * tenant at the current clock instant.
  */
 import { createHmac } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -188,6 +196,37 @@ export interface SnapshotApprovalOutboxEndpointState {
   readonly openUntil: string | null;
   readonly blocked: boolean;
 }
+
+/** Delivery latency summary over the delivered entries of one tenant. */
+export interface SnapshotApprovalOutboxLatencySummary {
+  readonly minMs: number;
+  readonly maxMs: number;
+  readonly averageMs: number;
+}
+
+/** Delivery counts, backlog and latency of one tenant at the current clock instant. */
+export interface SnapshotApprovalOutboxMetrics {
+  readonly total: number;
+  readonly pending: number;
+  readonly delivered: number;
+  readonly dead: number;
+  readonly due: number;
+  readonly inFlight: number;
+  readonly latency: SnapshotApprovalOutboxLatencySummary | null;
+  readonly oldestPendingAgeMs: number | null;
+}
+
+/** Metrics reported for a tenant without pending or settled deliveries. */
+export const EMPTY_SNAPSHOT_APPROVAL_OUTBOX_METRICS: SnapshotApprovalOutboxMetrics = Object.freeze({
+  total: 0,
+  pending: 0,
+  delivered: 0,
+  dead: 0,
+  due: 0,
+  inFlight: 0,
+  latency: null,
+  oldestPendingAgeMs: null,
+});
 
 interface ParsedOutboxDocument {
   readonly nextSequence: number;
@@ -537,6 +576,7 @@ function notificationFor(
 export class SnapshotApprovalOutbox {
   readonly #entries: Map<string, SnapshotApprovalOutboxEntry> = new Map();
   readonly #breakers: Map<string, SnapshotApprovalOutboxBreaker> = new Map();
+  readonly #inFlight: Set<string> = new Set();
   readonly #file: string | null;
   readonly #clock: () => number;
   readonly #random: () => number;
@@ -860,6 +900,100 @@ export class SnapshotApprovalOutbox {
     return this.endpointState(endpointId).blocked;
   }
 
+  /**
+   * Reserve a due pending delivery for one in-flight attempt and return its
+   * current entry. Answers `null` when the delivery does not exist for the
+   * tenant, is not pending, is already in flight or its `nextAttemptAt` lies
+   * in the future, so overlapping flushes and stale due snapshots skip it
+   * instead of sending the same delivery twice.
+   */
+  claim(tenant: string, deliveryId: string): SnapshotApprovalOutboxEntry | null {
+    if (!isBoundedString(tenant, MAX_TENANT_LENGTH)) {
+      invalid('outbox tenant must be a non-empty string');
+    }
+    if (!isDeliveryId(deliveryId)) {
+      invalid('outbox deliveryId must be a delivery identifier');
+    }
+    const entry = this.#entries.get(deliveryId);
+    if (entry === undefined || entry.tenant !== tenant) return null;
+    if (entry.state !== 'pending' || this.#inFlight.has(deliveryId)) return null;
+    if (Date.parse(entry.nextAttemptAt as string) > this.#nowMs()) return null;
+    this.#inFlight.add(deliveryId);
+    return entry;
+  }
+
+  /** Release the in-flight claim of a delivery; unclaimed identifiers are ignored. */
+  release(deliveryId: string): void {
+    if (!isDeliveryId(deliveryId)) {
+      invalid('outbox deliveryId must be a delivery identifier');
+    }
+    this.#inFlight.delete(deliveryId);
+  }
+
+  /** Identifiers of deliveries currently claimed for an in-flight attempt, in identifier order. */
+  inFlight(): readonly string[] {
+    return Object.freeze(
+      [...this.#inFlight].sort(
+        (left, right) => Number(left.slice(1)) - Number(right.slice(1)),
+      ),
+    );
+  }
+
+  /**
+   * Delivery counts, due backlog, in-flight attempts, delivery latency and the
+   * oldest pending age of one tenant at the current clock instant.
+   */
+  metrics(tenant: string): SnapshotApprovalOutboxMetrics {
+    if (!isBoundedString(tenant, MAX_TENANT_LENGTH)) {
+      invalid('outbox tenant must be a non-empty string');
+    }
+    const nowMs = this.#nowMs();
+    let pending = 0;
+    let delivered = 0;
+    let dead = 0;
+    let due = 0;
+    let inFlight = 0;
+    let oldestPendingAgeMs: number | null = null;
+    let minMs = Number.POSITIVE_INFINITY;
+    let maxMs = 0;
+    let sumMs = 0;
+    for (const entry of this.#entries.values()) {
+      if (entry.tenant !== tenant) continue;
+      if (entry.state === 'pending') {
+        pending += 1;
+        if (this.#inFlight.has(entry.deliveryId)) inFlight += 1;
+        if (Date.parse(entry.nextAttemptAt as string) <= nowMs) due += 1;
+        const age = Math.max(0, nowMs - Date.parse(entry.createdAt));
+        if (oldestPendingAgeMs === null || age > oldestPendingAgeMs) oldestPendingAgeMs = age;
+      } else if (entry.state === 'delivered') {
+        delivered += 1;
+        const latency = Date.parse(entry.deliveredAt as string) - Date.parse(entry.createdAt);
+        if (latency < minMs) minMs = latency;
+        if (latency > maxMs) maxMs = latency;
+        sumMs += latency;
+      } else {
+        dead += 1;
+      }
+    }
+    return Object.freeze({
+      total: pending + delivered + dead,
+      pending,
+      delivered,
+      dead,
+      due,
+      inFlight,
+      latency:
+        delivered === 0
+          ? null
+          : Object.freeze({
+              minMs,
+              maxMs,
+              averageMs: Math.round(sumMs / delivered),
+            }),
+      oldestPendingAgeMs,
+    });
+  }
+
   /** Circuit-breaker view of one endpoint at the current clock instant. */
   endpointState(endpointId: string): SnapshotApprovalOutboxEndpointState {
     const breaker = this.#breakers.get(endpointId);
@@ -1044,16 +1178,26 @@ async function deliverSnapshotApprovalEventToEndpoint(
       }),
     });
   }
-  const attempt = await sendSnapshotApprovalWebhook(endpoint, event, payload.digest, payload.body);
-  const entry = outbox.recordAttempt({
-    tenant: record.tenant,
-    deliveryId: enqueued.deliveryId,
-    ok: attempt.ok,
-    status: attempt.status,
-    error: attempt.error,
-    policy,
-  });
-  return Object.freeze({ entry, notification: notificationFor(event, attempt) });
+  outbox.claim(record.tenant, enqueued.deliveryId);
+  try {
+    const attempt = await sendSnapshotApprovalWebhook(
+      endpoint,
+      event,
+      payload.digest,
+      payload.body,
+    );
+    const entry = outbox.recordAttempt({
+      tenant: record.tenant,
+      deliveryId: enqueued.deliveryId,
+      ok: attempt.ok,
+      status: attempt.status,
+      error: attempt.error,
+      policy,
+    });
+    return Object.freeze({ entry, notification: notificationFor(event, attempt) });
+  } finally {
+    outbox.release(enqueued.deliveryId);
+  }
 }
 
 /**
@@ -1111,26 +1255,34 @@ async function flushSnapshotApprovalEntries(
   let attempted = 0;
   let delivered = 0;
   let dead = 0;
-  for (const entry of due) {
-    const endpoint = notify.endpoints.find((candidate) => candidate.id === entry.endpointId);
-    if (endpoint === undefined || outbox.isBlocked(entry.endpointId)) continue;
-    const attempt = await sendSnapshotApprovalWebhook(
-      endpoint,
-      entry.event,
-      entry.digest,
-      entry.body,
+  for (const candidate of due) {
+    const endpoint = notify.endpoints.find(
+      (candidateEndpoint) => candidateEndpoint.id === candidate.endpointId,
     );
-    attempted += 1;
-    const settled = outbox.recordAttempt({
-      tenant: entry.tenant,
-      deliveryId: entry.deliveryId,
-      ok: attempt.ok,
-      status: attempt.status,
-      error: attempt.error,
-      policy,
-    });
-    if (settled.state === 'delivered') delivered += 1;
-    else if (settled.state === 'dead') dead += 1;
+    if (endpoint === undefined || outbox.isBlocked(candidate.endpointId)) continue;
+    const entry = outbox.claim(candidate.tenant, candidate.deliveryId);
+    if (entry === null) continue;
+    try {
+      const attempt = await sendSnapshotApprovalWebhook(
+        endpoint,
+        entry.event,
+        entry.digest,
+        entry.body,
+      );
+      attempted += 1;
+      const settled = outbox.recordAttempt({
+        tenant: entry.tenant,
+        deliveryId: entry.deliveryId,
+        ok: attempt.ok,
+        status: attempt.status,
+        error: attempt.error,
+        policy,
+      });
+      if (settled.state === 'delivered') delivered += 1;
+      else if (settled.state === 'dead') dead += 1;
+    } finally {
+      outbox.release(entry.deliveryId);
+    }
   }
   return Object.freeze({
     attempted,
@@ -1186,22 +1338,27 @@ export async function replaySnapshotApprovalOutboxDelivery(
   const endpoint = notify.endpoints.find(
     (candidate) => candidate.id === replayed.endpointId,
   )!;
-  const attempt = await sendSnapshotApprovalWebhook(
-    endpoint,
-    replayed.event,
-    replayed.digest,
-    replayed.body,
-  );
-  const delivery = outbox.recordAttempt({
-    tenant,
-    deliveryId,
-    ok: attempt.ok,
-    status: attempt.status,
-    error: attempt.error,
-    policy,
-  });
-  return Object.freeze({
-    delivery,
-    notification: notificationFor(replayed.event, attempt),
-  });
+  outbox.claim(tenant, deliveryId);
+  try {
+    const attempt = await sendSnapshotApprovalWebhook(
+      endpoint,
+      replayed.event,
+      replayed.digest,
+      replayed.body,
+    );
+    const delivery = outbox.recordAttempt({
+      tenant,
+      deliveryId,
+      ok: attempt.ok,
+      status: attempt.status,
+      error: attempt.error,
+      policy,
+    });
+    return Object.freeze({
+      delivery,
+      notification: notificationFor(replayed.event, attempt),
+    });
+  } finally {
+    outbox.release(deliveryId);
+  }
 }
