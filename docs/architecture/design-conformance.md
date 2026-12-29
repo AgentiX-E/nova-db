@@ -12721,6 +12721,61 @@ document faces over committed ontology records, with an `ontology` startup block
   than an explicit backpressure queue, and the timeline correlates only by `subjectId` rather than a durable job id.
   Durable cross-node activity replication, type filtering and activity export remain open.
 
+## D-N7n corrections (durable storage activity journal, type filters and export)
+
+- **Scope.** `packages/node/src/http/storage-events.ts` adds `STORAGE_EVENTS_FILE` (`storage-events.json`),
+  `STORAGE_EVENT_LOG_SCHEMA` (1), `STORAGE_EVENT_HISTORY_QUERY_KEYS` (`limit`, `type`, `before`, `format`),
+  `STORAGE_EVENT_HISTORY_FORMATS` (`json`, `ndjson`), `StorageEventLogOptions.file`, `StorageEventHistoryFormat`,
+  `StorageEventHistoryRequest`, `StorageEventHistoryPage`, `parseStorageEventTypeFilter`,
+  `parseStorageEventHistoryRequest` and `StorageEventLog.history`, extends `recent`/`after` with an optional type
+  filter and adds `type` to `STORAGE_EVENT_STREAM_QUERY_KEYS` and `StorageEventStreamRequest.types`.
+  `packages/node/src/http/server.ts` persists the journal at `join(config.dataDir, STORAGE_EVENTS_FILE)`, accepts
+  optional `storageEvents.capacity`, passes the type filter to SSE replay and adds `GET /snapshots/events/history`
+  ahead of `/snapshots/:id`. `packages/node/src/errors.ts` adds `E_STORAGE_EVENT_LOG_CORRUPT` (500, non-retryable) and
+  `E_STORAGE_EVENT_LOG_FAILED` (503, retryable). `packages/node/src/index.ts` re-exports the new surface. Workbench
+  `index.html` and `app.mjs` add `#storage-activity-type`, `#storage-activity-export` and
+  `#storage-activity-history`.
+- **Semantics and boundaries.** A persisted journal is a single JSON document with `{schema: 1, tenants}` where each
+  tenant entry holds `{latest, events}`; loading validates the document shape, tenant names, non-negative safe
+  `latest`, event array order, event ids matched to sequences, known types, owner tenant, non-empty timestamp and
+  summary, string-or-null subject and `latest` equality with the last sequence, returning `E_STORAGE_EVENT_LOG_CORRUPT`
+  on any violation and `E_STORAGE_EVENT_LOG_FAILED` on non-`ENOENT` read errors. Every append writes
+  `${file}.${pid}.tmp` with mode `0600` and renames it atomically; a write failure removes the temporary path when it
+  exists and rolls back the pushed event, any evicted record and the sequence increment before raising
+  `E_STORAGE_EVENT_LOG_FAILED`, and listeners are not notified. A missing file starts empty; an oversized persisted
+  window is trimmed to the configured capacity on load while `latest` is preserved. `type` filters are a
+  comma-separated subset of the closed 23-type set; duplicates collapse, while an empty filter, an empty segment or an
+  unknown type answers 400 `E_VALIDATION_FAILED`. `GET /snapshots/events` filters both initial replay and live frames.
+  `GET /snapshots/events/history` accepts `limit` (1..200, default 50), `type`, `before: storage-<n>` (exclusive upper
+  sequence cursor; malformed answers 400) and `format=json|ndjson` (default `json`); unknown query keys answer 400.
+  JSON returns `{events, latestSequence, oldestSequence, nextBefore}` oldest first, where `nextBefore` is the first
+  returned event id when older matching records remain; `ndjson` returns one event per line as
+  `application/x-ndjson; charset=utf-8` with `content-disposition: attachment; filename="storage-events.ndjson"` and
+  `x-nova-storage-next-before` when `nextBefore` is non-null. Workbench merges history pages with current events by
+  event id, sorts newest first, keeps 50 matches, ignores live events outside the selected type while still advancing
+  `Last-Event-ID`, and exports up to 200 matching records as a Blob download named
+  `storage-activity-<tenant>[-<type>].ndjson`. The journal remains single-node and is not replicated; `history` pages
+  only walk backward from the newest record via `before`.
+- **Tests.** `storage-events.test.ts` reports 10 tests, adding durable append/restart/capacity trimming, a corrupt
+  document matrix plus read failure and write-failure rollback with and without eviction, type-filter parsing and
+  filtered replay/resume/history pagination, and filtered SSE replay/live delivery. `storage-events-http.test.ts`
+  reports 4 tests, adding real-server history JSON/NDJSON responses, `before` pagination, type filters, empty-tenant
+  NDJSON, SSE type filtering, query validation, persisted restart continuity with `storageEvents.capacity: 3` and
+  post-restart `Last-Event-ID` resume. `workbench-storage-activity-browser.test.ts` reports 1 real Chromium/axe test
+  adding filtered history, live filter suppression, NDJSON download filename/content, empty-filter text and filter
+  reset while keeping zero axe violations and no page errors. `npm run verify` exits 0 with **1945** tests (1944 pass,
+  1 `psql` skip, 0 fail), 191/191 files at or above 95 percent on all four dimensions (150 at 100 percent;
+  `storage-events.ts` 100/100/100/100 and `server.ts` 99.52/99.52/100/98.68), total lines 99.84 / statements 99.84 /
+  functions 99.95 / branches 99.39 percent, lint 460 modules clean, layout gate 11 packages with zero deviations and
+  docs gate OK.
+- **Honest remaining.** The journal is durable on one node but not replicated across cluster nodes and has no
+  cross-process writer lock, so concurrent writers to the same file can overwrite each other's latest rename. There is
+  no forward cursor (`after`) on the history endpoint, no time-range or subject filter, no retention age bound and no
+  export streaming beyond the 200-record page limit. Live SSE still relies on Node socket buffering rather than an
+  explicit backpressure queue, and the timeline still correlates only by `subjectId` rather than a durable job id.
+  Cross-node replication, cross-process journal locking, time/subject filters, streaming full exports and durable job
+  ids remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
