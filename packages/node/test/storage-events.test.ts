@@ -9,16 +9,19 @@ import {
   DEFAULT_STORAGE_EVENT_MAX_EVENTS,
   DEFAULT_STORAGE_EVENT_REPLAY_LIMIT,
   DEFAULT_STORAGE_EVENT_STREAM_QUEUE_LIMIT,
+  DEFAULT_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
   MAX_STORAGE_EVENT_CAPACITY,
   MAX_STORAGE_EVENT_MAX_AGE_MS,
   MAX_STORAGE_EVENT_MAX_BYTES,
   MAX_STORAGE_EVENT_PRUNE_INTERVAL_MS,
   MAX_STORAGE_EVENT_REPLAY_LIMIT,
   MAX_STORAGE_EVENT_STREAM_QUEUE_LIMIT,
+  MAX_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
   MAX_STORAGE_EVENT_SUBJECT_LENGTH,
   MIN_STORAGE_EVENT_MAX_AGE_MS,
   MIN_STORAGE_EVENT_MAX_BYTES,
   MIN_STORAGE_EVENT_PRUNE_INTERVAL_MS,
+  MIN_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
   STORAGE_EVENT_TYPES,
   StorageEventLog,
   formatStorageEventId,
@@ -114,6 +117,7 @@ function streamRequest(
     timeoutMs: 0,
     maxEvents: 500,
     queueLimit: DEFAULT_STORAGE_EVENT_STREAM_QUEUE_LIMIT,
+    queueMaxBytes: DEFAULT_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
     lastSequence: null,
     lastEventId: null,
     ...overrides,
@@ -280,12 +284,13 @@ test('storage event stream request parses bounds and resume markers', () => {
     timeoutMs: 0,
     maxEvents: DEFAULT_STORAGE_EVENT_MAX_EVENTS,
     queueLimit: DEFAULT_STORAGE_EVENT_STREAM_QUEUE_LIMIT,
+    queueMaxBytes: DEFAULT_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
     lastSequence: null,
     lastEventId: null,
   });
   const parsed = parseStorageEventStreamRequest(
     new URL(
-      'http://localhost/snapshots/events?limit=5&heartbeatMs=100&timeoutMs=1000&maxEvents=7&queueLimit=8&type=snapshot.created,approval.approved&subject=s1&from=2026-12-29T00:00:00Z&to=2026-12-29T00:00:05.500Z',
+      'http://localhost/snapshots/events?limit=5&heartbeatMs=100&timeoutMs=1000&maxEvents=7&queueLimit=8&queueMaxBytes=1024&type=snapshot.created,approval.approved&subject=s1&from=2026-12-29T00:00:00Z&to=2026-12-29T00:00:05.500Z',
     ),
     'storage-9',
   );
@@ -299,6 +304,7 @@ test('storage event stream request parses bounds and resume markers', () => {
     timeoutMs: 1000,
     maxEvents: 7,
     queueLimit: 8,
+    queueMaxBytes: 1024,
     lastSequence: 9,
     lastEventId: 'storage-9',
   });
@@ -322,6 +328,10 @@ test('storage event stream request parses bounds and resume markers', () => {
     'maxEvents=1001',
     'queueLimit=0',
     `queueLimit=${MAX_STORAGE_EVENT_STREAM_QUEUE_LIMIT + 1}`,
+    'queueMaxBytes=1',
+    `queueMaxBytes=${MIN_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES - 1}`,
+    `queueMaxBytes=${MAX_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES + 1}`,
+    'queueMaxBytes=abc',
   ]) {
     assert.throws(
       () =>
@@ -1877,6 +1887,7 @@ test('stream metrics account for opened, closed and slow-consumer streams', asyn
     slowConsumerCloses: 0,
     disconnectCloses: 0,
     droppedFrames: 0,
+    droppedBytes: 0,
   });
   const firstHandle = log.beginStream();
   assert.equal(log.metrics().activeStreams, 1);
@@ -1891,6 +1902,7 @@ test('stream metrics account for opened, closed and slow-consumer streams', asyn
     slowConsumerCloses: 0,
     disconnectCloses: 0,
     droppedFrames: 0,
+    droppedBytes: 0,
   });
   log.beginStream().finish('timeout');
   log.beginStream().finish('slow_consumer', 3);
@@ -1903,6 +1915,7 @@ test('stream metrics account for opened, closed and slow-consumer streams', asyn
     slowConsumerCloses: 1,
     disconnectCloses: 1,
     droppedFrames: 4,
+    droppedBytes: 0,
   });
   assert.ok(Object.isFrozen(log.metrics()));
 
@@ -1982,4 +1995,193 @@ test('stream metrics account for opened, closed and slow-consumer streams', asyn
   assert.equal(overflowLog.metrics().maxEventsCloses, 0);
   assert.equal(overflowLog.metrics().droppedFrames, 2);
   assert.equal(overflowLog.metrics().activeStreams, 0);
+});
+
+test('storage activity stream queue enforces byte bounds and tracks dropped bytes', () => {
+  const frameOf = (event: StorageEvent): string =>
+    `id: ${event.eventId}\nevent: storage\ndata: ${JSON.stringify(event)}\n\n`;
+  const bytesOf = (event: StorageEvent): number => Buffer.byteLength(frameOf(event), 'utf8');
+
+  // Queued frames within the byte bound overflow when the next frame would exceed it.
+  const log = new StorageEventLog({ now: () => BASE_ISO });
+  const seed = log.record({
+    type: 'snapshot.created',
+    tenant: 'alpha',
+    subjectId: 's1',
+    summary: 'seed',
+  });
+  const multi = fakeResponse({ writeResult: (index) => index !== 1 });
+  pipeStorageEventStream(
+    log,
+    'alpha',
+    streamRequest({ queueLimit: 10, queueMaxBytes: 1024, maxEvents: 10 }),
+    [seed],
+    multi,
+  );
+  const first = log.record({
+    type: 'snapshot.verified',
+    tenant: 'alpha',
+    subjectId: 's1',
+    summary: 'a'.repeat(100),
+  });
+  const second = log.record({
+    type: 'snapshot.locked',
+    tenant: 'alpha',
+    subjectId: 's1',
+    summary: 'b'.repeat(100),
+  });
+  assert.equal(multi.ended, false);
+  assert.equal(log.metrics().slowConsumerCloses, 0);
+  const third = log.record({
+    type: 'snapshot.restored',
+    tenant: 'alpha',
+    subjectId: 's1',
+    summary: 'c'.repeat(1000),
+  });
+  assert.equal(multi.ended, true);
+  assert.equal(multi.chunks.at(-1), 'event: closed\ndata: {"reason":"slow_consumer"}\n\n');
+  assert.equal(log.metrics().slowConsumerCloses, 1);
+  assert.equal(log.metrics().droppedFrames, 3);
+  assert.equal(log.metrics().droppedBytes, bytesOf(first) + bytesOf(second) + bytesOf(third));
+  assert.equal(log.metrics().activeStreams, 0);
+
+  // A single frame larger than the byte bound closes the stream as soon as it is queued.
+  const soloLog = new StorageEventLog({ now: () => BASE_ISO });
+  const soloSeed = soloLog.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'seed' });
+  const solo = fakeResponse({ writeResult: (index) => index !== 1 });
+  pipeStorageEventStream(
+    soloLog,
+    'alpha',
+    streamRequest({
+      queueLimit: 10,
+      queueMaxBytes: MIN_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
+      maxEvents: 10,
+    }),
+    [soloSeed],
+    solo,
+  );
+  const huge = soloLog.record({
+    type: 'snapshot.verified',
+    tenant: 'alpha',
+    summary: 'z'.repeat(400),
+  });
+  assert.equal(solo.ended, true);
+  assert.equal(soloLog.metrics().droppedFrames, 1);
+  assert.equal(soloLog.metrics().droppedBytes, bytesOf(huge));
+
+  // Draining releases queued bytes so later frames flow again.
+  const drainLog = new StorageEventLog({ now: () => BASE_ISO });
+  const drainSeed = drainLog.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'seed' });
+  const drained = fakeResponse({ writeResult: (index) => index !== 1 });
+  pipeStorageEventStream(
+    drainLog,
+    'alpha',
+    streamRequest({ queueLimit: 10, queueMaxBytes: 1024, maxEvents: 10 }),
+    [drainSeed],
+    drained,
+  );
+  drainLog.record({ type: 'snapshot.verified', tenant: 'alpha', summary: 'd'.repeat(100) });
+  drainLog.record({ type: 'snapshot.locked', tenant: 'alpha', summary: 'e'.repeat(100) });
+  drained.emitDrain();
+  const after = drainLog.record({
+    type: 'snapshot.restored',
+    tenant: 'alpha',
+    summary: 'f'.repeat(100),
+  });
+  assert.equal(drained.ended, false);
+  assert.equal(drained.chunks.length, 4);
+  assert.ok(drained.chunks[3]!.includes(`id: ${after.eventId}`));
+  assert.equal(drainLog.metrics().droppedFrames, 0);
+  assert.equal(drainLog.metrics().droppedBytes, 0);
+  assert.equal(drainLog.metrics().activeStreams, 1);
+  drained.emitClose();
+  assert.equal(drainLog.metrics().activeStreams, 0);
+  assert.equal(drainLog.metrics().disconnectCloses, 1);
+});
+
+test('storage activity stream metrics persist, validate and survive failed writes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-storage-events-metrics-'));
+  try {
+    const file = join(dir, 'storage-events.json');
+
+    // Legacy journals without streamMetrics start with zero counters.
+    writeFileSync(file, JSON.stringify({ schema: 1, tenants: {} }));
+    const legacy = new StorageEventLog({ file, now: () => BASE_ISO });
+    assert.equal(legacy.metrics().openedStreams, 0);
+    assert.equal(legacy.metrics().droppedBytes, 0);
+    legacy.beginStream().finish('slow_consumer', 2, 321);
+    legacy.beginStream().finish('max_events');
+    legacy.beginStream().finish('timeout');
+    legacy.beginStream().finish('disconnect', 1, 9);
+    const stored = JSON.parse(readFileSync(file, 'utf8')) as {
+      streamMetrics: Record<string, number>;
+    };
+    assert.equal(stored.streamMetrics['openedStreams'], 4);
+    assert.equal(stored.streamMetrics['droppedFrames'], 3);
+    assert.equal(stored.streamMetrics['droppedBytes'], 330);
+    assert.equal('activeStreams' in stored.streamMetrics, false);
+
+    const reopened = new StorageEventLog({ file, now: () => BASE_ISO });
+    assert.deepEqual(reopened.metrics(), {
+      activeStreams: 0,
+      openedStreams: 4,
+      maxEventsCloses: 1,
+      timeoutCloses: 1,
+      slowConsumerCloses: 1,
+      disconnectCloses: 1,
+      droppedFrames: 3,
+      droppedBytes: 330,
+    });
+    const handle = reopened.beginStream();
+    assert.equal(reopened.metrics().activeStreams, 1);
+    handle.finish('max_events');
+    const reopenedAgain = new StorageEventLog({ file });
+    assert.equal(reopenedAgain.metrics().openedStreams, 5);
+    assert.equal(reopenedAgain.metrics().activeStreams, 0);
+    assert.equal(reopenedAgain.metrics().maxEventsCloses, 2);
+
+    // A failed counter write never fails the stream and retries on the next journal write.
+    const blocking = `${file}.${process.pid}.tmp`;
+    mkdirSync(blocking);
+    const failing = new StorageEventLog({ file, now: () => BASE_ISO });
+    const failingHandle = failing.beginStream();
+    failingHandle.finish('slow_consumer', 1, 7);
+    assert.equal(failing.metrics().openedStreams, 6);
+    assert.equal(failing.metrics().droppedBytes, 337);
+    rmSync(blocking, { recursive: true, force: true });
+    failing.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'retry' });
+    const retried = new StorageEventLog({ file });
+    assert.equal(retried.metrics().openedStreams, 6);
+    assert.equal(retried.metrics().slowConsumerCloses, 2);
+    assert.equal(retried.metrics().droppedBytes, 337);
+    assert.deepEqual(retried.recent('alpha', 10).map((event) => event.summary), ['retry']);
+
+    const zeroMetrics = {
+      openedStreams: 0,
+      maxEventsCloses: 0,
+      timeoutCloses: 0,
+      slowConsumerCloses: 0,
+      disconnectCloses: 0,
+      droppedFrames: 0,
+      droppedBytes: 0,
+    };
+    const corruptCases: unknown[] = [
+      [],
+      { ...zeroMetrics, extra: 1 },
+      { ...zeroMetrics, droppedBytes: undefined },
+      { ...zeroMetrics, droppedBytes: -1 },
+      { ...zeroMetrics, openedStreams: 1.5 },
+      { ...zeroMetrics, droppedFrames: '2' },
+    ];
+    for (const streamMetrics of corruptCases) {
+      writeFileSync(file, JSON.stringify({ schema: 1, tenants: {}, streamMetrics }));
+      assert.throws(
+        () => new StorageEventLog({ file }),
+        { code: 'E_STORAGE_EVENT_LOG_CORRUPT' },
+        JSON.stringify(streamMetrics),
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

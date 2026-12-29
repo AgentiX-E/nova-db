@@ -2351,7 +2351,7 @@ function storageActivityMetricsLabel(metrics) {
   if (metrics === null || typeof metrics !== 'object') {
     return 'Activity stream metrics: unavailable.';
   }
-  return `Activity streams: ${metrics.openedStreams ?? 0} opened, ${metrics.activeStreams ?? 0} active, ${metrics.slowConsumerCloses ?? 0} slow-consumer closes, ${metrics.droppedFrames ?? 0} dropped frames.`;
+  return `Activity streams: ${metrics.openedStreams ?? 0} opened, ${metrics.activeStreams ?? 0} active, ${metrics.slowConsumerCloses ?? 0} slow-consumer closes, ${metrics.droppedFrames ?? 0} dropped frames, ${metrics.droppedBytes ?? 0} dropped bytes.`;
 }
 
 async function loadStorageActivityMetrics() {
@@ -2565,7 +2565,7 @@ async function startStorageLive() {
     while (!controller.signal.aborted) {
       const headers = { 'x-nova-tenant': tenant };
       if (storageLiveLastEventId !== null) headers['last-event-id'] = storageLiveLastEventId;
-      const response = await fetch('/snapshots/events?limit=50&maxEvents=500', {
+      const response = await fetch('/snapshots/events?limit=50&maxEvents=500&queueLimit=64&queueMaxBytes=262144', {
         headers,
         signal: controller.signal,
       });

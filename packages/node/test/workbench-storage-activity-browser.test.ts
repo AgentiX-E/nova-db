@@ -257,7 +257,7 @@ test('workbench storage activity streams live events, pauses, resumes and isolat
       const scope = globalThis as unknown as {
         document: { querySelector(selector: string): { textContent: string | null } | null };
       };
-      return /^Activity streams: \d+ opened, \d+ active, \d+ slow-consumer closes, \d+ dropped frames\.$/.test(
+      return /^Activity streams: \d+ opened, \d+ active, \d+ slow-consumer closes, \d+ dropped frames, \d+ dropped bytes\.$/.test(
         scope.document.querySelector('#storage-activity-metrics')?.textContent ?? '',
       );
     });

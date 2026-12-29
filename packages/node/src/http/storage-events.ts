@@ -101,6 +101,15 @@ export const DEFAULT_STORAGE_EVENT_STREAM_QUEUE_LIMIT = 64;
 /** Largest configurable slow-consumer frame queue per stream. */
 export const MAX_STORAGE_EVENT_STREAM_QUEUE_LIMIT = 256;
 
+/** Default byte bound of the slow-consumer frame queue; `0` keeps only the frame limit. */
+export const DEFAULT_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES = 0;
+
+/** Smallest enabled byte bound of the slow-consumer frame queue. */
+export const MIN_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES = 256;
+
+/** Largest configurable byte bound of the slow-consumer frame queue. */
+export const MAX_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES = 4_194_304;
+
 /** Longest accepted `subject` activity filter. */
 export const MAX_STORAGE_EVENT_SUBJECT_LENGTH = 256;
 
@@ -115,6 +124,7 @@ export const STORAGE_EVENT_STREAM_QUERY_KEYS: ReadonlySet<string> = new Set([
   'timeoutMs',
   'maxEvents',
   'queueLimit',
+  'queueMaxBytes',
 ]);
 
 /** Query parameters accepted by the storage activity history endpoint. */
@@ -247,12 +257,14 @@ export interface StorageEventLogMetrics {
   readonly disconnectCloses: number;
   /** Frames discarded because a consumer could not keep up or disconnected. */
   readonly droppedFrames: number;
+  /** UTF-8 payload bytes of every discarded frame. */
+  readonly droppedBytes: number;
 }
 
 /** Accounting handle returned by `StorageEventLog.beginStream`. */
 export interface StorageEventStreamHandle {
   /** Record the terminal state of the stream; only the first call counts. */
-  finish(reason: StorageEventStreamCloseReason, droppedFrames?: number): void;
+  finish(reason: StorageEventStreamCloseReason, droppedFrames?: number, droppedBytes?: number): void;
 }
 
 /** Inclusive time bounds applied to storage activity records. */
@@ -283,6 +295,8 @@ export interface StorageEventStreamRequest {
   readonly maxEvents: number;
   /** Maximum number of frames queued while the response is backpressured. */
   readonly queueLimit: number;
+  /** Maximum UTF-8 bytes of frames queued while backpressured; `0` disables the byte bound. */
+  readonly queueMaxBytes: number;
   /** Resume sequence parsed from `Last-Event-ID`, or `null` for a fresh stream. */
   readonly lastSequence: number | null;
   /** Raw `Last-Event-ID` value that produced `lastSequence`, or `null`. */
@@ -521,7 +535,8 @@ function parseQueryInteger(
  * Bounds mirror the advertised policy: `limit` replays recent history,
  * `maxEvents` bounds a connection's frame budget, `heartbeatMs` paces
  * keep-alive comments, `timeoutMs` is either `0` (stay open) or a bounded
- * lifetime, `from`/`to` bound record timestamps and `type` narrows replay and
+ * lifetime, `queueLimit` caps queued frames, `queueMaxBytes` caps queued UTF-8
+ * bytes, `from`/`to` bound record timestamps and `type` narrows replay and
  * live delivery to selected kinds. A malformed resume marker is rejected
  * before the stream opens; a valid marker outside the retained window is
  * rejected during replay.
@@ -571,6 +586,20 @@ export function parseStorageEventStreamRequest(
     1,
     MAX_STORAGE_EVENT_STREAM_QUEUE_LIMIT,
   );
+  const queueMaxBytes = parseQueryInteger(
+    url,
+    'queueMaxBytes',
+    DEFAULT_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
+    0,
+    MAX_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
+  );
+  if (queueMaxBytes !== 0 && queueMaxBytes < MIN_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES) {
+    throw badQueryInteger(
+      'queueMaxBytes',
+      MIN_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
+      MAX_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
+    );
+  }
   let lastSequence: number | null = null;
   if (lastEventId !== undefined) {
     lastSequence = parseStorageEventId(lastEventId);
@@ -592,6 +621,7 @@ export function parseStorageEventStreamRequest(
     timeoutMs,
     maxEvents,
     queueLimit,
+    queueMaxBytes,
     lastSequence,
     lastEventId: lastEventId ?? null,
   });
@@ -716,15 +746,77 @@ function parseStoredEvent(raw: unknown, tenant: string): StorageEvent {
   return Object.freeze({ eventId, sequence, type, tenant, at, subjectId, summary });
 }
 
-function parseStoredDocument(
-  raw: unknown,
-  capacity: number,
-): Map<string, TenantEventState> {
+interface StoredStreamMetrics {
+  openedStreams: number;
+  maxEventsCloses: number;
+  timeoutCloses: number;
+  slowConsumerCloses: number;
+  disconnectCloses: number;
+  droppedFrames: number;
+  droppedBytes: number;
+}
+
+const ZERO_STREAM_METRICS: StoredStreamMetrics = Object.freeze({
+  openedStreams: 0,
+  maxEventsCloses: 0,
+  timeoutCloses: 0,
+  slowConsumerCloses: 0,
+  disconnectCloses: 0,
+  droppedFrames: 0,
+  droppedBytes: 0,
+});
+
+const STORED_STREAM_METRIC_KEYS = [
+  'openedStreams',
+  'maxEventsCloses',
+  'timeoutCloses',
+  'slowConsumerCloses',
+  'disconnectCloses',
+  'droppedFrames',
+  'droppedBytes',
+] as const;
+
+function parseStoredStreamMetrics(raw: unknown): StoredStreamMetrics {
+  if (!isPlainObject(raw)) throw corrupt('streamMetrics must be an object');
+  const parsed: StoredStreamMetrics = {
+    openedStreams: 0,
+    maxEventsCloses: 0,
+    timeoutCloses: 0,
+    slowConsumerCloses: 0,
+    disconnectCloses: 0,
+    droppedFrames: 0,
+    droppedBytes: 0,
+  };
+  for (const key of Object.keys(raw)) {
+    if (!(STORED_STREAM_METRIC_KEYS as readonly string[]).includes(key)) {
+      throw corrupt(`streamMetrics key ${JSON.stringify(key)} is unknown`);
+    }
+  }
+  for (const key of STORED_STREAM_METRIC_KEYS) {
+    const value = raw[key];
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      throw corrupt(`streamMetrics ${key} must be a non-negative safe integer`);
+    }
+    parsed[key] = value;
+  }
+  return parsed;
+}
+
+interface StoredDocument {
+  readonly tenants: Map<string, TenantEventState>;
+  readonly streamMetrics: StoredStreamMetrics;
+}
+
+function parseStoredDocument(raw: unknown, capacity: number): StoredDocument {
   if (!isPlainObject(raw)) throw corrupt('document must be an object');
   if (raw.schema !== STORAGE_EVENT_LOG_SCHEMA) {
     throw corrupt(`schema must be ${STORAGE_EVENT_LOG_SCHEMA}`);
   }
   if (!isPlainObject(raw.tenants)) throw corrupt('tenants must be an object');
+  const streamMetrics =
+    raw.streamMetrics === undefined
+      ? { ...ZERO_STREAM_METRICS }
+      : parseStoredStreamMetrics(raw.streamMetrics);
   const tenants = new Map<string, TenantEventState>();
   for (const [tenant, value] of Object.entries(raw.tenants)) {
     if (tenant.length === 0) throw corrupt('tenant name must be non-empty');
@@ -755,7 +847,7 @@ function parseStoredDocument(
       listeners: new Set(),
     });
   }
-  return tenants;
+  return { tenants, streamMetrics };
 }
 
 /**
@@ -775,6 +867,9 @@ function parseStoredDocument(
  * every append is written atomically (a private temporary file renamed into
  * place) and a failed write rolls the in-memory append and any expired-record
  * pruning back before the error is raised, so memory and disk never diverge.
+ * Cumulative stream counters are stored in the same document (without the
+ * ephemeral active-stream gauge, which returns to zero on load); a failed
+ * counter write never fails a stream and is retried by the next journal write.
  */
 export class StorageEventLog {
   readonly #capacity: number;
@@ -789,12 +884,7 @@ export class StorageEventLog {
   #pruneTimer: ReturnType<typeof setInterval> | null = null;
   readonly #streamMetrics = {
     activeStreams: 0,
-    openedStreams: 0,
-    maxEventsCloses: 0,
-    timeoutCloses: 0,
-    slowConsumerCloses: 0,
-    disconnectCloses: 0,
-    droppedFrames: 0,
+    ...ZERO_STREAM_METRICS,
   };
 
   constructor(options: StorageEventLogOptions = {}) {
@@ -929,7 +1019,9 @@ export class StorageEventLog {
     } catch {
       throw corrupt('document is not valid JSON');
     }
-    const storedTenants = [...parseStoredDocument(parsed, this.#capacity)];
+    const stored = parseStoredDocument(parsed, this.#capacity);
+    Object.assign(this.#streamMetrics, stored.streamMetrics);
+    const storedTenants = [...stored.tenants];
     const chronological = storedTenants
       .flatMap(([, state]) => state.events)
       .sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
@@ -952,9 +1044,10 @@ export class StorageEventLog {
       for (const [tenant, state] of this.#tenants) {
         tenants[tenant] = { latest: state.latest, events: state.events };
       }
+      const { activeStreams: _active, ...streamMetrics } = this.#streamMetrics;
       writeFileSync(
         temporary,
-        `${JSON.stringify({ schema: STORAGE_EVENT_LOG_SCHEMA, tenants })}\n`,
+        `${JSON.stringify({ schema: STORAGE_EVENT_LOG_SCHEMA, tenants, streamMetrics })}\n`,
         { encoding: 'utf8', mode: 0o600 },
       );
       renameSync(temporary, this.#file);
@@ -1327,9 +1420,10 @@ export class StorageEventLog {
     const metrics = this.#streamMetrics;
     metrics.openedStreams += 1;
     metrics.activeStreams += 1;
+    this.#persistMetrics();
     let finished = false;
     return {
-      finish: (reason, droppedFrames = 0) => {
+      finish: (reason, droppedFrames = 0, droppedBytes = 0) => {
         if (finished) return;
         finished = true;
         metrics.activeStreams -= 1;
@@ -1338,8 +1432,24 @@ export class StorageEventLog {
         else if (reason === 'slow_consumer') metrics.slowConsumerCloses += 1;
         else metrics.disconnectCloses += 1;
         metrics.droppedFrames += droppedFrames;
+        metrics.droppedBytes += droppedBytes;
+        this.#persistMetrics();
       },
     };
+  }
+
+  /**
+   * Write the current journal with stream counters. Accounting is
+   * observational: a failed write never fails or closes a stream, and the next
+   * successful journal write persists the full counter snapshot.
+   */
+  #persistMetrics(): void {
+    if (this.#file === null) return;
+    try {
+      this.#persist();
+    } catch {
+      // The next successful journal write retries the full snapshot.
+    }
   }
 
   /** Snapshot of stream lifetime counters for this journal. */
@@ -1366,7 +1476,9 @@ export class StorageEventLog {
  * lifetime or client disconnect ends it, and emit keep-alive comments between
  * events. Frames carry `id: storage-<n>` so clients resume with
  * `Last-Event-ID`; configured `type` and `from`/`to` filters apply to replay
- * and live delivery alike.
+ * and live delivery alike. A backpressured queue is bounded by both the
+ * queued-frame count and queued UTF-8 bytes: exceeding either closes the
+ * stream as `slow_consumer` and records the discarded frames and bytes.
  */
 export function pipeStorageEventStream(
   log: StorageEventLog,
@@ -1375,6 +1487,7 @@ export function pipeStorageEventStream(
   initial: readonly StorageEvent[],
   res: StorageEventStreamResponse,
 ): void {
+  const stream = log.beginStream();
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-store',
@@ -1382,15 +1495,15 @@ export function pipeStorageEventStream(
     'x-accel-buffering': 'no',
   });
   res.flushHeaders?.();
-  const stream = log.beginStream();
   let closed = false;
   let emitted = 0;
   let lastWritten = request.lastSequence ?? 0;
   let blocked = false;
+  let queuedBytes = 0;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
   let unsubscribe: (() => void) | null = null;
-  const queue: string[] = [];
+  const queue: Array<{ readonly frame: string; readonly bytes: number }> = [];
   const range = timeRangeOf(request.fromMs, request.toMs);
   const matches = (event: StorageEvent): boolean =>
     storageEventMatchesFilter(event, request.types, range, request.subject);
@@ -1415,7 +1528,8 @@ export function pipeStorageEventStream(
       blocked = false;
       while (!closed && queue.length > 0) {
         const next = queue.shift()!;
-        if (!res.write(next)) {
+        queuedBytes -= next.bytes;
+        if (!res.write(next.frame)) {
           blocked = true;
           armDrain();
           return;
@@ -1426,6 +1540,7 @@ export function pipeStorageEventStream(
   const finish = (
     reason: Exclude<StorageEventStreamCloseReason, 'disconnect'>,
     droppedFrames = 0,
+    droppedBytes = 0,
   ): void => {
     if (closed) return;
     closed = true;
@@ -1433,20 +1548,28 @@ export function pipeStorageEventStream(
     release();
     if (reason === 'slow_consumer') {
       queue.length = 0;
+      queuedBytes = 0;
     } else {
-      while (queue.length > 0) res.write(queue.shift()!);
+      while (queue.length > 0) res.write(queue.shift()!.frame);
+      queuedBytes = 0;
     }
-    stream.finish(reason, droppedFrames);
+    stream.finish(reason, droppedFrames, droppedBytes);
     res.write(`event: closed\ndata: ${JSON.stringify({ reason })}\n\n`);
     res.end();
   };
   const writeFrame = (frame: string): void => {
     if (blocked) {
-      if (queue.length >= request.queueLimit) {
-        finish('slow_consumer', queue.length + 1);
+      const bytes = Buffer.byteLength(frame, 'utf8');
+      const byteLimit = request.queueMaxBytes;
+      if (
+        queue.length >= request.queueLimit ||
+        (byteLimit > 0 && queuedBytes + bytes > byteLimit)
+      ) {
+        finish('slow_consumer', queue.length + 1, queuedBytes + bytes);
         return;
       }
-      queue.push(frame);
+      queue.push({ frame, bytes });
+      queuedBytes += bytes;
       return;
     }
     if (!res.write(frame)) {
@@ -1464,10 +1587,12 @@ export function pipeStorageEventStream(
     if (closed) return;
     closed = true;
     const dropped = queue.length;
+    const droppedBytes = queuedBytes;
     queue.length = 0;
+    queuedBytes = 0;
     clearTimers();
     release();
-    stream.finish('disconnect', dropped);
+    stream.finish('disconnect', dropped, droppedBytes);
   });
   unsubscribe = log.subscribe(tenant, (event) => {
     if (matches(event)) writeEvent(event);

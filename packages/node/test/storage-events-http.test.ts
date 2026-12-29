@@ -1409,6 +1409,7 @@ test('storage activity byte budget and stream metrics over HTTP', async () => {
       slowConsumerCloses: 0,
       disconnectCloses: 0,
       droppedFrames: 0,
+      droppedBytes: 0,
     });
     assertProblem(
       await call(server.base, 'GET', '/snapshots/events/metrics?verbose=1', undefined, headers),
@@ -1515,5 +1516,59 @@ test('storage activity config limits drive retention when server options are omi
     assert.equal(resultsOf(metrics)['openedStreams'], 0);
   } finally {
     await server.close();
+  }
+});
+
+test('storage activity stream byte bounds and metrics persist across HTTP restarts', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const root = mkdtempSync(join(tmpdir(), 'novadb-storage-events-metrics-http-'));
+  let server: TestServer | null = null;
+  try {
+    server = await startServer({ registry, root, keepRoot: true });
+    await createTable(server.base, 'orders');
+    await seedRows(server.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const headers = { 'x-nova-tenant': 'default' };
+    assertOk(
+      await call(server.base, 'POST', '/snapshots', {
+        table: 'orders',
+        lsn: await currentLsn(server.base, 'orders'),
+        chunks: 1,
+      }),
+    );
+    const stream = await fetch(
+      `${server.base}/snapshots/events?maxEvents=1&timeoutMs=5000&queueLimit=4&queueMaxBytes=4096`,
+      { headers },
+    );
+    assert.equal(stream.status, 200);
+    const frames = await readAllFrames(stream);
+    assert.equal(streamEvents(frames).length, 1);
+    assert.match(frames.at(-1)?.data ?? '', /"reason":"max_events"/);
+    for (const query of [
+      'queueMaxBytes=1',
+      'queueMaxBytes=255',
+      'queueMaxBytes=4194305',
+      'queueMaxBytes=abc',
+    ]) {
+      assertProblem(
+        await call(server.base, 'GET', `/snapshots/events?${query}`, undefined, headers),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+    }
+    await server.close();
+    server = null;
+    server = await startServer({ registry, root, keepRoot: true });
+    const metrics = await call(server.base, 'GET', '/snapshots/events/metrics', undefined, headers);
+    assertOk(metrics);
+    const results = resultsOf(metrics);
+    assert.equal(results['openedStreams'], 1);
+    assert.equal(results['activeStreams'], 0);
+    assert.equal(results['maxEventsCloses'], 1);
+    assert.equal(results['droppedFrames'], 0);
+    assert.equal(results['droppedBytes'], 0);
+  } finally {
+    if (server !== null) await server.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
