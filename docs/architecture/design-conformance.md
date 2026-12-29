@@ -12926,6 +12926,46 @@ document faces over committed ontology records, with an `ontology` startup block
   restore, protocol object-store multipart/conditional PUT, zstd/CDC benchmarks, the remaining D-O3 gates,
   real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm publication.
 
+## D-N7r corrections (stream queue byte bounds and persisted stream metrics)
+
+- **Scope.** `packages/node/src/http/storage-events.ts` adds `DEFAULT_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES`
+  (0), `MIN_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES` (256), `MAX_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES`
+  (4194304), the `queueMaxBytes` query parameter of `GET /snapshots/events`, `StorageEventStreamRequest.queueMaxBytes`,
+  `StorageEventLogMetrics.droppedBytes` and the optional `droppedBytes` argument of
+  `StorageEventStreamHandle.finish`. `index.ts` re-exports the new constants. Workbench `app.mjs` adds
+  `dropped bytes` to the metrics label and requests `queueLimit=64&queueMaxBytes=262144` for the live stream.
+- **Semantics and boundaries.** `queueMaxBytes` is `0` (default, frame-count bound only) or 256..4194304;
+  values 1..255, above the maximum or non-numeric answer 400 `E_VALIDATION_FAILED`. `pipeStorageEventStream`
+  records each queued frame with its UTF-8 byte length and closes as `slow_consumer` when the frame count
+  reaches `queueLimit` or the next frame would push queued bytes above `queueMaxBytes`; the discarded queued
+  frames, the overflowing frame and their bytes feed `droppedFrames` and `droppedBytes`, drain events release
+  queued bytes as frames flush, `max_events`/`timeout` closes flush the queue without counting drops, and
+  disconnect closures count queued frames and bytes once. The journal document carries `streamMetrics` with the
+  seven cumulative counters but not the transient `activeStreams` gauge; a load validates the object strictly
+  (unknown, missing, negative, fractional or non-numeric fields raise `E_STORAGE_EVENT_LOG_CORRUPT`), legacy
+  documents without it load zeros, and `activeStreams` restarts at zero. Counter writes are observational:
+  `beginStream()` and `finish()` persist the snapshot best-effort so a failed write never fails or closes a
+  stream, and the next successful journal write retries the full snapshot. The journal remains single-node,
+  un-replicated and without a cross-process writer lock; there is no wildcard/topic subject matching, no
+  durable job-id timeline, no config-level default for the queue byte bound and no measurement-side logic.
+- **Tests.** `storage-events.test.ts` reports 22 tests, adding byte-bounded queue overflow over queued frames,
+  single-frame overflow, drain byte release and `droppedBytes` accounting, plus stream counter persistence
+  across restarts, legacy zero defaults, a corrupt `streamMetrics` matrix and best-effort retry after a failed
+  write. `storage-events-http.test.ts` reports 9 tests, adding a real-server test for `queueMaxBytes`
+  validation, a bounded stream and metrics restored after a real restart. `workbench-storage-activity-browser.test.ts`
+  reports 1 real Chromium/axe test with the extended metrics label, zero axe violations and no page errors.
+  `npm run verify` exits 0 with **1963** tests (1962 pass, 1 `psql` skip, 0 fail), 191/191 files at or above 95
+  percent on all four dimensions (150 at 100 percent; `storage-events.ts` 100/100/100/100, `server.ts`
+  99.52/99.52/100/98.44), total lines 99.84 / statements 99.84 / functions 99.95 / branches 99.38 percent,
+  lint 460 modules clean, layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** The journal is still unreplicated across cluster nodes with no cross-process writer
+  lock, wildcard/topic subject matching and durable job ids remain open, and the queue byte bound has no
+  config-level server default. Cross-node nonce caching, KMS/HSM key custody, OIDC/SAML/SCIM directories,
+  multi-stage approvals, ticket/IM adapters, schedule editing, WAL archiving and point-in-time restore,
+  protocol object-store multipart/conditional PUT, zstd/CDC benchmarks, the remaining D-O3 gates,
+  real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm publication also
+  remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
