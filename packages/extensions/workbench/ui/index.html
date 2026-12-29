@@ -38,6 +38,50 @@
         <p id="storage-status" role="status" aria-live="polite" data-state="idle">Storage not loaded.</p>
         <div id="storage-error" role="alert" hidden></div>
         <p id="storage-summary" class="extensions-summary"></p>
+        <form id="storage-action-form" class="extensions-action-form" aria-labelledby="storage-action-heading" novalidate>
+          <h3 id="storage-action-heading">Run storage action</h3>
+          <div class="field">
+            <label for="storage-action-name">Action</label>
+            <select id="storage-action-name" name="action">
+              <option value="capture">capture</option>
+              <option value="restore">restore</option>
+              <option value="lock">lock</option>
+              <option value="create-schedule">create-schedule</option>
+              <option value="tick-schedules">tick-schedules</option>
+              <option value="apply-retention">apply-retention</option>
+              <option value="recycle">recycle</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="storage-action-table">Table</label>
+            <input id="storage-action-table" name="table" type="text" spellcheck="false" placeholder="orders">
+          </div>
+          <div class="field">
+            <label for="storage-action-snapshot">Snapshot</label>
+            <input id="storage-action-snapshot" name="snapshot" type="text" spellcheck="false" placeholder="s1">
+          </div>
+          <div class="field">
+            <label for="storage-action-target-lsn">Target LSN (optional)</label>
+            <input id="storage-action-target-lsn" name="targetLsn" type="text" inputmode="numeric" spellcheck="false" placeholder="point in time">
+          </div>
+          <div class="field">
+            <label for="storage-action-lock-seconds">Lock seconds</label>
+            <input id="storage-action-lock-seconds" name="lockSeconds" type="text" inputmode="numeric" spellcheck="false" value="3600">
+          </div>
+          <div class="field">
+            <label for="storage-action-interval-seconds">Interval seconds</label>
+            <input id="storage-action-interval-seconds" name="intervalSeconds" type="text" inputmode="numeric" spellcheck="false" value="3600">
+          </div>
+          <div class="field">
+            <label for="storage-action-keep-last">Keep last</label>
+            <input id="storage-action-keep-last" name="keepLast" type="text" inputmode="numeric" spellcheck="false" value="2">
+          </div>
+          <div class="field">
+            <label for="storage-action-max-age-seconds">Max age seconds (optional)</label>
+            <input id="storage-action-max-age-seconds" name="maxAgeSeconds" type="text" inputmode="numeric" spellcheck="false" placeholder="no age limit">
+          </div>
+          <button id="storage-action-submit" type="submit">Run storage action</button>
+        </form>
         <h3 id="storage-snapshots-heading">Active snapshots</h3>
         <div class="table-wrap" role="region" aria-labelledby="storage-snapshots-heading" tabindex="0">
           <table id="storage-snapshots" aria-labelledby="storage-snapshots-heading">
@@ -89,6 +133,17 @@
           </table>
         </div>
         <h3 id="storage-approvals-heading">Operation approvals</h3>
+        <div class="field">
+          <label for="storage-approval-state">Approval state</label>
+          <select id="storage-approval-state">
+            <option value="all">all</option>
+            <option value="pending">pending</option>
+            <option value="completed">completed</option>
+            <option value="failed">failed</option>
+            <option value="rejected">rejected</option>
+            <option value="expired">expired</option>
+          </select>
+        </div>
         <div class="field">
           <label for="storage-approval-reason">Decision reason (optional)</label>
           <input id="storage-approval-reason" type="text" maxlength="512" spellcheck="false">

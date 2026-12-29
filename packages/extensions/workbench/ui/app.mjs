@@ -15,6 +15,16 @@ const storageBackendsBodyEl = document.querySelector('#storage-backends-body');
 const storageApprovalsEl = document.querySelector('#storage-approvals');
 const storageApprovalReasonEl = document.querySelector('#storage-approval-reason');
 const storagePrincipalEl = document.querySelector('#storage-principal');
+const storageActionFormEl = document.querySelector('#storage-action-form');
+const storageActionNameEl = document.querySelector('#storage-action-name');
+const storageActionTableEl = document.querySelector('#storage-action-table');
+const storageActionSnapshotEl = document.querySelector('#storage-action-snapshot');
+const storageActionTargetLsnEl = document.querySelector('#storage-action-target-lsn');
+const storageActionLockSecondsEl = document.querySelector('#storage-action-lock-seconds');
+const storageActionIntervalEl = document.querySelector('#storage-action-interval-seconds');
+const storageActionKeepLastEl = document.querySelector('#storage-action-keep-last');
+const storageActionMaxAgeEl = document.querySelector('#storage-action-max-age-seconds');
+const storageApprovalStateEl = document.querySelector('#storage-approval-state');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
 const extensionsRefreshEl = document.querySelector('#extensions-refresh');
@@ -2050,10 +2060,14 @@ function renderStorage(results) {
 
 async function readStorageResults(tenant) {
   const headers = { 'x-nova-tenant': tenant };
+  const approvalState = storageApprovalStateEl.value;
   const responses = await Promise.all([
     fetch('/snapshots', { headers }),
     fetch('/snapshots/schedules', { headers }),
-    fetch('/snapshots/approvals?limit=50', { headers }),
+    fetch(
+      `/snapshots/approvals?state=${encodeURIComponent(approvalState)}&limit=50`,
+      { headers },
+    ),
     fetch('/admin/storage/backends', { headers }),
   ]);
   const payloads = await Promise.all(
@@ -2114,6 +2128,123 @@ async function decideSnapshotApproval(approvalId, decision) {
   } catch (error) {
     storageStatusEl.dataset.state = 'error';
     storageStatusEl.textContent = 'Storage approval failed.';
+    storageErrorEl.hidden = false;
+    storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+function requireStorageField(element, label) {
+  const value = element.value.trim();
+  if (value.length === 0) throw new Error(`${label} is required.`);
+  return value;
+}
+
+function parseStorageInteger(element, label, minimum) {
+  const raw = element.value.trim();
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new Error(`${label} must be an integer of at least ${String(minimum)}.`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < minimum) {
+    throw new Error(`${label} must be an integer of at least ${String(minimum)}.`);
+  }
+  return value;
+}
+
+function optionalStorageInteger(element, label, minimum) {
+  const raw = element.value.trim();
+  if (raw.length === 0) return null;
+  return parseStorageInteger(element, label, minimum);
+}
+
+function storageRetentionBody() {
+  const retention = { keepLast: parseStorageInteger(storageActionKeepLastEl, 'Keep last', 1) };
+  const maxAgeSeconds = optionalStorageInteger(storageActionMaxAgeEl, 'Max age seconds', 1);
+  if (maxAgeSeconds !== null) retention.maxAgeSeconds = maxAgeSeconds;
+  return retention;
+}
+
+async function storageActionRequest(tenant) {
+  const action = storageActionNameEl.value;
+  if (action === 'recycle') return { action, path: '/snapshots/recycle', body: {} };
+  if (action === 'tick-schedules') {
+    return { action, path: '/snapshots/schedules/tick', body: {} };
+  }
+  if (action === 'capture') {
+    const table = requireStorageField(storageActionTableEl, 'Table');
+    const response = await fetch(`/tables/${encodeURIComponent(table)}`, {
+      headers: { 'x-nova-tenant': tenant },
+    });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(`${payload.code}: ${payload.detail ?? payload.title}`);
+    const lsn = payload.applied;
+    if (typeof lsn !== 'number') throw new Error('Table response did not report an applied LSN.');
+    return { action, path: '/snapshots', body: { table, lsn, chunks: 1 } };
+  }
+  if (action === 'restore') {
+    const snapshot = requireStorageField(storageActionSnapshotEl, 'Snapshot');
+    const targetLsn = optionalStorageInteger(storageActionTargetLsnEl, 'Target LSN', 0);
+    return {
+      action,
+      path: `/snapshots/${encodeURIComponent(snapshot)}/restore`,
+      body: targetLsn === null ? {} : { targetLsn },
+    };
+  }
+  if (action === 'lock') {
+    const snapshot = requireStorageField(storageActionSnapshotEl, 'Snapshot');
+    const seconds = parseStorageInteger(storageActionLockSecondsEl, 'Lock seconds', 1);
+    return {
+      action,
+      path: `/snapshots/${encodeURIComponent(snapshot)}/lock`,
+      body: { seconds },
+    };
+  }
+  if (action === 'create-schedule') {
+    const table = requireStorageField(storageActionTableEl, 'Table');
+    const intervalSeconds = parseStorageInteger(storageActionIntervalEl, 'Interval seconds', 1);
+    return {
+      action,
+      path: '/snapshots/schedules',
+      body: { table, intervalSeconds, retention: storageRetentionBody() },
+    };
+  }
+  if (action === 'apply-retention') {
+    const table = requireStorageField(storageActionTableEl, 'Table');
+    return {
+      action,
+      path: '/snapshots/retention',
+      body: { table, retention: storageRetentionBody() },
+    };
+  }
+  throw new Error(`Unsupported storage action ${action}.`);
+}
+
+async function runStorageAction(event) {
+  event.preventDefault();
+  storageErrorEl.hidden = true;
+  storageErrorEl.textContent = '';
+  storageStatusEl.dataset.state = 'loading';
+  storageStatusEl.textContent = 'Submitting storage action...';
+  try {
+    const tenant = tenantEl.value.trim() || 'default';
+    const request = await storageActionRequest(tenant);
+    const response = await fetch(request.path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-nova-tenant': tenant },
+      body: JSON.stringify(request.body),
+    });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(`${payload.code}: ${payload.detail ?? payload.title}`);
+    const approval = payload.results?.approval;
+    await loadStorage();
+    storageStatusEl.dataset.state = 'ready';
+    storageStatusEl.textContent =
+      response.status === 202 && approval !== undefined
+        ? `Approval requested: ${approval.approvalId}.`
+        : `Storage action ${request.action} completed.`;
+  } catch (error) {
+    storageStatusEl.dataset.state = 'error';
+    storageStatusEl.textContent = 'Storage action failed.';
     storageErrorEl.hidden = false;
     storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
   }
@@ -2510,6 +2641,10 @@ layoutFormEl.addEventListener('submit', runLayout);
 viewFormEl.addEventListener('submit', runView);
 extensionsRefreshEl.addEventListener('click', loadExtensions);
 storageRefreshEl.addEventListener('click', loadStorage);
+storageActionFormEl.addEventListener('submit', runStorageAction);
+storageApprovalStateEl.addEventListener('change', () => {
+  void loadStorage();
+});
 storageApprovalsEl.addEventListener('click', (event) => {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;

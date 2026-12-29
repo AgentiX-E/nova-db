@@ -151,6 +151,223 @@ async function createSnapshot(base: string, tenant: string): Promise<string> {
   return snapshotId as string;
 }
 
+test('workbench storage actions capture restore lock retain and request gated recycle', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const ts = await startServer({
+    registry,
+    approvals: { operations: ['recycle'], approvers: ['ops@team'] },
+  });
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    await createTable(ts.base, 'default');
+    const first = await call(ts.base, 'POST', '/tables/orders/items', {
+      items: [{ op: 'PUT', key: { partitionKey: 'a' }, value: { n: 1 } }],
+    });
+    assert.equal(first.status, 200, JSON.stringify(first.json));
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('#storage-status[data-state="ready"]');
+    const runAxe = await attachAxe(page);
+
+    const runAction = async (action: string): Promise<void> => {
+      await page.selectOption('#storage-action-name', action);
+      await page.click('#storage-action-submit');
+    };
+    const waitReady = async (message: string | RegExp): Promise<void> => {
+      if (typeof message === 'string') {
+        await page.waitForFunction(
+          (expected: string) => {
+            const scope = globalThis as unknown as {
+              document: { querySelector(selector: string): { textContent: string | null } | null };
+            };
+            return scope.document.querySelector('#storage-status')?.textContent === expected;
+          },
+          message,
+        );
+        return;
+      }
+      await page.waitForFunction(
+        (source: string) => {
+          const scope = globalThis as unknown as {
+            document: { querySelector(selector: string): { textContent: string | null } | null };
+          };
+          return new RegExp(source).test(
+            scope.document.querySelector('#storage-status')?.textContent ?? '',
+          );
+        },
+        message.source,
+      );
+    };
+
+    await runAction('capture');
+    await waitReady('Storage action failed.');
+    assert.match(
+      (await page.locator('#storage-error').textContent()) ?? '',
+      /Table is required\./,
+    );
+
+    await page.fill('#storage-action-table', 'orders');
+    await runAction('capture');
+    await waitReady('Storage action capture completed.');
+    assert.match(
+      (await page.locator('#storage-snapshots-body').textContent()) ?? '',
+      /s1[\s\S]*orders/,
+    );
+
+    await page.fill('#storage-action-lock-seconds', 'abc');
+    await page.fill('#storage-action-snapshot', 's1');
+    await runAction('lock');
+    await waitReady('Storage action failed.');
+    assert.match(
+      (await page.locator('#storage-error').textContent()) ?? '',
+      /Lock seconds must be an integer of at least 1\./,
+    );
+    await page.fill('#storage-action-lock-seconds', '3600');
+    await runAction('lock');
+    await waitReady('Storage action lock completed.');
+    const locked = await call(ts.base, 'GET', '/snapshots');
+    const lockedDescriptor = (resultsOf(locked)['snapshots'] as Record<string, unknown>[])[0];
+    assert.equal(typeof lockedDescriptor?.['lockedUntil'], 'string');
+
+    const second = await call(ts.base, 'POST', '/tables/orders/items', {
+      items: [{ op: 'PUT', key: { partitionKey: 'b' }, value: { n: 2 } }],
+    });
+    assert.equal(second.status, 200, JSON.stringify(second.json));
+    const targetLsn = second.json?.['applied'];
+    assert.equal(typeof targetLsn, 'number');
+    await page.fill('#storage-action-target-lsn', String(targetLsn));
+    await runAction('restore');
+    await waitReady('Storage action restore completed.');
+    const replayed = await call(ts.base, 'GET', '/tables/orders/items?limit=100');
+    const replayedRows = resultsOf(replayed)['rows'] as Record<string, unknown>[];
+    assert.deepEqual(
+      replayedRows.map((row) => (row['key'] as Record<string, unknown>)['partitionKey']),
+      ['a', 'b'],
+    );
+
+    await page.fill('#storage-action-target-lsn', '');
+    await runAction('restore');
+    await waitReady('Storage action restore completed.');
+    const verbatim = await call(ts.base, 'GET', '/tables/orders/items?limit=100');
+    const verbatimRows = resultsOf(verbatim)['rows'] as Record<string, unknown>[];
+    assert.deepEqual(
+      verbatimRows.map((row) => (row['key'] as Record<string, unknown>)['partitionKey']),
+      ['a'],
+    );
+
+    await page.fill('#storage-action-interval-seconds', '1800');
+    await page.fill('#storage-action-keep-last', '3');
+    await page.fill('#storage-action-max-age-seconds', '86400');
+    await runAction('create-schedule');
+    await waitReady('Storage action create-schedule completed.');
+    assert.match(
+      (await page.locator('#storage-schedules-body').textContent()) ?? '',
+      /c1[\s\S]*orders[\s\S]*1800[\s\S]*3[\s\S]*86400/,
+    );
+
+    await runAction('tick-schedules');
+    await waitReady('Storage action tick-schedules completed.');
+
+    await page.fill('#storage-action-max-age-seconds', '');
+    await runAction('apply-retention');
+    await waitReady('Storage action apply-retention completed.');
+
+    await runAction('recycle');
+    await waitReady(/^Approval requested: a[0-9]+\.$/);
+    const approvalText = (await page.locator('#storage-approvals').textContent()) ?? '';
+    assert.match(approvalText, /recycle tenant snapshots[\s\S]*pending/);
+    assert.match((await page.locator('#storage-summary').textContent()) ?? '', /1 pending/);
+
+    await page.fill('#storage-principal', 'ops@team');
+    const approve = page.locator('button[data-snapshot-decision="approve"]').first();
+    await approve.click();
+    await waitReady('Storage observed: 1 active snapshots, 1 schedules, 1 approvals.');
+    const approvalsAfter = await call(ts.base, 'GET', '/snapshots/approvals');
+    const decided = (resultsOf(approvalsAfter)['approvals'] as Record<string, unknown>[])[0];
+    assert.equal(decided?.['state'], 'completed');
+    assert.equal(decided?.['decidedBy'], 'ops@team');
+
+    const requested = await call(ts.base, 'POST', '/snapshots/recycle');
+    assert.equal(requested.status, 202, JSON.stringify(requested.json));
+    await page.selectOption('#storage-approval-state', 'pending');
+    await page.waitForFunction(
+      () => {
+        const scope = globalThis as unknown as {
+          document: { querySelector(selector: string): { textContent: string | null } | null };
+        };
+        const status = scope.document.querySelector('#storage-status')?.textContent ?? '';
+        const approvals = scope.document.querySelector('#storage-approvals')?.textContent ?? '';
+        return status.includes('1 approvals') && approvals.includes('pending') && !approvals.includes('completed');
+      },
+    );
+    await page.selectOption('#storage-approval-state', 'completed');
+    await page.waitForFunction(
+      () => {
+        const scope = globalThis as unknown as {
+          document: { querySelector(selector: string): { textContent: string | null } | null };
+        };
+        const approvals = scope.document.querySelector('#storage-approvals')?.textContent ?? '';
+        return approvals.includes('completed') && !approvals.includes('pending');
+      },
+    );
+    await page.selectOption('#storage-approval-state', 'rejected');
+    await page.waitForFunction(
+      () => {
+        const scope = globalThis as unknown as {
+          document: { querySelector(selector: string): { textContent: string | null } | null };
+        };
+        return (scope.document.querySelector('#storage-approvals')?.textContent ?? '').includes(
+          'No snapshot approvals.',
+        );
+      },
+    );
+    await page.selectOption('#storage-approval-state', 'all');
+    await page.waitForFunction(
+      () => {
+        const scope = globalThis as unknown as {
+          document: { querySelector(selector: string): { textContent: string | null } | null };
+        };
+        const status = scope.document.querySelector('#storage-status')?.textContent ?? '';
+        return status.includes('2 approvals');
+      },
+    );
+
+    await page.setViewportSize({ width: 420, height: 900 });
+    const mobileScrollWidth = await page.evaluate(() => {
+      const doc = (
+        globalThis as unknown as {
+          document: { documentElement: { scrollWidth: number } };
+        }
+      ).document;
+      return doc.documentElement.scrollWidth;
+    });
+    assert.ok(mobileScrollWidth <= 420, `storage panel overflows the 420px viewport: ${mobileScrollWidth}`);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    assert.deepEqual(await runAxe(), []);
+
+    await page.fill('#storage-action-table', '');
+    await runAction('capture');
+    await waitReady('Storage action failed.');
+    assert.match(
+      (await page.locator('#storage-error').textContent()) ?? '',
+      /Table is required\./,
+    );
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await ts.close();
+  }
+});
+
 test('workbench storage panel observes storage state and gates snapshot deletion through approval', async () => {
   const inner = new InMemoryStorageBackend();
   const registry = new ObjectStoreRegistry([registration(inner)]);
