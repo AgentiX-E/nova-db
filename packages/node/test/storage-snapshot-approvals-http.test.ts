@@ -15,6 +15,10 @@ import {
   type ObjectStoreBackendRegistration,
 } from '../src/http/storage-registry.ts';
 import { SNAPSHOT_APPROVALS_FILE, type SnapshotApprovalsOptions } from '../src/http/storage-snapshot-approvals.ts';
+import {
+  SNAPSHOT_APPROVAL_OUTBOX_FILE,
+  type SnapshotApprovalOutboxEntry,
+} from '../src/http/storage-snapshot-approval-outbox.ts';
 
 const BASE_MS = Date.parse('2026-12-29T00:00:00.000Z');
 
@@ -1332,5 +1336,426 @@ test('snapshot approval listing supports operation search and cursor pagination'
     );
   } finally {
     await started.close();
+  }
+});
+
+interface FlakyWebhook {
+  readonly url: string;
+  readonly received: WebhookRecord[];
+  setStatus(status: number): void;
+  close(): Promise<void>;
+}
+
+async function startFlakyWebhook(status: number): Promise<FlakyWebhook> {
+  const received: WebhookRecord[] = [];
+  let current = status;
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      received.push({ headers: req.headers, body: Buffer.concat(chunks).toString('utf8') });
+      res.writeHead(current).end(current === 200 ? 'ok' : 'failed');
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address !== null && typeof address === 'object');
+  return {
+    url: `http://127.0.0.1:${String(address.port)}/webhook`,
+    received,
+    setStatus(next: number): void {
+      current = next;
+    },
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+function outboxDeliveriesOf(result: HttpResult): SnapshotApprovalOutboxEntry[] {
+  return resultsOf(result)['deliveries'] as SnapshotApprovalOutboxEntry[];
+}
+
+test('snapshot approval outbox retries dead-letters replays and pages deliveries', async () => {
+  const hook = await startFlakyWebhook(200);
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  let clockMs = BASE_MS;
+  const clock = (): number => clockMs;
+  const started = await startServer({
+    registry,
+    clock,
+    approvals: {
+      operations: ['recycle'],
+      notify: { url: hook.url, timeoutMs: 2_000, maxAttempts: 1 },
+      outbox: { maxAttempts: 2, retryBaseMs: 1_000, retryMaxDelayMs: 5_000 },
+      now: clock,
+    },
+  });
+  try {
+    const first = await call(started.base, 'POST', '/snapshots/recycle', {});
+    assertOk(first, 202);
+    const firstNotification = asRecord(resultsOf(first)['notification']);
+    assert.equal(firstNotification['event'], 'requested');
+    assert.equal(firstNotification['delivered'], true);
+    assert.equal(firstNotification['attempts'], 1);
+    assert.equal(firstNotification['status'], 200);
+    assert.equal(hook.received.length, 1);
+    const firstDigest = hook.received[0]!.headers['x-nova-delivery'];
+    assert.match(String(firstDigest), /^[0-9a-f]{64}$/);
+
+    const listed = await call(started.base, 'GET', '/snapshots/approvals/outbox');
+    assertOk(listed);
+    const firstPage = outboxDeliveriesOf(listed);
+    assert.equal(firstPage.length, 1);
+    assert.equal(firstPage[0]!.deliveryId, 'd1');
+    assert.equal(firstPage[0]!.approvalId, 'a1');
+    assert.equal(firstPage[0]!.event, 'requested');
+    assert.equal(firstPage[0]!.state, 'delivered');
+    assert.equal(firstPage[0]!.attempts, 1);
+    assert.equal(firstPage[0]!.digest, firstDigest);
+    assert.equal(firstPage[0]!.deliveredAt, new Date(BASE_MS).toISOString());
+    assert.equal(resultsOf(listed)['nextBefore'], null);
+
+    hook.setStatus(500);
+    const second = await call(started.base, 'POST', '/snapshots/recycle', {});
+    assertOk(second, 202);
+    const secondNotification = asRecord(resultsOf(second)['notification']);
+    assert.equal(secondNotification['event'], 'requested');
+    assert.equal(secondNotification['delivered'], false);
+    assert.equal(secondNotification['status'], 500);
+    assert.equal(secondNotification['error'], 'HTTP 500');
+    assert.equal(approvalOf(second)['approvalId'], 'a2');
+    const pending = await call(started.base, 'GET', '/snapshots/approvals/outbox?state=pending');
+    assertOk(pending);
+    const pendingList = outboxDeliveriesOf(pending);
+    assert.equal(pendingList.length, 1);
+    assert.equal(pendingList[0]!.deliveryId, 'd2');
+    assert.equal(pendingList[0]!.attempts, 1);
+    assert.equal(pendingList[0]!.nextAttemptAt, new Date(BASE_MS + 1_000).toISOString());
+    assert.equal(pendingList[0]!.lastError, 'HTTP 500');
+    const failedDigest = hook.received[1]!.headers['x-nova-delivery'];
+    assert.equal(pendingList[0]!.digest, failedDigest);
+
+    const paged = await call(started.base, 'GET', '/snapshots/approvals/outbox?limit=1');
+    assertOk(paged);
+    assert.deepEqual(outboxDeliveriesOf(paged).map((entry) => entry.deliveryId), ['d2']);
+    assert.equal(resultsOf(paged)['nextBefore'], 'd2');
+    const older = await call(started.base, 'GET', '/snapshots/approvals/outbox?limit=5&before=d2');
+    assertOk(older);
+    assert.deepEqual(outboxDeliveriesOf(older).map((entry) => entry.deliveryId), ['d1']);
+    assert.equal(resultsOf(older)['nextBefore'], null);
+
+    const earlyFlush = await call(started.base, 'POST', '/snapshots/approvals/outbox/flush', {});
+    assertOk(earlyFlush);
+    assert.deepEqual(resultsOf(earlyFlush), { attempted: 0, delivered: 0, retried: 0, dead: 0 });
+    clockMs = BASE_MS + 1_000;
+    hook.setStatus(200);
+    const flushed = await call(started.base, 'POST', '/snapshots/approvals/outbox/flush', {});
+    assertOk(flushed);
+    assert.deepEqual(resultsOf(flushed), { attempted: 1, delivered: 1, retried: 0, dead: 0 });
+    assert.equal(hook.received.length, 3);
+    assert.equal(hook.received[2]!.headers['x-nova-delivery'], failedDigest);
+    assert.equal(hook.received[2]!.body, hook.received[1]!.body);
+    const deliveredSecond = await call(started.base, 'GET', '/snapshots/approvals/outbox?state=delivered');
+    assertOk(deliveredSecond);
+    const deliveredList = outboxDeliveriesOf(deliveredSecond);
+    assert.deepEqual(deliveredList.map((entry) => entry.deliveryId), ['d1', 'd2']);
+    assert.equal(deliveredList[1]!.attempts, 2);
+    assert.equal(deliveredList[1]!.deliveredAt, new Date(BASE_MS + 1_000).toISOString());
+
+    hook.setStatus(503);
+    const third = await call(started.base, 'POST', '/snapshots/recycle', {});
+    assertOk(third, 202);
+    assert.equal(approvalOf(third)['approvalId'], 'a3');
+    clockMs = BASE_MS + 2_000;
+    const deadFlush = await call(started.base, 'POST', '/snapshots/approvals/outbox/flush', {});
+    assertOk(deadFlush);
+    assert.deepEqual(resultsOf(deadFlush), { attempted: 1, delivered: 0, retried: 0, dead: 1 });
+    const deadListed = await call(started.base, 'GET', '/snapshots/approvals/outbox?state=dead');
+    assertOk(deadListed);
+    const deadEntries = outboxDeliveriesOf(deadListed);
+    assert.equal(deadEntries.length, 1);
+    assert.equal(deadEntries[0]!.deliveryId, 'd3');
+    assert.equal(deadEntries[0]!.attempts, 2);
+    assert.equal(deadEntries[0]!.state, 'dead');
+    assert.equal(deadEntries[0]!.lastStatus, 503);
+    assert.equal(deadEntries[0]!.lastError, 'HTTP 503');
+    assert.equal(deadEntries[0]!.nextAttemptAt, null);
+
+    hook.setStatus(200);
+    const deadDigest = hook.received[hook.received.length - 1]!.headers['x-nova-delivery'];
+    const deadBody = hook.received[hook.received.length - 1]!.body;
+    const replayed = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/outbox/d3/replay',
+      {},
+    );
+    assertOk(replayed);
+    const replayResults = resultsOf(replayed);
+    const replayedDelivery = asRecord(replayResults['delivery']);
+    assert.equal(replayedDelivery['deliveryId'], 'd3');
+    assert.equal(replayedDelivery['state'], 'delivered');
+    assert.equal(replayedDelivery['attempts'], 1);
+    assert.equal(asRecord(replayResults['notification'])['delivered'], true);
+    const replayRequest = hook.received[hook.received.length - 1]!;
+    assert.equal(replayRequest.headers['x-nova-delivery'], deadDigest);
+    assert.equal(replayRequest.body, deadBody);
+
+    const replayAgain = await call(started.base, 'POST', '/snapshots/approvals/outbox/d3/replay', {});
+    assertOk(replayAgain);
+    assert.equal(asRecord(resultsOf(replayAgain)['delivery'])['state'], 'delivered');
+
+    hook.setStatus(500);
+    const fourth = await call(started.base, 'POST', '/snapshots/recycle', {});
+    assertOk(fourth, 202);
+    assert.equal(approvalOf(fourth)['approvalId'], 'a4');
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/approvals/outbox/d4/replay', {}),
+      409,
+      'E_SNAPSHOT_APPROVAL_OUTBOX_STATE',
+    );
+
+    await createTenant(started.base, 'other');
+    const otherList = await call(started.base, 'GET', '/snapshots/approvals/outbox', undefined, {
+      'x-nova-tenant': 'other',
+    });
+    assertOk(otherList);
+    assert.deepEqual(outboxDeliveriesOf(otherList), []);
+    const otherFlush = await call(
+      started.base,
+      'POST',
+      '/snapshots/approvals/outbox/flush',
+      {},
+      { 'x-nova-tenant': 'other' },
+    );
+    assertOk(otherFlush);
+    assert.deepEqual(resultsOf(otherFlush), { attempted: 0, delivered: 0, retried: 0, dead: 0 });
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/approvals/outbox/d4/replay', {}, {
+        'x-nova-tenant': 'other',
+      }),
+      404,
+      'E_NOT_FOUND',
+    );
+    clockMs = BASE_MS + 3_000;
+    hook.setStatus(200);
+    const defaultFlush = await call(started.base, 'POST', '/snapshots/approvals/outbox/flush', {});
+    assertOk(defaultFlush);
+    assert.deepEqual(resultsOf(defaultFlush), { attempted: 1, delivered: 1, retried: 0, dead: 0 });
+
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/approvals/outbox?state=bogus'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/approvals/outbox?limit=0'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/approvals/outbox?limit=257'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/approvals/outbox?limit=abc'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/approvals/outbox?before=x1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/approvals/outbox?q=requested'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/approvals/outbox/flush?dry=1', {}),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/approvals/outbox/flush', { dry: true }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/approvals/outbox/x1/replay', {}),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/approvals/outbox/d99/replay', {}),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/approvals/outbox/d3/replay', { extra: 1 }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/approvals/outbox/d3/replay?force=1', {}),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+  } finally {
+    await started.close();
+    await hook.close();
+  }
+});
+
+test('snapshot approval outbox endpoints stay inert without the outbox policy', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const plain = await startServer({ registry });
+  try {
+    const listed = await call(plain.base, 'GET', '/snapshots/approvals/outbox');
+    assertOk(listed);
+    assert.deepEqual(resultsOf(listed), { deliveries: [], nextBefore: null });
+    const flushed = await call(plain.base, 'POST', '/snapshots/approvals/outbox/flush', {});
+    assertOk(flushed);
+    assert.deepEqual(resultsOf(flushed), { attempted: 0, delivered: 0, retried: 0, dead: 0 });
+    assertProblem(
+      await call(plain.base, 'POST', '/snapshots/approvals/outbox/d1/replay', {}),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(plain.base, 'POST', '/snapshots/approvals/outbox/x1/replay', {}),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(plain.base, 'GET', '/snapshots/approvals/outbox?state=bogus'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(plain.base, 'POST', '/snapshots/approvals/outbox/flush', { dry: true }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(plain.base, 'GET', '/snapshots/approvals/outbox?limit=0'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+  } finally {
+    await plain.close();
+  }
+
+  const hook = await startWebhook(200);
+  const registryInline = new ObjectStoreRegistry([registration(new InMemoryStorageBackend())]);
+  const inline = await startServer({
+    registry: registryInline,
+    approvals: {
+      operations: ['recycle'],
+      notify: { url: hook.url, timeoutMs: 2_000, maxAttempts: 1 },
+    },
+  });
+  try {
+    const gated = await call(inline.base, 'POST', '/snapshots/recycle', {});
+    assertOk(gated, 202);
+    assert.equal(approvalOf(gated)['approvalId'], 'a1');
+    assert.equal(asRecord(resultsOf(gated)['notification'])['delivered'], true);
+    assert.equal(hook.received.length, 1);
+    const listed = await call(inline.base, 'GET', '/snapshots/approvals/outbox');
+    assertOk(listed);
+    assert.deepEqual(outboxDeliveriesOf(listed), []);
+    const flushed = await call(inline.base, 'POST', '/snapshots/approvals/outbox/flush', {});
+    assertOk(flushed);
+    assert.deepEqual(resultsOf(flushed), { attempted: 0, delivered: 0, retried: 0, dead: 0 });
+    assertProblem(
+      await call(inline.base, 'POST', '/snapshots/approvals/outbox/d1/replay', {}),
+      404,
+      'E_NOT_FOUND',
+    );
+  } finally {
+    await inline.close();
+    await hook.close();
+  }
+});
+
+test('snapshot approval outbox write failures keep approvals working and retries survive restart', async () => {
+  const hook = await startFlakyWebhook(500);
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const root = mkdtempSync(join(tmpdir(), 'novadb-snapshot-approvals-outbox-'));
+  let clockMs = BASE_MS;
+  const clock = (): number => clockMs;
+  const approvals: SnapshotApprovalsOptions = {
+    operations: ['recycle'],
+    notify: { url: hook.url, timeoutMs: 2_000, maxAttempts: 1 },
+    outbox: { maxAttempts: 2, retryBaseMs: 1_000, retryMaxDelayMs: 5_000 },
+    now: clock,
+  };
+  let started: TestServer | null = null;
+  try {
+    started = await startServer({ registry, root, clock, approvals, keep: true });
+    mkdirSync(join(root, `${SNAPSHOT_APPROVAL_OUTBOX_FILE}.tmp`));
+    const blocked = await call(started.base, 'POST', '/snapshots/recycle', {});
+    assertOk(blocked, 202);
+    assert.equal(approvalOf(blocked)['approvalId'], 'a1');
+    const blockedNotification = asRecord(resultsOf(blocked)['notification']);
+    assert.equal(blockedNotification['event'], 'requested');
+    assert.equal(blockedNotification['delivered'], false);
+    assert.equal(blockedNotification['attempts'], 0);
+    assert.equal(blockedNotification['status'], null);
+    assert.match(String(blockedNotification['error']), /outbox state could not be persisted/);
+    assert.equal(hook.received.length, 0);
+    const emptyOutbox = await call(started.base, 'GET', '/snapshots/approvals/outbox');
+    assertOk(emptyOutbox);
+    assert.deepEqual(outboxDeliveriesOf(emptyOutbox), []);
+    assert.equal(approvalOf(await call(started.base, 'GET', '/snapshots/approvals/a1'))['state'], 'pending');
+    rmSync(join(root, `${SNAPSHOT_APPROVAL_OUTBOX_FILE}.tmp`), { recursive: true, force: true });
+
+    const gated = await call(started.base, 'POST', '/snapshots/recycle', {});
+    assertOk(gated, 202);
+    assert.equal(approvalOf(gated)['approvalId'], 'a2');
+    const pendingNotification = asRecord(resultsOf(gated)['notification']);
+    assert.equal(pendingNotification['delivered'], false);
+    assert.equal(pendingNotification['attempts'], 1);
+    assert.equal(pendingNotification['status'], 500);
+    const pendingList = await call(started.base, 'GET', '/snapshots/approvals/outbox?state=pending');
+    assertOk(pendingList);
+    const pendingEntries = outboxDeliveriesOf(pendingList);
+    assert.equal(pendingEntries.length, 1);
+    assert.equal(pendingEntries[0]!.deliveryId, 'd1');
+    assert.equal(pendingEntries[0]!.approvalId, 'a2');
+    assert.equal(pendingEntries[0]!.attempts, 1);
+    assert.equal(pendingEntries[0]!.nextAttemptAt, new Date(BASE_MS + 1_000).toISOString());
+    await started.closeKeep();
+    started = null;
+
+    clockMs = BASE_MS + 1_000;
+    hook.setStatus(200);
+    started = await startServer({ registry, root, clock, approvals, keep: true });
+    const reloaded = await call(started.base, 'GET', '/snapshots/approvals/outbox');
+    assertOk(reloaded);
+    assert.deepEqual(outboxDeliveriesOf(reloaded).map((entry) => entry.deliveryId), ['d1']);
+    const flushed = await call(started.base, 'POST', '/snapshots/approvals/outbox/flush', {});
+    assertOk(flushed);
+    assert.deepEqual(resultsOf(flushed), { attempted: 1, delivered: 1, retried: 0, dead: 0 });
+    assert.equal(hook.received.length, 2);
+    assert.equal(hook.received[1]!.headers['x-nova-delivery'], hook.received[0]!.headers['x-nova-delivery']);
+    assert.equal(hook.received[1]!.body, hook.received[0]!.body);
+    const after = await call(started.base, 'GET', '/snapshots/approvals/outbox?state=delivered');
+    assertOk(after);
+    assert.equal(outboxDeliveriesOf(after)[0]!.attempts, 2);
+    await started.closeKeep();
+    started = null;
+  } finally {
+    if (started !== null) await started.closeKeep().catch(() => undefined);
+    await hook.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

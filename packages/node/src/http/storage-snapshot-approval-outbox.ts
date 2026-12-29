@@ -1,0 +1,912 @@
+/**
+ * Durable webhook outbox for snapshot approval notifications.
+ *
+ * When a deployment configures `snapshotApprovals.notify` together with
+ * `snapshotApprovals.outbox`, every approval lifecycle event is first written
+ * to `dataDir/snapshot-approval-outbox.json` as a pending delivery holding the
+ * exact canonical webhook body and its SHA-256 delivery digest. The first
+ * attempt runs immediately; a failed attempt leaves the entry pending with an
+ * exponentially growing `nextAttemptAt` until the configured attempt budget is
+ * spent, at which point the entry becomes a dead letter. Because the body and
+ * digest are stored once and replayed verbatim, retries and manual replays
+ * keep the same `x-nova-delivery` identity, so a receiver can deduplicate.
+ *
+ * The outbox keeps insertion order by delivery sequence (`d<number>`). When it
+ * reaches its entry cap the oldest entry is evicted so approval decisions are
+ * never blocked by delivery bookkeeping. Every mutation is written through an
+ * atomically replaced JSON document (mode `0600`) before memory changes, so a
+ * failed write rolls the in-memory change back and a restart keeps pending
+ * retries, dead letters and their attempt history. A malformed or unreadable
+ * file fails construction instead of silently forgetting undelivered events.
+ */
+import { createHmac } from 'node:crypto';
+import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { canonicalJson, isPlainObject } from '../envelope.ts';
+import { NovaError } from '../errors.ts';
+import {
+  SNAPSHOT_APPROVAL_ID_PATTERN,
+  SNAPSHOT_APPROVAL_NOTIFY_DELIVERY_HEADER,
+  SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER,
+  SNAPSHOT_APPROVAL_NOTIFY_EVENTS,
+  SNAPSHOT_APPROVAL_NOTIFY_SIGNATURE_HEADER,
+  buildSnapshotApprovalWebhookPayload,
+  snapshotApprovalFailure,
+  type ResolvedSnapshotApprovalNotifyOptions,
+  type ResolvedSnapshotApprovalOutboxOptions,
+  type SnapshotApprovalNotification,
+  type SnapshotApprovalNotifyEvent,
+  type SnapshotApprovalRecord,
+} from './storage-snapshot-approvals.ts';
+
+/** Metadata file written under the data directory. */
+export const SNAPSHOT_APPROVAL_OUTBOX_FILE = 'snapshot-approval-outbox.json';
+
+/** Schema version written to the outbox document. */
+export const SNAPSHOT_APPROVAL_OUTBOX_SCHEMA = 1;
+
+/** Upper bound on outbox entries kept in one ledger. */
+export const MAX_SNAPSHOT_APPROVAL_OUTBOX_ENTRIES = 256;
+
+/** Outbox delivery states. */
+export const SNAPSHOT_APPROVAL_OUTBOX_STATES = Object.freeze([
+  'pending',
+  'delivered',
+  'dead',
+] as const);
+
+/** State filters accepted by outbox listings. */
+export const SNAPSHOT_APPROVAL_OUTBOX_LIST_STATES = Object.freeze([
+  'all',
+  'pending',
+  'delivered',
+  'dead',
+] as const);
+
+/** Delivery identifiers are sequential `d<number>` values. */
+export const SNAPSHOT_APPROVAL_OUTBOX_ID_PATTERN = /^d[1-9][0-9]{0,11}$/;
+
+/** Largest accepted stored webhook body length in characters. */
+export const SNAPSHOT_APPROVAL_OUTBOX_BODY_MAX_LENGTH = 65_536;
+
+/** Largest accepted stored delivery error length in characters. */
+export const SNAPSHOT_APPROVAL_OUTBOX_ERROR_MAX_LENGTH = 1024;
+
+/** State of one outbox delivery. */
+export type SnapshotApprovalOutboxState = (typeof SNAPSHOT_APPROVAL_OUTBOX_STATES)[number];
+
+/** State filter accepted by an outbox listing. */
+export type SnapshotApprovalOutboxListState =
+  (typeof SNAPSHOT_APPROVAL_OUTBOX_LIST_STATES)[number];
+
+/** Persisted outbox delivery entry. */
+export interface SnapshotApprovalOutboxEntry {
+  readonly deliveryId: string;
+  readonly tenant: string;
+  readonly approvalId: string;
+  readonly event: SnapshotApprovalNotifyEvent;
+  readonly digest: string;
+  readonly body: string;
+  readonly state: SnapshotApprovalOutboxState;
+  readonly attempts: number;
+  readonly createdAt: string;
+  readonly nextAttemptAt: string | null;
+  readonly lastAttemptAt: string | null;
+  readonly lastStatus: number | null;
+  readonly lastError: string | null;
+  readonly deliveredAt: string | null;
+}
+
+/** Filter and cursor accepted by the outbox listing. */
+export interface SnapshotApprovalOutboxQuery {
+  readonly state?: SnapshotApprovalOutboxListState;
+  readonly limit?: number;
+  readonly before?: string;
+}
+
+/** One page of outbox deliveries in identifier order plus the older cursor. */
+export interface SnapshotApprovalOutboxPage {
+  readonly deliveries: readonly SnapshotApprovalOutboxEntry[];
+  readonly nextBefore: string | null;
+}
+
+/** Options accepted by `SnapshotApprovalOutbox`. */
+export interface SnapshotApprovalOutboxCatalogOptions {
+  /** Path of the outbox file; omitted keeps the outbox in memory. */
+  readonly file?: string | null;
+  /** Clock used for creation and retry scheduling. */
+  readonly nowMs?: () => number;
+}
+
+/** Input for queueing one approval event. */
+export interface SnapshotApprovalOutboxEnqueueInput {
+  readonly tenant: string;
+  readonly approvalId: string;
+  readonly event: SnapshotApprovalNotifyEvent;
+  readonly digest: string;
+  readonly body: string;
+}
+
+/** Input for settling one delivery attempt. */
+export interface SnapshotApprovalOutboxAttemptInput {
+  readonly tenant: string;
+  readonly deliveryId: string;
+  readonly ok: boolean;
+  readonly status: number | null;
+  readonly error: string | null;
+  readonly policy: ResolvedSnapshotApprovalOutboxOptions;
+}
+
+/** Outcome of one HTTP POST to the configured webhook. */
+export interface SnapshotApprovalWebhookAttempt {
+  readonly ok: boolean;
+  readonly status: number | null;
+  readonly error: string | null;
+}
+
+/** Outcome of queueing and attempting one approval event. */
+export interface SnapshotApprovalOutboxDeliveryResult {
+  readonly entry: SnapshotApprovalOutboxEntry;
+  readonly notification: SnapshotApprovalNotification;
+}
+
+/** Counts reported by one tenant-scoped flush. */
+export interface SnapshotApprovalOutboxFlushResult {
+  readonly attempted: number;
+  readonly delivered: number;
+  readonly retried: number;
+  readonly dead: number;
+}
+
+/** Outcome of replaying one settled delivery. */
+export interface SnapshotApprovalOutboxReplayResult {
+  readonly delivery: SnapshotApprovalOutboxEntry;
+  readonly notification: SnapshotApprovalNotification;
+}
+
+interface ParsedOutboxDocument {
+  readonly nextSequence: number;
+  readonly entries: readonly SnapshotApprovalOutboxEntry[];
+}
+
+const DOCUMENT_KEYS: readonly string[] = Object.freeze(['schema', 'nextSequence', 'entries']);
+const ENTRY_KEYS: readonly string[] = Object.freeze([
+  'deliveryId',
+  'tenant',
+  'approvalId',
+  'event',
+  'digest',
+  'body',
+  'state',
+  'attempts',
+  'createdAt',
+  'nextAttemptAt',
+  'lastAttemptAt',
+  'lastStatus',
+  'lastError',
+  'deliveredAt',
+]);
+const MAX_TENANT_LENGTH = 64;
+const DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+const MIN_HTTP_STATUS = 100;
+const MAX_HTTP_STATUS = 599;
+
+function invalid(detail: string): never {
+  throw new NovaError('E_VALIDATION_FAILED', detail);
+}
+
+function outboxCorrupt(detail: string): never {
+  throw new NovaError('E_SNAPSHOT_APPROVAL_OUTBOX_STORE_CORRUPT', detail);
+}
+
+function isIntegerInRange(value: unknown, min: number, max: number): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= min &&
+    value <= max
+  );
+}
+
+function isBoundedString(value: unknown, maxLength: number): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= maxLength;
+}
+
+function isDeliveryId(value: unknown): value is string {
+  return typeof value === 'string' && SNAPSHOT_APPROVAL_OUTBOX_ID_PATTERN.test(value);
+}
+
+function isApprovalId(value: unknown): value is string {
+  return typeof value === 'string' && SNAPSHOT_APPROVAL_ID_PATTERN.test(value);
+}
+
+function isDigest(value: unknown): value is string {
+  return typeof value === 'string' && DIGEST_PATTERN.test(value);
+}
+
+function isNotifyEvent(value: unknown): value is SnapshotApprovalNotifyEvent {
+  return (
+    typeof value === 'string' &&
+    (SNAPSHOT_APPROVAL_NOTIFY_EVENTS as readonly string[]).includes(value)
+  );
+}
+
+function isIsoTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value));
+}
+
+function isNullableIsoTimestamp(value: unknown): value is string | null {
+  return value === null || isIsoTimestamp(value);
+}
+
+function isNullableBoundedString(value: unknown, maxLength: number): value is string | null {
+  return value === null || isBoundedString(value, maxLength);
+}
+
+function isNullableStatus(value: unknown): value is number | null {
+  return value === null || isIntegerInRange(value, MIN_HTTP_STATUS, MAX_HTTP_STATUS);
+}
+
+function isOutboxState(value: unknown): value is SnapshotApprovalOutboxState {
+  return (
+    typeof value === 'string' &&
+    (SNAPSHOT_APPROVAL_OUTBOX_STATES as readonly string[]).includes(value)
+  );
+}
+
+function parseStoredEntry(raw: unknown): SnapshotApprovalOutboxEntry {
+  if (!isPlainObject(raw)) outboxCorrupt('outbox entry must be an object');
+  for (const key of Object.keys(raw)) {
+    if (!ENTRY_KEYS.includes(key)) {
+      outboxCorrupt(`outbox entry.${key} is not a supported field`);
+    }
+  }
+  for (const key of ENTRY_KEYS) {
+    if (!(key in raw)) outboxCorrupt(`outbox entry.${key} is required`);
+  }
+  const deliveryId = raw['deliveryId'];
+  if (!isDeliveryId(deliveryId)) {
+    outboxCorrupt('outbox entry.deliveryId must be a delivery identifier');
+  }
+  const tenant = raw['tenant'];
+  if (!isBoundedString(tenant, MAX_TENANT_LENGTH)) {
+    outboxCorrupt('outbox entry.tenant must be a non-empty bounded string');
+  }
+  const approvalId = raw['approvalId'];
+  if (!isApprovalId(approvalId)) {
+    outboxCorrupt('outbox entry.approvalId must be an approval identifier');
+  }
+  const event = raw['event'];
+  if (!isNotifyEvent(event)) {
+    outboxCorrupt('outbox entry.event is not a supported approval event');
+  }
+  const digest = raw['digest'];
+  if (!isDigest(digest)) {
+    outboxCorrupt('outbox entry.digest must be a sha256 hex digest');
+  }
+  const body = raw['body'];
+  if (!isBoundedString(body, SNAPSHOT_APPROVAL_OUTBOX_BODY_MAX_LENGTH)) {
+    outboxCorrupt('outbox entry.body must be a non-empty bounded string');
+  }
+  const state = raw['state'];
+  if (!isOutboxState(state)) {
+    outboxCorrupt('outbox entry.state is not a supported delivery state');
+  }
+  const attempts = raw['attempts'];
+  if (!isIntegerInRange(attempts, 0, 10)) {
+    outboxCorrupt('outbox entry.attempts must be an integer in [0, 10]');
+  }
+  const createdAt = raw['createdAt'];
+  if (!isIsoTimestamp(createdAt)) {
+    outboxCorrupt('outbox entry.createdAt must be an ISO timestamp');
+  }
+  const nextAttemptAt = raw['nextAttemptAt'];
+  if (!isNullableIsoTimestamp(nextAttemptAt)) {
+    outboxCorrupt('outbox entry.nextAttemptAt must be null or an ISO timestamp');
+  }
+  const lastAttemptAt = raw['lastAttemptAt'];
+  if (!isNullableIsoTimestamp(lastAttemptAt)) {
+    outboxCorrupt('outbox entry.lastAttemptAt must be null or an ISO timestamp');
+  }
+  const lastStatus = raw['lastStatus'];
+  if (!isNullableStatus(lastStatus)) {
+    outboxCorrupt('outbox entry.lastStatus must be null or an HTTP status code');
+  }
+  const lastError = raw['lastError'];
+  if (!isNullableBoundedString(lastError, SNAPSHOT_APPROVAL_OUTBOX_ERROR_MAX_LENGTH)) {
+    outboxCorrupt('outbox entry.lastError must be null or a non-empty bounded string');
+  }
+  const deliveredAt = raw['deliveredAt'];
+  if (!isNullableIsoTimestamp(deliveredAt)) {
+    outboxCorrupt('outbox entry.deliveredAt must be null or an ISO timestamp');
+  }
+  const createdMs = Date.parse(createdAt);
+  if (state === 'pending') {
+    if (nextAttemptAt === null) {
+      outboxCorrupt('pending outbox entry requires nextAttemptAt');
+    }
+    if (Date.parse(nextAttemptAt) < createdMs) {
+      outboxCorrupt('pending outbox entry nextAttemptAt precedes createdAt');
+    }
+    if (deliveredAt !== null) {
+      outboxCorrupt('pending outbox entry must not have deliveredAt');
+    }
+  } else if (state === 'delivered') {
+    if (deliveredAt === null) {
+      outboxCorrupt('delivered outbox entry requires deliveredAt');
+    }
+    if (nextAttemptAt !== null) {
+      outboxCorrupt('delivered outbox entry must not have nextAttemptAt');
+    }
+    if (attempts === 0) {
+      outboxCorrupt('delivered outbox entry requires at least one attempt');
+    }
+    if (Date.parse(deliveredAt) < createdMs) {
+      outboxCorrupt('delivered outbox entry deliveredAt precedes createdAt');
+    }
+  } else {
+    if (deliveredAt !== null) {
+      outboxCorrupt('dead outbox entry must not have deliveredAt');
+    }
+    if (nextAttemptAt !== null) {
+      outboxCorrupt('dead outbox entry must not have nextAttemptAt');
+    }
+    if (attempts === 0) {
+      outboxCorrupt('dead outbox entry requires at least one attempt');
+    }
+  }
+  return Object.freeze({
+    deliveryId,
+    tenant,
+    approvalId,
+    event: event as SnapshotApprovalNotifyEvent,
+    digest,
+    body,
+    state,
+    attempts,
+    createdAt,
+    nextAttemptAt,
+    lastAttemptAt,
+    lastStatus,
+    lastError,
+    deliveredAt,
+  });
+}
+
+function parseOutboxDocument(raw: unknown): ParsedOutboxDocument {
+  if (!isPlainObject(raw)) outboxCorrupt('outbox document must be an object');
+  for (const key of Object.keys(raw)) {
+    if (!DOCUMENT_KEYS.includes(key)) {
+      outboxCorrupt(`outbox.${key} is not a supported field`);
+    }
+  }
+  for (const key of DOCUMENT_KEYS) {
+    if (!(key in raw)) outboxCorrupt(`outbox.${key} is required`);
+  }
+  if (raw['schema'] !== SNAPSHOT_APPROVAL_OUTBOX_SCHEMA) {
+    outboxCorrupt('outbox schema is not supported');
+  }
+  const nextSequence = raw['nextSequence'];
+  if (!isIntegerInRange(nextSequence, 1, Number.MAX_SAFE_INTEGER)) {
+    outboxCorrupt('outbox nextSequence must be a positive integer');
+  }
+  const rawEntries = raw['entries'];
+  if (!Array.isArray(rawEntries)) outboxCorrupt('outbox entries must be an array');
+  if (rawEntries.length > MAX_SNAPSHOT_APPROVAL_OUTBOX_ENTRIES) {
+    outboxCorrupt('outbox holds more entries than the supported limit');
+  }
+  const seen = new Set<string>();
+  const entries: SnapshotApprovalOutboxEntry[] = [];
+  for (const rawEntry of rawEntries) {
+    const entry = parseStoredEntry(rawEntry);
+    if (seen.has(entry.deliveryId)) {
+      outboxCorrupt(`outbox entry ${entry.deliveryId} is duplicated`);
+    }
+    if (Number(entry.deliveryId.slice(1)) >= nextSequence) {
+      outboxCorrupt('outbox entry sequence must be below nextSequence');
+    }
+    seen.add(entry.deliveryId);
+    entries.push(entry);
+  }
+  return { nextSequence, entries };
+}
+
+function normalizeAttemptError(error: string | null, status: number | null): string {
+  const raw =
+    error !== null && error.length > 0
+      ? error
+      : status === null
+        ? 'delivery failed'
+        : `HTTP ${status}`;
+  return raw.length > SNAPSHOT_APPROVAL_OUTBOX_ERROR_MAX_LENGTH
+    ? raw.slice(0, SNAPSHOT_APPROVAL_OUTBOX_ERROR_MAX_LENGTH)
+    : raw;
+}
+
+function notificationFor(
+  event: SnapshotApprovalNotifyEvent,
+  attempt: SnapshotApprovalWebhookAttempt,
+): SnapshotApprovalNotification {
+  return Object.freeze({
+    event,
+    delivered: attempt.ok,
+    attempts: 1,
+    status: attempt.status,
+    error: attempt.error,
+  });
+}
+
+/** Durable approval webhook outbox backed by an optional JSON document. */
+export class SnapshotApprovalOutbox {
+  readonly #entries: Map<string, SnapshotApprovalOutboxEntry> = new Map();
+  readonly #file: string | null;
+  readonly #clock: () => number;
+  #nextSequence: number = 1;
+
+  constructor(options: SnapshotApprovalOutboxCatalogOptions = {}) {
+    this.#file = options.file ?? null;
+    this.#clock = options.nowMs ?? (() => Date.now());
+    if (this.#file !== null && existsSync(this.#file)) this.#load(this.#file);
+  }
+
+  /** Queue one approval event and persist it before any delivery attempt. */
+  enqueue(input: SnapshotApprovalOutboxEnqueueInput): SnapshotApprovalOutboxEntry {
+    if (!isBoundedString(input.tenant, MAX_TENANT_LENGTH)) {
+      invalid('outbox tenant must be a non-empty string');
+    }
+    if (!isApprovalId(input.approvalId)) {
+      invalid('outbox approvalId must be an approval identifier');
+    }
+    if (!isNotifyEvent(input.event)) {
+      invalid(`outbox event ${String(input.event)} is not supported`);
+    }
+    if (!isDigest(input.digest)) {
+      invalid('outbox digest must be a sha256 hex digest');
+    }
+    if (!isBoundedString(input.body, SNAPSHOT_APPROVAL_OUTBOX_BODY_MAX_LENGTH)) {
+      invalid(
+        `outbox body must be a non-empty string of at most ${SNAPSHOT_APPROVAL_OUTBOX_BODY_MAX_LENGTH} characters`,
+      );
+    }
+    const createdAt = new Date(this.#nowMs()).toISOString();
+    let evicted: SnapshotApprovalOutboxEntry | null = null;
+    if (this.#entries.size >= MAX_SNAPSHOT_APPROVAL_OUTBOX_ENTRIES) {
+      const oldest = [...this.#entries.values()].sort(
+        (left, right) =>
+          Number(left.deliveryId.slice(1)) - Number(right.deliveryId.slice(1)),
+      )[0]!;
+      this.#entries.delete(oldest.deliveryId);
+      evicted = oldest;
+    }
+    const sequence = this.#nextSequence;
+    this.#nextSequence = sequence + 1;
+    const entry: SnapshotApprovalOutboxEntry = Object.freeze({
+      deliveryId: `d${sequence}`,
+      tenant: input.tenant,
+      approvalId: input.approvalId,
+      event: input.event,
+      digest: input.digest,
+      body: input.body,
+      state: 'pending',
+      attempts: 0,
+      createdAt,
+      nextAttemptAt: createdAt,
+      lastAttemptAt: null,
+      lastStatus: null,
+      lastError: null,
+      deliveredAt: null,
+    });
+    this.#entries.set(entry.deliveryId, entry);
+    try {
+      this.#persist();
+    } catch (thrown) {
+      this.#entries.delete(entry.deliveryId);
+      this.#nextSequence = sequence;
+      if (evicted !== null) this.#entries.set(evicted.deliveryId, evicted);
+      throw thrown;
+    }
+    return entry;
+  }
+
+  /** One delivery visible to `tenant`, or `null`. */
+  get(tenant: string, deliveryId: string): SnapshotApprovalOutboxEntry | null {
+    if (!isDeliveryId(deliveryId)) return null;
+    const entry = this.#entries.get(deliveryId);
+    if (entry === undefined) return null;
+    if (entry.tenant !== tenant) return null;
+    return entry;
+  }
+
+  /**
+   * One page of deliveries of one tenant in ascending identifier order,
+   * filtered by state. `limit` keeps the most recent N matched deliveries,
+   * `before` only considers older deliveries, and `nextBefore` is the cursor
+   * for the next older page or `null` when the page reaches the oldest match.
+   */
+  page(tenant: string, query: SnapshotApprovalOutboxQuery = {}): SnapshotApprovalOutboxPage {
+    if (!isBoundedString(tenant, MAX_TENANT_LENGTH)) {
+      invalid('outbox tenant must be a non-empty string');
+    }
+    const state = query.state ?? 'all';
+    if (!(SNAPSHOT_APPROVAL_OUTBOX_LIST_STATES as readonly string[]).includes(state)) {
+      invalid(`outbox state filter ${String(state)} is not supported`);
+    }
+    const limit = query.limit;
+    if (
+      limit !== undefined &&
+      !isIntegerInRange(limit, 1, MAX_SNAPSHOT_APPROVAL_OUTBOX_ENTRIES)
+    ) {
+      invalid(`outbox list limit must be an integer in [1, ${MAX_SNAPSHOT_APPROVAL_OUTBOX_ENTRIES}]`);
+    }
+    const before = query.before;
+    let beforeSequence: number | null = null;
+    if (before !== undefined) {
+      if (!isDeliveryId(before)) {
+        invalid('outbox before cursor must be a delivery identifier');
+      }
+      beforeSequence = Number(before.slice(1));
+    }
+    const records: SnapshotApprovalOutboxEntry[] = [];
+    for (const entry of this.#entries.values()) {
+      if (entry.tenant !== tenant) continue;
+      if (beforeSequence !== null && Number(entry.deliveryId.slice(1)) >= beforeSequence) {
+        continue;
+      }
+      if (state !== 'all' && entry.state !== state) continue;
+      records.push(entry);
+    }
+    records.sort(
+      (left, right) => Number(left.deliveryId.slice(1)) - Number(right.deliveryId.slice(1)),
+    );
+    const sliced =
+      limit === undefined ? records : records.slice(Math.max(0, records.length - limit));
+    const nextBefore =
+      sliced.length > 0 && sliced.length < records.length ? sliced[0]!.deliveryId : null;
+    return Object.freeze({ deliveries: Object.freeze(sliced), nextBefore });
+  }
+
+  /** Pending deliveries of `tenant` whose `nextAttemptAt` is due now. */
+  due(tenant: string): readonly SnapshotApprovalOutboxEntry[] {
+    if (!isBoundedString(tenant, MAX_TENANT_LENGTH)) {
+      invalid('outbox tenant must be a non-empty string');
+    }
+    const nowMs = this.#nowMs();
+    const entries = [...this.#entries.values()]
+      .filter(
+        (entry) =>
+          entry.tenant === tenant &&
+          entry.state === 'pending' &&
+          entry.nextAttemptAt !== null &&
+          Date.parse(entry.nextAttemptAt) <= nowMs,
+      )
+      .sort(
+        (left, right) =>
+          Number(left.deliveryId.slice(1)) - Number(right.deliveryId.slice(1)),
+      );
+    return Object.freeze(entries);
+  }
+
+  /**
+   * Record one delivery attempt for a pending entry. A successful attempt
+   * settles the entry as `delivered`; a failed attempt schedules the next
+   * attempt with exponential backoff capped by `retryMaxDelayMs`, or settles
+   * the entry as a `dead` letter once the attempt budget is spent.
+   */
+  recordAttempt(input: SnapshotApprovalOutboxAttemptInput): SnapshotApprovalOutboxEntry {
+    if (!isBoundedString(input.tenant, MAX_TENANT_LENGTH)) {
+      invalid('outbox tenant must be a non-empty string');
+    }
+    const entry = this.#requireEntry(input.tenant, input.deliveryId);
+    if (entry.state !== 'pending') {
+      throw new NovaError(
+        'E_SNAPSHOT_APPROVAL_OUTBOX_STATE',
+        `snapshot approval delivery ${input.deliveryId} is ${entry.state}`,
+        { deliveryId: input.deliveryId, state: entry.state },
+      );
+    }
+    if (
+      input.status !== null &&
+      !isIntegerInRange(input.status, MIN_HTTP_STATUS, MAX_HTTP_STATUS)
+    ) {
+      invalid('outbox delivery status must be null or an HTTP status code');
+    }
+    const nowMs = this.#nowMs();
+    const nowIso = new Date(nowMs).toISOString();
+    const attempts = entry.attempts + 1;
+    let next: SnapshotApprovalOutboxEntry;
+    if (input.ok) {
+      next = Object.freeze({
+        ...entry,
+        state: 'delivered' as const,
+        attempts,
+        nextAttemptAt: null,
+        lastAttemptAt: nowIso,
+        lastStatus: input.status,
+        lastError: null,
+        deliveredAt: nowIso,
+      });
+    } else if (attempts >= input.policy.maxAttempts) {
+      next = Object.freeze({
+        ...entry,
+        state: 'dead' as const,
+        attempts,
+        nextAttemptAt: null,
+        lastAttemptAt: nowIso,
+        lastStatus: input.status,
+        lastError: normalizeAttemptError(input.error, input.status),
+        deliveredAt: null,
+      });
+    } else {
+      const delay = Math.min(
+        input.policy.retryMaxDelayMs,
+        input.policy.retryBaseMs * 2 ** (attempts - 1),
+      );
+      next = Object.freeze({
+        ...entry,
+        state: 'pending' as const,
+        attempts,
+        nextAttemptAt: new Date(nowMs + delay).toISOString(),
+        lastAttemptAt: nowIso,
+        lastStatus: input.status,
+        lastError: normalizeAttemptError(input.error, input.status),
+        deliveredAt: null,
+      });
+    }
+    this.#entries.set(entry.deliveryId, next);
+    try {
+      this.#persist();
+    } catch (thrown) {
+      this.#entries.set(entry.deliveryId, entry);
+      throw thrown;
+    }
+    return next;
+  }
+
+  /**
+   * Re-arm a settled delivery (`dead` or `delivered`) as a pending entry with
+   * a fresh attempt budget. A delivery that is still pending answers
+   * `E_SNAPSHOT_APPROVAL_OUTBOX_STATE`.
+   */
+  replay(tenant: string, deliveryId: string): SnapshotApprovalOutboxEntry {
+    if (!isBoundedString(tenant, MAX_TENANT_LENGTH)) {
+      invalid('outbox tenant must be a non-empty string');
+    }
+    const entry = this.#requireEntry(tenant, deliveryId);
+    if (entry.state === 'pending') {
+      throw new NovaError(
+        'E_SNAPSHOT_APPROVAL_OUTBOX_STATE',
+        `snapshot approval delivery ${deliveryId} is pending`,
+        { deliveryId, state: entry.state },
+      );
+    }
+    const nowIso = new Date(this.#nowMs()).toISOString();
+    const next: SnapshotApprovalOutboxEntry = Object.freeze({
+      ...entry,
+      state: 'pending' as const,
+      attempts: 0,
+      nextAttemptAt: nowIso,
+      lastAttemptAt: null,
+      lastStatus: null,
+      lastError: null,
+      deliveredAt: null,
+    });
+    this.#entries.set(deliveryId, next);
+    try {
+      this.#persist();
+    } catch (thrown) {
+      this.#entries.set(deliveryId, entry);
+      throw thrown;
+    }
+    return next;
+  }
+
+  #nowMs(): number {
+    const nowMs = this.#clock();
+    if (!Number.isFinite(nowMs)) invalid('outbox clock must be a finite millisecond value');
+    return nowMs;
+  }
+
+  #requireEntry(tenant: string, deliveryId: string): SnapshotApprovalOutboxEntry {
+    if (!isDeliveryId(deliveryId)) {
+      invalid('outbox deliveryId must be a delivery identifier');
+    }
+    const entry = this.#entries.get(deliveryId);
+    if (entry === undefined || entry.tenant !== tenant) {
+      throw new NovaError('E_NOT_FOUND', `snapshot approval delivery ${deliveryId} not found`, {
+        deliveryId,
+      });
+    }
+    return entry;
+  }
+
+  #load(file: string): void {
+    let text: string;
+    try {
+      text = readFileSync(file, 'utf8');
+    } catch (error) {
+      throw new NovaError(
+        'E_SNAPSHOT_APPROVAL_OUTBOX_STORE_FAILED',
+        `snapshot approval outbox state could not be read: ${snapshotApprovalFailure(error).message}`,
+      );
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(text) as unknown;
+    } catch {
+      return outboxCorrupt('snapshot approval outbox state is not valid JSON');
+    }
+    const parsed = parseOutboxDocument(raw);
+    this.#nextSequence = parsed.nextSequence;
+    for (const entry of parsed.entries) this.#entries.set(entry.deliveryId, entry);
+  }
+
+  #persist(): void {
+    if (this.#file === null) return;
+    const entries = [...this.#entries.values()].sort(
+      (left, right) => Number(left.deliveryId.slice(1)) - Number(right.deliveryId.slice(1)),
+    );
+    const text = canonicalJson({
+      schema: SNAPSHOT_APPROVAL_OUTBOX_SCHEMA,
+      nextSequence: this.#nextSequence,
+      entries,
+    });
+    const temporary = `${this.#file}.tmp`;
+    try {
+      writeFileSync(temporary, text, { mode: 0o600 });
+      chmodSync(temporary, 0o600);
+      renameSync(temporary, this.#file);
+    } catch (error) {
+      throw new NovaError(
+        'E_SNAPSHOT_APPROVAL_OUTBOX_STORE_FAILED',
+        `snapshot approval outbox state could not be persisted: ${snapshotApprovalFailure(error).message}`,
+      );
+    }
+  }
+}
+
+/**
+ * Send one single webhook attempt for a stored delivery using its persisted
+ * body and digest, with the optional HMAC-SHA256 signature over the body.
+ */
+export async function sendSnapshotApprovalWebhook(
+  notify: ResolvedSnapshotApprovalNotifyOptions,
+  event: SnapshotApprovalNotifyEvent,
+  digest: string,
+  body: string,
+): Promise<SnapshotApprovalWebhookAttempt> {
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    [SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER]: event,
+    [SNAPSHOT_APPROVAL_NOTIFY_DELIVERY_HEADER]: digest,
+  };
+  if (notify.secret !== null) {
+    headers[SNAPSHOT_APPROVAL_NOTIFY_SIGNATURE_HEADER] = `sha256=${createHmac(
+      'sha256',
+      notify.secret,
+    )
+      .update(body, 'utf8')
+      .digest('hex')}`;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), notify.timeoutMs);
+  let outcome: SnapshotApprovalWebhookAttempt;
+  try {
+    const response = await fetch(notify.url, {
+      method: 'POST',
+      headers,
+      body,
+      signal: controller.signal,
+    });
+    const status = response.status;
+    await response.text();
+    outcome = response.ok
+      ? Object.freeze({ ok: true, status, error: null })
+      : Object.freeze({ ok: false, status, error: `HTTP ${status}` });
+  } catch (thrown) {
+    outcome = Object.freeze({
+      ok: false,
+      status: null,
+      error: snapshotApprovalFailure(thrown).message,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+  return outcome;
+}
+
+/**
+ * Queue one approval event, persist it, and run its first delivery attempt.
+ * The returned notification mirrors the immediate attempt; the entry records
+ * the durable state (`delivered`, `pending` with `nextAttemptAt`, or `dead`).
+ */
+export async function deliverSnapshotApprovalEvent(
+  outbox: SnapshotApprovalOutbox,
+  notify: ResolvedSnapshotApprovalNotifyOptions,
+  policy: ResolvedSnapshotApprovalOutboxOptions,
+  event: SnapshotApprovalNotifyEvent,
+  record: SnapshotApprovalRecord,
+): Promise<SnapshotApprovalOutboxDeliveryResult> {
+  const payload = buildSnapshotApprovalWebhookPayload(event, record);
+  const enqueued = outbox.enqueue({
+    tenant: record.tenant,
+    approvalId: record.approvalId,
+    event,
+    digest: payload.digest,
+    body: payload.body,
+  });
+  const attempt = await sendSnapshotApprovalWebhook(notify, event, payload.digest, payload.body);
+  const entry = outbox.recordAttempt({
+    tenant: record.tenant,
+    deliveryId: enqueued.deliveryId,
+    ok: attempt.ok,
+    status: attempt.status,
+    error: attempt.error,
+    policy,
+  });
+  return Object.freeze({ entry, notification: notificationFor(event, attempt) });
+}
+
+/**
+ * Attempt every due pending delivery of one tenant once and report the counts.
+ * Entries whose `nextAttemptAt` is still in the future are left untouched.
+ */
+export async function flushSnapshotApprovalOutbox(
+  outbox: SnapshotApprovalOutbox,
+  notify: ResolvedSnapshotApprovalNotifyOptions,
+  policy: ResolvedSnapshotApprovalOutboxOptions,
+  tenant: string,
+): Promise<SnapshotApprovalOutboxFlushResult> {
+  const due = outbox.due(tenant);
+  let delivered = 0;
+  let dead = 0;
+  for (const entry of due) {
+    const attempt = await sendSnapshotApprovalWebhook(notify, entry.event, entry.digest, entry.body);
+    const settled = outbox.recordAttempt({
+      tenant,
+      deliveryId: entry.deliveryId,
+      ok: attempt.ok,
+      status: attempt.status,
+      error: attempt.error,
+      policy,
+    });
+    if (settled.state === 'delivered') delivered += 1;
+    else if (settled.state === 'dead') dead += 1;
+  }
+  return Object.freeze({
+    attempted: due.length,
+    delivered,
+    retried: due.length - delivered - dead,
+    dead,
+  });
+}
+
+/**
+ * Re-arm a settled delivery and run its next delivery attempt immediately with
+ * the persisted body and digest.
+ */
+export async function replaySnapshotApprovalOutboxDelivery(
+  outbox: SnapshotApprovalOutbox,
+  notify: ResolvedSnapshotApprovalNotifyOptions,
+  policy: ResolvedSnapshotApprovalOutboxOptions,
+  tenant: string,
+  deliveryId: string,
+): Promise<SnapshotApprovalOutboxReplayResult> {
+  const replayed = outbox.replay(tenant, deliveryId);
+  const attempt = await sendSnapshotApprovalWebhook(
+    notify,
+    replayed.event,
+    replayed.digest,
+    replayed.body,
+  );
+  const delivery = outbox.recordAttempt({
+    tenant,
+    deliveryId,
+    ok: attempt.ok,
+    status: attempt.status,
+    error: attempt.error,
+    policy,
+  });
+  return Object.freeze({
+    delivery,
+    notification: notificationFor(replayed.event, attempt),
+  });
+}

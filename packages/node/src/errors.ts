@@ -81,6 +81,9 @@ export type NovaErrorCode =
   | 'E_SNAPSHOT_APPROVAL_FORBIDDEN'
   | 'E_SNAPSHOT_APPROVAL_STORE_CORRUPT'
   | 'E_SNAPSHOT_APPROVAL_STORE_FAILED'
+  | 'E_SNAPSHOT_APPROVAL_OUTBOX_STATE'
+  | 'E_SNAPSHOT_APPROVAL_OUTBOX_STORE_CORRUPT'
+  | 'E_SNAPSHOT_APPROVAL_OUTBOX_STORE_FAILED'
   | 'E_UPLOAD_UNSUPPORTED_MEDIA'
   | 'E_UPLOAD_CHECKSUM_MISMATCH'
   | 'E_UPLOAD_INCOMPLETE'
@@ -503,6 +506,21 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_SNAPSHOT_APPROVAL_STORE_FAILED: {
     status: 500,
     title: 'Snapshot approval state could not be persisted',
+    retryable: true,
+  },
+  E_SNAPSHOT_APPROVAL_OUTBOX_STATE: {
+    status: 409,
+    title: 'Snapshot approval delivery state does not allow this action',
+    retryable: false,
+  },
+  E_SNAPSHOT_APPROVAL_OUTBOX_STORE_CORRUPT: {
+    status: 500,
+    title: 'Snapshot approval outbox state file is corrupt',
+    retryable: false,
+  },
+  E_SNAPSHOT_APPROVAL_OUTBOX_STORE_FAILED: {
+    status: 500,
+    title: 'Snapshot approval outbox state could not be persisted',
     retryable: true,
   },
   E_UPLOAD_UNSUPPORTED_MEDIA: {

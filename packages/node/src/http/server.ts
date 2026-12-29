@@ -127,6 +127,18 @@ import {
   type SnapshotApprovalsOptions,
   type SnapshotRecycleFailure,
 } from './storage-snapshot-approvals.ts';
+import {
+  MAX_SNAPSHOT_APPROVAL_OUTBOX_ENTRIES,
+  SNAPSHOT_APPROVAL_OUTBOX_FILE,
+  SNAPSHOT_APPROVAL_OUTBOX_ID_PATTERN,
+  SNAPSHOT_APPROVAL_OUTBOX_LIST_STATES,
+  SnapshotApprovalOutbox,
+  deliverSnapshotApprovalEvent,
+  flushSnapshotApprovalOutbox,
+  replaySnapshotApprovalOutboxDelivery,
+  type SnapshotApprovalOutboxListState,
+  type SnapshotApprovalOutboxQuery,
+} from './storage-snapshot-approval-outbox.ts';
 import { readWalFile } from '../store/wal.ts';
 import {
   STORAGE_UPLOADS_FILE,
@@ -345,6 +357,11 @@ const SNAPSHOT_APPROVAL_LIST_QUERY_KEYS: ReadonlySet<string> = new Set([
   'limit',
   'operation',
   'q',
+  'before',
+]);
+const SNAPSHOT_APPROVAL_OUTBOX_QUERY_KEYS: ReadonlySet<string> = new Set([
+  'state',
+  'limit',
   'before',
 ]);
 const FREEZE_WINDOW_ARCHIVE_QUERY_KEYS: ReadonlySet<string> = new Set(['archivedBy', 'reason']);
@@ -1244,6 +1261,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     requiredApprovals: snapshotApprovals.requiredApprovals,
     reminderLeadMs: snapshotApprovals.remindBeforeMs,
   });
+  const approvalOutbox =
+    snapshotApprovals.notify === null || snapshotApprovals.outbox === null
+      ? null
+      : new SnapshotApprovalOutbox({
+          file: join(config.dataDir, SNAPSHOT_APPROVAL_OUTBOX_FILE),
+          nowMs: snapshotApprovals.nowMs,
+        });
   const uploadCatalog = new UploadCatalog({
     file: join(config.dataDir, STORAGE_UPLOADS_FILE),
   });
@@ -1702,11 +1726,35 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     if (recycled.length > 0) snapshotCatalog.removeAll(recycled);
     return { recycled, failed };
   };
-  const notifySnapshotApproval = (
+  const notifySnapshotApproval = async (
     event: SnapshotApprovalNotifyEvent,
     record: SnapshotApprovalRecord,
-  ): Promise<SnapshotApprovalNotification | null> =>
-    dispatchSnapshotApprovalNotification(snapshotApprovals.notify, event, record);
+  ): Promise<SnapshotApprovalNotification | null> => {
+    if (snapshotApprovals.notify === null) return null;
+    if (approvalOutbox === null || snapshotApprovals.outbox === null) {
+      return dispatchSnapshotApprovalNotification(snapshotApprovals.notify, event, record);
+    }
+    try {
+      const delivered = await deliverSnapshotApprovalEvent(
+        approvalOutbox,
+        snapshotApprovals.notify,
+        snapshotApprovals.outbox,
+        event,
+        record,
+      );
+      return delivered.notification;
+    } catch (thrown) {
+      // Outbox bookkeeping must never change a recorded approval outcome.
+      const failure = snapshotApprovalFailure(thrown);
+      return Object.freeze({
+        event,
+        delivered: false,
+        attempts: 0,
+        status: null,
+        error: failure.message,
+      });
+    }
+  };
   const snapshotApprovalGate = async (
     operation: SnapshotApprovalOperation,
     tenant: string,
@@ -1825,6 +1873,44 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       ...(limit === undefined ? {} : { limit }),
       ...(operation === null ? {} : { operation: operation as SnapshotApprovalOperation }),
       ...(q === null ? {} : { q }),
+      ...(before === null ? {} : { before }),
+    };
+  };
+  const parseSnapshotApprovalOutboxQuery = (url: URL): SnapshotApprovalOutboxQuery => {
+    const state = url.searchParams.get('state');
+    if (
+      state !== null &&
+      !(SNAPSHOT_APPROVAL_OUTBOX_LIST_STATES as readonly string[]).includes(state)
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `query state must be one of ${SNAPSHOT_APPROVAL_OUTBOX_LIST_STATES.join(', ')}`,
+      );
+    }
+    const rawLimit = url.searchParams.get('limit');
+    let limit: number | undefined;
+    if (rawLimit !== null) {
+      const value = Number(rawLimit);
+      if (
+        !/^[0-9]+$/.test(rawLimit) ||
+        !Number.isSafeInteger(value) ||
+        value < 1 ||
+        value > MAX_SNAPSHOT_APPROVAL_OUTBOX_ENTRIES
+      ) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          `query limit must be an integer in [1, ${MAX_SNAPSHOT_APPROVAL_OUTBOX_ENTRIES}]`,
+        );
+      }
+      limit = value;
+    }
+    const before = url.searchParams.get('before');
+    if (before !== null && !SNAPSHOT_APPROVAL_OUTBOX_ID_PATTERN.test(before)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'query before must be a delivery identifier');
+    }
+    return {
+      ...(state === null ? {} : { state: state as SnapshotApprovalOutboxListState }),
+      ...(limit === undefined ? {} : { limit }),
       ...(before === null ? {} : { before }),
     };
   };
@@ -2528,6 +2614,79 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         reminders: swept.reminders.map((record) => record.approvalId),
         notifications,
       },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/snapshots/approvals/outbox', (_params, ctx) => {
+    checkQueryKeys(ctx.url, SNAPSHOT_APPROVAL_OUTBOX_QUERY_KEYS);
+    const query = parseSnapshotApprovalOutboxQuery(ctx.url);
+    const page =
+      approvalOutbox === null
+        ? Object.freeze({
+            deliveries: Object.freeze([] as const),
+            nextBefore: null,
+          })
+        : approvalOutbox.page(ctx.tenant, query);
+    return {
+      status: 200,
+      results: { deliveries: page.deliveries, nextBefore: page.nextBefore },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/snapshots/approvals/outbox/flush', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    if (
+      approvalOutbox === null ||
+      snapshotApprovals.notify === null ||
+      snapshotApprovals.outbox === null
+    ) {
+      return {
+        status: 200,
+        results: { attempted: 0, delivered: 0, retried: 0, dead: 0 },
+        applied: engine.lsn,
+      };
+    }
+    const flushed = await flushSnapshotApprovalOutbox(
+      approvalOutbox,
+      snapshotApprovals.notify,
+      snapshotApprovals.outbox,
+      ctx.tenant,
+    );
+    return { status: 200, results: flushed, applied: engine.lsn };
+  });
+
+  router.add('POST', '/snapshots/approvals/outbox/:id/replay', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const deliveryId = params.id!;
+    if (
+      approvalOutbox === null ||
+      snapshotApprovals.notify === null ||
+      snapshotApprovals.outbox === null
+    ) {
+      if (!SNAPSHOT_APPROVAL_OUTBOX_ID_PATTERN.test(deliveryId)) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          'outbox deliveryId must be a delivery identifier',
+        );
+      }
+      throw new NovaError('E_NOT_FOUND', `snapshot approval delivery ${deliveryId} not found`, {
+        deliveryId,
+      });
+    }
+    const replayed = await replaySnapshotApprovalOutboxDelivery(
+      approvalOutbox,
+      snapshotApprovals.notify,
+      snapshotApprovals.outbox,
+      ctx.tenant,
+      deliveryId,
+    );
+    return {
+      status: 200,
+      results: { delivery: replayed.delivery, notification: replayed.notification },
       applied: engine.lsn,
     };
   });

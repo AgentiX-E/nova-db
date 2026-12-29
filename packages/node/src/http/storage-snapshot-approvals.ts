@@ -30,7 +30,12 @@
  * `expired`) into ticketing or paging systems. Each delivery carries canonical
  * JSON, a SHA-256 delivery digest and an optional HMAC-SHA256 signature over
  * the body; delivery is best-effort with bounded attempts and never changes
- * the recorded outcome.
+ * the recorded outcome. Adding `snapshotApprovals.outbox` on top of `notify`
+ * routes every event through a durable outbox instead: the event is persisted
+ * with its exact payload and delivery digest before the first attempt, failed
+ * attempts are retried on an exponential schedule until the outbox attempt
+ * budget is spent, and a delivery that exhausts the budget becomes a dead
+ * letter that an operator can replay with the same digest.
  *
  * Expiry is derived lazily for readers, and `sweep` makes it durable: a sweep
  * stamps every pending record of one tenant that is past `expiresAt` as
@@ -94,6 +99,30 @@ export const MAX_SNAPSHOT_APPROVAL_NOTIFY_ATTEMPTS = 5;
 
 /** Schema version of the signed webhook payload. */
 export const SNAPSHOT_APPROVAL_NOTIFY_SCHEMA = 1;
+
+/** Default number of delivery attempts an outbox entry may spend. */
+export const DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS = 5;
+
+/** Smallest accepted outbox attempt budget. */
+export const MIN_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS = 1;
+
+/** Largest accepted outbox attempt budget. */
+export const MAX_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS = 10;
+
+/** Default first retry delay of an outbox entry in milliseconds. */
+export const DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_RETRY_BASE_MS = 1_000;
+
+/** Smallest accepted first retry delay in milliseconds. */
+export const MIN_SNAPSHOT_APPROVAL_OUTBOX_RETRY_BASE_MS = 10;
+
+/** Largest accepted first retry delay in milliseconds. */
+export const MAX_SNAPSHOT_APPROVAL_OUTBOX_RETRY_BASE_MS = 300_000;
+
+/** Default upper bound on the exponential retry delay in milliseconds. */
+export const DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_RETRY_MAX_DELAY_MS = 60_000;
+
+/** Largest accepted upper bound on the exponential retry delay in milliseconds. */
+export const MAX_SNAPSHOT_APPROVAL_OUTBOX_RETRY_MAX_DELAY_MS = 3_600_000;
 
 /** Header carrying the approval event name. */
 export const SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER = 'x-nova-event';
@@ -218,6 +247,11 @@ const NOTIFY_KEYS: readonly string[] = Object.freeze([
   'timeoutMs',
   'maxAttempts',
 ]);
+const OUTBOX_KEYS: readonly string[] = Object.freeze([
+  'maxAttempts',
+  'retryBaseMs',
+  'retryMaxDelayMs',
+]);
 const STATE_KEYS: readonly string[] = Object.freeze(['schema', 'nextSequence', 'approvals']);
 const FAILURE_KEYS: readonly string[] = Object.freeze(['code', 'message']);
 const RESTORE_OUTCOME_KEYS: readonly string[] = Object.freeze([
@@ -337,6 +371,29 @@ export interface SnapshotApprovalNotification {
   readonly error: string | null;
 }
 
+/** Canonical webhook body and stable delivery digest of one approval event. */
+export interface SnapshotApprovalWebhookPayload {
+  readonly body: string;
+  readonly digest: string;
+}
+
+/** Durable outbox policy for approval webhook events. */
+export interface SnapshotApprovalOutboxOptions {
+  /** Total delivery attempts before an entry becomes a dead letter. */
+  readonly maxAttempts?: number;
+  /** First retry delay in milliseconds; doubles after each failed attempt. */
+  readonly retryBaseMs?: number;
+  /** Upper bound on the exponential retry delay in milliseconds. */
+  readonly retryMaxDelayMs?: number;
+}
+
+/** Validated outbox policy with defaults resolved. */
+export interface ResolvedSnapshotApprovalOutboxOptions {
+  readonly maxAttempts: number;
+  readonly retryBaseMs: number;
+  readonly retryMaxDelayMs: number;
+}
+
 /** Approval options accepted by `createNovaServer`. */
 export interface SnapshotApprovalsOptions {
   /** Operations that require approval; omitted gates nothing. */
@@ -353,6 +410,8 @@ export interface SnapshotApprovalsOptions {
   readonly remindBeforeMs?: number | null;
   /** Optional webhook mirrored for approval lifecycle events. */
   readonly notify?: SnapshotApprovalNotifyOptions | null;
+  /** Durable retry and dead-letter policy for the configured webhook. */
+  readonly outbox?: SnapshotApprovalOutboxOptions | null;
   /** Clock returning epoch milliseconds, injectable for deterministic tests. */
   readonly now?: () => number;
 }
@@ -366,6 +425,7 @@ export interface ResolvedSnapshotApprovalsOptions {
   readonly requiredApprovals: number;
   readonly remindBeforeMs: number | null;
   readonly notify: ResolvedSnapshotApprovalNotifyOptions | null;
+  readonly outbox: ResolvedSnapshotApprovalOutboxOptions | null;
   readonly nowMs: () => number;
 }
 
@@ -957,6 +1017,78 @@ function parseSnapshotApprovalNotifyOptions(
   return Object.freeze({ url: rawUrl as string, secret, timeoutMs, maxAttempts });
 }
 
+/** Validate the durable outbox policy; requires a configured webhook. */
+function parseSnapshotApprovalOutboxOptions(
+  raw: unknown,
+  notify: ResolvedSnapshotApprovalNotifyOptions | null,
+): ResolvedSnapshotApprovalOutboxOptions | null {
+  if (raw === undefined || raw === null) return null;
+  if (!isPlainObject(raw)) throw new ConfigError('snapshotApprovals.outbox', 'must be an object');
+  for (const key of Object.keys(raw)) {
+    if (!OUTBOX_KEYS.includes(key)) {
+      throw new ConfigError('snapshotApprovals.outbox', `option ${key} is not supported`);
+    }
+  }
+  if (notify === null) {
+    throw new ConfigError(
+      'snapshotApprovals.outbox',
+      'requires snapshotApprovals.notify',
+    );
+  }
+  let maxAttempts = DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS;
+  const rawAttempts = raw['maxAttempts'];
+  if (rawAttempts !== undefined) {
+    if (
+      !isIntegerInRange(
+        rawAttempts,
+        MIN_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS,
+        MAX_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS,
+      )
+    ) {
+      throw new ConfigError(
+        'snapshotApprovals.outbox.maxAttempts',
+        `must be an integer in [${MIN_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS}, ${MAX_SNAPSHOT_APPROVAL_OUTBOX_MAX_ATTEMPTS}]`,
+      );
+    }
+    maxAttempts = rawAttempts;
+  }
+  let retryBaseMs = DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_RETRY_BASE_MS;
+  const rawBase = raw['retryBaseMs'];
+  if (rawBase !== undefined) {
+    if (
+      !isIntegerInRange(
+        rawBase,
+        MIN_SNAPSHOT_APPROVAL_OUTBOX_RETRY_BASE_MS,
+        MAX_SNAPSHOT_APPROVAL_OUTBOX_RETRY_BASE_MS,
+      )
+    ) {
+      throw new ConfigError(
+        'snapshotApprovals.outbox.retryBaseMs',
+        `must be an integer in [${MIN_SNAPSHOT_APPROVAL_OUTBOX_RETRY_BASE_MS}, ${MAX_SNAPSHOT_APPROVAL_OUTBOX_RETRY_BASE_MS}]`,
+      );
+    }
+    retryBaseMs = rawBase;
+  }
+  let retryMaxDelayMs = DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_RETRY_MAX_DELAY_MS;
+  const rawMaxDelay = raw['retryMaxDelayMs'];
+  if (rawMaxDelay !== undefined) {
+    if (
+      !isIntegerInRange(
+        rawMaxDelay,
+        retryBaseMs,
+        MAX_SNAPSHOT_APPROVAL_OUTBOX_RETRY_MAX_DELAY_MS,
+      )
+    ) {
+      throw new ConfigError(
+        'snapshotApprovals.outbox.retryMaxDelayMs',
+        `must be an integer in [${retryBaseMs}, ${MAX_SNAPSHOT_APPROVAL_OUTBOX_RETRY_MAX_DELAY_MS}]`,
+      );
+    }
+    retryMaxDelayMs = rawMaxDelay;
+  }
+  return Object.freeze({ maxAttempts, retryBaseMs, retryMaxDelayMs });
+}
+
 /** Validate server approval options and resolve defaults. */
 export function parseSnapshotApprovalsOptions(value: unknown): ResolvedSnapshotApprovalsOptions {
   if (value === undefined) {
@@ -968,6 +1100,7 @@ export function parseSnapshotApprovalsOptions(value: unknown): ResolvedSnapshotA
       requiredApprovals: DEFAULT_SNAPSHOT_APPROVAL_QUORUM,
       remindBeforeMs: null,
       notify: null,
+      outbox: null,
       nowMs: () => Date.now(),
     });
   }
@@ -980,6 +1113,7 @@ export function parseSnapshotApprovalsOptions(value: unknown): ResolvedSnapshotA
     'requiredApprovals',
     'remindBeforeMs',
     'notify',
+    'outbox',
     'now',
   ];
   for (const key of Object.keys(value)) {
@@ -1105,6 +1239,7 @@ export function parseSnapshotApprovalsOptions(value: unknown): ResolvedSnapshotA
     remindBeforeMs = rawRemindBefore;
   }
   const notify = parseSnapshotApprovalNotifyOptions(value['notify']);
+  const outbox = parseSnapshotApprovalOutboxOptions(value['outbox'], notify);
   return Object.freeze({
     operations,
     ttlMs,
@@ -1113,6 +1248,7 @@ export function parseSnapshotApprovalsOptions(value: unknown): ResolvedSnapshotA
     requiredApprovals,
     remindBeforeMs,
     notify,
+    outbox,
     nowMs,
   });
 }
@@ -1656,6 +1792,26 @@ export function snapshotApprovalFailure(error: unknown): SnapshotApprovalFailure
 }
 
 /**
+ * Canonical webhook body and stable SHA-256 delivery digest for one approval
+ * event. The digest binds the event name and the exact body bytes, so retries
+ * and outbox replays keep the same `x-nova-delivery` identity.
+ */
+export function buildSnapshotApprovalWebhookPayload(
+  event: SnapshotApprovalNotifyEvent,
+  record: SnapshotApprovalRecord,
+): SnapshotApprovalWebhookPayload {
+  const body = canonicalJson({
+    schema: SNAPSHOT_APPROVAL_NOTIFY_SCHEMA,
+    event,
+    approval: record,
+  });
+  return Object.freeze({
+    body,
+    digest: createHash('sha256').update(`${event}\n${body}`, 'utf8').digest('hex'),
+  });
+}
+
+/**
  * Deliver one approval lifecycle event to the configured webhook. The body is
  * canonical JSON, each attempt repeats the same delivery digest and optional
  * HMAC-SHA256 signature, and failures after the configured attempts resolve to
@@ -1667,17 +1823,11 @@ export async function dispatchSnapshotApprovalNotification(
   record: SnapshotApprovalRecord,
 ): Promise<SnapshotApprovalNotification | null> {
   if (notify === null) return null;
-  const body = canonicalJson({
-    schema: SNAPSHOT_APPROVAL_NOTIFY_SCHEMA,
-    event,
-    approval: record,
-  });
+  const { body, digest } = buildSnapshotApprovalWebhookPayload(event, record);
   const headers: Record<string, string> = {
     'content-type': 'application/json',
     [SNAPSHOT_APPROVAL_NOTIFY_EVENT_HEADER]: event,
-    [SNAPSHOT_APPROVAL_NOTIFY_DELIVERY_HEADER]: createHash('sha256')
-      .update(`${event}\n${body}`, 'utf8')
-      .digest('hex'),
+    [SNAPSHOT_APPROVAL_NOTIFY_DELIVERY_HEADER]: digest,
   };
   if (notify.secret !== null) {
     headers[SNAPSHOT_APPROVAL_NOTIFY_SIGNATURE_HEADER] = `sha256=${createHmac(

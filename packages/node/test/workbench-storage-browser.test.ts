@@ -14,6 +14,7 @@ import {
   type ObjectStoreBackendRegistration,
 } from '../src/http/storage-registry.ts';
 import type { SnapshotApprovalsOptions } from '../src/http/storage-snapshot-approvals.ts';
+import { createServer } from 'node:http';
 
 const require = createRequire(import.meta.url);
 
@@ -290,7 +291,9 @@ test('workbench storage actions capture restore lock retain and request gated re
     await page.fill('#storage-principal', 'ops@team');
     const approve = page.locator('button[data-snapshot-decision="approve"]').first();
     await approve.click();
-    await waitReady('Storage observed: 1 active snapshots, 1 schedules, 1 approvals.');
+    await waitReady(
+      'Storage observed: 1 active snapshots, 1 schedules, 1 approvals, 0 deliveries.',
+    );
     const approvalsAfter = await call(ts.base, 'GET', '/snapshots/approvals');
     const decided = (resultsOf(approvalsAfter)['approvals'] as Record<string, unknown>[])[0];
     assert.equal(decided?.['state'], 'completed');
@@ -835,6 +838,207 @@ test('workbench storage approvals search filter paginate and sweep', async () =>
     assert.deepEqual(pageErrors, []);
   } finally {
     await browser.close();
+    await ts.close();
+  }
+});
+
+interface BrowserWebhook {
+  readonly url: string;
+  readonly received: number[];
+  setStatus(status: number): void;
+  close(): Promise<void>;
+}
+
+async function startBrowserWebhook(status: number): Promise<BrowserWebhook> {
+  const received: number[] = [];
+  let current = status;
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      received.push(current);
+      res.writeHead(current).end(current === 200 ? 'ok' : 'failed');
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address !== null && typeof address === 'object');
+  return {
+    url: `http://127.0.0.1:${String(address.port)}/webhook`,
+    received,
+    setStatus(next: number): void {
+      current = next;
+    },
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+test('workbench storage approval deliveries observe flush and replay dead letters', async () => {
+  const hook = await startBrowserWebhook(500);
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  let clockMs = Date.now();
+  const clock = (): number => clockMs;
+  const ts = await startServer({
+    registry,
+    approvals: {
+      operations: ['recycle'],
+      ttlMs: null,
+      notify: { url: hook.url, timeoutMs: 2_000, maxAttempts: 1 },
+      outbox: { maxAttempts: 2, retryBaseMs: 1_000, retryMaxDelayMs: 5_000 },
+      now: clock,
+    },
+  });
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const first = await call(ts.base, 'POST', '/snapshots/recycle', {});
+    assert.equal(first.status, 202, JSON.stringify(first.json));
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('#storage-status[data-state="ready"]');
+    await page.waitForSelector('#storage-outbox li');
+    const runAxe = await attachAxe(page);
+    const deliveriesText = async (): Promise<string> =>
+      (await page.locator('#storage-outbox').textContent()) ?? '';
+    const waitStatus = async (text: string): Promise<void> => {
+      await page.waitForFunction((expected: string) => {
+        const scope = globalThis as unknown as {
+          document: {
+            querySelector(selector: string): { textContent: string | null; dataset?: { state?: string } } | null;
+          };
+        };
+        const status = scope.document.querySelector('#storage-status');
+        return status?.dataset?.state === 'ready' && status?.textContent === expected;
+      }, text);
+    };
+
+    assert.match(await deliveriesText(), /d1 \| requested \| a1 \| pending \| attempts 1 \| next /);
+    assert.equal(await page.locator('#storage-outbox-older').isDisabled(), true);
+    assert.equal(await page.locator('button[data-outbox-delivery-id="d1"]').count(), 0);
+    assert.deepEqual(await runAxe(), []);
+
+    hook.setStatus(200);
+    clockMs += 1_000;
+    await page.click('#storage-outbox-flush');
+    await waitStatus('Delivery flush completed: 1 delivered, 0 retried, 0 dead.');
+    assert.match(
+      await deliveriesText(),
+      /d1 \| requested \| a1 \| delivered \| attempts 2 \| delivered /,
+    );
+    assert.equal(await page.locator('button[data-outbox-delivery-id="d1"]').count(), 1);
+
+    hook.setStatus(500);
+    const second = await call(ts.base, 'POST', '/snapshots/recycle', {});
+    assert.equal(second.status, 202, JSON.stringify(second.json));
+    await page.click('#storage-refresh');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const list = scope.document.querySelector('#storage-outbox')?.textContent ?? '';
+      return list.includes('d2 | requested | a2 | pending | attempts 1');
+    });
+    clockMs += 1_000;
+    await page.click('#storage-outbox-flush');
+    await waitStatus('Delivery flush completed: 0 delivered, 0 retried, 1 dead.');
+    assert.match(await deliveriesText(), /d2 \| requested \| a2 \| dead \| attempts 2 /);
+
+    await page.selectOption('#storage-outbox-state', 'dead');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const list = scope.document.querySelector('#storage-outbox')?.textContent ?? '';
+      return list.includes('d2 |') && !list.includes('d1 |');
+    });
+    await page.selectOption('#storage-outbox-state', 'pending');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-outbox')?.textContent === 'No approval deliveries.'
+      );
+    });
+    await page.selectOption('#storage-outbox-state', 'all');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const list = scope.document.querySelector('#storage-outbox')?.textContent ?? '';
+      return list.includes('d1 |') && list.includes('d2 |');
+    });
+
+    hook.setStatus(200);
+    await page.locator('button[data-outbox-delivery-id="d2"]').click();
+    await waitStatus('Delivery replayed: d2 is delivered.');
+    assert.match(await deliveriesText(), /d2 \| requested \| a2 \| delivered \| attempts 1 \| delivered /);
+
+    await page.route('**/snapshots/approvals/outbox/flush', async (route) => {
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 'E_TEST_FAILURE', detail: 'flush failed' }),
+      });
+    });
+    await page.click('#storage-outbox-flush');
+    await page.waitForSelector('#storage-status[data-state="error"]');
+    assert.match(
+      (await page.locator('#storage-status').textContent()) ?? '',
+      /Storage outbox flush failed\./,
+    );
+    assert.match((await page.locator('#storage-error').textContent()) ?? '', /E_TEST_FAILURE/);
+    await page.unroute('**/snapshots/approvals/outbox/flush');
+    await page.route('**/snapshots/approvals/outbox/*/replay', async (route) => {
+      await route.fulfill({
+        status: 409,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 'E_SNAPSHOT_APPROVAL_OUTBOX_STATE', detail: 'not replayable' }),
+      });
+    });
+    await page.locator('button[data-outbox-delivery-id="d2"]').click();
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-status')?.textContent ===
+        'Storage delivery replay failed.'
+      );
+    });
+    assert.match(
+      (await page.locator('#storage-error').textContent()) ?? '',
+      /E_SNAPSHOT_APPROVAL_OUTBOX_STATE/,
+    );
+    await page.unroute('**/snapshots/approvals/outbox/*/replay');
+    await page.click('#storage-refresh');
+    await page.waitForSelector('#storage-status[data-state="ready"]');
+
+    await page.setViewportSize({ width: 420, height: 900 });
+    const mobileScrollWidth = await page.evaluate(() => {
+      const scope = globalThis as unknown as {
+        document: { documentElement: { scrollWidth: number } };
+      };
+      return scope.document.documentElement.scrollWidth;
+    });
+    assert.ok(mobileScrollWidth <= 420, `storage panel overflows the 420px viewport: ${mobileScrollWidth}`);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await hook.close();
     await ts.close();
   }
 });

@@ -168,6 +168,19 @@
           <input id="storage-principal" type="text" maxlength="48" spellcheck="false" placeholder="root@platform">
         </div>
         <ul id="storage-approvals" aria-labelledby="storage-approvals-heading"></ul>
+        <h4 id="storage-outbox-heading">Approval deliveries</h4>
+        <div class="field">
+          <label for="storage-outbox-state">Delivery state</label>
+          <select id="storage-outbox-state">
+            <option value="all">all</option>
+            <option value="pending">pending</option>
+            <option value="delivered">delivered</option>
+            <option value="dead">dead</option>
+          </select>
+        </div>
+        <button id="storage-outbox-flush" type="button">Flush deliveries</button>
+        <button id="storage-outbox-older" type="button" disabled>Load older deliveries</button>
+        <ul id="storage-outbox" aria-labelledby="storage-outbox-heading"></ul>
       </section>
       <section aria-labelledby="extensions-heading" id="extensions-section">
         <h2 id="extensions-heading">Extensions</h2>

@@ -29,6 +29,10 @@ const storageApprovalOperationEl = document.querySelector('#storage-approval-ope
 const storageApprovalSearchEl = document.querySelector('#storage-approval-search');
 const storageApprovalSweepEl = document.querySelector('#storage-approval-sweep');
 const storageApprovalOlderEl = document.querySelector('#storage-approval-older');
+const storageOutboxEl = document.querySelector('#storage-outbox');
+const storageOutboxStateEl = document.querySelector('#storage-outbox-state');
+const storageOutboxFlushEl = document.querySelector('#storage-outbox-flush');
+const storageOutboxOlderEl = document.querySelector('#storage-outbox-older');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
 const extensionsRefreshEl = document.querySelector('#extensions-refresh');
@@ -1990,6 +1994,8 @@ function snapshotApprovalLabel(approval) {
 const STORAGE_APPROVAL_PAGE_SIZE = 50;
 let storageApprovals = [];
 let storageApprovalsNextBefore = null;
+let storageDeliveries = [];
+let storageDeliveriesNextBefore = null;
 
 function storageApprovalQuery() {
   const params = new URLSearchParams();
@@ -2004,6 +2010,54 @@ function storageApprovalQuery() {
 
 function updateStorageApprovalsOlder() {
   storageApprovalOlderEl.disabled = storageApprovalsNextBefore === null;
+}
+
+function storageOutboxQuery() {
+  const params = new URLSearchParams();
+  params.set('state', storageOutboxStateEl.value);
+  params.set('limit', String(STORAGE_APPROVAL_PAGE_SIZE));
+  return params;
+}
+
+function updateStorageDeliveriesOlder() {
+  storageOutboxOlderEl.disabled = storageDeliveriesNextBefore === null;
+}
+
+function snapshotDeliveryLabel(delivery) {
+  let text = `${delivery.deliveryId} | ${delivery.event} | ${delivery.approvalId} | ${delivery.state} | attempts ${delivery.attempts}`;
+  if (delivery.nextAttemptAt !== null) text += ` | next ${delivery.nextAttemptAt}`;
+  if (delivery.deliveredAt !== null) text += ` | delivered ${delivery.deliveredAt}`;
+  if (delivery.lastStatus !== null) text += ` | status ${delivery.lastStatus}`;
+  if (delivery.lastError !== null) text += ` | error ${delivery.lastError}`;
+  return text;
+}
+
+function renderStorageDeliveries(deliveries) {
+  if (deliveries.length === 0) {
+    const item = document.createElement('li');
+    item.textContent = 'No approval deliveries.';
+    storageOutboxEl.replaceChildren(item);
+    return;
+  }
+  storageOutboxEl.replaceChildren(
+    ...deliveries.map((delivery) => {
+      const item = document.createElement('li');
+      const label = document.createElement('span');
+      label.className = 'delivery-label';
+      label.textContent = snapshotDeliveryLabel(delivery);
+      item.append(label);
+      if (delivery.state !== 'pending') {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'delivery-action';
+        button.dataset.outboxDeliveryId = delivery.deliveryId;
+        button.setAttribute('aria-label', `Replay snapshot approval delivery ${delivery.deliveryId}`);
+        button.textContent = 'Replay';
+        item.append(button);
+      }
+      return item;
+    }),
+  );
 }
 
 function renderStorageApprovals(approvals) {
@@ -2041,12 +2095,15 @@ function renderStorageApprovals(approvals) {
 }
 
 function renderStorage(results) {
-  const { snapshots, schedules, approvals, backends } = results;
+  const { snapshots, schedules, approvals, backends, deliveries, deliveriesNextBefore } = results;
   storageApprovals = approvals;
   storageApprovalsNextBefore = results.nextBefore ?? null;
+  storageDeliveries = deliveries;
+  storageDeliveriesNextBefore = deliveriesNextBefore ?? null;
   const totalBytes = snapshots.reduce((sum, snapshot) => sum + snapshot.bytes, 0);
   const pendingApprovals = approvals.filter((approval) => approval.state === 'pending').length;
-  storageSummaryEl.textContent = `Snapshots ${snapshots.length} (${totalBytes} bytes) | schedules ${schedules.length} | approvals ${pendingApprovals} pending of ${approvals.length} | backends ${backends.length}`;
+  const pendingDeliveries = deliveries.filter((delivery) => delivery.state === 'pending').length;
+  storageSummaryEl.textContent = `Snapshots ${snapshots.length} (${totalBytes} bytes) | schedules ${schedules.length} | approvals ${pendingApprovals} pending of ${approvals.length} | deliveries ${pendingDeliveries} pending of ${deliveries.length} | backends ${backends.length}`;
   renderExtensionTable(
     storageSnapshotsBodyEl,
     snapshots.map((snapshot) => [
@@ -2090,16 +2147,20 @@ function renderStorage(results) {
   );
   renderStorageApprovals(approvals);
   updateStorageApprovalsOlder();
+  renderStorageDeliveries(deliveries);
+  updateStorageDeliveriesOlder();
 }
 
 async function readStorageResults(tenant) {
   const headers = { 'x-nova-tenant': tenant };
   const approvalQuery = storageApprovalQuery();
+  const outboxQuery = storageOutboxQuery();
   const responses = await Promise.all([
     fetch('/snapshots', { headers }),
     fetch('/snapshots/schedules', { headers }),
     fetch(`/snapshots/approvals?${approvalQuery.toString()}`, { headers }),
     fetch('/admin/storage/backends', { headers }),
+    fetch(`/snapshots/approvals/outbox?${outboxQuery.toString()}`, { headers }),
   ]);
   const payloads = await Promise.all(
     responses.map(async (response) => {
@@ -2114,6 +2175,8 @@ async function readStorageResults(tenant) {
     approvals: payloads[2].approvals ?? [],
     nextBefore: payloads[2].nextBefore ?? null,
     backends: payloads[3].backends ?? [],
+    deliveries: payloads[4].deliveries ?? [],
+    deliveriesNextBefore: payloads[4].nextBefore ?? null,
   };
 }
 
@@ -2126,7 +2189,7 @@ async function loadStorage() {
     const results = await readStorageResults(tenantEl.value.trim() || 'default');
     renderStorage(results);
     storageStatusEl.dataset.state = 'ready';
-    storageStatusEl.textContent = `Storage observed: ${results.snapshots.length} active snapshots, ${results.schedules.length} schedules, ${results.approvals.length} approvals.`;
+    storageStatusEl.textContent = `Storage observed: ${results.snapshots.length} active snapshots, ${results.schedules.length} schedules, ${results.approvals.length} approvals, ${results.deliveries.length} deliveries.`;
     return true;
   } catch (error) {
     storageStatusEl.dataset.state = 'error';
@@ -2229,6 +2292,96 @@ async function sweepSnapshotApprovals() {
   } catch (error) {
     storageStatusEl.dataset.state = 'error';
     storageStatusEl.textContent = 'Storage approval sweep failed.';
+    storageErrorEl.hidden = false;
+    storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function flushSnapshotDeliveryOutbox() {
+  storageErrorEl.hidden = true;
+  storageErrorEl.textContent = '';
+  storageStatusEl.dataset.state = 'loading';
+  storageStatusEl.textContent = 'Flushing approval deliveries...';
+  try {
+    const tenant = tenantEl.value.trim() || 'default';
+    const response = await fetch('/snapshots/approvals/outbox/flush', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-nova-tenant': tenant },
+      body: JSON.stringify({}),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    const flushed = body.results ?? {};
+    const refreshed = await loadStorage();
+    if (refreshed) {
+      storageStatusEl.dataset.state = 'ready';
+      storageStatusEl.textContent = `Delivery flush completed: ${flushed.delivered ?? 0} delivered, ${flushed.retried ?? 0} retried, ${flushed.dead ?? 0} dead.`;
+    }
+  } catch (error) {
+    storageStatusEl.dataset.state = 'error';
+    storageStatusEl.textContent = 'Storage outbox flush failed.';
+    storageErrorEl.hidden = false;
+    storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function replaySnapshotDelivery(deliveryId) {
+  storageErrorEl.hidden = true;
+  storageErrorEl.textContent = '';
+  storageStatusEl.dataset.state = 'loading';
+  storageStatusEl.textContent = `Replaying delivery ${deliveryId}...`;
+  try {
+    const tenant = tenantEl.value.trim() || 'default';
+    const response = await fetch(
+      `/snapshots/approvals/outbox/${encodeURIComponent(deliveryId)}/replay`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-nova-tenant': tenant },
+        body: JSON.stringify({}),
+      },
+    );
+    const body = await response.json();
+    if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    const delivery = body.results?.delivery;
+    const refreshed = await loadStorage();
+    if (refreshed && delivery !== undefined) {
+      storageStatusEl.dataset.state = 'ready';
+      storageStatusEl.textContent = `Delivery replayed: ${delivery.deliveryId} is ${delivery.state}.`;
+    }
+  } catch (error) {
+    storageStatusEl.dataset.state = 'error';
+    storageStatusEl.textContent = 'Storage delivery replay failed.';
+    storageErrorEl.hidden = false;
+    storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function loadOlderStorageDeliveries() {
+  const before = storageDeliveriesNextBefore;
+  if (before === null) return;
+  storageErrorEl.hidden = true;
+  storageErrorEl.textContent = '';
+  storageStatusEl.dataset.state = 'loading';
+  storageStatusEl.textContent = 'Loading older deliveries...';
+  try {
+    const tenant = tenantEl.value.trim() || 'default';
+    const params = storageOutboxQuery();
+    params.set('before', before);
+    const response = await fetch(`/snapshots/approvals/outbox?${params.toString()}`, {
+      headers: { 'x-nova-tenant': tenant },
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    const older = body.results?.deliveries ?? [];
+    storageDeliveries = [...older, ...storageDeliveries];
+    storageDeliveriesNextBefore = body.results?.nextBefore ?? null;
+    renderStorageDeliveries(storageDeliveries);
+    updateStorageDeliveriesOlder();
+    storageStatusEl.dataset.state = 'ready';
+    storageStatusEl.textContent = `Loaded ${older.length} older deliveries (${storageDeliveries.length} shown).`;
+  } catch (error) {
+    storageStatusEl.dataset.state = 'error';
+    storageStatusEl.textContent = 'Storage delivery page failed.';
     storageErrorEl.hidden = false;
     storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
   }
@@ -2765,6 +2918,22 @@ storageApprovalsEl.addEventListener('click', (event) => {
   const decision = target.dataset.snapshotDecision;
   if (approvalId === undefined || decision === undefined) return;
   void decideSnapshotApproval(approvalId, decision);
+});
+storageOutboxStateEl.addEventListener('change', () => {
+  void loadStorage();
+});
+storageOutboxFlushEl.addEventListener('click', () => {
+  void flushSnapshotDeliveryOutbox();
+});
+storageOutboxOlderEl.addEventListener('click', () => {
+  void loadOlderStorageDeliveries();
+});
+storageOutboxEl.addEventListener('click', (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const deliveryId = target.dataset.outboxDeliveryId;
+  if (deliveryId === undefined) return;
+  void replaySnapshotDelivery(deliveryId);
 });
 extensionsAlarmFilterActivityEl.addEventListener('change', () => {
   void resetAlarmActivityPage();
