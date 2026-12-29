@@ -11867,6 +11867,72 @@ document faces over committed ontology records, with an `ontology` startup block
   gates, RIF entailment and the G8 leaderboard, automatic default back-feeding and the
   npm release remain open.
 
+## D-N6el corrections (multipart resumable uploads, checksums and ETag conditional writes)
+
+- **Scope.** `packages/node/src/http/storage-uploads.ts` (new) adds the
+  `STORAGE_UPLOADS_FILE`, `STORAGE_UPLOADS_SCHEMA`, `STORAGE_UPLOADS_READABLE_SCHEMAS`,
+  `MAX_STORAGE_UPLOADS`, `MIN_UPLOAD_PARTS`, `MAX_UPLOAD_PARTS`, `MAX_UPLOAD_PART_BYTES`,
+  `MAX_UPLOAD_TOTAL_BYTES`, `DEFAULT_UPLOAD_SESSION_TTL_MS`, `MIN_UPLOAD_SESSION_TTL_MS`,
+  `MAX_UPLOAD_SESSION_TTL_MS`, `UPLOAD_ID_PATTERN`, `UPLOAD_STAGING_PREFIX`,
+  `UPLOAD_PART_CHECKSUM_HEADER`, `UPLOAD_PART_MEDIA_TYPE` and `UPLOAD_CREATE_BODY_KEYS`
+  constants, the upload request, part, session, view, outcome, result and option types,
+  the `formatUploadEtag`, `uploadStagingPrefix`, `uploadStagingKey`, `parseUploadCreateBody`,
+  `parseUploadPartNumber`, `parseUploadPartChecksum`, `parseUploadPartMediaType`,
+  `parseStorageUploadsOptions`, `describeUploadSession`, `createUploadSession`,
+  `getUploadSession`, `listUploadSessions`, `storeUploadPart`, `completeUploadSession`,
+  `abortUploadSession` and `recycleUploadSessions` functions, and the `UploadCatalog`
+  class. `server.ts` adds `storageUploads` server options and the
+  `/admin/storage/uploads` route family (create, list, status, part upload, complete,
+  abort and recycle) wired to a `dataDir/storage-uploads.json` catalog. `errors.ts` adds
+  the upload error family (`E_UPLOAD_UNSUPPORTED_MEDIA`, `E_UPLOAD_CHECKSUM_MISMATCH`,
+  `E_UPLOAD_INCOMPLETE`, `E_UPLOAD_EXPIRED`, `E_UPLOAD_LIMIT`, `E_UPLOAD_STATE_FAILED`,
+  `E_UPLOAD_STATE_CORRUPT`, `E_UPLOAD_BACKEND_UNAVAILABLE`, `E_UPLOAD_WRITE_FAILED`,
+  `E_UPLOAD_READ_FAILED`, `E_UPLOAD_CLEANUP_FAILED`, `E_UPLOAD_TOO_LARGE`) and `index.ts`
+  re-exports the module.
+- **Semantics and boundaries.** Sessions reserve one registered backend key and expire at
+  `createdAt + sessionTtlMs` (default 24 hours, 1000..604800000 ms). Parts are raw
+  `application/octet-stream` bodies of 1..8 MiB, numbered 1..1000 within the optional
+  declared `partCount`, verified against the required `x-nova-part-sha256` header, stored
+  at `multipart-uploads/<uploadId>/part-NNNNN`, and recorded in `storage-uploads.json`
+  (schema 1, atomic `0600`, at most 64 sessions). Identical re-uploads answer `stored:
+  false` without a backend write; different bytes replace the stored part. Expired
+  sessions answer `410 E_UPLOAD_EXPIRED` for status, part and complete requests while
+  abort and recycle still clean their staged objects. Completion requires contiguous parts
+  1..N, re-downloads and re-verifies every staged part, assembles in part order, verifies
+  optional declared `bytes` and `sha256`, and enforces the optional precondition where
+  strong ETags are the quoted SHA-256 of stored bytes: `ifNoneMatch` requires an absent
+  target and `ifMatch` requires a present target with the same ETag, computed by hashing
+  the current target content. Mismatches answer `412 E_PRECONDITION_FAILED` with
+  `currentEtag` and keep the session and staged parts for retry. Conditional checks and the
+  final upload are serialized per backend key within one process; cross-process atomic
+  conditional writes would need backend conditional-put support that the six-method
+  `IStorageBackend` contract does not expose and are explicitly not claimed. Completion
+  tolerates staged-delete failures (`stagedDeleted: false`) after the target write, while
+  abort keeps the session and answers `502 E_UPLOAD_CLEANUP_FAILED`; recycle reports
+  per-session `E_UPLOAD_CLEANUP_FAILED` or `E_UPLOAD_BACKEND_UNAVAILABLE` failures and keeps
+  those sessions. Unknown, malformed or foreign-tenant sessions answer `404 E_NOT_FOUND`.
+- **Tests and evidence.** `storage-uploads.test.ts` adds 12 real unit tests covering the
+  validators, view descriptors, catalog persistence and corrupt-state matrices, write
+  rollbacks, exclusive serialization, session lifetime, part verification and bounds,
+  completion preconditions and corruption detection, and abort/recycle cleanup failures.
+  `storage-uploads-http.test.ts` adds 3 real `createNovaServer` HTTP tests covering a
+  restart-resumed multipart lifecycle, ETag exchange and create-only preconditions,
+  concurrent create-only racing, validation and tenant isolation, fault injection, and
+  expiry/recycle cleanup. `npm run verify` reports **1831** tests (1830 pass, 1 `psql` skip,
+  0 fail), 186/186 files at or above 95 percent on all four dimensions (145 at 100
+  percent; `storage-uploads.ts` 100/100/100/100, `server.ts` 99.43/99.43/100/98.45), total
+  lines 99.84 / statements 99.84 / functions 99.95 / branches 99.36 percent, lint 445
+  modules clean and layout gate 11 packages with zero deviations.
+- **Honest remaining.** Scheduled snapshot capture and retention-policy scheduling,
+  point-in-time recovery, KMS envelope encryption and key rotation, zstd compression and
+  CDC tuning benchmarks, backend-level multipart protocols and conditional PUTs, GCS XML
+  API and service-account token exchange, Azure SAS/Entra ID, remote archive segment
+  indexing, tier migration execution and lifecycle timers, storage leases and rollback
+  recovery, snapshot operation HITL approval gates and a Workbench storage panel, policy
+  templates and SuperAdmin controls, network-level consensus, the remaining D-O3 gates,
+  real-endpoint ablations and protocol E2E CI gates, RIF entailment and the G8 leaderboard,
+  automatic default back-feeding and the npm release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
