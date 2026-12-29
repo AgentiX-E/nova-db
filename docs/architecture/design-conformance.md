@@ -12307,6 +12307,45 @@ document faces over committed ontology records, with an `ontology` startup block
   D-O3 gates, real-endpoint ablations and protocol E2E CI gates, RIF entailment, the G8 leaderboard, automatic
   default back-feeding and the npm release remain open.
 
+## D-N6et corrections (Approval outbox auto flush, retry jitter and scheduler status)
+
+- **Scope.** `packages/node/src/http/storage-snapshot-approvals.ts` extends `SnapshotApprovalOutboxOptions` and
+  `ResolvedSnapshotApprovalOutboxOptions` with `autoFlushMs` (`null` or 50..3600000, default `null`, constants
+  `MIN/MAX_SNAPSHOT_APPROVAL_OUTBOX_AUTO_FLUSH_MS`) and `retryJitterPercent` (0..50, default
+  `DEFAULT_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT` 0, constants `MIN/MAX_SNAPSHOT_APPROVAL_OUTBOX_JITTER_PERCENT`).
+  `storage-snapshot-approval-outbox.ts` adds `random` to `SnapshotApprovalOutboxCatalogOptions` (default
+  `Math.random`), validates samples are finite in `[0, 1)`, adds `dueAll()` and
+  `flushDueSnapshotApprovalOutbox(outbox, notify, policy)`. `server.ts` adds the background auto-flush timer, the
+  scheduler state and `GET /snapshots/approvals/outbox/scheduler`, and routes manual flush, replay, sweep, approve,
+  reject and approval admission through the same serial approval queue. `index.ts` exports the new constants and
+  function. `packages/extensions/workbench/ui/index.html` and `ui/app.mjs` add `#storage-outbox-scheduler`.
+- **Semantics and boundaries.** A failed attempt schedules `delay = min(retryMaxDelayMs, baseDelay + floor(baseDelay
+  * retryJitterPercent * sample / 100))` with `baseDelay = min(retryMaxDelayMs, retryBaseMs * 2^(attempts-1))`; a
+  zero jitter ratio never consumes the random source, and an out-of-range sample answers `400
+  E_VALIDATION_FAILED`. `dueAll()` returns due pending entries of every tenant in delivery-id order. The scheduler
+  timer is created only when `notify`, `outbox` and a non-null `autoFlushMs` are configured, is `unref`'ed and is
+  cleared when the server closes; each tick serializes `flushDueSnapshotApprovalOutbox` on the approval queue and
+  increments `runs`, records `lastRunAt` from the approval clock, stores `lastResult` on success and `lastError` on
+  failure without affecting approvals or other outbox routes. `GET /snapshots/approvals/outbox/scheduler` rejects
+  query keys with `400` and answers the inert status `{autoFlushMs: null, runs: 0, lastRunAt: null, lastResult: null,
+  lastError: null}` without an outbox runtime. Automatic flush does not introduce per-tenant endpoints, inbound
+  callback verification, delivery deadlines or cross-node queue coordination.
+- **Tests and evidence.** `storage-snapshot-approval-outbox.test.ts` 12 tests; `storage-snapshot-approvals-http.test.ts`
+  16 tests; `workbench-storage-browser.test.ts` 6 tests; `npm run verify` reports **1904** tests (1903 pass, 1 `psql`
+  skip, 0 fail), 190/190 files at or above 95 percent on all four dimensions (149 at 100 percent;
+  `storage-snapshot-approval-outbox.ts` 100/100/100/100, `storage-snapshot-approvals.ts` 100/100/100/100, `server.ts`
+  99.52/99.52/100/98.68, `errors.ts` 100/100/100/100), total lines 99.84 / statements 99.84 / functions 99.95 /
+  branches 99.38 percent, lint 456 modules clean, layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** Per-tenant and per-event webhook endpoints with routing and health checks, inbound callback
+  signature verification, delivery deadlines and ordering, cross-node queue coordination, ticket/chat integrations
+  and dedicated adapters, delivery latency SLO metrics, multi-level approval chains, quorum weights, approver
+  directories, OIDC/SAML/SCIM identity and MFA re-authentication, Workbench real-time storage streaming and job
+  timeline, schedule editing and snapshot dialogs, WAL segment archiving and time-based recovery targets, protocol
+  level S3/GCS/Azure multipart and conditional PUTs, KMS envelope encryption and rotation, zstd and CDC tuning
+  benchmarks, remote archive segment indexing and tier migration execution, the remaining D-O3 gates, real-endpoint
+  ablations and protocol E2E CI gates, RIF entailment, the G8 leaderboard, automatic default back-feeding and the npm
+  release remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
