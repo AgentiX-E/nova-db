@@ -24,6 +24,8 @@ test('parseUserConfig applies documented defaults', () => {
     monitorOutOfOrderWindowMs: 0,
     storageEventCapacity: 256,
     storageEventMaxAgeMs: 0,
+    storageEventMaxBytes: 0,
+    storageEventPruneIntervalMs: 0,
   });
   assert.deepEqual(config.federation, {
     allow: [],
@@ -69,6 +71,8 @@ test('parseUserConfig accepts explicit values', () => {
       monitorOutOfOrderWindowMs: 60000,
       storageEventCapacity: 512,
       storageEventMaxAgeMs: 30000,
+      storageEventMaxBytes: 1024,
+      storageEventPruneIntervalMs: 5000,
     },
   });
   assert.equal(config.profile, 'full');
@@ -84,6 +88,8 @@ test('parseUserConfig accepts explicit values', () => {
   assert.equal(config.limits.monitorOutOfOrderWindowMs, 60000);
   assert.equal(config.limits.storageEventCapacity, 512);
   assert.equal(config.limits.storageEventMaxAgeMs, 30000);
+  assert.equal(config.limits.storageEventMaxBytes, 1024);
+  assert.equal(config.limits.storageEventPruneIntervalMs, 5000);
 });
 
 test('parseUserConfig rejects an out-of-range monitor out-of-order window', () => {
@@ -116,6 +122,37 @@ test('parseUserConfig rejects invalid storage activity retention bounds', () => 
     parseUserConfig({ dataDir: '/tmp', limits: { storageEventMaxAgeMs: 0 } }).limits.storageEventMaxAgeMs,
     0,
   );
+  assert.throws(
+    () => parseUserConfig({ dataDir: '/tmp', limits: { storageEventMaxBytes: 255 } }),
+    { message: 'limits.storageEventMaxBytes: must be 0 or in [256, 1073741824]' },
+  );
+  assert.throws(
+    () => parseUserConfig({ dataDir: '/tmp', limits: { storageEventMaxBytes: 1073741825 } }),
+    { message: 'limits.storageEventMaxBytes: must be in [0, 1073741824]' },
+  );
+  assert.equal(
+    parseUserConfig({ dataDir: '/tmp', limits: { storageEventMaxBytes: 0 } }).limits
+      .storageEventMaxBytes,
+    0,
+  );
+  assert.throws(
+    () => parseUserConfig({ dataDir: '/tmp', limits: { storageEventPruneIntervalMs: 999 } }),
+    { message: 'limits.storageEventPruneIntervalMs: must be 0 or in [1000, 3600000]' },
+  );
+  assert.throws(
+    () => parseUserConfig({ dataDir: '/tmp', limits: { storageEventPruneIntervalMs: 3600001 } }),
+    { message: 'limits.storageEventPruneIntervalMs: must be in [0, 3600000]' },
+  );
+  assert.throws(
+    () => parseUserConfig({ dataDir: '/tmp', limits: { storageEventPruneIntervalMs: 30000 } }),
+    { message: 'limits.storageEventPruneIntervalMs: requires a positive limits.storageEventMaxAgeMs' },
+  );
+  const sweep = parseUserConfig({
+    dataDir: '/tmp',
+    limits: { storageEventMaxAgeMs: 60000, storageEventPruneIntervalMs: 30000 },
+  });
+  assert.equal(sweep.limits.storageEventMaxAgeMs, 60000);
+  assert.equal(sweep.limits.storageEventPruneIntervalMs, 30000);
 });
 
 test('parseUserConfig accepts partial nested objects', () => {

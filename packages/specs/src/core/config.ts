@@ -177,6 +177,16 @@ export interface LimitsConfig {
    * pruning and retains records by capacity only.
    */
   readonly storageEventMaxAgeMs?: number;
+  /**
+   * Global byte budget for retained storage activity across all tenants; `0`
+   * disables byte pruning and is bounded to 256..1073741824 otherwise.
+   */
+  readonly storageEventMaxBytes?: number;
+  /**
+   * Background retention sweep interval in milliseconds; `0` disables the
+   * timer and positive values require a positive `storageEventMaxAgeMs`.
+   */
+  readonly storageEventPruneIntervalMs?: number;
 }
 
 /** Deployment-time link bus configuration: hop budget and declared channels. */

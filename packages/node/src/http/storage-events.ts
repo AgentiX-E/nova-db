@@ -15,8 +15,11 @@
  * `GET /snapshots/events/history` serves the same filtered records as a
  * paginated JSON page (backward `before` or forward `after` cursors) or as an
  * NDJSON download, and `GET /snapshots/events/export` streams every retained
- * matching record as a single NDJSON attachment. Optional per-tenant
- * `maxAgeMs` retention prunes records once they leave the age window.
+ * matching record as a single NDJSON attachment. Optional `maxAgeMs`
+ * retention prunes records once they leave the age window, an optional
+ * global `maxBytes` budget evicts the oldest records across every tenant,
+ * and an optional `pruneIntervalMs` background sweep applies the age bound
+ * between appends. `metrics()` exposes stream lifetime counters.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -73,6 +76,24 @@ export const MIN_STORAGE_EVENT_MAX_AGE_MS = 1_000;
 
 /** Longest configurable age bound for retained storage activity, in milliseconds. */
 export const MAX_STORAGE_EVENT_MAX_AGE_MS = 31_536_000_000;
+
+/** Default global byte budget for retained storage activity; `0` disables byte pruning. */
+export const DEFAULT_STORAGE_EVENT_MAX_BYTES = 0;
+
+/** Smallest configurable global byte budget for retained storage activity. */
+export const MIN_STORAGE_EVENT_MAX_BYTES = 256;
+
+/** Largest configurable global byte budget for retained storage activity. */
+export const MAX_STORAGE_EVENT_MAX_BYTES = 1_073_741_824;
+
+/** Default background retention sweep interval in milliseconds; `0` disables the timer. */
+export const DEFAULT_STORAGE_EVENT_PRUNE_INTERVAL_MS = 0;
+
+/** Shortest configurable background retention sweep interval in milliseconds. */
+export const MIN_STORAGE_EVENT_PRUNE_INTERVAL_MS = 1_000;
+
+/** Longest configurable background retention sweep interval in milliseconds. */
+export const MAX_STORAGE_EVENT_PRUNE_INTERVAL_MS = 3_600_000;
 
 /** Default maximum number of frames queued for a slow stream consumer. */
 export const DEFAULT_STORAGE_EVENT_STREAM_QUEUE_LIMIT = 64;
@@ -193,10 +214,45 @@ export interface StorageEventLogOptions {
   readonly capacity?: number;
   /** Optional per-tenant age bound in milliseconds; omitted keeps records by capacity only. */
   readonly maxAgeMs?: number;
+  /** Optional byte budget across every tenant; omitted disables byte pruning. */
+  readonly maxBytes?: number;
+  /** Optional background sweep interval in milliseconds; requires `maxAgeMs`. */
+  readonly pruneIntervalMs?: number;
   /** Clock returning an ISO-8601 timestamp, injectable for tests. */
   readonly now?: () => string;
   /** Optional JSON document path that makes the journal durable across restarts. */
   readonly file?: string;
+}
+
+/** Terminal state of one storage activity stream. */
+export type StorageEventStreamCloseReason =
+  | 'max_events'
+  | 'timeout'
+  | 'slow_consumer'
+  | 'disconnect';
+
+/** Lifetime counters for storage activity streams served by one journal. */
+export interface StorageEventLogMetrics {
+  /** Streams currently open. */
+  readonly activeStreams: number;
+  /** Streams opened since the journal was created. */
+  readonly openedStreams: number;
+  /** Streams closed after emitting their frame budget. */
+  readonly maxEventsCloses: number;
+  /** Streams closed after their bounded lifetime elapsed. */
+  readonly timeoutCloses: number;
+  /** Streams closed because a backpressured queue exceeded its bound. */
+  readonly slowConsumerCloses: number;
+  /** Streams closed by a client disconnect. */
+  readonly disconnectCloses: number;
+  /** Frames discarded because a consumer could not keep up or disconnected. */
+  readonly droppedFrames: number;
+}
+
+/** Accounting handle returned by `StorageEventLog.beginStream`. */
+export interface StorageEventStreamHandle {
+  /** Record the terminal state of the stream; only the first call counts. */
+  finish(reason: StorageEventStreamCloseReason, droppedFrames?: number): void;
 }
 
 /** Inclusive time bounds applied to storage activity records. */
@@ -421,6 +477,10 @@ function timeRangeOf(
   toMs: number | null,
 ): StorageEventTimeRange | null {
   return fromMs === null && toMs === null ? null : { fromMs, toMs };
+}
+
+function storageEventBytes(event: StorageEvent): number {
+  return Buffer.byteLength(JSON.stringify(event), 'utf8');
 }
 
 function storageEventMatchesFilter(
@@ -705,8 +765,11 @@ function parseStoredDocument(
  * Every tenant keeps its own record window and its own monotonic sequence, so
  * an event id never discloses activity of another tenant and one busy tenant
  * cannot evict another tenant's history. Optional `maxAgeMs` retention drops
- * records older than the age bound from every tenant on append, on `prune()`
- * and when a persisted journal is loaded. Subscriber failures are isolated:
+ * records older than the age bound from every tenant on append, on `prune()`,
+ * on the optional background sweep and when a persisted journal is loaded; an
+ * optional `maxBytes` budget evicts the oldest records across all tenants
+ * (always keeping the newest record) and a failed sweep retries on the next
+ * tick. Subscriber failures are isolated:
  * an event that was recorded is delivered to every remaining subscriber and
  * the owning storage operation still succeeds. When a `file` is configured,
  * every append is written atomically (a private temporary file renamed into
@@ -716,9 +779,23 @@ function parseStoredDocument(
 export class StorageEventLog {
   readonly #capacity: number;
   readonly #maxAgeMs: number | null;
+  readonly #maxBytes: number | null;
+  readonly #pruneIntervalMs: number | null;
   readonly #now: () => string;
   readonly #file: string | null;
   readonly #tenants = new Map<string, TenantEventState>();
+  readonly #ordinals = new WeakMap<StorageEvent, number>();
+  #nextOrdinal = 0;
+  #pruneTimer: ReturnType<typeof setInterval> | null = null;
+  readonly #streamMetrics = {
+    activeStreams: 0,
+    openedStreams: 0,
+    maxEventsCloses: 0,
+    timeoutCloses: 0,
+    slowConsumerCloses: 0,
+    disconnectCloses: 0,
+    droppedFrames: 0,
+  };
 
   constructor(options: StorageEventLogOptions = {}) {
     const capacity = options.capacity ?? DEFAULT_STORAGE_EVENT_CAPACITY;
@@ -746,6 +823,35 @@ export class StorageEventLog {
         `storage event max age must be an integer between ${MIN_STORAGE_EVENT_MAX_AGE_MS} and ${MAX_STORAGE_EVENT_MAX_AGE_MS}`,
       );
     }
+    const maxBytes = options.maxBytes;
+    if (
+      maxBytes !== undefined &&
+      (typeof maxBytes !== 'number' ||
+        !Number.isInteger(maxBytes) ||
+        maxBytes < MIN_STORAGE_EVENT_MAX_BYTES ||
+        maxBytes > MAX_STORAGE_EVENT_MAX_BYTES)
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `storage event byte budget must be an integer between ${MIN_STORAGE_EVENT_MAX_BYTES} and ${MAX_STORAGE_EVENT_MAX_BYTES}`,
+      );
+    }
+    const pruneIntervalMs = options.pruneIntervalMs;
+    if (
+      pruneIntervalMs !== undefined &&
+      (typeof pruneIntervalMs !== 'number' ||
+        !Number.isInteger(pruneIntervalMs) ||
+        pruneIntervalMs < MIN_STORAGE_EVENT_PRUNE_INTERVAL_MS ||
+        pruneIntervalMs > MAX_STORAGE_EVENT_PRUNE_INTERVAL_MS)
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `storage event prune interval must be an integer between ${MIN_STORAGE_EVENT_PRUNE_INTERVAL_MS} and ${MAX_STORAGE_EVENT_PRUNE_INTERVAL_MS}`,
+      );
+    }
+    if (pruneIntervalMs !== undefined && maxAgeMs === undefined) {
+      throw new NovaError('E_VALIDATION_FAILED', 'storage event prune interval requires maxAgeMs');
+    }
     const file = options.file ?? null;
     if (file !== null && file.length === 0) {
       throw new NovaError(
@@ -755,9 +861,21 @@ export class StorageEventLog {
     }
     this.#capacity = capacity;
     this.#maxAgeMs = maxAgeMs ?? null;
+    this.#maxBytes = maxBytes ?? null;
+    this.#pruneIntervalMs = pruneIntervalMs ?? null;
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#file = file;
     this.#load();
+    if (pruneIntervalMs !== undefined) {
+      this.#pruneTimer = setInterval(() => {
+        try {
+          this.prune();
+        } catch {
+          // A failed sweep keeps the previous window; the next tick retries.
+        }
+      }, pruneIntervalMs);
+      this.#pruneTimer.unref?.();
+    }
   }
 
   /** Per-tenant retention window this journal enforces. */
@@ -770,9 +888,27 @@ export class StorageEventLog {
     return this.#maxAgeMs;
   }
 
+  /** Global byte budget across every tenant, or `null` when byte retention is disabled. */
+  get maxBytes(): number | null {
+    return this.#maxBytes;
+  }
+
+  /** Background sweep interval in milliseconds, or `null` when no timer runs. */
+  get pruneIntervalMs(): number | null {
+    return this.#pruneIntervalMs;
+  }
+
   /** Persisted journal path, or `null` for an in-memory journal. */
   get file(): string | null {
     return this.#file;
+  }
+
+  /** Stop the background retention sweep timer; safe to call repeatedly. */
+  close(): void {
+    if (this.#pruneTimer !== null) {
+      clearInterval(this.#pruneTimer);
+      this.#pruneTimer = null;
+    }
   }
 
   #load(): void {
@@ -793,7 +929,15 @@ export class StorageEventLog {
     } catch {
       throw corrupt('document is not valid JSON');
     }
-    for (const [tenant, state] of parseStoredDocument(parsed, this.#capacity)) {
+    const storedTenants = [...parseStoredDocument(parsed, this.#capacity)];
+    const chronological = storedTenants
+      .flatMap(([, state]) => state.events)
+      .sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
+    for (const event of chronological) {
+      this.#ordinals.set(event, this.#nextOrdinal);
+      this.#nextOrdinal += 1;
+    }
+    for (const [tenant, state] of storedTenants) {
       this.#tenants.set(tenant, state);
     }
     this.#pruneAll(Date.parse(this.#now()));
@@ -832,21 +976,46 @@ export class StorageEventLog {
     return state;
   }
 
-  #pruneState(state: TenantEventState, cutoff: number): StorageEvent[] | null {
-    const kept = state.events.filter((event) => !(Date.parse(event.at) <= cutoff));
-    if (kept.length === state.events.length) return null;
-    const previous = state.events;
-    state.events = kept;
-    return previous;
-  }
-
   #pruneAll(nowMs: number): Array<{ state: TenantEventState; previous: StorageEvent[] }> {
+    const originals = new Map<TenantEventState, StorageEvent[]>();
+    const replace = (state: TenantEventState, next: StorageEvent[]): void => {
+      if (!originals.has(state)) originals.set(state, state.events);
+      state.events = next;
+    };
+    if (this.#maxAgeMs !== null) {
+      const cutoff = nowMs - this.#maxAgeMs;
+      for (const state of this.#tenants.values()) {
+        if (state.events.length === 0) continue;
+        const kept = state.events.filter((event) => !(Date.parse(event.at) <= cutoff));
+        if (kept.length !== state.events.length) replace(state, kept);
+      }
+    }
+    if (this.#maxBytes !== null) {
+      let total = 0;
+      for (const state of this.#tenants.values()) {
+        for (const event of state.events) total += storageEventBytes(event);
+      }
+      while (total > this.#maxBytes) {
+        let count = 0;
+        let oldest: { state: TenantEventState; ordinal: number } | null = null;
+        for (const state of this.#tenants.values()) {
+          count += state.events.length;
+          const first = state.events[0];
+          if (first === undefined) continue;
+          const ordinal = this.#ordinals.get(first)!;
+          if (oldest === null || ordinal < oldest.ordinal) {
+            oldest = { state, ordinal };
+          }
+        }
+        if (count <= 1) break;
+        const removed = oldest!.state.events[0]!;
+        total -= storageEventBytes(removed);
+        replace(oldest!.state, oldest!.state.events.slice(1));
+      }
+    }
     const undo: Array<{ state: TenantEventState; previous: StorageEvent[] }> = [];
-    if (this.#maxAgeMs === null) return undo;
-    const cutoff = nowMs - this.#maxAgeMs;
-    for (const state of this.#tenants.values()) {
-      const previous = this.#pruneState(state, cutoff);
-      if (previous !== null) undo.push({ state, previous });
+    for (const [state, previous] of originals) {
+      undo.push({ state, previous });
     }
     return undo;
   }
@@ -873,9 +1042,10 @@ export class StorageEventLog {
 
   /**
    * Drop records that fell out of the configured `maxAgeMs` window across
-   * every tenant and persist the pruned journal. Returns the number of
-   * records removed; a failed persist restores the previous windows and
-   * raises `E_STORAGE_EVENT_LOG_FAILED`.
+   * every tenant, then evict the oldest records across tenants until the
+   * `maxBytes` budget holds, and persist the pruned journal. Returns the
+   * number of records removed; a failed persist restores the previous
+   * windows and raises `E_STORAGE_EVENT_LOG_FAILED`.
    */
   prune(): number {
     const undo = this.#pruneAll(Date.parse(this.#now()));
@@ -908,7 +1078,6 @@ export class StorageEventLog {
     const state = this.#state(input.tenant);
     const previousLatest = state.latest;
     const nowIso = this.#now();
-    const pruned = this.#pruneAll(Date.parse(nowIso));
     state.latest += 1;
     const event: StorageEvent = Object.freeze({
       eventId: formatStorageEventId(state.latest),
@@ -920,13 +1089,16 @@ export class StorageEventLog {
       summary: input.summary,
     });
     state.events.push(event);
+    this.#ordinals.set(event, this.#nextOrdinal);
+    this.#nextOrdinal += 1;
     const evicted = state.events.length > this.#capacity ? state.events.shift() : undefined;
+    const pruned = this.#pruneAll(Date.parse(nowIso));
     try {
       this.#persist();
     } catch (error) {
+      for (const entry of pruned) entry.state.events = entry.previous;
       state.events.pop();
       if (evicted !== undefined) state.events.unshift(evicted);
-      for (const entry of pruned) entry.state.events = entry.previous;
       state.latest = previousLatest;
       throw error;
     }
@@ -1147,6 +1319,34 @@ export class StorageEventLog {
     return Object.freeze(events);
   }
 
+  /**
+   * Start accounting for one SSE connection. The returned handle records the
+   * terminal state of the stream, counting only its first `finish` call.
+   */
+  beginStream(): StorageEventStreamHandle {
+    const metrics = this.#streamMetrics;
+    metrics.openedStreams += 1;
+    metrics.activeStreams += 1;
+    let finished = false;
+    return {
+      finish: (reason, droppedFrames = 0) => {
+        if (finished) return;
+        finished = true;
+        metrics.activeStreams -= 1;
+        if (reason === 'max_events') metrics.maxEventsCloses += 1;
+        else if (reason === 'timeout') metrics.timeoutCloses += 1;
+        else if (reason === 'slow_consumer') metrics.slowConsumerCloses += 1;
+        else metrics.disconnectCloses += 1;
+        metrics.droppedFrames += droppedFrames;
+      },
+    };
+  }
+
+  /** Snapshot of stream lifetime counters for this journal. */
+  metrics(): StorageEventLogMetrics {
+    return Object.freeze({ ...this.#streamMetrics });
+  }
+
   /** Subscribe to live records of one tenant; returns the unsubscribe callback. */
   subscribe(tenant: string, listener: (event: StorageEvent) => void): () => void {
     if (typeof tenant !== 'string' || tenant.length === 0) {
@@ -1182,6 +1382,7 @@ export function pipeStorageEventStream(
     'x-accel-buffering': 'no',
   });
   res.flushHeaders?.();
+  const stream = log.beginStream();
   let closed = false;
   let emitted = 0;
   let lastWritten = request.lastSequence ?? 0;
@@ -1222,7 +1423,10 @@ export function pipeStorageEventStream(
       }
     });
   };
-  const finish = (reason: string): void => {
+  const finish = (
+    reason: Exclude<StorageEventStreamCloseReason, 'disconnect'>,
+    droppedFrames = 0,
+  ): void => {
     if (closed) return;
     closed = true;
     clearTimers();
@@ -1232,13 +1436,14 @@ export function pipeStorageEventStream(
     } else {
       while (queue.length > 0) res.write(queue.shift()!);
     }
+    stream.finish(reason, droppedFrames);
     res.write(`event: closed\ndata: ${JSON.stringify({ reason })}\n\n`);
     res.end();
   };
   const writeFrame = (frame: string): void => {
     if (blocked) {
       if (queue.length >= request.queueLimit) {
-        finish('slow_consumer');
+        finish('slow_consumer', queue.length + 1);
         return;
       }
       queue.push(frame);
@@ -1256,10 +1461,13 @@ export function pipeStorageEventStream(
     if (emitted >= request.maxEvents) finish('max_events');
   };
   res.on('close', () => {
+    if (closed) return;
     closed = true;
+    const dropped = queue.length;
     queue.length = 0;
     clearTimers();
     release();
+    stream.finish('disconnect', dropped);
   });
   unsubscribe = log.subscribe(tenant, (event) => {
     if (matches(event)) writeEvent(event);

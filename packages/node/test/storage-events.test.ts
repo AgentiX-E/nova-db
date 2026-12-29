@@ -11,10 +11,14 @@ import {
   DEFAULT_STORAGE_EVENT_STREAM_QUEUE_LIMIT,
   MAX_STORAGE_EVENT_CAPACITY,
   MAX_STORAGE_EVENT_MAX_AGE_MS,
+  MAX_STORAGE_EVENT_MAX_BYTES,
+  MAX_STORAGE_EVENT_PRUNE_INTERVAL_MS,
   MAX_STORAGE_EVENT_REPLAY_LIMIT,
   MAX_STORAGE_EVENT_STREAM_QUEUE_LIMIT,
   MAX_STORAGE_EVENT_SUBJECT_LENGTH,
   MIN_STORAGE_EVENT_MAX_AGE_MS,
+  MIN_STORAGE_EVENT_MAX_BYTES,
+  MIN_STORAGE_EVENT_PRUNE_INTERVAL_MS,
   STORAGE_EVENT_TYPES,
   StorageEventLog,
   formatStorageEventId,
@@ -1573,7 +1577,7 @@ test('pipeStorageEventStream queues frames under backpressure and closes slow co
   // Draining a partially blocked queue re-arms the drain wait for remaining frames.
   const reLog = new StorageEventLog({ now: () => BASE_ISO });
   const reFirst = reLog.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'one' });
-  const reblocked = fakeResponse({ writeResult: (index) => index === 1 || index === 3 });
+  const reblocked = fakeResponse({ writeResult: (index) => index !== 1 && index !== 3 });
   pipeStorageEventStream(
     reLog,
     'alpha',
@@ -1587,8 +1591,11 @@ test('pipeStorageEventStream queues frames under backpressure and closes slow co
   assert.equal(reblocked.chunks.length, 3);
   assert.match(reblocked.chunks[1]!, /^id: storage-2\n/);
   assert.match(reblocked.chunks[2]!, /^id: storage-3\n/);
-  reblocked.emitDrain();
+  reLog.record({ type: 'snapshot.restored', tenant: 'alpha', summary: 'four' });
   assert.equal(reblocked.chunks.length, 3);
+  reblocked.emitDrain();
+  assert.equal(reblocked.chunks.length, 4);
+  assert.match(reblocked.chunks[3]!, /^id: storage-4\n/);
   reblocked.emitClose();
 
   // Heartbeats pause while the response is blocked and resume after drain.
@@ -1624,4 +1631,355 @@ test('pipeStorageEventStream queues frames under backpressure and closes slow co
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.ok(heartBlocked.chunks.length >= 2);
   heartBlocked.emitClose();
+});
+
+test('storage event byte budget evicts oldest records across tenants and keeps the newest', () => {
+  for (const bad of [0, MIN_STORAGE_EVENT_MAX_BYTES - 1, 1.5, MAX_STORAGE_EVENT_MAX_BYTES + 1]) {
+    assert.throws(
+      () => new StorageEventLog({ maxBytes: bad }),
+      { code: 'E_VALIDATION_FAILED' },
+      String(bad),
+    );
+  }
+  assert.throws(
+    () => new StorageEventLog({ maxBytes: '512' as unknown as number }),
+    { code: 'E_VALIDATION_FAILED' },
+  );
+  for (const bad of [
+    0,
+    MIN_STORAGE_EVENT_PRUNE_INTERVAL_MS - 1,
+    1.5,
+    MAX_STORAGE_EVENT_PRUNE_INTERVAL_MS + 1,
+  ]) {
+    assert.throws(
+      () => new StorageEventLog({ maxAgeMs: 1_000, pruneIntervalMs: bad }),
+      { code: 'E_VALIDATION_FAILED' },
+      String(bad),
+    );
+  }
+  assert.throws(
+    () => new StorageEventLog({ maxAgeMs: 1_000, pruneIntervalMs: '1000' as unknown as number }),
+    { code: 'E_VALIDATION_FAILED' },
+  );
+  assert.throws(
+    () => new StorageEventLog({ pruneIntervalMs: 1_000 }),
+    { code: 'E_VALIDATION_FAILED' },
+  );
+  const defaults = new StorageEventLog();
+  assert.equal(defaults.maxBytes, null);
+  assert.equal(defaults.pruneIntervalMs, null);
+  defaults.close();
+
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-storage-events-bytes-'));
+  try {
+    let nowMs = BASE_MS;
+    const file = join(dir, 'events.json');
+    const log = new StorageEventLog({
+      file,
+      capacity: 50,
+      maxBytes: 450,
+      now: () => new Date(nowMs).toISOString(),
+    });
+    assert.equal(log.maxBytes, 450);
+    // A subscribed tenant with no events exercises the empty-tenant scan path.
+    const ghost = log.subscribe('ghost', () => {});
+    const bytesOf = (event: StorageEvent): number =>
+      Buffer.byteLength(JSON.stringify(event), 'utf8');
+    const totalBytes = (): number =>
+      [...log.recent('alpha', 50), ...log.recent('beta', 50)].reduce(
+        (sum, event) => sum + bytesOf(event),
+        0,
+      );
+
+    const e1 = log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'one' });
+    nowMs += 100;
+    const e2 = log.record({ type: 'snapshot.created', tenant: 'beta', summary: 'two' });
+    nowMs += 100;
+    const e3 = log.record({ type: 'snapshot.verified', tenant: 'alpha', summary: 'three' });
+    nowMs += 100;
+    const e4 = log.record({ type: 'snapshot.locked', tenant: 'beta', summary: 'four' });
+    assert.ok(totalBytes() <= 450);
+    assert.deepEqual(log.recent('alpha', 10).map((event) => event.sequence), [2]);
+    assert.deepEqual(log.recent('beta', 10).map((event) => event.sequence), [1, 2]);
+    assert.ok(e1.sequence === 1 && e2.sequence === 1 && e3.sequence === 2 && e4.sequence === 2);
+
+    nowMs += 100;
+    const e5 = log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'five' });
+    assert.ok(totalBytes() <= 450);
+    assert.deepEqual(log.recent('alpha', 10).map((event) => event.sequence), [2, 3]);
+    assert.deepEqual(log.recent('beta', 10).map((event) => event.sequence), [2]);
+
+    nowMs += 100;
+    log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'six' });
+    assert.ok(totalBytes() <= 450);
+    assert.deepEqual(log.recent('alpha', 10).map((event) => event.sequence), [3, 4]);
+    assert.deepEqual(log.recent('beta', 10).map((event) => event.sequence), [2]);
+    assert.equal(e5.sequence, 3);
+    ghost();
+
+    // prune() persists records dropped by the byte budget and reports their count.
+    const single = new StorageEventLog({
+      file: join(dir, 'single.json'),
+      capacity: 10,
+      maxBytes: MIN_STORAGE_EVENT_MAX_BYTES,
+      now: () => new Date(nowMs).toISOString(),
+    });
+    const huge = single.record({
+      type: 'snapshot.created',
+      tenant: 'alpha',
+      summary: 'x'.repeat(400),
+    });
+    assert.ok(bytesOf(huge) > MIN_STORAGE_EVENT_MAX_BYTES);
+    assert.deepEqual(single.recent('alpha', 10).map((event) => event.sequence), [1]);
+    const small = single.record({ type: 'snapshot.verified', tenant: 'alpha', summary: 'tiny' });
+    assert.ok(bytesOf(small) <= MIN_STORAGE_EVENT_MAX_BYTES);
+    assert.deepEqual(single.recent('alpha', 10).map((event) => event.sequence), [2]);
+    assert.equal(single.prune(), 0);
+
+    // A failed persist restores byte-evicted records and the appended sequence.
+    const rollbackFile = join(dir, 'rollback.json');
+    const rollback = new StorageEventLog({
+      file: rollbackFile,
+      capacity: 10,
+      maxBytes: 300,
+      now: () => BASE_ISO,
+    });
+    const seen: StorageEvent[] = [];
+    rollback.subscribe('alpha', (event) => seen.push(event));
+    rollback.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'one' });
+    rollback.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'two' });
+    const temporary = `${rollbackFile}.${process.pid}.tmp`;
+    mkdirSync(temporary);
+    assert.throws(
+      () => rollback.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'three' }),
+      { code: 'E_STORAGE_EVENT_LOG_FAILED' },
+    );
+    assert.deepEqual(
+      rollback.recent('alpha', 10).map((event) => event.sequence),
+      [1, 2],
+    );
+    assert.equal(seen.length, 2);
+    assert.equal(rollback.prune(), 0);
+    rmSync(temporary, { recursive: true, force: true });
+    assert.equal(
+      rollback.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'three' }).sequence,
+      3,
+    );
+    assert.equal(seen.length, 3);
+    assert.ok(
+      [...rollback.recent('alpha', 10)].reduce((sum, event) => sum + bytesOf(event), 0) <= 300,
+    );
+
+    // Loading a persisted journal enforces the byte budget in memory without rewriting the file.
+    const reloadFile = join(dir, 'reload.json');
+    let writeClock = BASE_MS;
+    const writer = new StorageEventLog({
+      file: reloadFile,
+      now: () => new Date(writeClock).toISOString(),
+    });
+    writer.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'one' });
+    writeClock += 100;
+    writer.record({ type: 'snapshot.created', tenant: 'beta', summary: 'two' });
+    writeClock += 100;
+    writer.record({ type: 'snapshot.verified', tenant: 'alpha', summary: 'three' });
+    writeClock += 100;
+    writer.record({ type: 'snapshot.locked', tenant: 'beta', summary: 'four' });
+    const beforeLoad = JSON.parse(readFileSync(reloadFile, 'utf8')) as {
+      tenants: Record<string, { events: StorageEvent[] }>;
+    };
+    assert.equal(beforeLoad.tenants['alpha']!.events.length, 2);
+    const reloaded = new StorageEventLog({
+      file: reloadFile,
+      maxBytes: 300,
+      now: () => BASE_ISO,
+    });
+    assert.deepEqual(reloaded.recent('alpha', 10).map((event) => event.sequence), [2]);
+    assert.deepEqual(reloaded.recent('beta', 10).map((event) => event.sequence), [2]);
+    const afterLoad = JSON.parse(readFileSync(reloadFile, 'utf8')) as {
+      tenants: Record<string, { events: StorageEvent[] }>;
+    };
+    assert.equal(afterLoad.tenants['alpha']!.events.length, 2);
+    reloaded.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'five' });
+    const afterWrite = JSON.parse(readFileSync(reloadFile, 'utf8')) as {
+      tenants: Record<string, { events: StorageEvent[] }>;
+    };
+    assert.deepEqual(
+      afterWrite.tenants['alpha']!.events.map((event) => event.sequence),
+      [3],
+    );
+    assert.deepEqual(
+      afterWrite.tenants['beta']!.events.map((event) => event.sequence),
+      [2],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('storage event background sweep prunes expired records on its interval and stops on close', (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-storage-events-sweep-'));
+  try {
+    let nowMs = BASE_MS;
+    const file = join(dir, 'sweep.json');
+    const log = new StorageEventLog({
+      file,
+      capacity: 10,
+      maxAgeMs: 1_000,
+      pruneIntervalMs: 2_000,
+      now: () => new Date(nowMs).toISOString(),
+    });
+    assert.equal(log.pruneIntervalMs, 2_000);
+    log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'one' });
+    log.record({ type: 'snapshot.created', tenant: 'beta', summary: 'two' });
+    nowMs += 3_000;
+    t.mock.timers.tick(2_000);
+    assert.deepEqual(log.recent('alpha', 10), []);
+    assert.deepEqual(log.recent('beta', 10), []);
+    const cleared = JSON.parse(readFileSync(file, 'utf8')) as {
+      tenants: Record<string, { latest: number; events: StorageEvent[] }>;
+    };
+    assert.equal(cleared.tenants['alpha']!.latest, 1);
+    assert.deepEqual(cleared.tenants['alpha']!.events, []);
+
+    // A failing sweep restores the window and keeps the timer alive for the next tick.
+    log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'three' });
+    const temporary = `${file}.${process.pid}.tmp`;
+    mkdirSync(temporary);
+    nowMs += 3_000;
+    t.mock.timers.tick(2_000);
+    assert.deepEqual(log.recent('alpha', 10).map((event) => event.summary), ['three']);
+    rmSync(temporary, { recursive: true, force: true });
+    t.mock.timers.tick(2_000);
+    assert.deepEqual(log.recent('alpha', 10), []);
+
+    // close() stops the sweep and is idempotent.
+    log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'four' });
+    log.close();
+    log.close();
+    nowMs += 3_000;
+    t.mock.timers.tick(10_000);
+    assert.deepEqual(log.recent('alpha', 10).map((event) => event.summary), ['four']);
+    assert.equal(log.prune(), 1);
+  } finally {
+    t.mock.timers.reset();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stream metrics account for opened, closed and slow-consumer streams', async () => {
+  const log = new StorageEventLog({ now: () => BASE_ISO });
+  assert.deepEqual(log.metrics(), {
+    activeStreams: 0,
+    openedStreams: 0,
+    maxEventsCloses: 0,
+    timeoutCloses: 0,
+    slowConsumerCloses: 0,
+    disconnectCloses: 0,
+    droppedFrames: 0,
+  });
+  const firstHandle = log.beginStream();
+  assert.equal(log.metrics().activeStreams, 1);
+  assert.equal(log.metrics().openedStreams, 1);
+  firstHandle.finish('max_events');
+  firstHandle.finish('timeout');
+  assert.deepEqual(log.metrics(), {
+    activeStreams: 0,
+    openedStreams: 1,
+    maxEventsCloses: 1,
+    timeoutCloses: 0,
+    slowConsumerCloses: 0,
+    disconnectCloses: 0,
+    droppedFrames: 0,
+  });
+  log.beginStream().finish('timeout');
+  log.beginStream().finish('slow_consumer', 3);
+  log.beginStream().finish('disconnect', 1);
+  assert.deepEqual(log.metrics(), {
+    activeStreams: 0,
+    openedStreams: 4,
+    maxEventsCloses: 1,
+    timeoutCloses: 1,
+    slowConsumerCloses: 1,
+    disconnectCloses: 1,
+    droppedFrames: 4,
+  });
+  assert.ok(Object.isFrozen(log.metrics()));
+
+  const first = log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'one' });
+  const second = log.record({ type: 'snapshot.verified', tenant: 'alpha', summary: 'two' });
+
+  // Frame budget closes count once and ignore a later close event.
+  const budgeted = fakeResponse();
+  pipeStorageEventStream(log, 'alpha', streamRequest({ maxEvents: 1 }), [first, second], budgeted);
+  assert.equal(log.metrics().maxEventsCloses, 2);
+  assert.equal(log.metrics().activeStreams, 0);
+  budgeted.emitClose();
+  assert.equal(log.metrics().disconnectCloses, 1);
+  assert.equal(log.metrics().openedStreams, 5);
+
+  // Timeout closes count and ignore a later close event.
+  const timed = fakeResponse();
+  pipeStorageEventStream(
+    log,
+    'alpha',
+    streamRequest({ heartbeatMs: 5, timeoutMs: 15, maxEvents: 100 }),
+    [first],
+    timed,
+  );
+  assert.equal(log.metrics().activeStreams, 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(timed.ended, true);
+  assert.equal(log.metrics().timeoutCloses, 2);
+  assert.equal(log.metrics().activeStreams, 0);
+  timed.emitClose();
+  assert.equal(log.metrics().disconnectCloses, 1);
+
+  // Slow consumers count the overflowing frame plus every queued frame they lose.
+  const slow = fakeResponse({ writeResult: (index) => index !== 1 });
+  pipeStorageEventStream(log, 'alpha', streamRequest({ queueLimit: 1, maxEvents: 10 }), [first], slow);
+  log.record({ type: 'snapshot.locked', tenant: 'alpha', summary: 'three' });
+  log.record({ type: 'snapshot.restored', tenant: 'alpha', summary: 'four' });
+  assert.equal(slow.ended, true);
+  assert.equal(log.metrics().slowConsumerCloses, 2);
+  assert.equal(log.metrics().droppedFrames, 6);
+  assert.equal(log.metrics().activeStreams, 0);
+  slow.emitClose();
+  assert.equal(log.metrics().disconnectCloses, 1);
+
+  // A client disconnect drops queued frames and counts once.
+  const disconnected = fakeResponse({ writeResult: (index) => index !== 1 });
+  pipeStorageEventStream(
+    log,
+    'alpha',
+    streamRequest({ queueLimit: 4, maxEvents: 10 }),
+    [first],
+    disconnected,
+  );
+  log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'queued before close' });
+  assert.equal(log.metrics().activeStreams, 1);
+  disconnected.emitClose();
+  assert.equal(log.metrics().disconnectCloses, 2);
+  assert.equal(log.metrics().droppedFrames, 7);
+  assert.equal(log.metrics().activeStreams, 0);
+  disconnected.emitDrain();
+
+  // An overflowing frame that also reaches the budget closes once as slow_consumer.
+  const overflowLog = new StorageEventLog({ now: () => BASE_ISO });
+  const seed = overflowLog.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'one' });
+  const overflow = fakeResponse({ writeResult: (index) => index !== 1 });
+  pipeStorageEventStream(
+    overflowLog,
+    'alpha',
+    streamRequest({ queueLimit: 1, maxEvents: 3 }),
+    [seed],
+    overflow,
+  );
+  overflowLog.record({ type: 'snapshot.verified', tenant: 'alpha', summary: 'two' });
+  overflowLog.record({ type: 'snapshot.locked', tenant: 'alpha', summary: 'three' });
+  assert.equal(overflow.ended, true);
+  assert.equal(overflowLog.metrics().slowConsumerCloses, 1);
+  assert.equal(overflowLog.metrics().maxEventsCloses, 0);
+  assert.equal(overflowLog.metrics().droppedFrames, 2);
+  assert.equal(overflowLog.metrics().activeStreams, 0);
 });

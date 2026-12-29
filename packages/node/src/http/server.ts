@@ -1017,15 +1017,20 @@ export interface NovaServerOptions {
   readonly storageUploads?: StorageUploadsOptions;
   /**
    * Storage activity journal backing `GET /snapshots/events`,
-   * `GET /snapshots/events/history` and `GET /snapshots/events/export`:
-   * per-tenant retained record count (default 256, bounded to 4096) and
-   * optional age bound in milliseconds (`0` or omitted keeps capacity-only
-   * retention). Records persist under `dataDir` in `storage-events.json` so
-   * sequences and replay windows survive restarts.
+   * `GET /snapshots/events/history`, `GET /snapshots/events/export` and
+   * `GET /snapshots/events/metrics`: per-tenant retained record count
+   * (default 256, bounded to 4096), optional age bound in milliseconds
+   * (`0` or omitted keeps capacity-only retention), optional global byte
+   * budget across tenants (256..1073741824, `0` disables) and optional
+   * background sweep interval (1000..3600000 ms, `0` disables, requires a
+   * positive `maxAgeMs`). Records persist under `dataDir` in
+   * `storage-events.json` so sequences and replay windows survive restarts.
    */
   readonly storageEvents?: {
     readonly capacity?: number | undefined;
     readonly maxAgeMs?: number | undefined;
+    readonly maxBytes?: number | undefined;
+    readonly pruneIntervalMs?: number | undefined;
   };
   /**
    * Scheduled archive snapshot capture and retention scheduling: optional
@@ -1298,11 +1303,19 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     DEFAULT_STORAGE_EVENT_CAPACITY;
   const storageEventMaxAgeMs =
     options.storageEvents?.maxAgeMs ?? config.limits.storageEventMaxAgeMs ?? 0;
+  const storageEventMaxBytes =
+    options.storageEvents?.maxBytes ?? config.limits.storageEventMaxBytes ?? 0;
+  const storageEventPruneIntervalMs =
+    options.storageEvents?.pruneIntervalMs ?? config.limits.storageEventPruneIntervalMs ?? 0;
   const storageEvents = new StorageEventLog({
     file: join(config.dataDir, STORAGE_EVENTS_FILE),
     now: () => new Date(snapshotNow()).toISOString(),
     capacity: storageEventCapacity,
     ...(storageEventMaxAgeMs === 0 ? {} : { maxAgeMs: storageEventMaxAgeMs }),
+    ...(storageEventMaxBytes === 0 ? {} : { maxBytes: storageEventMaxBytes }),
+    ...(storageEventPruneIntervalMs === 0
+      ? {}
+      : { pruneIntervalMs: storageEventPruneIntervalMs }),
   });
   const snapshotCatalog = new SnapshotCatalog({
     file: join(config.dataDir, STORAGE_SNAPSHOTS_FILE),
@@ -3236,6 +3249,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         pipeStorageEventStream(storageEvents, ctx.tenant, request, initial, res);
       },
     };
+  });
+
+  router.add('GET', '/snapshots/events/metrics', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    return { status: 200, results: storageEvents.metrics(), applied: engine.lsn };
   });
 
   router.add('GET', '/snapshots/events/history', (_params, ctx) => {
@@ -5823,6 +5841,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     closing = (async (): Promise<void> => {
       if (snapshotSchedulerTimer !== null) clearInterval(snapshotSchedulerTimer);
       if (approvalOutboxTimer !== null) clearInterval(approvalOutboxTimer);
+      storageEvents.close();
       extensionLifecycle?.close();
       extensionUpgrades?.close();
       await new Promise<void>((resolve) => {

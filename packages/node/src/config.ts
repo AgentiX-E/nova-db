@@ -57,7 +57,11 @@ import {
   DEFAULT_STORAGE_EVENT_CAPACITY,
   MAX_STORAGE_EVENT_CAPACITY,
   MAX_STORAGE_EVENT_MAX_AGE_MS,
+  MAX_STORAGE_EVENT_MAX_BYTES,
+  MAX_STORAGE_EVENT_PRUNE_INTERVAL_MS,
   MIN_STORAGE_EVENT_MAX_AGE_MS,
+  MIN_STORAGE_EVENT_MAX_BYTES,
+  MIN_STORAGE_EVENT_PRUNE_INTERVAL_MS,
 } from './http/storage-events.ts';
 
 const TOP_LEVEL_KEYS = new Set([
@@ -239,6 +243,8 @@ const LIMITS_KEYS = new Set([
   'monitorOutOfOrderWindowMs',
   'storageEventCapacity',
   'storageEventMaxAgeMs',
+  'storageEventMaxBytes',
+  'storageEventPruneIntervalMs',
 ]);
 const PROFILES: readonly Profile[] = ['core', 'analytics', 'full'];
 
@@ -443,6 +449,8 @@ function parseLimits(value: unknown): LimitsConfig {
       monitorOutOfOrderWindowMs: 0,
       storageEventCapacity: DEFAULT_STORAGE_EVENT_CAPACITY,
       storageEventMaxAgeMs: 0,
+      storageEventMaxBytes: 0,
+      storageEventPruneIntervalMs: 0,
     };
   }
   const raw = expectObject(value, 'limits', LIMITS_KEYS);
@@ -458,6 +466,43 @@ function parseLimits(value: unknown): LimitsConfig {
     throw new ConfigError(
       'limits.storageEventMaxAgeMs',
       `must be 0 or in [${MIN_STORAGE_EVENT_MAX_AGE_MS}, ${MAX_STORAGE_EVENT_MAX_AGE_MS}]`,
+    );
+  }
+  const storageEventMaxBytes = raw.storageEventMaxBytes === undefined
+    ? 0
+    : expectInteger(
+        raw.storageEventMaxBytes,
+        'limits.storageEventMaxBytes',
+        0,
+        MAX_STORAGE_EVENT_MAX_BYTES,
+      );
+  if (storageEventMaxBytes !== 0 && storageEventMaxBytes < MIN_STORAGE_EVENT_MAX_BYTES) {
+    throw new ConfigError(
+      'limits.storageEventMaxBytes',
+      `must be 0 or in [${MIN_STORAGE_EVENT_MAX_BYTES}, ${MAX_STORAGE_EVENT_MAX_BYTES}]`,
+    );
+  }
+  const storageEventPruneIntervalMs = raw.storageEventPruneIntervalMs === undefined
+    ? 0
+    : expectInteger(
+        raw.storageEventPruneIntervalMs,
+        'limits.storageEventPruneIntervalMs',
+        0,
+        MAX_STORAGE_EVENT_PRUNE_INTERVAL_MS,
+      );
+  if (
+    storageEventPruneIntervalMs !== 0 &&
+    storageEventPruneIntervalMs < MIN_STORAGE_EVENT_PRUNE_INTERVAL_MS
+  ) {
+    throw new ConfigError(
+      'limits.storageEventPruneIntervalMs',
+      `must be 0 or in [${MIN_STORAGE_EVENT_PRUNE_INTERVAL_MS}, ${MAX_STORAGE_EVENT_PRUNE_INTERVAL_MS}]`,
+    );
+  }
+  if (storageEventPruneIntervalMs !== 0 && storageEventMaxAgeMs === 0) {
+    throw new ConfigError(
+      'limits.storageEventPruneIntervalMs',
+      'requires a positive limits.storageEventMaxAgeMs',
     );
   }
   const limits: LimitsConfig = {
@@ -496,6 +541,8 @@ function parseLimits(value: unknown): LimitsConfig {
           MAX_STORAGE_EVENT_CAPACITY,
         ),
     storageEventMaxAgeMs,
+    storageEventMaxBytes,
+    storageEventPruneIntervalMs,
   };
   if (limits.defaultPageSize > limits.maxPageSize) {
     throw new ConfigError('limits.defaultPageSize', 'must not exceed limits.maxPageSize');

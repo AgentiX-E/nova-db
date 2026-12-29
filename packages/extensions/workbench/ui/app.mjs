@@ -45,6 +45,7 @@ const storageActivityTypeEl = document.querySelector('#storage-activity-type');
 const storageActivitySubjectEl = document.querySelector('#storage-activity-subject');
 const storageActivityExportEl = document.querySelector('#storage-activity-export');
 const storageActivityHistoryEl = document.querySelector('#storage-activity-history');
+const storageActivityMetricsEl = document.querySelector('#storage-activity-metrics');
 const storageActivityEl = document.querySelector('#storage-activity');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
@@ -2346,6 +2347,29 @@ function storageActivityLabel(event) {
   return `${event.at} | ${event.type}${subject} | ${event.summary}`;
 }
 
+function storageActivityMetricsLabel(metrics) {
+  if (metrics === null || typeof metrics !== 'object') {
+    return 'Activity stream metrics: unavailable.';
+  }
+  return `Activity streams: ${metrics.openedStreams ?? 0} opened, ${metrics.activeStreams ?? 0} active, ${metrics.slowConsumerCloses ?? 0} slow-consumer closes, ${metrics.droppedFrames ?? 0} dropped frames.`;
+}
+
+async function loadStorageActivityMetrics() {
+  const tenant = tenantEl.value.trim() || 'default';
+  try {
+    const response = await fetch('/snapshots/events/metrics', {
+      headers: { 'x-nova-tenant': tenant },
+    });
+    if (!response.ok) {
+      throw new Error(`activity metrics failed with HTTP ${response.status}`);
+    }
+    const payload = await response.json();
+    storageActivityMetricsEl.textContent = storageActivityMetricsLabel(payload.results ?? null);
+  } catch {
+    storageActivityMetricsEl.textContent = 'Activity stream metrics: unavailable.';
+  }
+}
+
 function storageActivityMatchesFilter(event) {
   const filter = storageActivityTypeEl.value;
   const subject = storageActivitySubjectEl.value.trim();
@@ -2437,6 +2461,7 @@ async function loadStorageActivityHistory() {
           : filter
         : `${filter === '' ? 'all types' : filter} subject ${subject}`;
     storageActivityHistoryEl.textContent = `Activity history: ${events.length} event(s) for ${scope}.`;
+    void loadStorageActivityMetrics();
   } catch (error) {
     if (generation !== storageActivityHistoryRequest) return;
     storageActivityHistoryEl.textContent = 'Activity history failed.';
@@ -2523,6 +2548,8 @@ async function startStorageLive() {
     storageLiveLastEventId = null;
     storageActivityHistoryRequest += 1;
     storageActivityHistoryEl.textContent = 'Activity history: live timeline only.';
+    storageActivityMetricsEl.textContent = 'Activity stream metrics: unavailable.';
+    void loadStorageActivityMetrics();
     if (storageActivity.length > 0) {
       storageActivity = [];
       renderStorageActivity();
@@ -3299,7 +3326,10 @@ compileStreamRenderEl.addEventListener('click', toggleOpenUiRender);
 layoutFormEl.addEventListener('submit', runLayout);
 viewFormEl.addEventListener('submit', runView);
 extensionsRefreshEl.addEventListener('click', loadExtensions);
-storageRefreshEl.addEventListener('click', loadStorage);
+storageRefreshEl.addEventListener('click', () => {
+  void loadStorage();
+  void loadStorageActivityMetrics();
+});
 storageLiveEl.addEventListener('click', toggleStorageLive);
 storageActivityTypeEl.addEventListener('change', () => {
   void loadStorageActivityHistory();
@@ -3425,4 +3455,5 @@ loadManifest()
 
 renderStorageActivity();
 void loadStorage();
+void loadStorageActivityMetrics();
 void loadExtensions();

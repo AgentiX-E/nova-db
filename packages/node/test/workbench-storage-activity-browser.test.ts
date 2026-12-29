@@ -253,6 +253,14 @@ test('workbench storage activity streams live events, pauses, resumes and isolat
     await page.dispatchEvent('#storage-activity-subject', 'change');
     await page.waitForSelector('#storage-activity li[data-storage-event-id="storage-4"]');
     assert.equal(await page.locator('#storage-activity li').count(), 4);
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return /^Activity streams: \d+ opened, \d+ active, \d+ slow-consumer closes, \d+ dropped frames\.$/.test(
+        scope.document.querySelector('#storage-activity-metrics')?.textContent ?? '',
+      );
+    });
 
     const betaTenant = await call(ts.base, 'POST', '/tenants', {
       tenantId: 'beta',

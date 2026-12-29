@@ -110,13 +110,20 @@ async function startServer(options: {
   uploadsTtlMs?: number;
   root?: string;
   keepRoot?: boolean;
-  storageEvents?: { capacity?: number; maxAgeMs?: number };
+  limits?: Record<string, unknown>;
+  storageEvents?: {
+    capacity?: number;
+    maxAgeMs?: number;
+    maxBytes?: number;
+    pruneIntervalMs?: number;
+  };
 }): Promise<TestServer> {
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'novadb-storage-events-http-'));
   const config = parseUserConfig({
     dataDir: root,
     listen: { host: '127.0.0.1', port: 0 },
     storage: { fsync: false, tiers: S3_ARCHIVE_TIERS },
+    ...(options.limits === undefined ? {} : { limits: options.limits }),
   });
   const server = createNovaServer(config, {
     objectStoreRegistry: options.registry,
@@ -1348,6 +1355,164 @@ test('storage activity subject filters and stream queue bounds over HTTP', async
         'E_VALIDATION_FAILED',
       );
     }
+  } finally {
+    await server.close();
+  }
+});
+
+test('storage activity byte budget and stream metrics over HTTP', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const server = await startServer({
+    registry,
+    storageEvents: { capacity: 20, maxAgeMs: 60_000, maxBytes: 256, pruneIntervalMs: 30_000 },
+  });
+  try {
+    await createTable(server.base, 'orders');
+    await seedRows(server.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const headers = { 'x-nova-tenant': 'default' };
+    assertOk(
+      await call(server.base, 'POST', '/snapshots', {
+        table: 'orders',
+        lsn: await currentLsn(server.base, 'orders'),
+        chunks: 1,
+      }),
+    );
+    assertOk(await call(server.base, 'POST', '/snapshots/s1/verify'));
+    assertOk(await call(server.base, 'POST', '/snapshots/s1/lock', { seconds: 300 }));
+
+    const history = await call(server.base, 'GET', '/snapshots/events/history', undefined, headers);
+    assertOk(history);
+    const page = resultsOf(history);
+    assert.equal(page['latestSequence'], 3);
+    const events = page['events'] as StreamEvent[];
+    assert.ok(events.length >= 1 && events.length < 3);
+    assert.equal(events.at(-1)!.eventId, 'storage-3');
+    assert.ok(
+      events.reduce((sum, event) => sum + Buffer.byteLength(JSON.stringify(event), 'utf8'), 0) <=
+        256,
+    );
+
+    const emptyMetrics = await call(
+      server.base,
+      'GET',
+      '/snapshots/events/metrics',
+      undefined,
+      headers,
+    );
+    assertOk(emptyMetrics);
+    assert.deepEqual(resultsOf(emptyMetrics), {
+      activeStreams: 0,
+      openedStreams: 0,
+      maxEventsCloses: 0,
+      timeoutCloses: 0,
+      slowConsumerCloses: 0,
+      disconnectCloses: 0,
+      droppedFrames: 0,
+    });
+    assertProblem(
+      await call(server.base, 'GET', '/snapshots/events/metrics?verbose=1', undefined, headers),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    const pollMetrics = async (
+      predicate: (metrics: Record<string, unknown>) => boolean,
+    ): Promise<Record<string, unknown>> => {
+      let last: Record<string, unknown> = {};
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const response = await call(
+          server.base,
+          'GET',
+          '/snapshots/events/metrics',
+          undefined,
+          headers,
+        );
+        assertOk(response);
+        last = resultsOf(response);
+        if (predicate(last)) return last;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return last;
+    };
+
+    // A frame-budget close is counted once and leaves no active stream behind.
+    const budgeted = await fetch(`${server.base}/snapshots/events?limit=1&maxEvents=1`, {
+      headers,
+    });
+    const budgetFrames = await readAllFrames(budgeted);
+    assert.match(budgetFrames.at(-1)?.data ?? '', /"reason":"max_events"/);
+    const afterBudget = await pollMetrics(
+      (metrics) => metrics['maxEventsCloses'] === 1 && metrics['activeStreams'] === 0,
+    );
+    assert.equal(afterBudget['openedStreams'], 1);
+    assert.equal(afterBudget['timeoutCloses'], 0);
+    assert.equal(afterBudget['disconnectCloses'], 0);
+
+    // A client disconnect ends the open stream and is counted as a disconnect.
+    const controller = new AbortController();
+    const live = await fetch(
+      `${server.base}/snapshots/events?timeoutMs=5000&heartbeatMs=1000&maxEvents=100`,
+      { headers, signal: controller.signal },
+    );
+    assert.equal(live.status, 200);
+    assert.ok(live.body !== null);
+    const reader = live.body.getReader();
+    const firstChunk = await reader.read();
+    assert.equal(firstChunk.done, false);
+    controller.abort();
+    try {
+      await reader.cancel();
+    } catch {
+      // The aborted stream may already be closed.
+    }
+    const afterDisconnect = await pollMetrics(
+      (metrics) => metrics['disconnectCloses'] === 1 && metrics['activeStreams'] === 0,
+    );
+    assert.equal(afterDisconnect['openedStreams'], 2);
+    assert.equal(afterDisconnect['maxEventsCloses'], 1);
+    assert.equal(afterDisconnect['droppedFrames'], 0);
+  } finally {
+    await server.close();
+  }
+});
+
+test('storage activity config limits drive retention when server options are omitted', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const server = await startServer({
+    registry,
+    limits: {
+      storageEventMaxBytes: 300,
+      storageEventMaxAgeMs: 60_000,
+      storageEventPruneIntervalMs: 1_000,
+    },
+  });
+  try {
+    await createTable(server.base, 'orders');
+    await seedRows(server.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const headers = { 'x-nova-tenant': 'default' };
+    assertOk(
+      await call(server.base, 'POST', '/snapshots', {
+        table: 'orders',
+        lsn: await currentLsn(server.base, 'orders'),
+        chunks: 1,
+      }),
+    );
+    assertOk(await call(server.base, 'POST', '/snapshots/s1/verify'));
+    const history = await call(server.base, 'GET', '/snapshots/events/history', undefined, headers);
+    assertOk(history);
+    const page = resultsOf(history);
+    assert.equal(page['latestSequence'], 2);
+    const events = page['events'] as StreamEvent[];
+    assert.equal(events.at(-1)!.eventId, 'storage-2');
+    assert.ok(
+      events.reduce((sum, event) => sum + Buffer.byteLength(JSON.stringify(event), 'utf8'), 0) <=
+        300,
+    );
+    const metrics = await call(server.base, 'GET', '/snapshots/events/metrics', undefined, headers);
+    assertOk(metrics);
+    assert.equal(resultsOf(metrics)['openedStreams'], 0);
   } finally {
     await server.close();
   }
