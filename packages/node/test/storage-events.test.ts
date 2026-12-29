@@ -9,16 +9,23 @@ import {
   DEFAULT_STORAGE_EVENT_MAX_EVENTS,
   DEFAULT_STORAGE_EVENT_REPLAY_LIMIT,
   MAX_STORAGE_EVENT_CAPACITY,
+  MAX_STORAGE_EVENT_MAX_AGE_MS,
   MAX_STORAGE_EVENT_REPLAY_LIMIT,
+  MIN_STORAGE_EVENT_MAX_AGE_MS,
   STORAGE_EVENT_TYPES,
   StorageEventLog,
   formatStorageEventId,
+  parseStorageEventExportRequest,
   parseStorageEventHistoryRequest,
   parseStorageEventId,
   parseStorageEventStreamRequest,
+  parseStorageEventTimeRange,
   parseStorageEventTypeFilter,
+  pipeStorageEventExport,
   pipeStorageEventStream,
   type StorageEvent,
+  type StorageEventExportRequest,
+  type StorageEventExportResponse,
   type StorageEventHistoryRequest,
   type StorageEventStreamRequest,
   type StorageEventStreamResponse,
@@ -26,6 +33,7 @@ import {
 } from '../src/http/storage-events.ts';
 
 const BASE_ISO = '2026-12-29T00:00:00.000Z';
+const BASE_MS = Date.parse(BASE_ISO);
 
 interface FakeResponse extends StorageEventStreamResponse {
   status: number | null;
@@ -78,6 +86,8 @@ function streamRequest(
   return {
     limit: 50,
     types: null,
+    fromMs: null,
+    toMs: null,
     heartbeatMs: 60_000,
     timeoutMs: 0,
     maxEvents: 500,
@@ -240,6 +250,8 @@ test('storage event stream request parses bounds and resume markers', () => {
   assert.deepEqual(defaults, {
     limit: DEFAULT_STORAGE_EVENT_REPLAY_LIMIT,
     types: null,
+    fromMs: null,
+    toMs: null,
     heartbeatMs: DEFAULT_STORAGE_EVENT_HEARTBEAT_MS,
     timeoutMs: 0,
     maxEvents: DEFAULT_STORAGE_EVENT_MAX_EVENTS,
@@ -248,13 +260,15 @@ test('storage event stream request parses bounds and resume markers', () => {
   });
   const parsed = parseStorageEventStreamRequest(
     new URL(
-      'http://localhost/snapshots/events?limit=5&heartbeatMs=100&timeoutMs=1000&maxEvents=7&type=snapshot.created,approval.approved',
+      'http://localhost/snapshots/events?limit=5&heartbeatMs=100&timeoutMs=1000&maxEvents=7&type=snapshot.created,approval.approved&from=2026-12-29T00:00:00Z&to=2026-12-29T00:00:05.500Z',
     ),
     'storage-9',
   );
   assert.deepEqual(parsed, {
     limit: 5,
     types: ['snapshot.created', 'approval.approved'],
+    fromMs: Date.parse('2026-12-29T00:00:00Z'),
+    toMs: Date.parse('2026-12-29T00:00:05.500Z'),
     heartbeatMs: 100,
     timeoutMs: 1000,
     maxEvents: 7,
@@ -571,17 +585,23 @@ test('storage event type filters apply to replay, resume and history pages', () 
     limit: DEFAULT_STORAGE_EVENT_REPLAY_LIMIT,
     types: null,
     beforeSequence: null,
+    afterSequence: null,
+    fromMs: null,
+    toMs: null,
     format: 'json',
   });
   const parsed = parseStorageEventHistoryRequest(
     new URL(
-      'http://localhost/snapshots/events/history?limit=2&type=snapshot.created,upload.completed&before=storage-5&format=ndjson',
+      'http://localhost/snapshots/events/history?limit=2&type=snapshot.created,upload.completed&before=storage-5&format=ndjson&from=2026-12-29T00:00:00Z&to=2026-12-29T09:00:00%2B08:00',
     ),
   );
   assert.deepEqual(parsed, {
     limit: 2,
     types: ['snapshot.created', 'upload.completed'],
     beforeSequence: 5,
+    afterSequence: null,
+    fromMs: Date.parse('2026-12-29T00:00:00Z'),
+    toMs: Date.parse('2026-12-29T09:00:00+08:00'),
     format: 'ndjson',
   });
   for (const query of [
@@ -622,6 +642,9 @@ test('storage event type filters apply to replay, resume and history pages', () 
     limit: 2,
     types: null,
     beforeSequence: null,
+    afterSequence: null,
+    fromMs: null,
+    toMs: null,
     format: 'json',
     ...overrides,
   });
@@ -631,6 +654,7 @@ test('storage event type filters apply to replay, resume and history pages', () 
     latestSequence: 0,
     oldestSequence: null,
     nextBefore: null,
+    nextAfter: null,
   });
   const newest = log.history('alpha', request());
   assert.deepEqual(newest.events.map((e) => e.sequence), [4, 5]);
@@ -688,4 +712,637 @@ test('pipeStorageEventStream filters replay and live events by type', () => {
   assert.equal(response.chunks.length, 2);
   assert.match(response.chunks[1]!, /^id: storage-3\nevent: storage\ndata: /);
   response.emitClose();
+});
+
+test('storage event age retention prunes expired windows on append, prune and load', () => {
+  for (const bad of [0, MIN_STORAGE_EVENT_MAX_AGE_MS - 1, 1.5, MAX_STORAGE_EVENT_MAX_AGE_MS + 1]) {
+    assert.throws(
+      () => new StorageEventLog({ maxAgeMs: bad }),
+      { code: 'E_VALIDATION_FAILED' },
+      String(bad),
+    );
+  }
+  assert.throws(
+    () => new StorageEventLog({ maxAgeMs: '1000' as unknown as number }),
+    { code: 'E_VALIDATION_FAILED' },
+  );
+  assert.equal(new StorageEventLog().maxAgeMs, null);
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-storage-events-age-'));
+  try {
+    let nowMs = BASE_MS;
+    const file = join(dir, 'events.json');
+    const log = new StorageEventLog({
+      file,
+      capacity: 10,
+      maxAgeMs: 1_000,
+      now: () => new Date(nowMs).toISOString(),
+    });
+    assert.equal(log.maxAgeMs, 1_000);
+    log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'first' });
+    log.record({ type: 'snapshot.created', tenant: 'beta', summary: 'beta first' });
+    nowMs += 600;
+    log.record({ type: 'snapshot.verified', tenant: 'alpha', summary: 'second' });
+    assert.deepEqual(log.recent('alpha', 10).map((event) => event.sequence), [1, 2]);
+    nowMs += 600;
+    log.record({ type: 'snapshot.locked', tenant: 'alpha', summary: 'third' });
+    assert.deepEqual(log.recent('alpha', 10).map((event) => event.sequence), [2, 3]);
+    assert.deepEqual(log.recent('beta', 10), []);
+    const stored = JSON.parse(readFileSync(file, 'utf8')) as {
+      tenants: Record<string, { latest: number; events: StorageEvent[] }>;
+    };
+    assert.deepEqual(stored.tenants['alpha']!.events.map((event) => event.sequence), [2, 3]);
+    assert.equal(stored.tenants['beta']!.latest, 1);
+    assert.deepEqual(stored.tenants['beta']!.events, []);
+
+    nowMs += 1_000;
+    assert.equal(log.prune(), 2);
+    assert.equal(log.prune(), 0);
+    assert.deepEqual(log.recent('alpha', 10), []);
+    assert.throws(() => log.after('alpha', 1), { code: 'E_RESUME_UNAVAILABLE' });
+    assert.deepEqual(log.after('alpha', 3), []);
+    assert.throws(() => log.after('alpha', 4), { code: 'E_RESUME_UNAVAILABLE' });
+    assert.equal(
+      log.record({ type: 'snapshot.restored', tenant: 'alpha', summary: 'fourth' }).sequence,
+      4,
+    );
+
+    // Failed appends and failed prunes restore previously pruned records.
+    const rollbackFile = join(dir, 'rollback.json');
+    let clock = BASE_MS;
+    const rollback = new StorageEventLog({
+      file: rollbackFile,
+      maxAgeMs: 1_000,
+      now: () => new Date(clock).toISOString(),
+    });
+    const seen: StorageEvent[] = [];
+    rollback.subscribe('alpha', (event) => seen.push(event));
+    rollback.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'one' });
+    const temporary = `${rollbackFile}.${process.pid}.tmp`;
+    mkdirSync(temporary);
+    clock += 2_000;
+    assert.throws(
+      () => rollback.record({ type: 'snapshot.verified', tenant: 'alpha', summary: 'two' }),
+      { code: 'E_STORAGE_EVENT_LOG_FAILED' },
+    );
+    assert.deepEqual(rollback.recent('alpha', 10).map((event) => event.summary), ['one']);
+    assert.equal(seen.length, 1);
+    mkdirSync(temporary);
+    assert.throws(() => rollback.prune(), { code: 'E_STORAGE_EVENT_LOG_FAILED' });
+    assert.deepEqual(rollback.recent('alpha', 10).map((event) => event.summary), ['one']);
+    rmSync(temporary, { recursive: true, force: true });
+    const appended = rollback.record({
+      type: 'snapshot.verified',
+      tenant: 'alpha',
+      summary: 'two',
+    });
+    assert.equal(appended.sequence, 2);
+    assert.deepEqual(rollback.recent('alpha', 10).map((event) => event.summary), ['two']);
+    assert.equal(seen.length, 2);
+    assert.equal(rollback.prune(), 0);
+    clock += 2_000;
+    assert.equal(rollback.prune(), 1);
+
+    // Loading a persisted journal applies the age window without rewriting it.
+    const reloadFile = join(dir, 'reload.json');
+    let reloadClock = BASE_MS;
+    const writer = new StorageEventLog({
+      file: reloadFile,
+      now: () => new Date(reloadClock).toISOString(),
+    });
+    writer.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'old' });
+    reloadClock += 500;
+    writer.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'recent' });
+    reloadClock += 600;
+    const reloaded = new StorageEventLog({
+      file: reloadFile,
+      maxAgeMs: 1_000,
+      now: () => new Date(reloadClock).toISOString(),
+    });
+    assert.deepEqual(reloaded.recent('alpha', 10).map((event) => event.eventId), ['storage-2']);
+    assert.equal(reloaded.file, reloadFile);
+
+    // Events with an unparseable timestamp are never considered expired.
+    const oddFile = join(dir, 'odd.json');
+    writeFileSync(
+      oddFile,
+      JSON.stringify({
+        schema: 1,
+        tenants: {
+          alpha: {
+            latest: 1,
+            events: [
+              {
+                eventId: 'storage-1',
+                sequence: 1,
+                type: 'snapshot.created',
+                tenant: 'alpha',
+                at: 'yesterday',
+                subjectId: null,
+                summary: 'odd timestamp',
+              },
+            ],
+          },
+        },
+      }),
+      'utf8',
+    );
+    const odd = new StorageEventLog({
+      file: oddFile,
+      maxAgeMs: 1_000,
+      now: () => new Date(BASE_MS + 60_000).toISOString(),
+    });
+    assert.deepEqual(odd.recent('alpha', 10).map((event) => event.sequence), [1]);
+    assert.deepEqual(odd.prune(), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('storage event time range parsing and inclusive filters', () => {
+  assert.deepEqual(
+    parseStorageEventTimeRange(new URL('http://localhost/snapshots/events')),
+    { fromMs: null, toMs: null },
+  );
+  assert.deepEqual(
+    parseStorageEventTimeRange(
+      new URL(
+        'http://localhost/snapshots/events?from=2026-12-29T00:00:00.000Z&to=2026-12-29',
+      ),
+    ),
+    { fromMs: BASE_MS, toMs: Date.parse('2026-12-29') },
+  );
+  assert.deepEqual(
+    parseStorageEventTimeRange(
+      new URL('http://localhost/snapshots/events?from=2026-12-29T08:00:00%2B08:00'),
+    ),
+    { fromMs: BASE_MS, toMs: null },
+  );
+  assert.deepEqual(
+    parseStorageEventTimeRange(
+      new URL('http://localhost/snapshots/events?to=2026-12-29T00:00:00Z&from=2026-12-29T00:00:00Z'),
+    ),
+    { fromMs: BASE_MS, toMs: BASE_MS },
+  );
+  for (const query of [
+    'from=',
+    'to=',
+    'from=yesterday',
+    'to=1750000000000',
+    'from=2026-13-01T00:00:00Z',
+    'to=2026-12-29T99:00:00Z',
+    'from=2026-12-30T00:00:00Z&to=2026-12-29T00:00:00Z',
+  ]) {
+    assert.throws(
+      () => parseStorageEventTimeRange(new URL(`http://localhost/snapshots/events?${query}`)),
+      { code: 'E_VALIDATION_FAILED' },
+      query,
+    );
+  }
+
+  let nowMs = BASE_MS;
+  const log = new StorageEventLog({ now: () => new Date(nowMs).toISOString() });
+  log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'first' });
+  nowMs += 1_000;
+  log.record({ type: 'snapshot.verified', tenant: 'alpha', summary: 'second' });
+  nowMs += 1_000;
+  log.record({ type: 'snapshot.locked', tenant: 'alpha', summary: 'third' });
+  const historyRequest = (
+    overrides: Partial<StorageEventHistoryRequest> = {},
+  ): StorageEventHistoryRequest => ({
+    limit: 10,
+    types: null,
+    beforeSequence: null,
+    afterSequence: null,
+    fromMs: null,
+    toMs: null,
+    format: 'json',
+    ...overrides,
+  });
+  const exportRequest = (
+    overrides: Partial<StorageEventExportRequest> = {},
+  ): StorageEventExportRequest => ({
+    types: null,
+    fromMs: null,
+    toMs: null,
+    afterSequence: null,
+    beforeSequence: null,
+    ...overrides,
+  });
+
+  assert.deepEqual(
+    log.recent('alpha', 10, null, { fromMs: BASE_MS + 1_000, toMs: BASE_MS + 1_000 })
+      .map((event) => event.sequence),
+    [2],
+  );
+  assert.deepEqual(
+    log.recent('alpha', 10, ['snapshot.verified'], { fromMs: null, toMs: BASE_MS + 1_000 })
+      .map((event) => event.sequence),
+    [2],
+  );
+  assert.deepEqual(
+    log.recent('alpha', 10, null, { fromMs: BASE_MS + 1_000, toMs: null })
+      .map((event) => event.sequence),
+    [2, 3],
+  );
+  assert.deepEqual(
+    log.recent('alpha', 10, null, { fromMs: null, toMs: BASE_MS - 1 }),
+    [],
+  );
+  assert.deepEqual(
+    log.recent('alpha', 10, null, { fromMs: null, toMs: null }).map((event) => event.sequence),
+    [1, 2, 3],
+  );
+  assert.deepEqual(
+    log.after('alpha', 0, null, { fromMs: BASE_MS + 1_000, toMs: BASE_MS + 2_000 })
+      .map((event) => event.sequence),
+    [2, 3],
+  );
+  assert.deepEqual(
+    log.after('alpha', 1, ['snapshot.locked'], { fromMs: null, toMs: BASE_MS + 1_000 }),
+    [],
+  );
+  assert.deepEqual(
+    log.history('alpha', historyRequest({ fromMs: BASE_MS, toMs: BASE_MS + 1_000 }))
+      .events.map((event) => event.sequence),
+    [1, 2],
+  );
+  assert.deepEqual(
+    log.matching('alpha', exportRequest({ types: ['snapshot.created'], toMs: BASE_MS + 1_000 }))
+      .map((event) => event.sequence),
+    [1],
+  );
+  assert.deepEqual(
+    log.matching('alpha', exportRequest({ fromMs: BASE_MS + 1_000 })).map((event) => event.sequence),
+    [2, 3],
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-storage-events-range-'));
+  try {
+    const oddFile = join(dir, 'odd.json');
+    writeFileSync(
+      oddFile,
+      JSON.stringify({
+        schema: 1,
+        tenants: {
+          alpha: {
+            latest: 1,
+            events: [
+              {
+                eventId: 'storage-1',
+                sequence: 1,
+                type: 'snapshot.created',
+                tenant: 'alpha',
+                at: 'yesterday',
+                subjectId: null,
+                summary: 'odd timestamp',
+              },
+            ],
+          },
+        },
+      }),
+      'utf8',
+    );
+    const odd = new StorageEventLog({ file: oddFile });
+    assert.deepEqual(odd.matching('alpha', exportRequest()).map((event) => event.sequence), [1]);
+    assert.deepEqual(
+      odd.matching('alpha', exportRequest({ fromMs: BASE_MS })).map((event) => event.sequence),
+      [],
+    );
+    assert.deepEqual(
+      odd.matching('alpha', exportRequest({ toMs: BASE_MS })).map((event) => event.sequence),
+      [],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('storage event history forward cursor and export matching enforce cursor bounds', () => {
+  assert.throws(
+    () =>
+      parseStorageEventHistoryRequest(
+        new URL('http://localhost/snapshots/events/history?before=storage-2&after=storage-1'),
+      ),
+    { code: 'E_VALIDATION_FAILED' },
+  );
+  assert.throws(
+    () =>
+      parseStorageEventHistoryRequest(
+        new URL('http://localhost/snapshots/events/history?after=bogus'),
+      ),
+    { code: 'E_VALIDATION_FAILED' },
+  );
+  assert.throws(
+    () =>
+      parseStorageEventHistoryRequest(
+        new URL('http://localhost/snapshots/events/history?from=bad'),
+      ),
+    { code: 'E_VALIDATION_FAILED' },
+  );
+  const parsedHistory = parseStorageEventHistoryRequest(
+    new URL('http://localhost/snapshots/events/history?after=storage-3&limit=4&from=2026-12-29T00:00:00Z'),
+  );
+  assert.equal(parsedHistory.afterSequence, 3);
+  assert.equal(parsedHistory.beforeSequence, null);
+  assert.equal(parsedHistory.fromMs, BASE_MS);
+
+  assert.deepEqual(
+    parseStorageEventExportRequest(new URL('http://localhost/snapshots/events/export')),
+    { types: null, fromMs: null, toMs: null, afterSequence: null, beforeSequence: null },
+  );
+  const parsedExport = parseStorageEventExportRequest(
+    new URL(
+      'http://localhost/snapshots/events/export?type=snapshot.created&after=storage-2&to=2026-12-29T00:00:05Z',
+    ),
+  );
+  assert.deepEqual(parsedExport.types, ['snapshot.created']);
+  assert.equal(parsedExport.afterSequence, 2);
+  assert.equal(parsedExport.beforeSequence, null);
+  assert.equal(parsedExport.toMs, BASE_MS + 5_000);
+  for (const query of [
+    'after=bogus',
+    'before=bogus',
+    'from=bad',
+    'type=unknown.type',
+  ]) {
+    assert.throws(
+      () =>
+        parseStorageEventExportRequest(
+          new URL(`http://localhost/snapshots/events/export?${query}`),
+        ),
+      { code: 'E_VALIDATION_FAILED' },
+      query,
+    );
+  }
+
+  let nowMs = BASE_MS;
+  const log = new StorageEventLog({ now: () => new Date(nowMs).toISOString() });
+  log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'one' });
+  nowMs += 1_000;
+  log.record({ type: 'snapshot.verified', tenant: 'alpha', summary: 'two' });
+  nowMs += 1_000;
+  log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'three' });
+  nowMs += 1_000;
+  log.record({ type: 'snapshot.locked', tenant: 'alpha', summary: 'four' });
+  nowMs += 1_000;
+  log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'five' });
+  const request = (
+    overrides: Partial<StorageEventHistoryRequest> = {},
+  ): StorageEventHistoryRequest => ({
+    limit: 2,
+    types: null,
+    beforeSequence: null,
+    afterSequence: null,
+    fromMs: null,
+    toMs: null,
+    format: 'json',
+    ...overrides,
+  });
+  const firstPage = log.history('alpha', request({ afterSequence: 1 }));
+  assert.deepEqual(firstPage.events.map((event) => event.sequence), [2, 3]);
+  assert.equal(firstPage.nextAfter, 'storage-3');
+  assert.equal(firstPage.nextBefore, null);
+  assert.equal(firstPage.latestSequence, 5);
+  assert.equal(firstPage.oldestSequence, 1);
+  const secondPage = log.history('alpha', request({ afterSequence: 3 }));
+  assert.deepEqual(secondPage.events.map((event) => event.sequence), [4, 5]);
+  assert.equal(secondPage.nextAfter, null);
+  const filtered = log.history(
+    'alpha',
+    request({ afterSequence: 0, types: ['snapshot.created'], limit: 2 }),
+  );
+  assert.deepEqual(filtered.events.map((event) => event.sequence), [1, 3]);
+  assert.equal(filtered.nextAfter, 'storage-3');
+  const ranged = log.history(
+    'alpha',
+    request({ afterSequence: 0, fromMs: BASE_MS + 1_000, toMs: BASE_MS + 3_000, limit: 10 }),
+  );
+  assert.deepEqual(ranged.events.map((event) => event.sequence), [2, 3, 4]);
+  assert.equal(ranged.nextAfter, null);
+  for (const cursor of [5, 6]) {
+    const empty = log.history('alpha', request({ afterSequence: cursor }));
+    assert.deepEqual(empty.events, []);
+    assert.equal(empty.nextAfter, null);
+    assert.equal(empty.nextBefore, null);
+  }
+  for (const bad of [
+    request({ afterSequence: -1 }),
+    request({ afterSequence: 1.5 }),
+    request({ afterSequence: 1, beforeSequence: 3 }),
+  ]) {
+    assert.throws(() => log.history('alpha', bad), { code: 'E_VALIDATION_FAILED' });
+  }
+
+  const exportRequest = (
+    overrides: Partial<StorageEventExportRequest> = {},
+  ): StorageEventExportRequest => ({
+    types: null,
+    fromMs: null,
+    toMs: null,
+    afterSequence: null,
+    beforeSequence: null,
+    ...overrides,
+  });
+  assert.deepEqual(
+    log.matching('alpha', exportRequest()).map((event) => event.sequence),
+    [1, 2, 3, 4, 5],
+  );
+  assert.deepEqual(
+    log.matching('alpha', exportRequest({ afterSequence: 2, beforeSequence: 5 }))
+      .map((event) => event.sequence),
+    [3, 4],
+  );
+  assert.deepEqual(
+    log.matching('alpha', exportRequest({ types: ['snapshot.created'], afterSequence: 2 }))
+      .map((event) => event.sequence),
+    [3, 5],
+  );
+  assert.deepEqual(
+    log.matching('alpha', exportRequest({ fromMs: BASE_MS + 2_000, toMs: BASE_MS + 3_000 }))
+      .map((event) => event.sequence),
+    [3, 4],
+  );
+  assert.deepEqual(log.matching('alpha', exportRequest({ afterSequence: 10 })), []);
+  assert.deepEqual(log.matching('gamma', exportRequest()), []);
+  for (const bad of [
+    exportRequest({ afterSequence: -1 }),
+    exportRequest({ beforeSequence: 1.5 }),
+  ]) {
+    assert.throws(() => log.matching('alpha', bad), { code: 'E_VALIDATION_FAILED' });
+  }
+
+  // A narrow retained window reports gaps for both pages and exports.
+  const narrow = new StorageEventLog({ capacity: 2 });
+  for (let index = 0; index < 4; index += 1) {
+    narrow.record({ type: 'snapshot.created', tenant: 'alpha', summary: `event ${index}` });
+  }
+  assert.throws(
+    () => narrow.history('alpha', request({ afterSequence: 1 })),
+    { code: 'E_RESUME_UNAVAILABLE' },
+  );
+  assert.deepEqual(
+    narrow.history('alpha', request({ afterSequence: 2 })).events.map((event) => event.sequence),
+    [3, 4],
+  );
+  assert.throws(
+    () => narrow.matching('alpha', exportRequest({ afterSequence: 1 })),
+    { code: 'E_RESUME_UNAVAILABLE' },
+  );
+  assert.deepEqual(
+    narrow.matching('alpha', exportRequest({ afterSequence: 2 })).map((event) => event.sequence),
+    [3, 4],
+  );
+
+  // An age-emptied window keeps the sequence and rejects older forward cursors.
+  let ageClock = BASE_MS;
+  const aged = new StorageEventLog({
+    maxAgeMs: 1_000,
+    now: () => new Date(ageClock).toISOString(),
+  });
+  aged.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'old one' });
+  aged.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'old two' });
+  ageClock += 2_000;
+  assert.equal(aged.prune(), 2);
+  assert.throws(
+    () => aged.history('alpha', request({ afterSequence: 1 })),
+    { code: 'E_RESUME_UNAVAILABLE' },
+  );
+  assert.throws(
+    () => aged.matching('alpha', exportRequest({ afterSequence: 1 })),
+    { code: 'E_RESUME_UNAVAILABLE' },
+  );
+  const caughtUp = aged.history('alpha', request({ afterSequence: 2 }));
+  assert.deepEqual(caughtUp.events, []);
+  assert.equal(caughtUp.latestSequence, 2);
+  assert.equal(caughtUp.oldestSequence, null);
+
+  const wide = new StorageEventLog({ capacity: 300 });
+  for (let index = 0; index < 230; index += 1) {
+    wide.record({ type: 'snapshot.created', tenant: 'alpha', summary: `bulk ${index}` });
+  }
+  assert.equal(wide.matching('alpha', exportRequest()).length, 230);
+});
+
+test('pipeStorageEventStream applies time range filters to replay and live events', () => {
+  let nowMs = BASE_MS;
+  const log = new StorageEventLog({ now: () => new Date(nowMs).toISOString() });
+  const first = log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'first' });
+  nowMs += 1_000;
+  const second = log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'second' });
+  const response = fakeResponse();
+  pipeStorageEventStream(
+    log,
+    'alpha',
+    streamRequest({ toMs: BASE_MS + 1_000, maxEvents: 10 }),
+    [first, second],
+    response,
+  );
+  assert.equal(response.chunks.length, 2);
+  nowMs += 1_000;
+  log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'too late' });
+  assert.equal(response.chunks.length, 2);
+  nowMs -= 1_500;
+  const inside = log.record({ type: 'snapshot.created', tenant: 'alpha', summary: 'inside' });
+  assert.equal(response.chunks.length, 3);
+  assert.match(response.chunks[2]!, new RegExp(`^id: ${inside.eventId}\\n`));
+  response.emitClose();
+});
+
+interface ExportFakeResponse extends StorageEventExportResponse {
+  ended: boolean;
+  readonly chunks: string[];
+  emitClose(): void;
+  emitDrain(): void;
+}
+
+function exportFakeResponse(
+  options: {
+    writeResult?: (index: number) => boolean;
+    closeOnWrite?: (index: number) => boolean;
+  } = {},
+): ExportFakeResponse {
+  const closeListeners: Array<() => void> = [];
+  const drainListeners: Array<() => void> = [];
+  const response: ExportFakeResponse = {
+    ended: false,
+    chunks: [],
+    write(chunk) {
+      response.chunks.push(chunk);
+      const index = response.chunks.length;
+      if (options.closeOnWrite?.(index) === true) {
+        for (const listener of [...closeListeners]) listener();
+      }
+      return options.writeResult?.(index) ?? true;
+    },
+    end() {
+      response.ended = true;
+    },
+    on(event, listener) {
+      if (event === 'close') closeListeners.push(listener);
+    },
+    once(event, listener) {
+      if (event === 'drain') drainListeners.push(listener);
+      else closeListeners.push(listener);
+    },
+    emitClose() {
+      for (const listener of [...closeListeners]) listener();
+    },
+    emitDrain() {
+      for (const listener of drainListeners.splice(0)) listener();
+    },
+  };
+  return response;
+}
+
+test('pipeStorageEventExport streams NDJSON batches with backpressure and close handling', async () => {
+  const log = new StorageEventLog({ now: () => BASE_ISO });
+  const events = Array.from({ length: 5 }, (_, index) =>
+    log.record({
+      type: 'snapshot.created',
+      tenant: 'alpha',
+      summary: `event ${index + 1}`,
+    }),
+  );
+  const emptyResponse = exportFakeResponse();
+  await pipeStorageEventExport([], emptyResponse);
+  assert.equal(emptyResponse.ended, true);
+  assert.deepEqual(emptyResponse.chunks, []);
+
+  const stalled = exportFakeResponse({ writeResult: (index) => index !== 1 });
+  const pending = pipeStorageEventExport(events, stalled, 2);
+  assert.equal(stalled.chunks.length, 1);
+  assert.equal(stalled.chunks[0]!.trimEnd().split('\n').length, 2);
+  assert.equal(stalled.ended, false);
+  stalled.emitDrain();
+  await pending;
+  assert.equal(stalled.ended, true);
+  assert.equal(stalled.chunks.length, 3);
+  const lines = stalled.chunks.join('').trimEnd().split('\n');
+  assert.deepEqual(
+    lines.map((line) => (JSON.parse(line) as StorageEvent).sequence),
+    [1, 2, 3, 4, 5],
+  );
+
+  const closedWhileWaiting = exportFakeResponse({ writeResult: (index) => index !== 1 });
+  const waiting = pipeStorageEventExport(events, closedWhileWaiting, 2);
+  closedWhileWaiting.emitClose();
+  await waiting;
+  assert.equal(closedWhileWaiting.ended, false);
+  assert.equal(closedWhileWaiting.chunks.length, 1);
+
+  const closedOnWrite = exportFakeResponse({
+    writeResult: () => true,
+    closeOnWrite: (index) => index === 1,
+  });
+  await pipeStorageEventExport(events, closedOnWrite, 2);
+  assert.equal(closedOnWrite.ended, false);
+  assert.equal(closedOnWrite.chunks.length, 1);
+
+  const closedBackpressured = exportFakeResponse({
+    writeResult: () => false,
+    closeOnWrite: (index) => index === 1,
+  });
+  await pipeStorageEventExport(events, closedBackpressured, 2);
+  assert.equal(closedBackpressured.ended, false);
+  assert.equal(closedBackpressured.chunks.length, 1);
 });

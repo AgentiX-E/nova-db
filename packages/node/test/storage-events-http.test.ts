@@ -110,7 +110,7 @@ async function startServer(options: {
   uploadsTtlMs?: number;
   root?: string;
   keepRoot?: boolean;
-  storageEvents?: { capacity?: number };
+  storageEvents?: { capacity?: number; maxAgeMs?: number };
 }): Promise<TestServer> {
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'novadb-storage-events-http-'));
   const config = parseUserConfig({
@@ -923,6 +923,326 @@ test('storage activity history filters, paginates, exports NDJSON and survives r
       resumedEvents.map((event) => [event.eventId, event.type]),
       [['storage-5', 'snapshot.verified']],
     );
+  } finally {
+    if (first !== null) await first.close();
+    if (reopened !== null) await reopened.close();
+    else rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
+test('storage activity forward paging, time ranges, streaming export and age retirement over HTTP', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const root = mkdtempSync(join(tmpdir(), 'novadb-storage-events-forward-'));
+  let clockMs = BASE_MS;
+  const clock = (): number => clockMs;
+  const eventsOptions = { capacity: 6, maxAgeMs: 60_000 };
+  let first: TestServer | null = await startServer({
+    registry,
+    root,
+    keepRoot: true,
+    clock,
+    storageEvents: eventsOptions,
+  });
+  let reopened: TestServer | null = null;
+  try {
+    await createTable(first.base, 'orders');
+    await seedRows(first.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const capture = async (server: TestServer): Promise<void> => {
+      const captured = await call(server.base, 'POST', '/snapshots', {
+        table: 'orders',
+        lsn: await currentLsn(server.base, 'orders'),
+        chunks: 1,
+      });
+      assertOk(captured);
+    };
+    await capture(first); // storage-1 snapshot.created at BASE_MS
+    assertOk(await call(first.base, 'POST', '/snapshots/s1/verify')); // storage-2
+    assertOk(await call(first.base, 'POST', '/snapshots/s1/lock', { seconds: 300 })); // storage-3
+    clockMs += 1_000;
+    await capture(first); // storage-4 snapshot.created at +1s
+    assertOk(await call(first.base, 'POST', '/snapshots/s2/verify')); // storage-5
+    clockMs += 1_000;
+    assertOk(await call(first.base, 'POST', '/snapshots/s2/lock', { seconds: 300 })); // storage-6
+    const t0 = new Date(BASE_MS).toISOString();
+    const t1 = new Date(BASE_MS + 1_000).toISOString();
+    const t2 = new Date(BASE_MS + 2_000).toISOString();
+    const defaultHeaders = { 'x-nova-tenant': 'default' };
+
+    const forward = await call(
+      first.base,
+      'GET',
+      '/snapshots/events/history?after=storage-1&limit=2',
+      undefined,
+      defaultHeaders,
+    );
+    assertOk(forward);
+    const forwardResults = resultsOf(forward);
+    assert.deepEqual(
+      (forwardResults['events'] as StreamEvent[]).map((event) => event.eventId),
+      ['storage-2', 'storage-3'],
+    );
+    assert.equal(forwardResults['nextAfter'], 'storage-3');
+    assert.equal(forwardResults['nextBefore'], null);
+    assert.equal(forwardResults['latestSequence'], 6);
+    assert.equal(forwardResults['oldestSequence'], 1);
+
+    const forwardNdjson = await fetch(
+      first.base + '/snapshots/events/history?after=storage-3&limit=2&format=ndjson',
+      { headers: defaultHeaders },
+    );
+    assert.equal(forwardNdjson.status, 200);
+    assert.equal(forwardNdjson.headers.get('x-nova-storage-next-after'), 'storage-5');
+    assert.equal(forwardNdjson.headers.get('x-nova-storage-next-before'), null);
+    assert.deepEqual(
+      (await forwardNdjson.text()).trimEnd().split('\n').map((line) => (JSON.parse(line) as StreamEvent).eventId),
+      ['storage-4', 'storage-5'],
+    );
+    const lastPage = await fetch(
+      first.base + '/snapshots/events/history?after=storage-5&limit=2&format=ndjson',
+      { headers: defaultHeaders },
+    );
+    assert.equal(lastPage.status, 200);
+    assert.equal(lastPage.headers.get('x-nova-storage-next-after'), null);
+    assert.deepEqual(
+      (await lastPage.text()).trimEnd().split('\n').map((line) => (JSON.parse(line) as StreamEvent).eventId),
+      ['storage-6'],
+    );
+    for (const cursor of ['storage-6', 'storage-9']) {
+      const caughtUp = await call(
+        first.base,
+        'GET',
+        `/snapshots/events/history?after=${cursor}`,
+        undefined,
+        defaultHeaders,
+      );
+      assertOk(caughtUp);
+      assert.deepEqual(resultsOf(caughtUp)['events'], []);
+      assert.equal(resultsOf(caughtUp)['nextAfter'], null);
+    }
+
+    const ranged = await call(
+      first.base,
+      'GET',
+      `/snapshots/events/history?from=${encodeURIComponent(t1)}&to=${encodeURIComponent(t2)}`,
+      undefined,
+      defaultHeaders,
+    );
+    assertOk(ranged);
+    assert.deepEqual(
+      (resultsOf(ranged)['events'] as StreamEvent[]).map((event) => event.eventId),
+      ['storage-4', 'storage-5', 'storage-6'],
+    );
+    const untilT1 = await call(
+      first.base,
+      'GET',
+      `/snapshots/events/history?to=${encodeURIComponent(t1)}`,
+      undefined,
+      defaultHeaders,
+    );
+    assertOk(untilT1);
+    assert.deepEqual(
+      (resultsOf(untilT1)['events'] as StreamEvent[]).map((event) => event.eventId),
+      ['storage-1', 'storage-2', 'storage-3', 'storage-4', 'storage-5'],
+    );
+
+    const rangedStream = await fetch(
+      `${first.base}/snapshots/events?from=${encodeURIComponent(t2)}&to=${encodeURIComponent(t2)}&maxEvents=1&timeoutMs=5000`,
+      { headers: defaultHeaders },
+    );
+    const rangedEvents = streamEvents(await readAllFrames(rangedStream));
+    assert.deepEqual(
+      rangedEvents.map((event) => event.eventId),
+      ['storage-6'],
+    );
+
+    const exportAll = await fetch(`${first.base}/snapshots/events/export`, {
+      headers: defaultHeaders,
+    });
+    assert.equal(exportAll.status, 200);
+    assert.equal(exportAll.headers.get('content-type'), 'application/x-ndjson; charset=utf-8');
+    assert.equal(exportAll.headers.get('cache-control'), 'no-store');
+    assert.equal(
+      exportAll.headers.get('content-disposition'),
+      'attachment; filename="storage-events.ndjson"',
+    );
+    assert.equal(exportAll.headers.get('x-nova-storage-exported'), '6');
+    assert.deepEqual(
+      (await exportAll.text()).trimEnd().split('\n').map((line) => (JSON.parse(line) as StreamEvent).eventId),
+      ['storage-1', 'storage-2', 'storage-3', 'storage-4', 'storage-5', 'storage-6'],
+    );
+    const exportTyped = await fetch(
+      `${first.base}/snapshots/events/export?type=snapshot.created`,
+      { headers: defaultHeaders },
+    );
+    assert.equal(exportTyped.headers.get('x-nova-storage-exported'), '2');
+    assert.deepEqual(
+      (await exportTyped.text()).trimEnd().split('\n').map((line) => (JSON.parse(line) as StreamEvent).eventId),
+      ['storage-1', 'storage-4'],
+    );
+    const exportWindow = await fetch(
+      `${first.base}/snapshots/events/export?after=storage-2&before=storage-5`,
+      { headers: defaultHeaders },
+    );
+    assert.equal(exportWindow.headers.get('x-nova-storage-exported'), '2');
+    assert.deepEqual(
+      (await exportWindow.text()).trimEnd().split('\n').map((line) => (JSON.parse(line) as StreamEvent).eventId),
+      ['storage-3', 'storage-4'],
+    );
+    const exportRanged = await fetch(
+      `${first.base}/snapshots/events/export?from=${encodeURIComponent(t1)}&to=${encodeURIComponent(t2)}`,
+      { headers: defaultHeaders },
+    );
+    assert.equal(exportRanged.headers.get('x-nova-storage-exported'), '3');
+    assert.deepEqual(
+      (await exportRanged.text()).trimEnd().split('\n').map((line) => (JSON.parse(line) as StreamEvent).eventId),
+      ['storage-4', 'storage-5', 'storage-6'],
+    );
+    const exportEmpty = await fetch(
+      `${first.base}/snapshots/events/export?type=approval.approved`,
+      { headers: defaultHeaders },
+    );
+    assert.equal(exportEmpty.status, 200);
+    assert.equal(exportEmpty.headers.get('x-nova-storage-exported'), '0');
+    assert.equal(await exportEmpty.text(), '');
+
+    for (const query of [
+      'after=bogus',
+      'from=bad',
+      'type=unknown.type',
+      'bogus=1',
+    ]) {
+      assertProblem(
+        await call(first.base, 'GET', `/snapshots/events/export?${query}`, undefined, defaultHeaders),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+    }
+    for (const query of [
+      'after=bogus',
+      'after=storage-2&before=storage-1',
+      'from=bad',
+      `from=${encodeURIComponent(t2)}&to=${encodeURIComponent(t0)}`,
+      'bogus=1',
+    ]) {
+      assertProblem(
+        await call(first.base, 'GET', `/snapshots/events/history?${query}`, undefined, defaultHeaders),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+    }
+    for (const query of ['from=bad', 'to=bad', `from=${encodeURIComponent(t2)}&to=${encodeURIComponent(t0)}`, 'bogus=1']) {
+      assertProblem(
+        await call(first.base, 'GET', `/snapshots/events?${query}`, undefined, defaultHeaders),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+    }
+
+    await createTenant(first.base, 'beta');
+    const betaExport = await fetch(`${first.base}/snapshots/events/export`, {
+      headers: { 'x-nova-tenant': 'beta' },
+    });
+    assert.equal(betaExport.status, 200);
+    assert.equal(betaExport.headers.get('x-nova-storage-exported'), '0');
+    assert.equal(await betaExport.text(), '');
+
+    // Age retirement prunes every record older than one minute on the next append.
+    clockMs += 61_000;
+    await capture(first); // storage-7 at BASE_MS + 63000; storage-1..6 expire
+    const retired = await call(
+      first.base,
+      'GET',
+      '/snapshots/events/history?limit=50',
+      undefined,
+      defaultHeaders,
+    );
+    assertOk(retired);
+    const retiredResults = resultsOf(retired);
+    assert.deepEqual(
+      (retiredResults['events'] as StreamEvent[]).map((event) => event.eventId),
+      ['storage-7'],
+    );
+    assert.equal(retiredResults['latestSequence'], 7);
+    assert.equal(retiredResults['oldestSequence'], 7);
+
+    const gap = await call(
+      first.base,
+      'GET',
+      '/snapshots/events/history?after=storage-1',
+      undefined,
+      defaultHeaders,
+    );
+    assertProblem(gap, 409, 'E_RESUME_UNAVAILABLE');
+    const gapContext = asRecord(gap.json?.['context'] ?? null);
+    assert.equal(gapContext['lastEventId'], 'storage-1');
+    assert.equal(gapContext['latestSequence'], 7);
+    assert.equal(gapContext['oldestSequence'], 7);
+    assertProblem(
+      await call(first.base, 'GET', '/snapshots/events/export?after=storage-1', undefined, defaultHeaders),
+      409,
+      'E_RESUME_UNAVAILABLE',
+    );
+    const boundary = await call(
+      first.base,
+      'GET',
+      '/snapshots/events/history?after=storage-6',
+      undefined,
+      defaultHeaders,
+    );
+    assertOk(boundary);
+    assert.deepEqual(
+      (resultsOf(boundary)['events'] as StreamEvent[]).map((event) => event.eventId),
+      ['storage-7'],
+    );
+    const expiredResume = await fetch(`${first.base}/snapshots/events?maxEvents=1&timeoutMs=5000`, {
+      headers: { ...defaultHeaders, 'last-event-id': 'storage-1' },
+    });
+    assert.equal(expiredResume.status, 409);
+    assert.equal(((await expiredResume.json()) as Record<string, unknown>)['code'], 'E_RESUME_UNAVAILABLE');
+    const boundaryResume = await fetch(
+      `${first.base}/snapshots/events?maxEvents=1&timeoutMs=5000`,
+      { headers: { ...defaultHeaders, 'last-event-id': 'storage-6' } },
+    );
+    assert.deepEqual(
+      streamEvents(await readAllFrames(boundaryResume)).map((event) => event.eventId),
+      ['storage-7'],
+    );
+
+    await first.close();
+    first = null;
+    reopened = await startServer({ registry, root, clock, storageEvents: eventsOptions });
+    const persisted = await call(
+      reopened.base,
+      'GET',
+      '/snapshots/events/history?limit=50',
+      undefined,
+      defaultHeaders,
+    );
+    assertOk(persisted);
+    assert.deepEqual(
+      (resultsOf(persisted)['events'] as StreamEvent[]).map((event) => event.eventId),
+      ['storage-7'],
+    );
+    assert.equal(resultsOf(persisted)['latestSequence'], 7);
+    clockMs += 61_000;
+    await capture(reopened);
+    const afterReload = await call(
+      reopened.base,
+      'GET',
+      '/snapshots/events/history?limit=50',
+      undefined,
+      defaultHeaders,
+    );
+    assertOk(afterReload);
+    const afterReloadResults = resultsOf(afterReload);
+    assert.deepEqual(
+      (afterReloadResults['events'] as StreamEvent[]).map((event) => event.eventId),
+      ['storage-8'],
+    );
+    assert.equal(afterReloadResults['latestSequence'], 8);
+    assert.equal(afterReloadResults['oldestSequence'], 8);
   } finally {
     if (first !== null) await first.close();
     if (reopened !== null) await reopened.close();

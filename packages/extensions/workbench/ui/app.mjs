@@ -2329,7 +2329,6 @@ async function loadStorage() {
 }
 
 const STORAGE_ACTIVITY_LIMIT = 50;
-const STORAGE_ACTIVITY_EXPORT_LIMIT = 200;
 let storageActivity = [];
 let storageLiveEnabled = true;
 let storageLiveAbort = null;
@@ -2434,19 +2433,18 @@ async function loadStorageActivityHistory() {
 async function exportStorageActivity() {
   const tenant = tenantEl.value.trim() || 'default';
   const filter = storageActivityTypeEl.value;
-  const params = new URLSearchParams({
-    limit: String(STORAGE_ACTIVITY_EXPORT_LIMIT),
-    format: 'ndjson',
-  });
+  const params = new URLSearchParams();
   if (filter !== '') params.set('type', filter);
+  const query = params.toString();
   try {
-    const response = await fetch(`/snapshots/events/history?${params.toString()}`, {
+    const response = await fetch(`/snapshots/events/export${query === '' ? '' : `?${query}`}`, {
       headers: { 'x-nova-tenant': tenant },
     });
     if (!response.ok) {
       throw new Error(`activity export failed with HTTP ${response.status}`);
     }
     const text = await response.text();
+    const exported = Number(response.headers.get('x-nova-storage-exported') ?? '0');
     const url = URL.createObjectURL(new Blob([text], { type: 'application/x-ndjson' }));
     const anchor = document.createElement('a');
     anchor.href = url;
@@ -2455,7 +2453,7 @@ async function exportStorageActivity() {
     anchor.click();
     anchor.remove();
     URL.revokeObjectURL(url);
-    storageActivityHistoryEl.textContent = 'Activity export started.';
+    storageActivityHistoryEl.textContent = `Activity export: ${exported} event(s) downloaded.`;
   } catch (error) {
     storageErrorEl.hidden = false;
     storageErrorEl.textContent = error instanceof Error ? error.message : String(error);

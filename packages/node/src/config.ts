@@ -53,6 +53,12 @@ import {
 import { parseHbaLine } from './pg/hba.ts';
 import { deriveScramVerifier } from './pg/scram.ts';
 import { isCopyKey, isLocaleTag } from '@agentix-e/novadb-extension-workbench';
+import {
+  DEFAULT_STORAGE_EVENT_CAPACITY,
+  MAX_STORAGE_EVENT_CAPACITY,
+  MAX_STORAGE_EVENT_MAX_AGE_MS,
+  MIN_STORAGE_EVENT_MAX_AGE_MS,
+} from './http/storage-events.ts';
 
 const TOP_LEVEL_KEYS = new Set([
   'dataDir',
@@ -231,6 +237,8 @@ const LIMITS_KEYS = new Set([
   'maxPageSize',
   'requestsPerMinute',
   'monitorOutOfOrderWindowMs',
+  'storageEventCapacity',
+  'storageEventMaxAgeMs',
 ]);
 const PROFILES: readonly Profile[] = ['core', 'analytics', 'full'];
 
@@ -433,9 +441,25 @@ function parseLimits(value: unknown): LimitsConfig {
       maxPageSize: 1000,
       requestsPerMinute: 600,
       monitorOutOfOrderWindowMs: 0,
+      storageEventCapacity: DEFAULT_STORAGE_EVENT_CAPACITY,
+      storageEventMaxAgeMs: 0,
     };
   }
   const raw = expectObject(value, 'limits', LIMITS_KEYS);
+  const storageEventMaxAgeMs = raw.storageEventMaxAgeMs === undefined
+    ? 0
+    : expectInteger(
+        raw.storageEventMaxAgeMs,
+        'limits.storageEventMaxAgeMs',
+        0,
+        MAX_STORAGE_EVENT_MAX_AGE_MS,
+      );
+  if (storageEventMaxAgeMs !== 0 && storageEventMaxAgeMs < MIN_STORAGE_EVENT_MAX_AGE_MS) {
+    throw new ConfigError(
+      'limits.storageEventMaxAgeMs',
+      `must be 0 or in [${MIN_STORAGE_EVENT_MAX_AGE_MS}, ${MAX_STORAGE_EVENT_MAX_AGE_MS}]`,
+    );
+  }
   const limits: LimitsConfig = {
     maxBodyBytes: raw.maxBodyBytes === undefined
       ? 1_048_576
@@ -463,6 +487,15 @@ function parseLimits(value: unknown): LimitsConfig {
           0,
           86_400_000,
         ),
+    storageEventCapacity: raw.storageEventCapacity === undefined
+      ? DEFAULT_STORAGE_EVENT_CAPACITY
+      : expectInteger(
+          raw.storageEventCapacity,
+          'limits.storageEventCapacity',
+          1,
+          MAX_STORAGE_EVENT_CAPACITY,
+        ),
+    storageEventMaxAgeMs,
   };
   if (limits.defaultPageSize > limits.maxPageSize) {
     throw new ConfigError('limits.defaultPageSize', 'must not exceed limits.maxPageSize');

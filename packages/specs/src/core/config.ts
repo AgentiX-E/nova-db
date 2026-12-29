@@ -170,6 +170,13 @@ export interface LimitsConfig {
   readonly requestsPerMinute: number;
   /** How far behind a series watermark an out-of-order sample may arrive, in milliseconds. */
   readonly monitorOutOfOrderWindowMs?: number;
+  /** Per-tenant retained storage activity records; defaults to 256, bounded to 1..4096. */
+  readonly storageEventCapacity?: number;
+  /**
+   * Age bound for retained storage activity in milliseconds; `0` disables age
+   * pruning and retains records by capacity only.
+   */
+  readonly storageEventMaxAgeMs?: number;
 }
 
 /** Deployment-time link bus configuration: hop budget and declared channels. */

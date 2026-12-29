@@ -13,7 +13,10 @@
  * `GET /snapshots/events` streams filtered records over Server-Sent Events
  * with `Last-Event-ID` replay, heartbeats and bounded frame budgets.
  * `GET /snapshots/events/history` serves the same filtered records as a
- * paginated JSON page or as an NDJSON download for audit export.
+ * paginated JSON page (backward `before` or forward `after` cursors) or as an
+ * NDJSON download, and `GET /snapshots/events/export` streams every retained
+ * matching record as a single NDJSON attachment. Optional per-tenant
+ * `maxAgeMs` retention prunes records once they leave the age window.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -65,10 +68,18 @@ export const MIN_STORAGE_EVENT_TIMEOUT_MS = 1000;
 /** Longest bounded lifetime an event stream may request, in milliseconds. */
 export const MAX_STORAGE_EVENT_TIMEOUT_MS = 600_000;
 
+/** Shortest configurable age bound for retained storage activity, in milliseconds. */
+export const MIN_STORAGE_EVENT_MAX_AGE_MS = 1_000;
+
+/** Longest configurable age bound for retained storage activity, in milliseconds. */
+export const MAX_STORAGE_EVENT_MAX_AGE_MS = 31_536_000_000;
+
 /** Query parameters accepted by the storage activity stream endpoint. */
 export const STORAGE_EVENT_STREAM_QUERY_KEYS: ReadonlySet<string> = new Set([
   'limit',
   'type',
+  'from',
+  'to',
   'heartbeatMs',
   'timeoutMs',
   'maxEvents',
@@ -79,8 +90,23 @@ export const STORAGE_EVENT_HISTORY_QUERY_KEYS: ReadonlySet<string> = new Set([
   'limit',
   'type',
   'before',
+  'after',
+  'from',
+  'to',
   'format',
 ]);
+
+/** Query parameters accepted by the streaming storage activity export endpoint. */
+export const STORAGE_EVENT_EXPORT_QUERY_KEYS: ReadonlySet<string> = new Set([
+  'type',
+  'from',
+  'to',
+  'after',
+  'before',
+]);
+
+/** Number of NDJSON records written per streaming export chunk. */
+export const STORAGE_EVENT_EXPORT_BATCH_SIZE = 64;
 
 /** Response formats served by the storage activity history endpoint. */
 export const STORAGE_EVENT_HISTORY_FORMATS = Object.freeze(['json', 'ndjson'] as const);
@@ -152,10 +178,20 @@ export interface StorageEventRecordInput {
 export interface StorageEventLogOptions {
   /** Per-tenant retention window; defaults to `DEFAULT_STORAGE_EVENT_CAPACITY`. */
   readonly capacity?: number;
+  /** Optional per-tenant age bound in milliseconds; omitted keeps records by capacity only. */
+  readonly maxAgeMs?: number;
   /** Clock returning an ISO-8601 timestamp, injectable for tests. */
   readonly now?: () => string;
   /** Optional JSON document path that makes the journal durable across restarts. */
   readonly file?: string;
+}
+
+/** Inclusive time bounds applied to storage activity records. */
+export interface StorageEventTimeRange {
+  /** Earliest accepted record timestamp in epoch milliseconds, or `null`. */
+  readonly fromMs: number | null;
+  /** Latest accepted record timestamp in epoch milliseconds, or `null`. */
+  readonly toMs: number | null;
 }
 
 /** Options of one storage activity SSE connection. */
@@ -164,6 +200,10 @@ export interface StorageEventStreamRequest {
   readonly limit: number;
   /** Types to deliver, or `null` to deliver every activity type. */
   readonly types: readonly StorageEventType[] | null;
+  /** Inclusive lower timestamp bound in epoch milliseconds, or `null`. */
+  readonly fromMs: number | null;
+  /** Inclusive upper timestamp bound in epoch milliseconds, or `null`. */
+  readonly toMs: number | null;
   /** Heartbeat interval in milliseconds. */
   readonly heartbeatMs: number;
   /** Bounded lifetime in milliseconds; `0` keeps the stream open until closed. */
@@ -184,6 +224,12 @@ export interface StorageEventHistoryRequest {
   readonly types: readonly StorageEventType[] | null;
   /** Exclusive upper sequence bound, or `null` for the newest records. */
   readonly beforeSequence: number | null;
+  /** Exclusive lower sequence bound for forward paging, or `null`. */
+  readonly afterSequence: number | null;
+  /** Inclusive lower timestamp bound in epoch milliseconds, or `null`. */
+  readonly fromMs: number | null;
+  /** Inclusive upper timestamp bound in epoch milliseconds, or `null`. */
+  readonly toMs: number | null;
   /** Wire format of the response. */
   readonly format: StorageEventHistoryFormat;
 }
@@ -198,6 +244,22 @@ export interface StorageEventHistoryPage {
   readonly oldestSequence: number | null;
   /** Event id to pass as `before` for the next older page, or `null`. */
   readonly nextBefore: string | null;
+  /** Event id to pass as `after` for the next newer page, or `null`. */
+  readonly nextAfter: string | null;
+}
+
+/** Query of one streaming storage activity export. */
+export interface StorageEventExportRequest {
+  /** Types to include, or `null` for every activity type. */
+  readonly types: readonly StorageEventType[] | null;
+  /** Inclusive lower timestamp bound in epoch milliseconds, or `null`. */
+  readonly fromMs: number | null;
+  /** Inclusive upper timestamp bound in epoch milliseconds, or `null`. */
+  readonly toMs: number | null;
+  /** Exclusive lower sequence bound, or `null`. */
+  readonly afterSequence: number | null;
+  /** Exclusive upper sequence bound, or `null`. */
+  readonly beforeSequence: number | null;
 }
 
 /** Minimal response surface used by the storage activity stream. */
@@ -209,8 +271,16 @@ export interface StorageEventStreamResponse {
   flushHeaders?(): void;
 }
 
+/** Minimal response surface used by the streaming activity export. */
+export interface StorageEventExportResponse {
+  write(chunk: string): boolean;
+  end(): void;
+  on(event: 'close', listener: () => void): unknown;
+  once(event: 'drain' | 'close', listener: () => void): unknown;
+}
+
 interface TenantEventState {
-  readonly events: StorageEvent[];
+  events: StorageEvent[];
   latest: number;
   readonly listeners: Set<(event: StorageEvent) => void>;
 }
@@ -276,6 +346,56 @@ function badQueryInteger(name: string, min: number, max: number): NovaError {
   );
 }
 
+const STORAGE_EVENT_TIME_BOUND_PATTERN =
+  /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})?)?$/;
+
+/**
+ * Parse the inclusive `from`/`to` ISO-8601 bounds of a storage activity
+ * request. Both bounds are optional; a malformed timestamp or a `from` later
+ * than `to` is rejected with `E_VALIDATION_FAILED`.
+ */
+export function parseStorageEventTimeRange(url: URL): StorageEventTimeRange {
+  const parseBound = (name: 'from' | 'to'): number | null => {
+    const raw = url.searchParams.get(name);
+    if (raw === null) return null;
+    const value = STORAGE_EVENT_TIME_BOUND_PATTERN.test(raw) ? Date.parse(raw) : Number.NaN;
+    if (!Number.isFinite(value)) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `query ${name} must be an ISO-8601 timestamp`,
+      );
+    }
+    return value;
+  };
+  const fromMs = parseBound('from');
+  const toMs = parseBound('to');
+  if (fromMs !== null && toMs !== null && fromMs > toMs) {
+    throw new NovaError('E_VALIDATION_FAILED', 'query from must not be after query to');
+  }
+  return Object.freeze({ fromMs, toMs });
+}
+
+function timeRangeOf(
+  fromMs: number | null,
+  toMs: number | null,
+): StorageEventTimeRange | null {
+  return fromMs === null && toMs === null ? null : { fromMs, toMs };
+}
+
+function storageEventMatchesFilter(
+  event: StorageEvent,
+  types: readonly StorageEventType[] | null,
+  range: StorageEventTimeRange | null,
+): boolean {
+  if (types !== null && !types.includes(event.type)) return false;
+  if (range === null) return true;
+  if (range.fromMs === null && range.toMs === null) return true;
+  const atMs = Date.parse(event.at);
+  if (range.fromMs !== null && !(atMs >= range.fromMs)) return false;
+  if (range.toMs !== null && !(atMs <= range.toMs)) return false;
+  return true;
+}
+
 function parseQueryInteger(
   url: URL,
   name: string,
@@ -298,9 +418,10 @@ function parseQueryInteger(
  * Bounds mirror the advertised policy: `limit` replays recent history,
  * `maxEvents` bounds a connection's frame budget, `heartbeatMs` paces
  * keep-alive comments, `timeoutMs` is either `0` (stay open) or a bounded
- * lifetime and `type` narrows replay and live delivery to selected kinds. A
- * malformed resume marker is rejected before the stream opens; a valid marker
- * outside the retained window is rejected during replay.
+ * lifetime, `from`/`to` bound record timestamps and `type` narrows replay and
+ * live delivery to selected kinds. A malformed resume marker is rejected
+ * before the stream opens; a valid marker outside the retained window is
+ * rejected during replay.
  */
 export function parseStorageEventStreamRequest(
   url: URL,
@@ -314,6 +435,7 @@ export function parseStorageEventStreamRequest(
     MAX_STORAGE_EVENT_REPLAY_LIMIT,
   );
   const types = parseStorageEventTypeFilter(url.searchParams.get('type'));
+  const { fromMs, toMs } = parseStorageEventTimeRange(url);
   const heartbeatMs = parseQueryInteger(
     url,
     'heartbeatMs',
@@ -352,6 +474,8 @@ export function parseStorageEventStreamRequest(
   return Object.freeze({
     limit,
     types,
+    fromMs,
+    toMs,
     heartbeatMs,
     timeoutMs,
     maxEvents,
@@ -362,8 +486,9 @@ export function parseStorageEventStreamRequest(
 
 /**
  * Parse the query of one storage activity history request. `limit` caps the
- * page, `type` filters activity kinds, `before` is an exclusive `storage-<n>`
- * cursor pointing at older records and `format` selects JSON or NDJSON.
+ * page, `type` filters activity kinds, `before` and `after` are exclusive
+ * `storage-<n>` cursors for older and newer pages (mutually exclusive),
+ * `from`/`to` bound record timestamps and `format` selects JSON or NDJSON.
  */
 export function parseStorageEventHistoryRequest(
   url: URL,
@@ -376,6 +501,7 @@ export function parseStorageEventHistoryRequest(
     MAX_STORAGE_EVENT_REPLAY_LIMIT,
   );
   const types = parseStorageEventTypeFilter(url.searchParams.get('type'));
+  const { fromMs, toMs } = parseStorageEventTimeRange(url);
   let beforeSequence: number | null = null;
   const rawBefore = url.searchParams.get('before');
   if (rawBefore !== null) {
@@ -388,6 +514,21 @@ export function parseStorageEventHistoryRequest(
       );
     }
   }
+  let afterSequence: number | null = null;
+  const rawAfter = url.searchParams.get('after');
+  if (rawAfter !== null) {
+    afterSequence = parseStorageEventId(rawAfter);
+    if (afterSequence === null) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `after ${JSON.stringify(rawAfter)} is not a storage activity event id`,
+        { after: rawAfter },
+      );
+    }
+  }
+  if (beforeSequence !== null && afterSequence !== null) {
+    throw new NovaError('E_VALIDATION_FAILED', 'query before and after are mutually exclusive');
+  }
   const format = url.searchParams.get('format') ?? 'json';
   if (format !== 'json' && format !== 'ndjson') {
     throw new NovaError(
@@ -395,7 +536,35 @@ export function parseStorageEventHistoryRequest(
       `query format must be one of ${STORAGE_EVENT_HISTORY_FORMATS.join(', ')}`,
     );
   }
-  return Object.freeze({ limit, types, beforeSequence, format });
+  return Object.freeze({ limit, types, beforeSequence, afterSequence, fromMs, toMs, format });
+}
+
+/**
+ * Parse the query of one streaming storage activity export. `type` filters
+ * activity kinds, `from`/`to` bound record timestamps and `after`/`before`
+ * are exclusive cursor bounds that may be combined to export a sequence range.
+ */
+export function parseStorageEventExportRequest(
+  url: URL,
+): StorageEventExportRequest {
+  const types = parseStorageEventTypeFilter(url.searchParams.get('type'));
+  const { fromMs, toMs } = parseStorageEventTimeRange(url);
+  const parseCursor = (name: 'after' | 'before'): number | null => {
+    const raw = url.searchParams.get(name);
+    if (raw === null) return null;
+    const sequence = parseStorageEventId(raw);
+    if (sequence === null) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `${name} ${JSON.stringify(raw)} is not a storage activity event id`,
+        { [name]: raw },
+      );
+    }
+    return sequence;
+  };
+  const afterSequence = parseCursor('after');
+  const beforeSequence = parseCursor('before');
+  return Object.freeze({ types, fromMs, toMs, afterSequence, beforeSequence });
 }
 
 function parseStoredEvent(raw: unknown, tenant: string): StorageEvent {
@@ -471,15 +640,18 @@ function parseStoredDocument(
  *
  * Every tenant keeps its own record window and its own monotonic sequence, so
  * an event id never discloses activity of another tenant and one busy tenant
- * cannot evict another tenant's history. Subscriber failures are isolated:
+ * cannot evict another tenant's history. Optional `maxAgeMs` retention drops
+ * records older than the age bound from every tenant on append, on `prune()`
+ * and when a persisted journal is loaded. Subscriber failures are isolated:
  * an event that was recorded is delivered to every remaining subscriber and
  * the owning storage operation still succeeds. When a `file` is configured,
  * every append is written atomically (a private temporary file renamed into
- * place) and a failed write rolls the in-memory append back before the error
- * is raised, so memory and disk never diverge.
+ * place) and a failed write rolls the in-memory append and any expired-record
+ * pruning back before the error is raised, so memory and disk never diverge.
  */
 export class StorageEventLog {
   readonly #capacity: number;
+  readonly #maxAgeMs: number | null;
   readonly #now: () => string;
   readonly #file: string | null;
   readonly #tenants = new Map<string, TenantEventState>();
@@ -497,6 +669,19 @@ export class StorageEventLog {
         `storage event capacity must be an integer between 1 and ${MAX_STORAGE_EVENT_CAPACITY}`,
       );
     }
+    const maxAgeMs = options.maxAgeMs;
+    if (
+      maxAgeMs !== undefined &&
+      (typeof maxAgeMs !== 'number' ||
+        !Number.isInteger(maxAgeMs) ||
+        maxAgeMs < MIN_STORAGE_EVENT_MAX_AGE_MS ||
+        maxAgeMs > MAX_STORAGE_EVENT_MAX_AGE_MS)
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `storage event max age must be an integer between ${MIN_STORAGE_EVENT_MAX_AGE_MS} and ${MAX_STORAGE_EVENT_MAX_AGE_MS}`,
+      );
+    }
     const file = options.file ?? null;
     if (file !== null && file.length === 0) {
       throw new NovaError(
@@ -505,6 +690,7 @@ export class StorageEventLog {
       );
     }
     this.#capacity = capacity;
+    this.#maxAgeMs = maxAgeMs ?? null;
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#file = file;
     this.#load();
@@ -513,6 +699,11 @@ export class StorageEventLog {
   /** Per-tenant retention window this journal enforces. */
   get capacity(): number {
     return this.#capacity;
+  }
+
+  /** Per-tenant age bound in milliseconds, or `null` when retention is capacity-only. */
+  get maxAgeMs(): number | null {
+    return this.#maxAgeMs;
   }
 
   /** Persisted journal path, or `null` for an in-memory journal. */
@@ -541,6 +732,7 @@ export class StorageEventLog {
     for (const [tenant, state] of parseStoredDocument(parsed, this.#capacity)) {
       this.#tenants.set(tenant, state);
     }
+    this.#pruneAll(Date.parse(this.#now()));
   }
 
   #persist(): void {
@@ -576,7 +768,66 @@ export class StorageEventLog {
     return state;
   }
 
-  /** Append one activity record, persist it and notify live subscribers. */
+  #pruneState(state: TenantEventState, cutoff: number): StorageEvent[] | null {
+    const kept = state.events.filter((event) => !(Date.parse(event.at) <= cutoff));
+    if (kept.length === state.events.length) return null;
+    const previous = state.events;
+    state.events = kept;
+    return previous;
+  }
+
+  #pruneAll(nowMs: number): Array<{ state: TenantEventState; previous: StorageEvent[] }> {
+    const undo: Array<{ state: TenantEventState; previous: StorageEvent[] }> = [];
+    if (this.#maxAgeMs === null) return undo;
+    const cutoff = nowMs - this.#maxAgeMs;
+    for (const state of this.#tenants.values()) {
+      const previous = this.#pruneState(state, cutoff);
+      if (previous !== null) undo.push({ state, previous });
+    }
+    return undo;
+  }
+
+  #resumeError(
+    afterSequence: number,
+    latestSequence: number,
+    oldestSequence: number | null,
+  ): NovaError {
+    const lastEventId = formatStorageEventId(afterSequence);
+    if (afterSequence > latestSequence) {
+      return new NovaError(
+        'E_RESUME_UNAVAILABLE',
+        `resume marker ${lastEventId} is ahead of the storage activity log`,
+        { lastEventId, latestSequence, oldestSequence },
+      );
+    }
+    return new NovaError(
+      'E_RESUME_UNAVAILABLE',
+      `resume marker ${lastEventId} left the retained storage activity window`,
+      { lastEventId, latestSequence, oldestSequence },
+    );
+  }
+
+  /**
+   * Drop records that fell out of the configured `maxAgeMs` window across
+   * every tenant and persist the pruned journal. Returns the number of
+   * records removed; a failed persist restores the previous windows and
+   * raises `E_STORAGE_EVENT_LOG_FAILED`.
+   */
+  prune(): number {
+    const undo = this.#pruneAll(Date.parse(this.#now()));
+    if (undo.length === 0) return 0;
+    try {
+      this.#persist();
+    } catch (error) {
+      for (const entry of undo) entry.state.events = entry.previous;
+      throw error;
+    }
+    let removed = 0;
+    for (const entry of undo) removed += entry.previous.length - entry.state.events.length;
+    return removed;
+  }
+
+  /** Append one activity record, prune expired records, persist and notify live subscribers. */
   record(input: StorageEventRecordInput): StorageEvent {
     if (typeof input.tenant !== 'string' || input.tenant.length === 0) {
       throw new NovaError('E_VALIDATION_FAILED', 'storage event tenant must be a non-empty string');
@@ -592,13 +843,15 @@ export class StorageEventLog {
     }
     const state = this.#state(input.tenant);
     const previousLatest = state.latest;
+    const nowIso = this.#now();
+    const pruned = this.#pruneAll(Date.parse(nowIso));
     state.latest += 1;
     const event: StorageEvent = Object.freeze({
       eventId: formatStorageEventId(state.latest),
       sequence: state.latest,
       type: input.type,
       tenant: input.tenant,
-      at: this.#now(),
+      at: nowIso,
       subjectId: input.subjectId ?? null,
       summary: input.summary,
     });
@@ -609,6 +862,7 @@ export class StorageEventLog {
     } catch (error) {
       state.events.pop();
       if (evicted !== undefined) state.events.unshift(evicted);
+      for (const entry of pruned) entry.state.events = entry.previous;
       state.latest = previousLatest;
       throw error;
     }
@@ -627,6 +881,7 @@ export class StorageEventLog {
     tenant: string,
     limit: number,
     types: readonly StorageEventType[] | null = null,
+    range: StorageEventTimeRange | null = null,
   ): readonly StorageEvent[] {
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_STORAGE_EVENT_REPLAY_LIMIT) {
       throw new NovaError(
@@ -636,10 +891,9 @@ export class StorageEventLog {
     }
     const state = this.#tenants.get(tenant);
     if (state === undefined) return Object.freeze([]);
-    const source =
-      types === null
-        ? state.events
-        : state.events.filter((event) => types.includes(event.type));
+    const source = state.events.filter((event) =>
+      storageEventMatchesFilter(event, types, range),
+    );
     return Object.freeze(source.slice(-limit));
   }
 
@@ -648,12 +902,13 @@ export class StorageEventLog {
    *
    * Throws `E_RESUME_UNAVAILABLE` when the marker belongs to a future sequence
    * or when records between the marker and the retained window were already
-   * evicted, because a partial replay would silently drop activity.
+   * evicted or expired, because a partial replay would silently drop activity.
    */
   after(
     tenant: string,
     afterSequence: number,
     types: readonly StorageEventType[] | null = null,
+    range: StorageEventTimeRange | null = null,
   ): readonly StorageEvent[] {
     if (!Number.isSafeInteger(afterSequence) || afterSequence < 0) {
       throw new NovaError(
@@ -665,38 +920,27 @@ export class StorageEventLog {
     const latest = state?.latest ?? 0;
     const oldest = state?.events[0]?.sequence ?? null;
     if (afterSequence > latest) {
-      throw new NovaError(
-        'E_RESUME_UNAVAILABLE',
-        `resume marker ${formatStorageEventId(afterSequence)} is ahead of the storage activity log`,
-        {
-          lastEventId: formatStorageEventId(afterSequence),
-          latestSequence: latest,
-          oldestSequence: oldest,
-        },
-      );
+      throw this.#resumeError(afterSequence, latest, oldest);
     }
-    if (state === undefined || latest === 0) return Object.freeze([]);
-    const oldestSequence = state.events[0]!.sequence;
-    if (afterSequence < oldestSequence - 1) {
-      throw new NovaError(
-        'E_RESUME_UNAVAILABLE',
-        `resume marker ${formatStorageEventId(afterSequence)} left the retained storage activity window`,
-        {
-          lastEventId: formatStorageEventId(afterSequence),
-          latestSequence: latest,
-          oldestSequence,
-        },
-      );
+    if (state === undefined || latest === 0 || afterSequence === latest) {
+      return Object.freeze([]);
     }
-    const retained = state.events.filter((event) => event.sequence > afterSequence);
-    if (types === null) return Object.freeze(retained);
-    return Object.freeze(retained.filter((event) => types.includes(event.type)));
+    if (oldest === null || afterSequence < oldest - 1) {
+      throw this.#resumeError(afterSequence, latest, oldest);
+    }
+    const retained = state.events.filter(
+      (event) =>
+        event.sequence > afterSequence &&
+        storageEventMatchesFilter(event, types, range),
+    );
+    return Object.freeze(retained);
   }
 
   /**
-   * One page of retained records, oldest first, filtered by type and bounded
-   * above by an exclusive `beforeSequence`. `nextBefore` is set when older
-   * matching records remain so a client can paginate back in time.
+   * One page of retained records, oldest first. With `afterSequence` the page
+   * moves forward from an exclusive lower cursor and `nextAfter` names the
+   * cursor for the next newer page; otherwise it moves backward from an
+   * exclusive `beforeSequence` and `nextBefore` names the next older page.
    */
   history(
     tenant: string,
@@ -721,6 +965,21 @@ export class StorageEventLog {
         'storage event history before sequence must be a non-negative safe integer',
       );
     }
+    if (
+      request.afterSequence !== null &&
+      (!Number.isSafeInteger(request.afterSequence) || request.afterSequence < 0)
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'storage event history after sequence must be a non-negative safe integer',
+      );
+    }
+    if (request.afterSequence !== null && request.beforeSequence !== null) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'storage event history before and after are mutually exclusive',
+      );
+    }
     const state = this.#tenants.get(tenant);
     const latestSequence = state?.latest ?? 0;
     const oldestSequence = state?.events[0]?.sequence ?? null;
@@ -730,12 +989,42 @@ export class StorageEventLog {
         latestSequence,
         oldestSequence,
         nextBefore: null,
+        nextAfter: null,
+      });
+    }
+    const range = timeRangeOf(request.fromMs, request.toMs);
+    if (request.afterSequence !== null) {
+      if (request.afterSequence >= latestSequence) {
+        return Object.freeze({
+          events: Object.freeze([]),
+          latestSequence,
+          oldestSequence,
+          nextBefore: null,
+          nextAfter: null,
+        });
+      }
+      if (oldestSequence === null || request.afterSequence < oldestSequence - 1) {
+        throw this.#resumeError(request.afterSequence, latestSequence, oldestSequence);
+      }
+      const matching = state.events.filter(
+        (event) =>
+          event.sequence > request.afterSequence! &&
+          storageEventMatchesFilter(event, request.types, range),
+      );
+      const page = matching.slice(0, request.limit);
+      const nextAfter = matching.length > page.length ? page[page.length - 1]!.eventId : null;
+      return Object.freeze({
+        events: Object.freeze(page),
+        latestSequence,
+        oldestSequence,
+        nextBefore: null,
+        nextAfter,
       });
     }
     const matching = state.events.filter(
       (event) =>
-        (request.types === null || request.types.includes(event.type)) &&
-        (request.beforeSequence === null || event.sequence < request.beforeSequence),
+        (request.beforeSequence === null || event.sequence < request.beforeSequence) &&
+        storageEventMatchesFilter(event, request.types, range),
     );
     const page = matching.slice(-request.limit);
     const nextBefore = matching.length > page.length ? page[0]!.eventId : null;
@@ -744,7 +1033,52 @@ export class StorageEventLog {
       latestSequence,
       oldestSequence,
       nextBefore,
+      nextAfter: null,
     });
+  }
+
+  /**
+   * Retained records matching an export request, oldest first. An `after`
+   * cursor that fell behind the retained window is rejected with
+   * `E_RESUME_UNAVAILABLE` instead of silently omitting activity.
+   */
+  matching(tenant: string, request: StorageEventExportRequest): readonly StorageEvent[] {
+    if (
+      request.afterSequence !== null &&
+      (!Number.isSafeInteger(request.afterSequence) || request.afterSequence < 0)
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'storage event export after sequence must be a non-negative safe integer',
+      );
+    }
+    if (
+      request.beforeSequence !== null &&
+      (!Number.isSafeInteger(request.beforeSequence) || request.beforeSequence < 0)
+    ) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'storage event export before sequence must be a non-negative safe integer',
+      );
+    }
+    const state = this.#tenants.get(tenant);
+    if (state === undefined) return Object.freeze([]);
+    const oldest = state.events[0]?.sequence ?? null;
+    if (
+      request.afterSequence !== null &&
+      request.afterSequence < state.latest &&
+      (oldest === null || request.afterSequence < oldest - 1)
+    ) {
+      throw this.#resumeError(request.afterSequence, state.latest, oldest);
+    }
+    const range = timeRangeOf(request.fromMs, request.toMs);
+    const events = state.events.filter(
+      (event) =>
+        (request.afterSequence === null || event.sequence > request.afterSequence) &&
+        (request.beforeSequence === null || event.sequence < request.beforeSequence) &&
+        storageEventMatchesFilter(event, request.types, range),
+    );
+    return Object.freeze(events);
   }
 
   /** Subscribe to live records of one tenant; returns the unsubscribe callback. */
@@ -765,8 +1099,8 @@ export class StorageEventLog {
  * the connection open for live records until the frame budget, optional
  * lifetime or client disconnect ends it, and emit keep-alive comments between
  * events. Frames carry `id: storage-<n>` so clients resume with
- * `Last-Event-ID`; a configured `type` filter applies to replay and live
- * delivery alike.
+ * `Last-Event-ID`; configured `type` and `from`/`to` filters apply to replay
+ * and live delivery alike.
  */
 export function pipeStorageEventStream(
   log: StorageEventLog,
@@ -788,8 +1122,9 @@ export function pipeStorageEventStream(
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
   let unsubscribe: (() => void) | null = null;
+  const range = timeRangeOf(request.fromMs, request.toMs);
   const matches = (event: StorageEvent): boolean =>
-    request.types === null || request.types.includes(event.type);
+    storageEventMatchesFilter(event, request.types, range);
   const clearTimers = (): void => {
     if (heartbeatTimer !== null) {
       clearInterval(heartbeatTimer);
@@ -842,4 +1177,35 @@ export function pipeStorageEventStream(
     res.write(': heartbeat\n\n');
   }, request.heartbeatMs);
   heartbeatTimer.unref?.();
+}
+
+/**
+ * Stream retained activity records as NDJSON in bounded chunks. Each chunk
+ * holds up to `batchSize` records so a full export never builds one giant
+ * string. When the response buffer is full the writer waits for `drain`, and
+ * when the client disconnects it stops without calling `end()`.
+ */
+export async function pipeStorageEventExport(
+  events: readonly StorageEvent[],
+  res: StorageEventExportResponse,
+  batchSize: number = STORAGE_EVENT_EXPORT_BATCH_SIZE,
+): Promise<void> {
+  let closed = false;
+  res.on('close', () => {
+    closed = true;
+  });
+  for (let index = 0; index < events.length; index += batchSize) {
+    const chunk = `${events
+      .slice(index, index + batchSize)
+      .map((event) => JSON.stringify(event))
+      .join('\n')}\n`;
+    if (!res.write(chunk) && !closed) {
+      await new Promise<void>((resolve) => {
+        res.once('drain', resolve);
+        res.once('close', resolve);
+      });
+    }
+    if (closed) return;
+  }
+  res.end();
 }

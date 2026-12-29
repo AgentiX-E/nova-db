@@ -22,6 +22,8 @@ test('parseUserConfig applies documented defaults', () => {
     maxPageSize: 1000,
     requestsPerMinute: 600,
     monitorOutOfOrderWindowMs: 0,
+    storageEventCapacity: 256,
+    storageEventMaxAgeMs: 0,
   });
   assert.deepEqual(config.federation, {
     allow: [],
@@ -65,6 +67,8 @@ test('parseUserConfig accepts explicit values', () => {
       maxPageSize: 5,
       requestsPerMinute: 120,
       monitorOutOfOrderWindowMs: 60000,
+      storageEventCapacity: 512,
+      storageEventMaxAgeMs: 30000,
     },
   });
   assert.equal(config.profile, 'full');
@@ -78,6 +82,8 @@ test('parseUserConfig accepts explicit values', () => {
   assert.equal(config.limits.maxPageSize, 5);
   assert.equal(config.limits.requestsPerMinute, 120);
   assert.equal(config.limits.monitorOutOfOrderWindowMs, 60000);
+  assert.equal(config.limits.storageEventCapacity, 512);
+  assert.equal(config.limits.storageEventMaxAgeMs, 30000);
 });
 
 test('parseUserConfig rejects an out-of-range monitor out-of-order window', () => {
@@ -86,6 +92,29 @@ test('parseUserConfig rejects an out-of-range monitor out-of-order window', () =
     {
       message: 'limits.monitorOutOfOrderWindowMs: must be in [0, 86400000]',
     },
+  );
+});
+
+test('parseUserConfig rejects invalid storage activity retention bounds', () => {
+  assert.throws(
+    () => parseUserConfig({ dataDir: '/tmp', limits: { storageEventCapacity: 0 } }),
+    { message: 'limits.storageEventCapacity: must be in [1, 4096]' },
+  );
+  assert.throws(
+    () => parseUserConfig({ dataDir: '/tmp', limits: { storageEventCapacity: 4097 } }),
+    { message: 'limits.storageEventCapacity: must be in [1, 4096]' },
+  );
+  assert.throws(
+    () => parseUserConfig({ dataDir: '/tmp', limits: { storageEventMaxAgeMs: 999 } }),
+    { message: 'limits.storageEventMaxAgeMs: must be 0 or in [1000, 31536000000]' },
+  );
+  assert.throws(
+    () => parseUserConfig({ dataDir: '/tmp', limits: { storageEventMaxAgeMs: 31536000001 } }),
+    { message: 'limits.storageEventMaxAgeMs: must be in [0, 31536000000]' },
+  );
+  assert.equal(
+    parseUserConfig({ dataDir: '/tmp', limits: { storageEventMaxAgeMs: 0 } }).limits.storageEventMaxAgeMs,
+    0,
   );
 });
 

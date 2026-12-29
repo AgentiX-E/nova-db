@@ -216,6 +216,10 @@ test('workbench storage activity streams live events, pauses, resumes and isolat
     const exported = readFileSync(downloadPath, 'utf8').trim().split('\n');
     assert.equal(exported.length, 1);
     assert.match(exported[0]!, /"eventId":"storage-3","sequence":3,"type":"snapshot.locked"/);
+    assert.equal(
+      await page.locator('#storage-activity-history').textContent(),
+      'Activity export: 1 event(s) downloaded.',
+    );
 
     await page.selectOption('#storage-activity-type', 'approval.approved');
     await page.waitForFunction(() => {
