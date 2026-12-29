@@ -703,3 +703,204 @@ test('createNovaServer rejects invalid snapshot scheduling options', () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('snapshot schedule jobs track retries, isolate tenants and survive restarts', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new HookBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(backend)]);
+  let clockMs = BASE_MS;
+  const started = await startServer({ registry, clock: () => clockMs, autoTickMs: null });
+  try {
+    await createTenant(started.base, 'beta');
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 2 },
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['scheduleId'], 'c1');
+    const empty = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs');
+    assertOk(empty);
+    assert.deepEqual(resultsOf(empty)['jobs'], []);
+    assert.equal(resultsOf(empty)['scheduleId'], 'c1');
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/schedules/c99/jobs'),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=0'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?extra=1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/schedules/c1/jobs', undefined, {
+        'x-nova-tenant': 'beta',
+      }),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c99/jobs/j1/retry'),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c1/jobs/j1/retry'),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c1/jobs/j1/retry', {}, {
+        'x-nova-tenant': 'beta',
+      }),
+      404,
+      'E_NOT_FOUND',
+    );
+
+    backend.failUpload = true;
+    clockMs = BASE_MS + 60_000;
+    const ticked = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(ticked);
+    const runs = resultsOf(ticked)['runs'] as Record<string, unknown>[];
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0]!['status'], 'failed');
+    assert.equal(runs[0]!['jobId'], 'j1');
+    assert.equal(runs[0]!['attempt'], 1);
+    assert.equal(runs[0]!['trigger'], 'schedule');
+    assert.equal(runs[0]!['retryOf'], null);
+
+    const listed = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=5');
+    assertOk(listed);
+    const listedJobs = resultsOf(listed)['jobs'] as Record<string, unknown>[];
+    assert.equal(listedJobs.length, 1);
+    assert.equal(listedJobs[0]!['jobId'], 'j1');
+    assert.equal(listedJobs[0]!['status'], 'failed');
+    assert.equal(listedJobs[0]!['attempt'], 1);
+    assert.match(String(listedJobs[0]!['error']), /E_SNAPSHOT_WRITE_FAILED/);
+    assert.deepEqual(resultsOf(await call(started.base, 'GET', '/snapshots/schedules/c1/jobs'))['jobs'], listedJobs);
+
+    const beforeRetry = resultsOf(await call(started.base, 'GET', '/snapshots/schedules/c1'));
+    assert.equal(beforeRetry['lastStatus'], 'failed');
+    assert.equal(beforeRetry['nextRunAt'], new Date(BASE_MS + 120_000).toISOString());
+
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c1/jobs/j1/retry?x=1', {}),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c1/jobs/j1/retry', { extra: true }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    backend.failUpload = false;
+    clockMs = BASE_MS + 90_000;
+    const retried = await call(started.base, 'POST', '/snapshots/schedules/c1/jobs/j1/retry', {});
+    assertOk(retried);
+    const retriedResults = resultsOf(retried);
+    assert.equal(retriedResults['status'], 'captured');
+    assert.equal(retriedResults['jobId'], 'j2');
+    assert.equal(retriedResults['attempt'], 2);
+    assert.equal(retriedResults['trigger'], 'retry');
+    assert.equal(retriedResults['retryOf'], 'j1');
+    assert.ok(typeof retriedResults['snapshotId'] === 'string');
+    assert.equal(retriedResults['nextRunAt'], new Date(BASE_MS + 120_000).toISOString());
+    const afterRetry = resultsOf(await call(started.base, 'GET', '/snapshots/schedules/c1'));
+    assert.equal(afterRetry['lastStatus'], 'failed');
+    assert.equal(afterRetry['lastRunAt'], new Date(BASE_MS + 60_000).toISOString());
+    assert.equal(afterRetry['nextRunAt'], new Date(BASE_MS + 120_000).toISOString());
+
+    const timeline = resultsOf(await call(started.base, 'GET', '/snapshots/schedules/c1/jobs'))['jobs'] as Record<string, unknown>[];
+    assert.deepEqual(timeline.map((job) => job['jobId']), ['j2', 'j1']);
+    assert.equal(timeline[0]!['retryOf'], 'j1');
+    assert.equal(timeline[0]!['status'], 'captured');
+    assert.equal(timeline[0]!['finishedAt'], new Date(BASE_MS + 90_000).toISOString());
+    assert.equal(timeline[1]!['finishedAt'], new Date(BASE_MS + 60_000).toISOString());
+
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c1/jobs/j1/retry', {}),
+      409,
+      'E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c1/jobs/j2/retry', {}),
+      409,
+      'E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE',
+    );
+
+    const history = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.ran&limit=10',
+    );
+    assertOk(history);
+    const events = resultsOf(history)['events'] as Record<string, unknown>[];
+    assert.equal(events.length, 2);
+    assert.match(
+      String(events[0]!['summary']),
+      /c1 job j1 failed for table orders: E_SNAPSHOT_WRITE_FAILED/,
+    );
+    assert.match(
+      String(events[1]!['summary']),
+      /c1 job j2 \(retry attempt 2\) captured snapshot s\d+ for table orders/,
+    );
+    assert.equal(events[1]!['subjectId'], 'c1');
+
+    clockMs = BASE_MS + 120_000;
+    const manual = await call(started.base, 'POST', '/snapshots/schedules/c1/run', {});
+    assertOk(manual);
+    assert.equal(resultsOf(manual)['trigger'], 'manual');
+    assert.equal(resultsOf(manual)['jobId'], 'j3');
+    assert.equal(resultsOf(manual)['attempt'], 1);
+    assert.equal(resultsOf(manual)['retryOf'], null);
+
+    await started.closeKeep();
+    clockMs = BASE_MS + 180_000;
+    const restarted = await startServer({
+      registry: new ObjectStoreRegistry([registration(inner)]),
+      root: started.root,
+      clock: () => clockMs,
+      autoTickMs: null,
+    });
+    try {
+      const reloaded = resultsOf(
+        await call(restarted.base, 'GET', '/snapshots/schedules/c1/jobs?limit=2'),
+      )['jobs'] as Record<string, unknown>[];
+      assert.deepEqual(reloaded.map((job) => job['jobId']), ['j3', 'j2']);
+      const deleted = await call(restarted.base, 'DELETE', '/snapshots/schedules/c1', {});
+      assertOk(deleted);
+      assertProblem(
+        await call(restarted.base, 'GET', '/snapshots/schedules/c1/jobs'),
+        404,
+        'E_NOT_FOUND',
+      );
+      const recreated = await call(restarted.base, 'POST', '/snapshots/schedules', {
+        table: 'orders',
+        intervalSeconds: 60,
+        retention: { keepLast: 1 },
+      });
+      assertOk(recreated);
+      assert.equal(resultsOf(recreated)['scheduleId'], 'c2');
+      clockMs = BASE_MS + 240_000;
+      const tickAfter = await call(restarted.base, 'POST', '/snapshots/schedules/tick', {});
+      assertOk(tickAfter);
+      const laterRuns = resultsOf(tickAfter)['runs'] as Record<string, unknown>[];
+      assert.equal(laterRuns.length, 1);
+      assert.equal(laterRuns[0]!['jobId'], 'j4');
+      assert.equal(laterRuns[0]!['trigger'], 'schedule');
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await started.close();
+  }
+});

@@ -11,6 +11,8 @@ const storageErrorEl = document.querySelector('#storage-error');
 const storageSummaryEl = document.querySelector('#storage-summary');
 const storageSnapshotsBodyEl = document.querySelector('#storage-snapshots-body');
 const storageSchedulesBodyEl = document.querySelector('#storage-schedules-body');
+const storageScheduleJobsStatusEl = document.querySelector('#storage-schedule-jobs-status');
+const storageScheduleJobsEl = document.querySelector('#storage-schedule-jobs');
 const storageBackendsBodyEl = document.querySelector('#storage-backends-body');
 const storageApprovalsEl = document.querySelector('#storage-approvals');
 const storageApprovalReasonEl = document.querySelector('#storage-approval-reason');
@@ -2201,6 +2203,49 @@ function renderStorageApprovals(approvals) {
   );
 }
 
+function scheduleJobLabel(job) {
+  const outcome =
+    job.status === 'captured'
+      ? `snapshot ${job.snapshotId}`
+      : `error ${job.error}`;
+  const retryOf = job.retryOf === null ? '' : ` retryOf ${job.retryOf}`;
+  return `${job.jobId} | ${job.scheduleId} | ${job.trigger} attempt ${job.attempt}${retryOf} | ${job.status} | ${outcome} | finished ${job.finishedAt}`;
+}
+
+function renderStorageScheduleJobs(jobs) {
+  const failed = jobs.filter((job) => job.status === 'failed').length;
+  storageScheduleJobsStatusEl.textContent =
+    jobs.length === 0
+      ? 'Schedule jobs: none.'
+      : `Schedule jobs: ${jobs.length} shown, ${failed} failed.`;
+  if (jobs.length === 0) {
+    const item = document.createElement('li');
+    item.textContent = 'No schedule jobs.';
+    storageScheduleJobsEl.replaceChildren(item);
+    return;
+  }
+  storageScheduleJobsEl.replaceChildren(
+    ...jobs.map((job) => {
+      const item = document.createElement('li');
+      const label = document.createElement('span');
+      label.className = 'schedule-job-label';
+      label.textContent = scheduleJobLabel(job);
+      item.append(label);
+      if (job.status === 'failed') {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'schedule-job-retry';
+        button.dataset.scheduleJobId = job.jobId;
+        button.dataset.scheduleJobSchedule = job.scheduleId;
+        button.setAttribute('aria-label', `Retry snapshot schedule job ${job.jobId}`);
+        button.textContent = 'Retry';
+        item.append(button);
+      }
+      return item;
+    }),
+  );
+}
+
 function renderStorage(results) {
   const { snapshots, schedules, approvals, backends, deliveries, deliveriesNextBefore } = results;
   storageApprovals = approvals;
@@ -2241,6 +2286,7 @@ function renderStorage(results) {
     'No retention schedules.',
     7,
   );
+  renderStorageScheduleJobs(results.scheduleJobs ?? []);
   renderExtensionTable(
     storageBackendsBodyEl,
     backends.map((backend) => [
@@ -2296,9 +2342,28 @@ async function readStorageResults(tenant) {
       return body.results;
     }),
   );
+  const schedules = payloads[1].schedules ?? [];
+  const jobResponses = await Promise.all(
+    schedules.map((schedule) =>
+      fetch(`/snapshots/schedules/${encodeURIComponent(schedule.scheduleId)}/jobs?limit=10`, {
+        headers,
+      }),
+    ),
+  );
+  const jobPayloads = await Promise.all(
+    jobResponses.map(async (response) => {
+      const body = await response.json();
+      if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+      return body.results;
+    }),
+  );
+  const scheduleJobs = jobPayloads
+    .flatMap((payload) => payload.jobs ?? [])
+    .sort((left, right) => Number(right.jobId.slice(1)) - Number(left.jobId.slice(1)));
   return {
     snapshots: payloads[0].snapshots ?? [],
-    schedules: payloads[1].schedules ?? [],
+    schedules,
+    scheduleJobs,
     approvals: payloads[2].approvals ?? [],
     nextBefore: payloads[2].nextBefore ?? null,
     backends: payloads[3].backends ?? [],
@@ -2855,6 +2920,37 @@ async function replaySnapshotDelivery(deliveryId) {
   } catch (error) {
     storageStatusEl.dataset.state = 'error';
     storageStatusEl.textContent = 'Storage delivery replay failed.';
+    storageErrorEl.hidden = false;
+    storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function retrySnapshotScheduleJob(scheduleId, jobId) {
+  storageErrorEl.hidden = true;
+  storageErrorEl.textContent = '';
+  storageStatusEl.dataset.state = 'loading';
+  storageStatusEl.textContent = `Retrying schedule job ${jobId}...`;
+  try {
+    const tenant = tenantEl.value.trim() || 'default';
+    const response = await fetch(
+      `/snapshots/schedules/${encodeURIComponent(scheduleId)}/jobs/${encodeURIComponent(jobId)}/retry`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-nova-tenant': tenant },
+        body: JSON.stringify({}),
+      },
+    );
+    const body = await response.json();
+    if (!response.ok) throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    const run = body.results;
+    const refreshed = await loadStorage();
+    if (refreshed && run !== undefined) {
+      storageStatusEl.dataset.state = 'ready';
+      storageStatusEl.textContent = `Schedule job retried: ${run.jobId} attempt ${run.attempt} (${run.status}).`;
+    }
+  } catch (error) {
+    storageStatusEl.dataset.state = 'error';
+    storageStatusEl.textContent = 'Schedule job retry failed.';
     storageErrorEl.hidden = false;
     storageErrorEl.textContent = error instanceof Error ? error.message : String(error);
   }
@@ -3457,6 +3553,14 @@ storageOutboxEl.addEventListener('click', (event) => {
   const deliveryId = target.dataset.outboxDeliveryId;
   if (deliveryId === undefined) return;
   void replaySnapshotDelivery(deliveryId);
+});
+storageScheduleJobsEl.addEventListener('click', (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const jobId = target.dataset.scheduleJobId;
+  const scheduleId = target.dataset.scheduleJobSchedule;
+  if (jobId === undefined || scheduleId === undefined) return;
+  void retrySnapshotScheduleJob(scheduleId, jobId);
 });
 extensionsAlarmFilterActivityEl.addEventListener('change', () => {
   void resetAlarmActivityPage();

@@ -90,8 +90,10 @@ import {
   describeSnapshotScheduleFailure,
   parseSnapshotRetentionBody,
   parseSnapshotScheduleCreateBody,
+  parseSnapshotScheduleJobsQuery,
   parseSnapshotSchedulesOptions,
   type SnapshotSchedule,
+  type SnapshotScheduleJobTrigger,
   type SnapshotScheduleRunError,
   type SnapshotScheduleRunOutcome,
   type SnapshotScheduleRunResult,
@@ -1597,6 +1599,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const runSnapshotSchedule = async (
     schedule: SnapshotSchedule,
     nowMs: number,
+    trigger: SnapshotScheduleJobTrigger = 'schedule',
+    retryOf: string | null = null,
   ): Promise<SnapshotScheduleRunResult | null> => {
     let snapshotId: string | null = null;
     let retention: {
@@ -1627,22 +1631,29 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       failure === null
         ? { snapshotId: snapshotId! }
         : { error: `${failure.code}: ${failure.message}` };
-    const updated = scheduleCatalog.recordRun(
+    const recorded = scheduleCatalog.recordJobRun(
       schedule.tenant,
       schedule.scheduleId,
       nowMs,
       outcome,
+      { trigger, retryOf, finishedAtMs: snapshotNow() },
     );
-    if (updated === null) return null;
+    if (recorded.schedule === null || recorded.job === null) return null;
+    const updated = recorded.schedule;
+    const job = recorded.job;
     const status: 'captured' | 'failed' = failure === null ? 'captured' : 'failed';
+    const label =
+      trigger === 'retry'
+        ? `Schedule ${schedule.scheduleId} job ${job.jobId} (retry attempt ${job.attempt})`
+        : `Schedule ${schedule.scheduleId} job ${job.jobId}`;
     storageEvents.record({
       type: 'schedule.ran',
       tenant: schedule.tenant,
       subjectId: schedule.scheduleId,
       summary:
         failure === null
-          ? `Schedule ${schedule.scheduleId} captured snapshot ${snapshotId} for table ${schedule.table}`
-          : `Schedule ${schedule.scheduleId} failed for table ${schedule.table}: ${failure.code}: ${failure.message}`,
+          ? `${label} captured snapshot ${snapshotId} for table ${schedule.table}`
+          : `${label} failed for table ${schedule.table}: ${failure.code}: ${failure.message}`,
     });
     return Object.freeze({
       scheduleId: schedule.scheduleId,
@@ -1652,6 +1663,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       retention,
       error: failure,
       nextRunAt: updated.nextRunAt,
+      jobId: job.jobId,
+      attempt: job.attempt,
+      trigger: job.trigger,
+      retryOf: job.retryOf,
     });
   };
   let scheduleTickTail: Promise<void> = Promise.resolve();
@@ -2938,7 +2953,41 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     if (schedule === null) {
       throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
     }
-    const run = await runSnapshotSchedule(schedule, snapshotNow());
+    const run = await runSnapshotSchedule(schedule, snapshotNow(), 'manual');
+    if (run === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
+    }
+    return { status: 200, results: run, applied: engine.lsn };
+  });
+
+  router.add('GET', '/snapshots/schedules/:id/jobs', (params, ctx) => {
+    const query = parseSnapshotScheduleJobsQuery(ctx.url);
+    const scheduleId = params.id!;
+    const schedule = scheduleCatalog.get(ctx.tenant, scheduleId);
+    if (schedule === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
+    }
+    return {
+      status: 200,
+      results: {
+        scheduleId,
+        jobs: scheduleCatalog.listJobs(ctx.tenant, scheduleId, { limit: query.limit }),
+      },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/snapshots/schedules/:id/jobs/:jobId/retry', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const scheduleId = params.id!;
+    const jobId = params.jobId!;
+    const schedule = scheduleCatalog.get(ctx.tenant, scheduleId);
+    if (schedule === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
+    }
+    const job = scheduleCatalog.requireRetryableJob(ctx.tenant, scheduleId, jobId);
+    const run = await runSnapshotSchedule(schedule, snapshotNow(), 'retry', job.jobId);
     if (run === null) {
       throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
     }

@@ -1391,3 +1391,105 @@ test('workbench storage approval deliveries display automatic flush scheduler st
     await ts.close();
   }
 });
+
+test('workbench storage schedule jobs show the retry timeline and retry failed jobs', async () => {
+  const inner = new InMemoryStorageBackend();
+  let failUpload = true;
+  const backend: IStorageBackend = {
+    name: 'hook',
+    upload: async (sourcePath, destKey) => {
+      if (failUpload) throw new Error('simulated upload failure');
+      await inner.upload(sourcePath, destKey);
+    },
+    download: (sourceKey, destPath) => inner.download(sourceKey, destPath),
+    list: (prefix) => inner.list(prefix),
+    delete: (key) => inner.delete(key),
+    health: () => inner.health(),
+    getUsageBytes: () => inner.getUsageBytes(),
+  };
+  const ts = await startServer({
+    registry: new ObjectStoreRegistry([registration(backend)]),
+  });
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    await createTable(ts.base, 'default');
+    const schedule = await call(ts.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 1,
+      retention: { keepLast: 1 },
+    });
+    assert.equal(schedule.status, 200, JSON.stringify(schedule.json));
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    const tick = await call(ts.base, 'POST', '/snapshots/schedules/tick', {});
+    assert.equal(tick.status, 200, JSON.stringify(tick.json));
+    const runs = resultsOf(tick)['runs'] as Record<string, unknown>[];
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0]!['jobId'], 'j1');
+    assert.equal(runs[0]!['status'], 'failed');
+
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('#storage-status[data-state="ready"]');
+    await page.waitForSelector('#storage-schedule-jobs li');
+    const runAxe = await attachAxe(page);
+
+    assert.equal(
+      await page.locator('#storage-schedule-jobs-status').textContent(),
+      'Schedule jobs: 1 shown, 1 failed.',
+    );
+    const failedTimeline = (await page.locator('#storage-schedule-jobs').textContent()) ?? '';
+    assert.match(
+      failedTimeline,
+      /j1 \| c1 \| schedule attempt 1 \| failed \| error E_SNAPSHOT_WRITE_FAILED: snapshot chunk 0 upload failed: simulated upload failure/,
+    );
+    assert.equal(await page.locator('button[data-schedule-job-id="j1"]').count(), 1);
+    assert.deepEqual(await runAxe(), []);
+
+    failUpload = false;
+    await page.locator('button[data-schedule-job-id="j1"]').click();
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-status')?.textContent ===
+        'Schedule job retried: j2 attempt 2 (captured).'
+      );
+    });
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-schedule-jobs')?.textContent ?? ''
+      ).includes('j2 | c1 | retry attempt 2 retryOf j1 | captured | snapshot');
+    });
+    const retriedTimeline = (await page.locator('#storage-schedule-jobs').textContent()) ?? '';
+    assert.match(retriedTimeline, /j2 \| c1 \| retry attempt 2 retryOf j1 \| captured \| snapshot s\d+/);
+    assert.match(retriedTimeline, /j1 \| c1 \| schedule attempt 1 \| failed/);
+    assert.equal(
+      await page.locator('#storage-schedule-jobs-status').textContent(),
+      'Schedule jobs: 2 shown, 1 failed.',
+    );
+    assert.deepEqual(await runAxe(), []);
+
+    await page.locator('button[data-schedule-job-id="j1"]').click();
+    await page.waitForSelector('#storage-status[data-state="error"]');
+    assert.match(
+      (await page.locator('#storage-error').textContent()) ?? '',
+      /E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE/,
+    );
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await ts.close();
+  }
+});

@@ -9,10 +9,15 @@ import {
   type SnapshotDescriptor,
 } from '../src/http/storage-snapshots.ts';
 import {
+  DEFAULT_SNAPSHOT_SCHEDULE_JOB_LIMIT,
   DEFAULT_SNAPSHOT_TICK_INTERVAL_MS,
   MAX_SNAPSHOT_INTERVAL_SECONDS,
   MAX_SNAPSHOT_KEEP_LAST,
   MAX_SNAPSHOT_MAX_AGE_SECONDS,
+  MAX_SNAPSHOT_SCHEDULE_JOB_ATTEMPTS,
+  MAX_SNAPSHOT_SCHEDULE_JOB_LIMIT,
+  MAX_SNAPSHOT_SCHEDULE_JOBS,
+  MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE,
   MAX_SNAPSHOT_SCHEDULES,
   MAX_SNAPSHOT_TICK_INTERVAL_MS,
   MIN_SNAPSHOT_INTERVAL_SECONDS,
@@ -20,15 +25,18 @@ import {
   MIN_SNAPSHOT_TICK_INTERVAL_MS,
   SNAPSHOT_SCHEDULES_FILE,
   SNAPSHOT_SCHEDULES_SCHEMA,
+  SNAPSHOT_SCHEDULE_JOB_TRIGGERS,
   SnapshotScheduleCatalog,
   applySnapshotRetention,
   describeSnapshotScheduleFailure,
   parseSnapshotRetentionBody,
   parseSnapshotScheduleCreateBody,
+  parseSnapshotScheduleJobsQuery,
   parseSnapshotSchedulesOptions,
   selectSnapshotRetention,
   type SnapshotRetentionTarget,
   type SnapshotSchedule,
+  type SnapshotScheduleJob,
 } from '../src/http/storage-snapshot-schedules.ts';
 
 const BASE_MS = Date.parse('2026-12-29T00:00:00.000Z');
@@ -95,11 +103,40 @@ function rawPending(overrides: Record<string, unknown> = {}): Record<string, unk
   };
 }
 
-function rawState(schedules: unknown[], nextSequence = 2): Record<string, unknown> {
+function rawState(schedules: unknown[], nextSequence = 2, extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     schema: SNAPSHOT_SCHEDULES_SCHEMA,
     nextSequence,
+    nextJobSequence: 1,
     schedules,
+    jobs: [],
+    ...extra,
+  };
+}
+
+function rawStateV1(schedules: unknown[], nextSequence = 2): Record<string, unknown> {
+  return {
+    schema: 1,
+    nextSequence,
+    schedules,
+  };
+}
+
+function rawJob(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    jobId: 'j1',
+    scheduleId: 'c1',
+    tenant: 'acme',
+    table: 'orders',
+    trigger: 'schedule',
+    attempt: 1,
+    retryOf: null,
+    status: 'captured',
+    snapshotId: 's1',
+    error: null,
+    startedAt: BASE_ISO,
+    finishedAt: BASE_ISO,
+    ...overrides,
   };
 }
 
@@ -422,11 +459,36 @@ test('SnapshotScheduleCatalog tracks identities, due runs and persistence', () =
       'E_VALIDATION_FAILED',
       400,
     );
+    const capturedJob = catalog.getJob('acme', 'j1');
+    assert.ok(capturedJob !== null);
+    assert.deepEqual(capturedJob, {
+      jobId: 'j1',
+      scheduleId: 'c1',
+      tenant: 'acme',
+      table: 'orders',
+      trigger: 'schedule',
+      attempt: 1,
+      retryOf: null,
+      status: 'captured',
+      snapshotId: 's7',
+      error: null,
+      startedAt: new Date(runAt).toISOString(),
+      finishedAt: new Date(runAt).toISOString(),
+    });
+    assert.equal(catalog.getJob('acme', 'j2')?.status, 'failed');
+    assert.equal(catalog.getJob('acme', 'j2')?.error, 'E_SNAPSHOT_WRITE_FAILED: down');
+    assert.equal(catalog.getJob('acme', 'j2')?.snapshotId, null);
+    assert.equal(catalog.getJob('beta', 'j1'), null);
+    assert.equal(catalog.getJob('acme', 'bad'), null);
+    assert.deepEqual(catalog.listJobs('acme', 'c1').map((job) => job.jobId), ['j1']);
+    assert.deepEqual(catalog.listJobs('beta', 'c1'), []);
 
     const reloaded = new SnapshotScheduleCatalog({ file });
     assert.equal(reloaded.get('acme', 'c1')?.lastStatus, 'captured');
     assert.equal(reloaded.get('acme', 'c1')?.lastSnapshotId, 's7');
     assert.equal(reloaded.get('acme', 'c2')?.lastStatus, 'failed');
+    assert.deepEqual(reloaded.listJobs('acme', 'c1').map((job) => job.jobId), ['j1']);
+    assert.equal(reloaded.getJob('acme', 'j2')?.status, 'failed');
     assert.equal(reloaded.nextScheduleId().scheduleId, 'c3');
     assert.deepEqual(
       reloaded.remove('beta', 'c1'),
@@ -435,10 +497,14 @@ test('SnapshotScheduleCatalog tracks identities, due runs and persistence', () =
     const removed = reloaded.remove('acme', 'c1');
     assert.equal(removed?.scheduleId, 'c1');
     assert.equal(reloaded.get('acme', 'c1'), null);
+    assert.equal(reloaded.getJob('acme', 'j1'), null);
     assert.equal(reloaded.remove('acme', 'c1'), null);
     const persisted = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
     assert.equal(persisted['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
     assert.equal((persisted['schedules'] as unknown[]).length, 1);
+    assert.equal(persisted['nextJobSequence'], 3);
+    assert.equal((persisted['jobs'] as unknown[]).length, 1);
+    assert.equal((persisted['jobs'] as Record<string, unknown>[])[0]!['jobId'], 'j2');
 
     const memory = new SnapshotScheduleCatalog();
     assert.equal(memory.list('acme').length, 0);
@@ -488,8 +554,17 @@ test('SnapshotScheduleCatalog rejects corrupt state and rolls back failed writes
     expectCorrupt(null);
     expectCorrupt([]);
     expectCorrupt({ ...rawState([]), extra: true });
-    expectCorrupt({ ...rawState([]), schema: 2 });
+    expectCorrupt({ ...rawState([]), schema: 3 });
     expectCorrupt({ ...rawState([]), schema: '1' });
+    expectCorrupt({ ...rawStateV1([]), jobs: [] });
+    expectCorrupt({ ...rawStateV1([]), nextJobSequence: 1 });
+    expectCorrupt({ ...rawState([]), nextJobSequence: 0 });
+    expectCorrupt({ ...rawState([]), nextJobSequence: 1.5 });
+    expectCorrupt({ ...rawState([]), nextJobSequence: '2' });
+    expectCorrupt({ ...rawState([]), jobs: {} });
+    expectCorrupt(rawState([rawPending()], 2, {
+      jobs: Array.from({ length: MAX_SNAPSHOT_SCHEDULE_JOBS + 1 }, () => null),
+    }));
     expectCorrupt({ ...rawState([]), nextSequence: 0 });
     expectCorrupt({ ...rawState([]), nextSequence: 1.5 });
     expectCorrupt({ ...rawState([]), nextSequence: '2' });
@@ -588,6 +663,69 @@ test('SnapshotScheduleCatalog rejects corrupt state and rolls back failed writes
         }),
       ]),
     );
+
+    const jobDoc = (jobs: unknown[], overrides: Record<string, unknown> = {}): unknown =>
+      rawState([rawPending()], 2, { nextJobSequence: 3, jobs, ...overrides });
+    expectCorrupt(jobDoc([null]));
+    expectCorrupt(jobDoc([rawJob({ extra: true })]));
+    expectCorrupt(jobDoc([rawJob({ jobId: 'x1' })]));
+    expectCorrupt(jobDoc([rawJob({ jobId: 'j3' })]));
+    expectCorrupt(jobDoc([rawJob(), rawJob()]));
+    expectCorrupt(jobDoc([rawJob({ scheduleId: 'x1' })]));
+    expectCorrupt(jobDoc([rawJob({ scheduleId: 'c2' })], { nextSequence: 3 }));
+    expectCorrupt(jobDoc([rawJob({ tenant: '' })]));
+    expectCorrupt(jobDoc([rawJob({ tenant: 't'.repeat(65) })]));
+    expectCorrupt(jobDoc([rawJob({ tenant: 'beta' })]));
+    expectCorrupt(jobDoc([rawJob({ table: '' })]));
+    expectCorrupt(jobDoc([rawJob({ table: 't'.repeat(257) })]));
+    expectCorrupt(jobDoc([rawJob({ table: 'invoices' })]));
+    expectCorrupt(jobDoc([rawJob({ trigger: 'timer' })]));
+    expectCorrupt(jobDoc([rawJob({ attempt: 0 })]));
+    expectCorrupt(jobDoc([rawJob({ attempt: MAX_SNAPSHOT_SCHEDULE_JOB_ATTEMPTS + 1 })]));
+    expectCorrupt(jobDoc([rawJob({ attempt: 1.5 })]));
+    expectCorrupt(jobDoc([rawJob({ retryOf: 'x1' })]));
+    expectCorrupt(jobDoc([rawJob({ retryOf: 5 })]));
+    expectCorrupt(jobDoc([rawJob({ trigger: 'retry', attempt: 2 })]));
+    expectCorrupt(jobDoc([rawJob({ trigger: 'retry', attempt: 1, retryOf: 'j1' })]));
+    expectCorrupt(jobDoc([rawJob({ trigger: 'retry', attempt: 2, retryOf: 'j1' })]));
+    expectCorrupt(jobDoc([rawJob({ attempt: 2 })]));
+    expectCorrupt(jobDoc([rawJob({ retryOf: 'j9' })]));
+    expectCorrupt(jobDoc([rawJob({ status: 'pending' })]));
+    expectCorrupt(jobDoc([rawJob({ snapshotId: 'x', status: 'captured' })]));
+    expectCorrupt(jobDoc([rawJob({ status: 'failed', snapshotId: 's1', error: 'boom' })]));
+    expectCorrupt(jobDoc([rawJob({ status: 'captured', snapshotId: null })]));
+    expectCorrupt(jobDoc([rawJob({ status: 'captured', error: 'boom' })]));
+    expectCorrupt(jobDoc([rawJob({ status: 'captured', snapshotId: null, error: 'boom' })]));
+    expectCorrupt(jobDoc([rawJob({ error: '' })]));
+    expectCorrupt(jobDoc([rawJob({ error: 'x'.repeat(1025) })]));
+    expectCorrupt(jobDoc([rawJob({ error: 5 })]));
+    expectCorrupt(jobDoc([rawJob({ startedAt: 'soon' })]));
+    expectCorrupt(jobDoc([rawJob({ finishedAt: 'soon' })]));
+    expectCorrupt(jobDoc([rawJob({ finishedAt: iso(-1) })]));
+    expectCorrupt(jobDoc([rawJob({ startedAt: iso(-1) })]));
+    expectCorrupt(
+      jobDoc(Array.from({ length: MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE + 1 }, (_, index) =>
+        rawJob({ jobId: `j${index + 1}`, startedAt: iso(0), finishedAt: iso(0) }),
+      ), { nextJobSequence: MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE + 2 }),
+    );
+
+    writeFileSync(file, JSON.stringify(rawStateV1([rawPending()])));
+    const migrated = new SnapshotScheduleCatalog({ file });
+    assert.equal(migrated.get('acme', 'c1')?.lastStatus, 'pending');
+    assert.equal(migrated.getJob('acme', 'j1'), null);
+    migrated.recordRun('acme', 'c1', BASE_MS, { snapshotId: 's1' });
+    assert.equal(migrated.getJob('acme', 'j1')?.snapshotId, 's1');
+    const migratedDoc = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(migratedDoc['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
+
+    const retryDoc = jobDoc([
+      rawJob(),
+      rawJob({ jobId: 'j2', trigger: 'retry', attempt: 2, retryOf: 'j1', status: 'failed', snapshotId: null, error: 'down' }),
+    ]);
+    writeFileSync(file, JSON.stringify(retryDoc));
+    const retryLoaded = new SnapshotScheduleCatalog({ file });
+    assert.deepEqual(retryLoaded.listJobs('acme', 'c1').map((job) => job.jobId), ['j2', 'j1']);
+    assert.equal(retryLoaded.getJob('acme', 'j2')?.retryOf, 'j1');
 
     const pendingDoc = rawState([rawPending()]);
     writeFileSync(file, JSON.stringify(pendingDoc));
@@ -689,4 +827,337 @@ test('describeSnapshotScheduleFailure normalizes errors and strings', () => {
     code: 'E_INTERNAL',
     message: 'weird',
   });
+});
+
+test('parseSnapshotScheduleJobsQuery resolves limit and rejects unsupported input', () => {
+  const parse = (query: string): { readonly limit: number } =>
+    parseSnapshotScheduleJobsQuery(
+      new URL(`https://novadb.test/snapshots/schedules/c1/jobs${query}`),
+    );
+  assert.deepEqual(parse(''), { limit: DEFAULT_SNAPSHOT_SCHEDULE_JOB_LIMIT });
+  assert.deepEqual(parse('?limit=1'), { limit: 1 });
+  assert.deepEqual(parse(`?limit=${MAX_SNAPSHOT_SCHEDULE_JOB_LIMIT}`), {
+    limit: MAX_SNAPSHOT_SCHEDULE_JOB_LIMIT,
+  });
+  for (const query of [
+    '?limit=0',
+    `?limit=${MAX_SNAPSHOT_SCHEDULE_JOB_LIMIT + 1}`,
+    '?limit=-1',
+    '?limit=1.5',
+    '?limit=abc',
+    '?limit=99999999999999999999',
+    '?status=failed',
+    '?limit=5&extra=1',
+  ]) {
+    expectSyncError(() => parse(query), 'E_VALIDATION_FAILED', 400);
+  }
+});
+
+test('SnapshotScheduleCatalog records durable job chains and retries', () => {
+  const catalog = new SnapshotScheduleCatalog();
+  catalog.add(scheduleRecord());
+  assert.deepEqual(
+    {
+      schedule: catalog.recordJobRun(
+        'acme',
+        'c1',
+        BASE_MS + 60_000,
+        { error: 'E_SNAPSHOT_WRITE_FAILED: down' },
+        { trigger: 'manual', finishedAtMs: BASE_MS + 61_000 },
+      ).schedule === null,
+      job: null,
+    },
+    { schedule: false, job: null },
+  );
+  const failed = catalog.getJob('acme', 'j1');
+  assert.ok(failed !== null);
+  assert.deepEqual(failed, {
+    jobId: 'j1',
+    scheduleId: 'c1',
+    tenant: 'acme',
+    table: 'orders',
+    trigger: 'manual',
+    attempt: 1,
+    retryOf: null,
+    status: 'failed',
+    snapshotId: null,
+    error: 'E_SNAPSHOT_WRITE_FAILED: down',
+    startedAt: iso(60_000),
+    finishedAt: iso(61_000),
+  });
+  assert.equal(catalog.get('acme', 'c1')?.nextRunAt, iso(120_000));
+  assert.equal(catalog.get('acme', 'c1')?.lastStatus, 'failed');
+  assert.deepEqual(
+    catalog.recordJobRun('beta', 'c1', BASE_MS + 60_000, { snapshotId: 's1' }, { trigger: 'manual' }),
+    { schedule: null, job: null },
+  );
+  expectSyncError(
+    () =>
+      catalog.recordJobRun('acme', 'c1', BASE_MS + 60_000, { snapshotId: 's1' }, {
+        trigger: 'timer' as never,
+      }),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectSyncError(
+    () =>
+      catalog.recordJobRun('acme', 'c1', BASE_MS + 60_000, { snapshotId: 's1' }, {
+        trigger: 'manual',
+        finishedAtMs: Number.NaN,
+      }),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectSyncError(
+    () =>
+      catalog.recordJobRun('acme', 'c1', BASE_MS + 60_000, { snapshotId: 's1' }, {
+        trigger: 'manual',
+        finishedAtMs: BASE_MS + 59_999,
+      }),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectSyncError(
+    () =>
+      catalog.recordJobRun('acme', 'c1', BASE_MS + 60_000, { snapshotId: 's1' }, {
+        trigger: 'manual',
+        retryOf: 'j1',
+      }),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectSyncError(
+    () =>
+      catalog.recordJobRun('acme', 'c1', BASE_MS + 60_000, { snapshotId: 's1' }, {
+        trigger: 'retry',
+      }),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectSyncError(
+    () =>
+      catalog.recordJobRun('acme', 'c1', BASE_MS + 60_000, { snapshotId: 's1' }, {
+        trigger: 'retry',
+        retryOf: 'bad',
+      }),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectSyncError(
+    () =>
+      catalog.recordJobRun('acme', 'c1', BASE_MS + 60_000, { snapshotId: 's1' }, {
+        trigger: 'retry',
+        retryOf: 'j9',
+      }),
+    'E_NOT_FOUND',
+    404,
+  );
+
+  const capturedRun = catalog.recordJobRun(
+    'acme',
+    'c1',
+    BASE_MS + 120_000,
+    { snapshotId: 's1' },
+    { trigger: 'manual' },
+  );
+  assert.equal(capturedRun.job?.jobId, 'j2');
+  assert.equal(capturedRun.schedule?.nextRunAt, iso(180_000));
+  expectSyncError(
+    () => catalog.requireRetryableJob('beta', 'c1', 'j1'),
+    'E_NOT_FOUND',
+    404,
+  );
+  expectSyncError(
+    () => catalog.requireRetryableJob('acme', 'c1', 'j9'),
+    'E_NOT_FOUND',
+    404,
+  );
+  expectSyncError(
+    () => catalog.requireRetryableJob('acme', 'c1', 'j2'),
+    'E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE',
+    409,
+  );
+  assert.equal(catalog.requireRetryableJob('acme', 'c1', 'j1').jobId, 'j1');
+
+  const retried = catalog.recordJobRun(
+    'acme',
+    'c1',
+    BASE_MS + 180_000,
+    { error: 'still down' },
+    { trigger: 'retry', retryOf: 'j1' },
+  );
+  assert.equal(retried.job?.jobId, 'j3');
+  assert.equal(retried.job?.attempt, 2);
+  assert.equal(retried.job?.retryOf, 'j1');
+  assert.equal(retried.job?.trigger, 'retry');
+  assert.equal(retried.schedule?.nextRunAt, iso(180_000));
+  assert.equal(retried.schedule?.lastRunAt, iso(120_000));
+  assert.equal(retried.schedule?.lastStatus, 'captured');
+  expectSyncError(
+    () => catalog.requireRetryableJob('acme', 'c1', 'j1'),
+    'E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE',
+    409,
+  );
+
+  let parent = 'j3';
+  for (let attempt = 3; attempt <= MAX_SNAPSHOT_SCHEDULE_JOB_ATTEMPTS; attempt += 1) {
+    const chained = catalog.recordJobRun(
+      'acme',
+      'c1',
+      BASE_MS + 180_000,
+      { error: 'still down' },
+      { trigger: 'retry', retryOf: parent },
+    );
+    assert.equal(chained.job?.attempt, attempt);
+    assert.equal(chained.job?.retryOf, parent);
+    parent = chained.job!.jobId;
+  }
+  expectSyncError(
+    () => catalog.requireRetryableJob('acme', 'c1', parent),
+    'E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE',
+    409,
+  );
+  expectSyncError(
+    () =>
+      catalog.recordJobRun(
+        'acme',
+        'c1',
+        BASE_MS + 180_000,
+        { error: 'still down' },
+        { trigger: 'retry', retryOf: parent },
+      ),
+    'E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE',
+    409,
+  );
+
+  const listed: readonly SnapshotScheduleJob[] = catalog.listJobs('acme', 'c1', { limit: 2 });
+  assert.deepEqual(listed.map((job) => job.jobId), ['j11', 'j10']);
+  assert.equal(catalog.listJobs('acme', 'c1').length, 11);
+  assert.deepEqual(catalog.listJobs('beta', 'c1'), []);
+  for (const limit of [0, MAX_SNAPSHOT_SCHEDULE_JOB_LIMIT + 1, 1.5, '5']) {
+    expectSyncError(
+      () => catalog.listJobs('acme', 'c1', { limit: limit as never }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+  }
+});
+
+test('SnapshotScheduleCatalog bounds job ledgers per schedule and globally', () => {
+  const perSchedule = new SnapshotScheduleCatalog();
+  perSchedule.add(scheduleRecord());
+  for (let index = 1; index <= MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE + 5; index += 1) {
+    perSchedule.recordJobRun(
+      'acme',
+      'c1',
+      BASE_MS + index * 60_000,
+      { snapshotId: `s${index}` },
+      { trigger: 'manual' },
+    );
+  }
+  assert.equal(perSchedule.getJob('acme', 'j1'), null);
+  assert.equal(perSchedule.getJob('acme', 'j5'), null);
+  assert.equal(perSchedule.getJob('acme', 'j6')?.snapshotId, 's6');
+  const trimmed = perSchedule.listJobs('acme', 'c1');
+  assert.equal(trimmed.length, MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE);
+  assert.equal(trimmed[0]?.jobId, `j${MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE + 5}`);
+  const next = perSchedule.recordJobRun(
+    'acme',
+    'c1',
+    BASE_MS + 30 * 60_000,
+    { snapshotId: 's30' },
+    { trigger: 'manual' },
+  );
+  assert.equal(next.job?.jobId, `j${MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE + 6}`);
+
+  const global = new SnapshotScheduleCatalog();
+  const scheduleCount = Math.ceil(MAX_SNAPSHOT_SCHEDULE_JOBS / MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE) + 1;
+  for (let index = 1; index <= scheduleCount; index += 1) {
+    global.add(
+      scheduleRecord({
+        scheduleId: `c${index}`,
+        nextRunAt: iso(index * 60_000),
+      }),
+    );
+  }
+  let ordinal = 0;
+  for (let scheduleIndex = 1; scheduleIndex <= scheduleCount; scheduleIndex += 1) {
+    for (let run = 1; run <= MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE; run += 1) {
+      ordinal += 1;
+      global.recordJobRun(
+        'acme',
+        `c${scheduleIndex}`,
+        BASE_MS + run * 60_000,
+        { error: 'down' },
+        { trigger: 'schedule' },
+      );
+    }
+  }
+  const evicted = ordinal - MAX_SNAPSHOT_SCHEDULE_JOBS;
+  assert.ok(evicted > 0);
+  assert.equal(global.getJob('acme', `j${evicted}`), null);
+  assert.equal(global.getJob('acme', `j${evicted + 1}`)?.jobId, `j${evicted + 1}`);
+  assert.equal(global.getJob('acme', `j${ordinal}`)?.jobId, `j${ordinal}`);
+  assert.deepEqual(global.listJobs('acme', 'c1'), []);
+  const secondScheduleJobs = global.listJobs('acme', 'c2');
+  assert.equal(
+    secondScheduleJobs.length,
+    MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE * 2 - evicted,
+  );
+  assert.equal(secondScheduleJobs[secondScheduleJobs.length - 1]?.jobId, `j${evicted + 1}`);
+});
+
+test('SnapshotScheduleCatalog rolls back job ledger mutations when persistence fails', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-job-rollback-'));
+  try {
+    const file = join(root, SNAPSHOT_SCHEDULES_FILE);
+    const catalog = new SnapshotScheduleCatalog({ file });
+    catalog.add(scheduleRecord());
+    catalog.recordJobRun(
+      'acme',
+      'c1',
+      BASE_MS + 60_000,
+      { error: 'down' },
+      { trigger: 'schedule' },
+    );
+    rmSync(root, { recursive: true, force: true });
+    expectSyncError(
+      () =>
+        catalog.recordJobRun(
+          'acme',
+          'c1',
+          BASE_MS + 120_000,
+          { snapshotId: 's1' },
+          { trigger: 'retry', retryOf: 'j1' },
+        ),
+      'E_SNAPSHOT_SCHEDULE_STATE_FAILED',
+      500,
+    );
+    assert.equal(catalog.getJob('acme', 'j2'), null);
+    assert.equal(catalog.get('acme', 'c1')?.lastStatus, 'failed');
+    assert.equal(catalog.get('acme', 'c1')?.lastRunAt, iso(60_000));
+    assert.equal(catalog.requireRetryableJob('acme', 'c1', 'j1').jobId, 'j1');
+    expectSyncError(
+      () => catalog.remove('acme', 'c1'),
+      'E_SNAPSHOT_SCHEDULE_STATE_FAILED',
+      500,
+    );
+    assert.ok(catalog.get('acme', 'c1') !== null);
+    assert.ok(catalog.getJob('acme', 'j1') !== null);
+    expectSyncError(
+      () =>
+        catalog.recordJobRun(
+          'acme',
+          'c1',
+          BASE_MS + 180_000,
+          { snapshotId: 's1' },
+          { trigger: 'manual' },
+        ),
+      'E_SNAPSHOT_SCHEDULE_STATE_FAILED',
+      500,
+    );
+    assert.equal(catalog.getJob('acme', `j${2}`), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
