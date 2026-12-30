@@ -1232,3 +1232,130 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     rmSync(dirB, { recursive: true, force: true });
   }
 });
+
+test('workbench replication panel follows live replication changes without a refresh', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-replication-live-'));
+  const baseMs = Date.parse('2026-12-31T00:00:00.000Z');
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+  });
+  const server = createNovaServer(config, {
+    clusterClock: { nodeId: 'node-a', now: () => baseMs },
+    clusterReplication: { capacity: 8, conflictCapacity: 4, now: () => baseMs + 5 },
+  });
+  const { host, port } = await server.listen();
+  const base = `http://${host}:${port}`;
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    await page.waitForSelector('#replication-status[data-state="ready"]');
+    const runAxe = await attachAxe(page);
+
+    assert.equal(await page.locator('#replication-live').getAttribute('aria-pressed'), 'false');
+    assert.equal(await page.locator('#replication-live').textContent(), 'Live updates');
+    await page.click('#replication-live');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null; getAttribute(name: string): string | null } | null;
+        };
+      };
+      return (
+        scope.document.querySelector('#replication-status')?.textContent?.startsWith('Replication live:') ===
+          true &&
+        scope.document.querySelector('#replication-live')?.getAttribute('aria-pressed') === 'true'
+      );
+    });
+    assert.equal(await page.locator('#replication-live').textContent(), 'Stop live');
+
+    const written = await fetch(`${base}/cluster/replication/records`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        target: 'bucket',
+        key: 'live-obj',
+        sha256: 'c'.repeat(64),
+        size: 33,
+      }),
+    });
+    assert.equal(written.status, 201);
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const summary = scope.document.querySelector('#replication-summary')?.textContent ?? '';
+      const rows = scope.document.querySelector('#replication-records-body')?.textContent ?? '';
+      const status = scope.document.querySelector('#replication-status')?.textContent ?? '';
+      return (
+        summary.includes('1 record(s), 0 active conflict(s), 0 resolution(s)') &&
+        rows.includes('live-obj') &&
+        status.includes('Replication live: 1 record(s), 0 active conflict(s).')
+      );
+    });
+
+    const merged = await fetch(`${base}/cluster/replication/merge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        peerId: 'node-b',
+        records: [
+          {
+            target: 'bucket',
+            key: 'live-obj',
+            sha256: 'd'.repeat(64),
+            size: 44,
+            deleted: false,
+            origin: 'node-b',
+            stamp: `${baseMs}-1-node-b`,
+            floor: `${baseMs}-0-node-b`,
+          },
+        ],
+      }),
+    });
+    assert.equal(merged.status, 200);
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const summary = scope.document.querySelector('#replication-summary')?.textContent ?? '';
+      const conflicts = scope.document.querySelector('#replication-conflicts')?.textContent ?? '';
+      const status = scope.document.querySelector('#replication-status')?.textContent ?? '';
+      return (
+        summary.includes('1 active conflict(s)') &&
+        conflicts.includes('c1 | bucket/live-obj | rule stamp | winner node-b') &&
+        status.includes('1 active conflict(s)')
+      );
+    });
+
+    await page.click('#replication-live');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { getAttribute(name: string): string | null } | null;
+        };
+      };
+      return (
+        scope.document.querySelector('#replication-live')?.getAttribute('aria-pressed') === 'false'
+      );
+    });
+    assert.equal(await page.locator('#replication-live').textContent(), 'Live updates');
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

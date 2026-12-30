@@ -992,6 +992,11 @@ export class ClusterReplicationLedger {
     this.#load();
   }
 
+  /** Identifier of the node that owns this register, taken from the cluster clock. */
+  get nodeId(): string {
+    return this.#nodeId;
+  }
+
   /**
    * Stamp one local manifest version with a fresh cluster clock tick. The
    * previous clock reading becomes its causal floor, so a write issued after

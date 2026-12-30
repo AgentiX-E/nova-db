@@ -279,6 +279,12 @@ import {
   type ClusterReplicationSyncOptions,
 } from './cluster-replication-sync.ts';
 import {
+  CLUSTER_REPLICATION_STREAM_QUERY_KEYS,
+  parseClusterReplicationStreamRequest,
+  pipeClusterReplicationStream,
+  readClusterReplicationStreamSnapshot,
+} from './cluster-replication-stream.ts';
+import {
   STORAGE_WRITE_LEDGER_FILE,
   STORAGE_WRITE_LEDGER_LIST_QUERY_KEYS,
   STORAGE_WRITE_LEDGER_HEAD_QUERY_KEYS,
@@ -4870,6 +4876,26 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const options = parseClusterReplicationSyncTickQuery(ctx.url);
     const round = await sync.syncOnce(options);
     return { status: 200, results: round, applied: engine.lsn };
+  });
+
+  router.add('GET', '/cluster/replication/stream', (_params, ctx) => {
+    checkQueryKeys(ctx.url, CLUSTER_REPLICATION_STREAM_QUERY_KEYS);
+    const ledger = requireClusterReplication();
+    const request = parseClusterReplicationStreamRequest(
+      ctx.url,
+      headerValue(ctx.headers['last-event-id']),
+    );
+    const source = {
+      snapshot: () =>
+        readClusterReplicationStreamSnapshot(ledger, clusterReplicationSync, request.limit),
+    };
+    return {
+      status: 200,
+      applied: engine.lsn,
+      stream: async (res) => {
+        pipeClusterReplicationStream(source, request, res);
+      },
+    };
   });
 
   const requireObjectWriteLedger = (): ObjectWriteLedger => {

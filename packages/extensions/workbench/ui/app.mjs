@@ -3886,6 +3886,7 @@ const ledgerCommitSizeEl = document.querySelector('#ledger-commit-size');
 const ledgerCommitGenerationEl = document.querySelector('#ledger-commit-generation');
 const ledgerCommitCreateEl = document.querySelector('#ledger-commit-create');
 const replicationRefreshEl = document.querySelector('#replication-refresh');
+const replicationLiveEl = document.querySelector('#replication-live');
 const replicationSyncNowEl = document.querySelector('#replication-sync-now');
 const replicationSyncEl = document.querySelector('#replication-sync');
 const replicationSyncStatusEl = document.querySelector('#replication-sync-status');
@@ -4017,6 +4018,7 @@ function renderReplicationResolutions(resolutions) {
 }
 
 let replicationLoadSequence = 0;
+let replicationLiveAbort = null;
 
 async function loadReplication() {
   const sequence = ++replicationLoadSequence;
@@ -4048,6 +4050,7 @@ async function loadReplication() {
       renderReplicationConflicts([]);
       renderReplicationResolutions([]);
       replicationSummaryEl.textContent = '';
+      replicationLiveEl.hidden = true;
       replicationSyncNowEl.hidden = true;
       replicationSyncStatusEl.textContent = '';
       replicationSyncEl.textContent = 'Replication sync is not configured.';
@@ -4079,13 +4082,8 @@ async function loadReplication() {
     const records = recordsBody?.results ?? {};
     const conflicts = conflictsBody?.results ?? {};
     const resolutions = resolutionsBody?.results ?? {};
-    renderReplicationRecords(records.records);
-    renderReplicationConflicts(conflicts.conflicts);
-    renderReplicationResolutions(resolutions.resolutions);
     renderReplicationSync(syncResponse, syncBody);
-    replicationSummaryEl.textContent = `Replication observed: ${records.total ?? 0} record(s), ${conflicts.total ?? 0} active conflict(s), ${resolutions.total ?? 0} resolution(s).`;
-    replicationStatusEl.dataset.state = 'ready';
-    replicationStatusEl.textContent = 'Replication loaded.';
+    presentReplicationObservation(records, conflicts, resolutions);
   } catch (error) {
     replicationStatusEl.dataset.state = 'error';
     replicationStatusEl.textContent = 'Replication observation failed.';
@@ -4094,30 +4092,50 @@ async function loadReplication() {
   }
 }
 
+function presentReplicationObservation(records, conflicts, resolutions) {
+  renderReplicationRecords(records.records);
+  renderReplicationConflicts(conflicts.conflicts);
+  renderReplicationResolutions(resolutions.resolutions);
+  replicationSummaryEl.textContent = `Replication observed: ${records.total ?? 0} record(s), ${conflicts.total ?? 0} active conflict(s), ${resolutions.total ?? 0} resolution(s).`;
+  replicationStatusEl.dataset.state = 'ready';
+  replicationStatusEl.textContent =
+    replicationLiveAbort !== null
+      ? `Replication live: ${records.total ?? 0} record(s), ${conflicts.total ?? 0} active conflict(s).`
+      : 'Replication loaded.';
+  replicationLiveEl.hidden = false;
+}
+
+function renderReplicationSyncStatus(status) {
+  if (status === null || status === undefined) {
+    replicationSyncEl.textContent = 'Replication sync is not configured.';
+    replicationSyncNowEl.hidden = true;
+    replicationSyncStatusEl.textContent = '';
+    return;
+  }
+  const peers = Array.isArray(status.peers) ? status.peers : [];
+  const parts = peers.map((peer) => {
+    const name = String(peer.peerId ?? 'peer');
+    const health = String(peer.state ?? 'unknown');
+    return `${name} ${health} (pulled ${Number(peer.pulled ?? 0)}, pushed ${Number(peer.pushed ?? 0)}, conflicts ${Number(peer.conflicts ?? 0)})`;
+  });
+  const interval =
+    status.intervalMs === null || status.intervalMs === undefined
+      ? 'manual'
+      : `${status.intervalMs} ms`;
+  replicationSyncEl.textContent = `Sync ${String(status.nodeId ?? 'node')}: ${parts.length === 0 ? 'no peers' : parts.join('; ')}; interval ${interval}.`;
+  replicationSyncNowEl.hidden = false;
+}
+
 function renderReplicationSync(response, body) {
   if (response.ok) {
-    const status = body?.results ?? {};
-    const peers = Array.isArray(status.peers) ? status.peers : [];
-    const parts = peers.map((peer) => {
-      const name = String(peer.peerId ?? 'peer');
-      const health = String(peer.state ?? 'unknown');
-      return `${name} ${health} (pulled ${Number(peer.pulled ?? 0)}, pushed ${Number(peer.pushed ?? 0)}, conflicts ${Number(peer.conflicts ?? 0)})`;
-    });
-    const interval =
-      status.intervalMs === null || status.intervalMs === undefined
-        ? 'manual'
-        : `${status.intervalMs} ms`;
-    replicationSyncEl.textContent = `Sync ${String(status.nodeId ?? 'node')}: ${parts.length === 0 ? 'no peers' : parts.join('; ')}; interval ${interval}.`;
-    replicationSyncNowEl.hidden = false;
+    renderReplicationSyncStatus(body?.results ?? {});
     return;
   }
   if (
     response.status === 404 &&
     body?.detail === 'cluster replication sync is not configured'
   ) {
-    replicationSyncEl.textContent = 'Replication sync is not configured.';
-    replicationSyncNowEl.hidden = true;
-    replicationSyncStatusEl.textContent = '';
+    renderReplicationSyncStatus(null);
     return;
   }
   replicationSyncEl.textContent = `Replication sync status unavailable (HTTP ${response.status}).`;
@@ -4146,6 +4164,80 @@ async function triggerReplicationSync() {
     replicationErrorEl.textContent = error instanceof Error ? error.message : String(error);
   } finally {
     replicationSyncNowEl.disabled = false;
+  }
+}
+
+function setReplicationLive(active) {
+  replicationLiveEl.setAttribute('aria-pressed', active ? 'true' : 'false');
+  replicationLiveEl.textContent = active ? 'Stop live' : 'Live updates';
+}
+
+function toggleReplicationLive() {
+  if (replicationLiveAbort !== null) {
+    replicationLiveAbort.abort();
+    replicationLiveAbort = null;
+    setReplicationLive(false);
+    return;
+  }
+  void startReplicationLive();
+}
+
+async function startReplicationLive() {
+  const tenant = tenantEl.value.trim() || 'default';
+  const controller = new AbortController();
+  replicationLiveAbort = controller;
+  setReplicationLive(true);
+  replicationErrorEl.hidden = true;
+  replicationErrorEl.textContent = '';
+  try {
+    while (!controller.signal.aborted) {
+      const response = await fetch(
+        '/cluster/replication/stream?intervalMs=250&timeoutMs=120000&maxEvents=100&limit=50',
+        {
+          headers: { 'x-nova-tenant': tenant, accept: 'text/event-stream' },
+          signal: controller.signal,
+        },
+      );
+      if (!response.ok || response.body === null) {
+        const body = await readResponseBody(response);
+        throw responseError(response, body, `replication stream failed with HTTP ${response.status}`);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        let boundary = buffer.indexOf('\n\n');
+        while (boundary >= 0) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          const payload = sseFramePayload(frame);
+          if (payload !== null && typeof payload === 'object' && payload.overview !== undefined) {
+            const overview = payload.overview;
+            const records = overview.records ?? {};
+            const conflicts = overview.conflicts ?? {};
+            const resolutions = overview.resolutions ?? {};
+            renderReplicationSyncStatus(overview.sync ?? null);
+            presentReplicationObservation(records, conflicts, resolutions);
+          }
+          boundary = buffer.indexOf('\n\n');
+        }
+      }
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      replicationStatusEl.dataset.state = 'error';
+      replicationStatusEl.textContent = 'Replication live stream failed.';
+      replicationErrorEl.hidden = false;
+      replicationErrorEl.textContent = error instanceof Error ? error.message : String(error);
+    }
+  } finally {
+    if (replicationLiveAbort === controller) {
+      replicationLiveAbort = null;
+      setReplicationLive(false);
+    }
   }
 }
 
@@ -4620,6 +4712,9 @@ ledgerCommitFormEl.addEventListener('submit', (event) => {
 });
 replicationRefreshEl.addEventListener('click', () => {
   void loadReplication();
+});
+replicationLiveEl.addEventListener('click', () => {
+  toggleReplicationLive();
 });
 replicationSyncNowEl.addEventListener('click', () => {
   void triggerReplicationSync();
