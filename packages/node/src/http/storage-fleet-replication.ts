@@ -22,6 +22,16 @@
  * a missing, damaged or foreign document is ignored and replication simply
  * starts again from the remote window. Persistence failures never fail a
  * replication round.
+ *
+ * Every source carries its own health: a failed round increments its failure
+ * streak and pushes the next attempt out with exponential backoff bounded by
+ * `backoffBaseMs` and `backoffMaxMs`, while a successful round or a push
+ * ingestion resets the streak. Sources still inside their backoff window are
+ * skipped by background pulls until `force` is requested. Peers may also push
+ * their records in through `POST /snapshots/fleet/ingest`, and every newly
+ * ingested activity record receives a durable local sequence that
+ * `GET /snapshots/fleet/stream` fans out as an incremental SSE subscription
+ * with `Last-Event-ID` resume.
  */
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -48,10 +58,74 @@ import {
 export const STORAGE_FLEET_REPLICATION_FILE = 'storage-fleet-replication.json';
 
 /** Schema version written into every replication state document. */
-export const STORAGE_FLEET_REPLICATION_SCHEMA = 1;
+export const STORAGE_FLEET_REPLICATION_SCHEMA = 2;
+
+/** State document schemas this node can load; older schemas upgrade on the next write. */
+export const STORAGE_FLEET_REPLICATION_READABLE_SCHEMAS: readonly number[] = Object.freeze([1, 2]);
 
 /** Largest number of peer nodes one replicator may follow. */
 export const MAX_STORAGE_FLEET_REPLICATION_SOURCES = 16;
+
+/** Default base delay before retrying a failed source in milliseconds. */
+export const DEFAULT_STORAGE_FLEET_BACKOFF_BASE_MS = 1_000;
+
+/** Shortest configurable source retry base delay in milliseconds. */
+export const MIN_STORAGE_FLEET_BACKOFF_BASE_MS = 100;
+
+/** Longest configurable source retry base delay in milliseconds. */
+export const MAX_STORAGE_FLEET_BACKOFF_BASE_MS = 60_000;
+
+/** Default ceiling of the exponential source retry backoff in milliseconds. */
+export const DEFAULT_STORAGE_FLEET_BACKOFF_MAX_MS = 30_000;
+
+/** Shortest configurable source retry backoff ceiling in milliseconds. */
+export const MIN_STORAGE_FLEET_BACKOFF_MAX_MS = 100;
+
+/** Longest configurable source retry backoff ceiling in milliseconds. */
+export const MAX_STORAGE_FLEET_BACKOFF_MAX_MS = 600_000;
+
+/** Consecutive failures after which a source health state becomes `down`. */
+export const STORAGE_FLEET_SOURCE_DOWN_FAILURES = 3;
+
+/** Closed set of source health states reported by `StorageFleetReplicator.status`. */
+export const STORAGE_FLEET_SOURCE_HEALTH_STATES = Object.freeze([
+  'healthy',
+  'degraded',
+  'down',
+] as const);
+
+/** Default heartbeat interval of a fleet activity SSE stream in milliseconds. */
+export const DEFAULT_STORAGE_FLEET_STREAM_HEARTBEAT_MS = 15_000;
+
+/** Shortest configurable fleet activity SSE heartbeat in milliseconds. */
+export const MIN_STORAGE_FLEET_STREAM_HEARTBEAT_MS = 100;
+
+/** Longest configurable fleet activity SSE heartbeat in milliseconds. */
+export const MAX_STORAGE_FLEET_STREAM_HEARTBEAT_MS = 60_000;
+
+/** Default maximum number of fleet records one SSE stream emits before closing. */
+export const DEFAULT_STORAGE_FLEET_STREAM_MAX_EVENTS = 100;
+
+/** Largest configurable number of fleet records one SSE stream emits. */
+export const MAX_STORAGE_FLEET_STREAM_MAX_EVENTS = 1_000;
+
+/** Largest number of records accepted by one push ingestion request. */
+export const MAX_STORAGE_FLEET_INGEST_RECORDS = 500;
+
+/** Pattern of a fleet activity sequence id used as an SSE resume marker. */
+export const STORAGE_FLEET_SEQUENCE_ID_PATTERN = /^f[1-9][0-9]{0,15}$/;
+
+/** Format a fleet activity sequence as its SSE event id (`f<n>`). */
+export function formatStorageFleetSequenceId(sequence: number): string {
+  return `f${sequence}`;
+}
+
+/** Parse a fleet SSE event id (`f<n>`) into its sequence, or `null` when invalid. */
+export function parseStorageFleetSequenceId(value: string): number | null {
+  if (!STORAGE_FLEET_SEQUENCE_ID_PATTERN.test(value)) return null;
+  const sequence = Number(value.slice(1));
+  return Number.isSafeInteger(sequence) ? sequence : null;
+}
 
 /** Default background pull interval in milliseconds. */
 export const DEFAULT_STORAGE_FLEET_REPLICATION_INTERVAL_MS = 2_000;
@@ -90,6 +164,8 @@ export const STORAGE_FLEET_REPLICATION_OPTION_KEYS: ReadonlySet<string> = new Se
   'maxPages',
   'activityCapacity',
   'jobCapacity',
+  'backoffBaseMs',
+  'backoffMaxMs',
   'fetch',
   'now',
 ]);
@@ -107,6 +183,26 @@ export const STORAGE_FLEET_JOBS_QUERY_KEYS: ReadonlySet<string> = new Set([
   'source',
   'scheduleId',
   'status',
+]);
+
+/** Query parameters accepted by `POST /snapshots/fleet/replication/tick`. */
+export const STORAGE_FLEET_TICK_QUERY_KEYS: ReadonlySet<string> = new Set(['force']);
+
+/** Closed set of fields accepted by `POST /snapshots/fleet/ingest`. */
+export const STORAGE_FLEET_INGEST_BODY_KEYS: ReadonlySet<string> = new Set([
+  'source',
+  'activity',
+  'jobs',
+]);
+
+/** Query parameters accepted by `GET /snapshots/fleet/stream`. */
+export const STORAGE_FLEET_STREAM_QUERY_KEYS: ReadonlySet<string> = new Set([
+  'limit',
+  'source',
+  'type',
+  'after',
+  'heartbeatMs',
+  'maxEvents',
 ]);
 
 /** Identifier pattern a replication source id must match. */
@@ -141,6 +237,10 @@ export interface StorageFleetReplicationOptions {
   readonly activityCapacity?: number;
   /** Retained replicated schedule job records; defaults to 1000, at most 10000. */
   readonly jobCapacity?: number;
+  /** Base delay before retrying a failed source in milliseconds; defaults to 1000. */
+  readonly backoffBaseMs?: number;
+  /** Ceiling of the exponential source retry backoff in milliseconds; defaults to 30000. */
+  readonly backoffMaxMs?: number;
   /** Request implementation; defaults to the global `fetch`. */
   readonly fetch?: typeof fetch;
   /** Clock returning epoch milliseconds; defaults to `Date.now`. */
@@ -157,12 +257,29 @@ export interface ResolvedStorageFleetReplicationOptions {
   readonly maxPages: number;
   readonly activityCapacity: number;
   readonly jobCapacity: number;
+  readonly backoffBaseMs: number;
+  readonly backoffMaxMs: number;
   readonly fetch: typeof fetch | undefined;
   readonly now: () => number;
 }
 
+/** Observed health of one followed source. */
+export interface StorageFleetSourceHealth {
+  readonly sourceId: string;
+  readonly state: StorageFleetSourceHealthState;
+  readonly consecutiveFailures: number;
+  readonly lastAttemptAt: number | null;
+  readonly lastSuccessAt: number | null;
+  readonly nextAttemptAt: number | null;
+  readonly lastError: string | null;
+}
+
+/** Coarse health classification of a replicated source. */
+export type StorageFleetSourceHealthState = 'healthy' | 'degraded' | 'down';
+
 /** One replicated storage activity record tagged with its source node. */
 export interface StorageFleetActivityRecord {
+  readonly sequence: number;
   readonly source: string;
   readonly event: StorageEvent;
 }
@@ -199,6 +316,8 @@ export interface StorageFleetJobOptions {
 /** Outcome of replicating storage activity from one source during one round. */
 export interface StorageFleetActivityReplicationResult {
   readonly ok: boolean;
+  /** True when the source was inside its backoff window and was not contacted. */
+  readonly skipped: boolean;
   readonly cursor: number;
   readonly ingested: number;
   readonly pages: number;
@@ -210,6 +329,8 @@ export interface StorageFleetActivityReplicationResult {
 /** Outcome of replicating schedule jobs from one source during one round. */
 export interface StorageFleetJobsReplicationResult {
   readonly ok: boolean;
+  /** True when the source was inside its backoff window and was not contacted. */
+  readonly skipped: boolean;
   readonly cursor: number;
   readonly ingested: number;
   readonly pages: number;
@@ -221,8 +342,16 @@ export interface StorageFleetJobsReplicationResult {
 /** Outcome of replicating one source during one round. */
 export interface StorageFleetReplicationSourceResult {
   readonly sourceId: string;
+  /** True when the whole source was skipped because its backoff had not elapsed. */
+  readonly skipped: boolean;
   readonly activity: StorageFleetActivityReplicationResult;
   readonly jobs: StorageFleetJobsReplicationResult;
+}
+
+/** Options of one replication round. */
+export interface StorageFleetPullOptions {
+  /** Contact every source even when it is still inside its backoff window. */
+  readonly force?: boolean;
 }
 
 /** Outcome of one replication round over every configured source. */
@@ -244,14 +373,71 @@ export interface StorageFleetReplicationCursor {
 export interface StorageFleetReplicatorStatus {
   readonly sources: readonly string[];
   readonly cursors: readonly StorageFleetReplicationCursor[];
+  readonly health: readonly StorageFleetSourceHealth[];
   readonly activityCount: number;
   readonly jobCount: number;
   readonly lastReport: StorageFleetReplicationReport | null;
 }
 
+/** One schedule job pushed by a peer together with its schedule id. */
+export interface StorageFleetIngestJob {
+  readonly scheduleId: string;
+  readonly job: SnapshotScheduleJob;
+}
+
+/** Validated push ingestion request accepted by `StorageFleetReplicator.ingest`. */
+export interface StorageFleetIngestRequest {
+  readonly source: string;
+  readonly activity: readonly StorageEvent[];
+  readonly jobs: readonly StorageFleetIngestJob[];
+}
+
+/** Accepted and duplicate counts of one pushed record family. */
+export interface StorageFleetIngestCounts {
+  readonly accepted: number;
+  readonly duplicates: number;
+}
+
+/** Outcome of one push ingestion request. */
+export interface StorageFleetIngestResult {
+  readonly source: string;
+  readonly activity: StorageFleetIngestCounts;
+  readonly jobs: StorageFleetIngestCounts;
+}
+
+/** Parsed request of `GET /snapshots/fleet/stream`. */
+export interface StorageFleetStreamRequest {
+  readonly limit: number;
+  readonly source: string | null;
+  readonly type: StorageEventType | null;
+  readonly after: number | null;
+  readonly heartbeatMs: number;
+  readonly maxEvents: number;
+}
+
+/** Filters and cursor accepted when reading the replicated activity backlog. */
+export interface StorageFleetActivityBacklogOptions extends StorageFleetActivityOptions {
+  /** Only records with a local sequence above this cursor, or `null` for the newest records. */
+  readonly after?: number | null;
+}
+
+/** Minimal response surface `pipeStorageFleetStream` writes SSE frames to. */
+export interface StorageFleetStreamResponse {
+  writeHead(status: number, headers: Record<string, string>): unknown;
+  flushHeaders?: () => void;
+  write(chunk: string): boolean;
+  end(): void;
+  on(event: 'close', listener: () => void): unknown;
+}
+
 interface SourceCursorState {
   activity: number;
   jobs: number;
+  consecutiveFailures: number;
+  lastAttemptAt: number | null;
+  lastSuccessAt: number | null;
+  nextAttemptAt: number | null;
+  lastError: string | null;
 }
 
 interface HistoryPage {
@@ -433,6 +619,26 @@ export function parseStorageFleetReplicationOptions(
     MIN_STORAGE_FLEET_ACTIVITY_CAPACITY,
     MAX_STORAGE_FLEET_ACTIVITY_CAPACITY,
   );
+  const backoffBaseMs = boundedOption(
+    value['backoffBaseMs'],
+    'storageFleetReplication.backoffBaseMs',
+    DEFAULT_STORAGE_FLEET_BACKOFF_BASE_MS,
+    MIN_STORAGE_FLEET_BACKOFF_BASE_MS,
+    MAX_STORAGE_FLEET_BACKOFF_BASE_MS,
+  );
+  const backoffMaxMs = boundedOption(
+    value['backoffMaxMs'],
+    'storageFleetReplication.backoffMaxMs',
+    DEFAULT_STORAGE_FLEET_BACKOFF_MAX_MS,
+    MIN_STORAGE_FLEET_BACKOFF_MAX_MS,
+    MAX_STORAGE_FLEET_BACKOFF_MAX_MS,
+  );
+  if (backoffMaxMs < backoffBaseMs) {
+    throw new ConfigError(
+      'storageFleetReplication.backoffMaxMs',
+      'must be greater than or equal to backoffBaseMs',
+    );
+  }
   const rawFetch = value['fetch'];
   if (rawFetch !== undefined && typeof rawFetch !== 'function') {
     throw new ConfigError('storageFleetReplication.fetch', 'must be a function');
@@ -450,6 +656,8 @@ export function parseStorageFleetReplicationOptions(
     maxPages,
     activityCapacity,
     jobCapacity,
+    backoffBaseMs,
+    backoffMaxMs,
     fetch: rawFetch as typeof fetch | undefined,
     now: (rawNow as (() => number) | undefined) ?? Date.now,
   });
@@ -579,13 +787,27 @@ function parseJobsPage(raw: unknown, scheduleId: string): JobsPage {
   return Object.freeze({ jobs: Object.freeze(jobs), nextBefore });
 }
 
-function parseStoredActivityRecord(raw: unknown): StorageFleetActivityRecord | null {
+interface StoredActivityRecord {
+  readonly sequence: number | null;
+  readonly source: string;
+  readonly event: StorageEvent;
+}
+
+function parseStoredActivityRecord(raw: unknown): StoredActivityRecord | null {
   if (!isPlainObject(raw)) return null;
   const source = raw['source'];
   if (typeof source !== 'string' || source.length === 0) return null;
   const event = parseFleetActivityEvent(raw['event']);
   if (event === null) return null;
-  return Object.freeze({ source, event });
+  const rawSequence = raw['sequence'];
+  let sequence: number | null = null;
+  if (rawSequence !== undefined) {
+    if (typeof rawSequence !== 'number' || !Number.isSafeInteger(rawSequence) || rawSequence < 1) {
+      return null;
+    }
+    sequence = rawSequence;
+  }
+  return { sequence, source, event };
 }
 
 function parseStoredJobRecord(raw: unknown): StorageFleetJobRecord | null {
@@ -605,6 +827,22 @@ function nonNegativeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+function sourceHealthState(failures: number): StorageFleetSourceHealthState {
+  if (failures === 0) return 'healthy';
+  return failures >= STORAGE_FLEET_SOURCE_DOWN_FAILURES ? 'down' : 'degraded';
+}
+
+function sourceBackoffMs(baseMs: number, maxMs: number, failures: number): number {
+  const exponent = Math.min(failures - 1, 30);
+  return Math.min(maxMs, baseMs * 2 ** exponent);
+}
+
+function storedTimestamp(value: unknown): number | null | undefined {
+  if (value === null) return null;
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value;
+  return undefined;
+}
+
 /**
  * Pulls the storage activity journal and the snapshot schedule job ledger
  * from peer nodes, merging them into one deduplicated local fleet ledger
@@ -619,6 +857,8 @@ export class StorageFleetReplicator {
   readonly #maxPages: number;
   readonly #activityCapacity: number;
   readonly #jobCapacity: number;
+  readonly #backoffBaseMs: number;
+  readonly #backoffMaxMs: number;
   readonly #fetch: typeof fetch;
   readonly #now: () => number;
   readonly #activity: StorageFleetActivityRecord[] = [];
@@ -626,6 +866,8 @@ export class StorageFleetReplicator {
   readonly #activityKeys = new Set<string>();
   readonly #jobKeys = new Set<string>();
   readonly #cursors = new Map<string, SourceCursorState>();
+  readonly #subscribers = new Set<(record: StorageFleetActivityRecord) => void>();
+  #nextSequence = 0;
   #writeSequence = 0;
   #lastReport: StorageFleetReplicationReport | null = null;
   #timer: ReturnType<typeof setInterval> | null = null;
@@ -640,10 +882,20 @@ export class StorageFleetReplicator {
     this.#maxPages = options.maxPages;
     this.#activityCapacity = options.activityCapacity;
     this.#jobCapacity = options.jobCapacity;
+    this.#backoffBaseMs = options.backoffBaseMs;
+    this.#backoffMaxMs = options.backoffMaxMs;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#now = options.now;
     for (const source of this.#sources) {
-      this.#cursors.set(source.id, { activity: 0, jobs: 0 });
+      this.#cursors.set(source.id, {
+        activity: 0,
+        jobs: 0,
+        consecutiveFailures: 0,
+        lastAttemptAt: null,
+        lastSuccessAt: null,
+        nextAttemptAt: null,
+        lastError: null,
+      });
     }
     this.#load();
     if (this.#intervalMs !== null) {
@@ -654,7 +906,7 @@ export class StorageFleetReplicator {
     }
   }
 
-  /** Followed sources, cursors, ledger sizes and the last round report. */
+  /** Followed sources, cursors, source health, ledger sizes and the last round report. */
   status(): StorageFleetReplicatorStatus {
     return Object.freeze({
       sources: Object.freeze(this.#sources.map((source) => source.id)),
@@ -668,6 +920,9 @@ export class StorageFleetReplicator {
           });
         }),
       ),
+      health: Object.freeze(
+        this.#sources.map((source) => this.#healthOf(source.id)),
+      ),
       activityCount: this.#activity.length,
       jobCount: this.#jobs.length,
       lastReport: this.#lastReport,
@@ -676,18 +931,7 @@ export class StorageFleetReplicator {
 
   /** Replicated activity records, oldest first, keeping the newest `limit` matches. */
   activity(options: StorageFleetActivityOptions = {}): readonly StorageFleetActivityRecord[] {
-    const limit = options.limit ?? DEFAULT_STORAGE_EVENT_REPLAY_LIMIT;
-    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_STORAGE_EVENT_REPLAY_LIMIT) {
-      throw new NovaError(
-        'E_VALIDATION_FAILED',
-        `fleet activity limit must be an integer in [1, ${MAX_STORAGE_EVENT_REPLAY_LIMIT}]`,
-      );
-    }
-    const source = options.source ?? null;
-    const type = options.type ?? null;
-    if (type !== null && !(STORAGE_EVENT_TYPES as readonly string[]).includes(type)) {
-      throw new NovaError('E_VALIDATION_FAILED', `unknown storage event type ${String(type)}`);
-    }
+    const { limit, source, type } = this.#normalizeActivityFilter(options);
     const matched = this.#activity.filter(
       (record) =>
         (source === null || record.source === source) &&
@@ -700,6 +944,40 @@ export class StorageFleetReplicator {
         left.event.sequence - right.event.sequence,
     );
     return Object.freeze(matched.slice(-limit));
+  }
+
+  /**
+   * Replicated activity records in local ingestion order. With `after` the
+   * oldest matching records above that local sequence are returned, otherwise
+   * the newest `limit` matches; `sequence` always ascends so callers can resume
+   * from the last sequence they saw.
+   */
+  activityBacklog(
+    options: StorageFleetActivityBacklogOptions = {},
+  ): readonly StorageFleetActivityRecord[] {
+    const { limit, source, type } = this.#normalizeActivityFilter(options);
+    const after = options.after ?? null;
+    if (after !== null && (!Number.isSafeInteger(after) || after < 0)) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'fleet activity backlog cursor must be a non-negative integer',
+      );
+    }
+    const matched = this.#activity.filter(
+      (record) =>
+        (source === null || record.source === source) &&
+        (type === null || record.event.type === type) &&
+        (after === null || record.sequence > after),
+    );
+    return Object.freeze(after === null ? matched.slice(-limit) : matched.slice(0, limit));
+  }
+
+  /** Subscribe to live ingestion of new activity records; returns the unsubscribe callback. */
+  subscribe(listener: (record: StorageFleetActivityRecord) => void): () => void {
+    this.#subscribers.add(listener);
+    return () => {
+      this.#subscribers.delete(listener);
+    };
   }
 
   /** Replicated schedule jobs, oldest first, keeping the newest `limit` matches. */
@@ -736,19 +1014,50 @@ export class StorageFleetReplicator {
   }
 
   /**
-   * Pull every configured source once and answer the round report. Source
-   * failures are recorded on the report instead of thrown, so one broken peer
-   * never blocks replication from the remaining sources.
+   * Pull every configured source once and answer the round report. Sources
+   * still inside their failure backoff window are skipped unless `force` is
+   * set. Source failures are recorded on the report and on source health
+   * instead of thrown, so one broken peer never blocks replication from the
+   * remaining sources.
    */
-  async pullOnce(): Promise<StorageFleetReplicationReport> {
+  async pullOnce(options: StorageFleetPullOptions = {}): Promise<StorageFleetReplicationReport> {
+    const force = options.force ?? false;
     const results: StorageFleetReplicationSourceResult[] = [];
     let activity = 0;
     let jobs = 0;
     for (const source of this.#sources) {
+      const state = this.#cursors.get(source.id)!;
+      const now = this.#now();
+      if (!force && state.nextAttemptAt !== null && now < state.nextAttemptAt) {
+        results.push(
+          Object.freeze({
+            sourceId: source.id,
+            skipped: true,
+            activity: Object.freeze({
+              ok: true,
+              skipped: true,
+              cursor: state.activity,
+              ingested: 0,
+              pages: 0,
+              reset: false,
+            }),
+            jobs: Object.freeze({
+              ok: true,
+              skipped: true,
+              cursor: state.jobs,
+              ingested: 0,
+              pages: 0,
+              schedules: 0,
+            }),
+          }),
+        );
+        continue;
+      }
       const result = await this.#pullSource(source);
       activity += result.activity.ingested;
       jobs += result.jobs.ingested;
       results.push(result);
+      this.#recordSourceOutcome(source.id, result, now);
       this.#persist();
     }
     const report: StorageFleetReplicationReport = Object.freeze({
@@ -759,6 +1068,54 @@ export class StorageFleetReplicator {
     });
     this.#lastReport = report;
     return report;
+  }
+
+  /**
+   * Merge records pushed by a peer. Every record is already validated by
+   * `parseStorageFleetIngestBody`, so the merge is a pure idempotent upsert:
+   * unknown records are appended, already-known records are counted as
+   * duplicates, and the source is marked healthy because it just proved
+   * liveness. Throws `E_VALIDATION_FAILED` for a source id that is not
+   * configured on this replicator.
+   */
+  ingest(request: StorageFleetIngestRequest): StorageFleetIngestResult {
+    const state = this.#cursors.get(request.source);
+    if (state === undefined) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `unknown replication source ${request.source}`,
+      );
+    }
+    let acceptedActivity = 0;
+    let duplicateActivity = 0;
+    for (const event of request.activity) {
+      if (this.#ingestActivity(request.source, event)) acceptedActivity += 1;
+      else duplicateActivity += 1;
+    }
+    let acceptedJobs = 0;
+    let duplicateJobs = 0;
+    for (const entry of request.jobs) {
+      const number = Number(entry.job.jobId.slice(1));
+      if (number > state.jobs) state.jobs = number;
+      if (this.#jobKeys.has(jobRecordKey(request.source, entry.job.jobId))) {
+        duplicateJobs += 1;
+        continue;
+      }
+      this.#ingestJob(request.source, entry.scheduleId, entry.job);
+      acceptedJobs += 1;
+    }
+    const now = this.#now();
+    state.consecutiveFailures = 0;
+    state.nextAttemptAt = null;
+    state.lastError = null;
+    state.lastSuccessAt = now;
+    state.lastAttemptAt = now;
+    this.#persist();
+    return Object.freeze({
+      source: request.source,
+      activity: Object.freeze({ accepted: acceptedActivity, duplicates: duplicateActivity }),
+      jobs: Object.freeze({ accepted: acceptedJobs, duplicates: duplicateJobs }),
+    });
   }
 
   /** Stop the background timer; `pullOnce` stays usable and the ledger stays readable. */
@@ -778,7 +1135,62 @@ export class StorageFleetReplicator {
   async #pullSource(source: StorageFleetReplicationSource): Promise<StorageFleetReplicationSourceResult> {
     const activity = await this.#pullActivity(source);
     const jobs = await this.#pullJobs(source);
-    return Object.freeze({ sourceId: source.id, activity, jobs });
+    return Object.freeze({ sourceId: source.id, skipped: false, activity, jobs });
+  }
+
+  #healthOf(sourceId: string): StorageFleetSourceHealth {
+    const state = this.#cursors.get(sourceId)!;
+    return Object.freeze({
+      sourceId,
+      state: sourceHealthState(state.consecutiveFailures),
+      consecutiveFailures: state.consecutiveFailures,
+      lastAttemptAt: state.lastAttemptAt,
+      lastSuccessAt: state.lastSuccessAt,
+      nextAttemptAt: state.nextAttemptAt,
+      lastError: state.lastError,
+    });
+  }
+
+  #recordSourceOutcome(
+    sourceId: string,
+    result: StorageFleetReplicationSourceResult,
+    now: number,
+  ): void {
+    const state = this.#cursors.get(sourceId)!;
+    state.lastAttemptAt = now;
+    if (result.activity.ok && result.jobs.ok) {
+      state.consecutiveFailures = 0;
+      state.nextAttemptAt = null;
+      state.lastError = null;
+      state.lastSuccessAt = now;
+      return;
+    }
+    state.consecutiveFailures += 1;
+    state.lastError = result.activity.ok
+      ? (result.jobs.error as string)
+      : (result.activity.error as string);
+    state.nextAttemptAt =
+      now + sourceBackoffMs(this.#backoffBaseMs, this.#backoffMaxMs, state.consecutiveFailures);
+  }
+
+  #normalizeActivityFilter(options: StorageFleetActivityOptions): {
+    readonly limit: number;
+    readonly source: string | null;
+    readonly type: StorageEventType | null;
+  } {
+    const limit = options.limit ?? DEFAULT_STORAGE_EVENT_REPLAY_LIMIT;
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_STORAGE_EVENT_REPLAY_LIMIT) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `fleet activity limit must be an integer in [1, ${MAX_STORAGE_EVENT_REPLAY_LIMIT}]`,
+      );
+    }
+    const source = options.source ?? null;
+    const type = options.type ?? null;
+    if (type !== null && !(STORAGE_EVENT_TYPES as readonly string[]).includes(type)) {
+      throw new NovaError('E_VALIDATION_FAILED', `unknown storage event type ${String(type)}`);
+    }
+    return { limit, source, type };
   }
 
   async #pullActivity(
@@ -847,6 +1259,7 @@ export class StorageFleetReplicator {
     }
     return Object.freeze({
       ok: error === null,
+      skipped: false,
       cursor: state.activity,
       ingested,
       pages,
@@ -915,6 +1328,7 @@ export class StorageFleetReplicator {
     }
     return Object.freeze({
       ok: error === null,
+      skipped: false,
       cursor: state.jobs,
       ingested,
       pages,
@@ -923,16 +1337,30 @@ export class StorageFleetReplicator {
     });
   }
 
-  #ingestActivity(source: string, event: StorageEvent): boolean {
+  #ingestActivity(source: string, event: StorageEvent, sequence?: number): boolean {
     const key = activityRecordKey(source, event.eventId);
     if (this.#activityKeys.has(key)) return false;
     this.#activityKeys.add(key);
-    this.#activity.push(Object.freeze({ source, event }));
+    const assigned = sequence ?? this.#nextSequence + 1;
+    if (assigned > this.#nextSequence) this.#nextSequence = assigned;
+    const record = Object.freeze({ sequence: assigned, source, event });
+    this.#activity.push(record);
     while (this.#activity.length > this.#activityCapacity) {
       const removed = this.#activity.shift()!;
       this.#activityKeys.delete(activityRecordKey(removed.source, removed.event.eventId));
     }
+    this.#notify(record);
     return true;
+  }
+
+  #notify(record: StorageFleetActivityRecord): void {
+    for (const listener of [...this.#subscribers]) {
+      try {
+        listener(record);
+      } catch {
+        // A broken subscriber must never fail the replication that produced the record.
+      }
+    }
   }
 
   #ingestJob(source: string, scheduleId: string, job: SnapshotScheduleJob): void {
@@ -962,21 +1390,44 @@ export class StorageFleetReplicator {
     } catch {
       return;
     }
-    if (!isPlainObject(parsed) || parsed['schema'] !== STORAGE_FLEET_REPLICATION_SCHEMA) return;
+    if (!isPlainObject(parsed)) return;
+    const schema = parsed['schema'];
+    if (
+      typeof schema !== 'number' ||
+      !STORAGE_FLEET_REPLICATION_READABLE_SCHEMAS.includes(schema)
+    ) {
+      return;
+    }
+    if (nonNegativeInteger(parsed['nextSequence'])) {
+      this.#nextSequence = parsed['nextSequence'];
+    }
     const cursors = isPlainObject(parsed['cursors']) ? parsed['cursors'] : {};
+    const health = isPlainObject(parsed['health']) ? parsed['health'] : {};
     for (const source of this.#sources) {
       const rawEntry = cursors[source.id];
       const entry: Record<string, unknown> = isPlainObject(rawEntry) ? rawEntry : {};
       const state = this.#cursors.get(source.id)!;
       if (nonNegativeInteger(entry['activity'])) state.activity = entry['activity'];
       if (nonNegativeInteger(entry['jobs'])) state.jobs = entry['jobs'];
+      const rawHealth = health[source.id];
+      if (!isPlainObject(rawHealth)) continue;
+      if (nonNegativeInteger(rawHealth['consecutiveFailures'])) {
+        state.consecutiveFailures = rawHealth['consecutiveFailures'];
+      }
+      const lastAttemptAt = storedTimestamp(rawHealth['lastAttemptAt']);
+      if (lastAttemptAt !== undefined) state.lastAttemptAt = lastAttemptAt;
+      const lastSuccessAt = storedTimestamp(rawHealth['lastSuccessAt']);
+      if (lastSuccessAt !== undefined) state.lastSuccessAt = lastSuccessAt;
+      const nextAttemptAt = storedTimestamp(rawHealth['nextAttemptAt']);
+      if (nextAttemptAt !== undefined) state.nextAttemptAt = nextAttemptAt;
+      if (typeof rawHealth['lastError'] === 'string') state.lastError = rawHealth['lastError'];
     }
     const storedActivity = Array.isArray(parsed['activity']) ? parsed['activity'] : [];
     for (const item of storedActivity) {
       const record = parseStoredActivityRecord(item);
       if (record === null) continue;
       if (this.#activityKeys.has(activityRecordKey(record.source, record.event.eventId))) continue;
-      this.#ingestActivity(record.source, record.event);
+      this.#ingestActivity(record.source, record.event, record.sequence ?? undefined);
     }
     const storedJobs = Array.isArray(parsed['jobs']) ? parsed['jobs'] : [];
     for (const item of storedJobs) {
@@ -995,12 +1446,31 @@ export class StorageFleetReplicator {
     try {
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
       const cursors: Record<string, { activity: number; jobs: number }> = {};
+      const health: Record<
+        string,
+        {
+          consecutiveFailures: number;
+          lastAttemptAt: number | null;
+          lastSuccessAt: number | null;
+          nextAttemptAt: number | null;
+          lastError: string | null;
+        }
+      > = {};
       for (const [sourceId, state] of this.#cursors) {
         cursors[sourceId] = { activity: state.activity, jobs: state.jobs };
+        health[sourceId] = {
+          consecutiveFailures: state.consecutiveFailures,
+          lastAttemptAt: state.lastAttemptAt,
+          lastSuccessAt: state.lastSuccessAt,
+          nextAttemptAt: state.nextAttemptAt,
+          lastError: state.lastError,
+        };
       }
       const document = {
         schema: STORAGE_FLEET_REPLICATION_SCHEMA,
+        nextSequence: this.#nextSequence,
         cursors,
+        health,
         activity: this.#activity,
         jobs: this.#jobs,
       };
@@ -1093,4 +1563,269 @@ export function parseStorageFleetJobsQuery(url: URL): StorageFleetJobOptions {
     status = rawStatus;
   }
   return Object.freeze({ limit, source: rawSource, scheduleId, status });
+}
+
+function parseFleetQueryInteger(
+  url: URL,
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const raw = url.searchParams.get(name);
+  if (raw === null) return fallback;
+  const value = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `query ${name} must be an integer in [${min}, ${max}]`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Parse the query of `POST /snapshots/fleet/replication/tick`.
+ */
+export function parseStorageFleetTickQuery(url: URL): StorageFleetPullOptions {
+  const raw = url.searchParams.get('force');
+  if (raw === null) return Object.freeze({ force: false });
+  if (raw === 'true') return Object.freeze({ force: true });
+  if (raw === 'false') return Object.freeze({ force: false });
+  throw new NovaError('E_VALIDATION_FAILED', 'query force must be true or false');
+}
+
+/**
+ * Parse the query and `Last-Event-ID` header of `GET /snapshots/fleet/stream`.
+ */
+export function parseStorageFleetStreamQuery(
+  url: URL,
+  lastEventId?: string,
+): StorageFleetStreamRequest {
+  const limit = parseFleetQueryInteger(
+    url,
+    'limit',
+    DEFAULT_STORAGE_EVENT_REPLAY_LIMIT,
+    1,
+    MAX_STORAGE_EVENT_REPLAY_LIMIT,
+  );
+  const heartbeatMs = parseFleetQueryInteger(
+    url,
+    'heartbeatMs',
+    DEFAULT_STORAGE_FLEET_STREAM_HEARTBEAT_MS,
+    MIN_STORAGE_FLEET_STREAM_HEARTBEAT_MS,
+    MAX_STORAGE_FLEET_STREAM_HEARTBEAT_MS,
+  );
+  const maxEvents = parseFleetQueryInteger(
+    url,
+    'maxEvents',
+    DEFAULT_STORAGE_FLEET_STREAM_MAX_EVENTS,
+    1,
+    MAX_STORAGE_FLEET_STREAM_MAX_EVENTS,
+  );
+  const rawSource = url.searchParams.get('source');
+  let source: string | null = null;
+  if (rawSource !== null) {
+    if (!STORAGE_FLEET_REPLICATION_SOURCE_ID_PATTERN.test(rawSource)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'query source must be a replication source id');
+    }
+    source = rawSource;
+  }
+  const rawType = url.searchParams.get('type');
+  let type: StorageEventType | null = null;
+  if (rawType !== null) {
+    if (!(STORAGE_EVENT_TYPES as readonly string[]).includes(rawType)) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `unknown storage event type ${JSON.stringify(rawType)}`,
+      );
+    }
+    type = rawType as StorageEventType;
+  }
+  let after: number | null = null;
+  const rawAfter = url.searchParams.get('after');
+  if (rawAfter !== null) {
+    const parsed = parseStorageFleetSequenceId(rawAfter);
+    if (parsed === null) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `query after ${JSON.stringify(rawAfter)} is not a fleet sequence id`,
+      );
+    }
+    after = parsed;
+  }
+  if (lastEventId !== undefined) {
+    const parsed = parseStorageFleetSequenceId(lastEventId);
+    if (parsed === null) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `Last-Event-ID ${JSON.stringify(lastEventId)} is not a fleet sequence id`,
+        { lastEventId },
+      );
+    }
+    if (after !== null && after !== parsed) {
+      throw new NovaError('E_VALIDATION_FAILED', 'query after and Last-Event-ID disagree');
+    }
+    after = parsed;
+  }
+  return Object.freeze({ limit, source, type, after, heartbeatMs, maxEvents });
+}
+
+/**
+ * Parse and validate the closed JSON body of `POST /snapshots/fleet/ingest`.
+ * Every record is validated before the caller mutates any ledger state.
+ */
+export function parseStorageFleetIngestBody(body: unknown): StorageFleetIngestRequest {
+  if (!isPlainObject(body)) {
+    throw new NovaError('E_VALIDATION_FAILED', 'body must be a JSON object');
+  }
+  for (const key of Object.keys(body)) {
+    if (!STORAGE_FLEET_INGEST_BODY_KEYS.has(key)) {
+      throw new NovaError('E_VALIDATION_FAILED', `body.${key} is not a supported field`);
+    }
+  }
+  const source = body['source'];
+  if (typeof source !== 'string' || !STORAGE_FLEET_REPLICATION_SOURCE_ID_PATTERN.test(source)) {
+    throw new NovaError('E_VALIDATION_FAILED', 'body.source must be a replication source id');
+  }
+  const activity: StorageEvent[] = [];
+  const rawActivity = body['activity'];
+  if (rawActivity !== undefined) {
+    if (!Array.isArray(rawActivity) || rawActivity.length > MAX_STORAGE_FLEET_INGEST_RECORDS) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `body.activity must be an array of at most ${MAX_STORAGE_FLEET_INGEST_RECORDS} records`,
+      );
+    }
+    for (let index = 0; index < rawActivity.length; index += 1) {
+      const event = parseFleetActivityEvent(rawActivity[index]);
+      if (event === null) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          `body.activity[${index}] is not a storage activity event`,
+        );
+      }
+      activity.push(event);
+    }
+  }
+  const jobs: StorageFleetIngestJob[] = [];
+  const rawJobs = body['jobs'];
+  if (rawJobs !== undefined) {
+    if (!Array.isArray(rawJobs) || rawJobs.length > MAX_STORAGE_FLEET_INGEST_RECORDS) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `body.jobs must be an array of at most ${MAX_STORAGE_FLEET_INGEST_RECORDS} records`,
+      );
+    }
+    for (let index = 0; index < rawJobs.length; index += 1) {
+      const rawJob = rawJobs[index];
+      if (!isPlainObject(rawJob)) {
+        throw new NovaError('E_VALIDATION_FAILED', `body.jobs[${index}] must be an object`);
+      }
+      for (const key of Object.keys(rawJob)) {
+        if (key !== 'scheduleId' && key !== 'job') {
+          throw new NovaError(
+            'E_VALIDATION_FAILED',
+            `body.jobs[${index}].${key} is not a supported field`,
+          );
+        }
+      }
+      const scheduleId = rawJob['scheduleId'];
+      if (typeof scheduleId !== 'string' || !SNAPSHOT_SCHEDULE_ID_PATTERN.test(scheduleId)) {
+        throw new NovaError(
+          'E_VALIDATION_FAILED',
+          `body.jobs[${index}].scheduleId must be a schedule id`,
+        );
+      }
+      const job = parseFleetScheduleJob(rawJob['job'], scheduleId);
+      if (job === null) {
+        throw new NovaError('E_VALIDATION_FAILED', `body.jobs[${index}].job is not a schedule job`);
+      }
+      jobs.push(Object.freeze({ scheduleId, job }));
+    }
+  }
+  return Object.freeze({
+    source,
+    activity: Object.freeze(activity),
+    jobs: Object.freeze(jobs),
+  });
+}
+
+/**
+ * Stream replicated fleet activity records as SSE. The subscription is opened
+ * before the backlog is read so no record ingested during connection setup is
+ * lost; `lastWritten` deduplicates records that appear in both the backlog and
+ * the live subscription. The stream ends after `maxEvents` records with a
+ * `closed` frame and cleans up its subscription on client disconnect.
+ */
+export function pipeStorageFleetStream(
+  replicator: StorageFleetReplicator,
+  request: StorageFleetStreamRequest,
+  res: StorageFleetStreamResponse,
+): void {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-nova-storage-fleet-stream': 'sse',
+    'x-accel-buffering': 'no',
+  });
+  res.flushHeaders?.();
+  let closed = false;
+  let emitted = 0;
+  let lastWritten = request.after ?? 0;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let unsubscribe: () => void;
+  function matches(record: StorageFleetActivityRecord): boolean {
+    return (
+      (request.source === null || record.source === request.source) &&
+      (request.type === null || record.event.type === request.type)
+    );
+  }
+  function stop(): void {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    unsubscribe();
+  }
+  function finishStream(): void {
+    stop();
+    res.write(`event: closed\ndata: ${JSON.stringify({ reason: 'max_events' })}\n\n`);
+    res.end();
+  }
+  function writeRecord(record: StorageFleetActivityRecord): void {
+    lastWritten = record.sequence;
+    res.write(
+      `id: ${formatStorageFleetSequenceId(record.sequence)}\nevent: fleet\ndata: ${JSON.stringify(record)}\n\n`,
+    );
+    emitted += 1;
+    if (emitted >= request.maxEvents) {
+      closed = true;
+      finishStream();
+    }
+  }
+  unsubscribe = replicator.subscribe((record) => {
+    if (record.sequence <= lastWritten || !matches(record)) return;
+    writeRecord(record);
+  });
+  res.on('close', () => {
+    if (closed) return;
+    closed = true;
+    stop();
+  });
+  const initial = replicator.activityBacklog({
+    limit: request.limit,
+    source: request.source,
+    type: request.type,
+    after: request.after,
+  });
+  for (const record of initial) {
+    if (closed) break;
+    writeRecord(record);
+  }
+  if (closed) return;
+  heartbeatTimer = setInterval(() => {
+    res.write(': heartbeat\n\n');
+  }, request.heartbeatMs);
+  heartbeatTimer.unref?.();
 }

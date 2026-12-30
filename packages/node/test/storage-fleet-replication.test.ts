@@ -28,22 +28,47 @@ import {
 } from '../src/http/storage-registry.ts';
 import {
   DEFAULT_STORAGE_FLEET_ACTIVITY_CAPACITY,
+  DEFAULT_STORAGE_FLEET_BACKOFF_BASE_MS,
+  DEFAULT_STORAGE_FLEET_BACKOFF_MAX_MS,
   DEFAULT_STORAGE_FLEET_JOB_CAPACITY,
   DEFAULT_STORAGE_FLEET_REPLICATION_INTERVAL_MS,
   DEFAULT_STORAGE_FLEET_REPLICATION_MAX_PAGES,
+  DEFAULT_STORAGE_FLEET_STREAM_HEARTBEAT_MS,
+  DEFAULT_STORAGE_FLEET_STREAM_MAX_EVENTS,
   MAX_STORAGE_FLEET_ACTIVITY_CAPACITY,
+  MAX_STORAGE_FLEET_BACKOFF_BASE_MS,
+  MAX_STORAGE_FLEET_BACKOFF_MAX_MS,
+  MAX_STORAGE_FLEET_INGEST_RECORDS,
   MAX_STORAGE_FLEET_REPLICATION_INTERVAL_MS,
   MAX_STORAGE_FLEET_REPLICATION_MAX_PAGES,
   MAX_STORAGE_FLEET_REPLICATION_SOURCES,
+  MAX_STORAGE_FLEET_STREAM_HEARTBEAT_MS,
+  MAX_STORAGE_FLEET_STREAM_MAX_EVENTS,
   MIN_STORAGE_FLEET_ACTIVITY_CAPACITY,
+  MIN_STORAGE_FLEET_BACKOFF_BASE_MS,
+  MIN_STORAGE_FLEET_BACKOFF_MAX_MS,
   MIN_STORAGE_FLEET_REPLICATION_INTERVAL_MS,
+  MIN_STORAGE_FLEET_STREAM_HEARTBEAT_MS,
   STORAGE_FLEET_REPLICATION_FILE,
+  STORAGE_FLEET_REPLICATION_READABLE_SCHEMAS,
   STORAGE_FLEET_REPLICATION_SCHEMA,
+  STORAGE_FLEET_SEQUENCE_ID_PATTERN,
+  STORAGE_FLEET_SOURCE_DOWN_FAILURES,
+  STORAGE_FLEET_SOURCE_HEALTH_STATES,
   StorageFleetReplicator,
+  formatStorageFleetSequenceId,
   parseStorageFleetActivityQuery,
+  parseStorageFleetIngestBody,
   parseStorageFleetJobsQuery,
   parseStorageFleetReplicationOptions,
+  parseStorageFleetSequenceId,
+  parseStorageFleetStreamQuery,
+  parseStorageFleetTickQuery,
+  pipeStorageFleetStream,
+  type StorageFleetActivityRecord,
   type StorageFleetReplicationOptions,
+  type StorageFleetStreamRequest,
+  type StorageFleetStreamResponse,
 } from '../src/http/storage-fleet-replication.ts';
 
 const BASE_MS = Date.parse('2026-12-30T00:00:00.000Z');
@@ -269,6 +294,8 @@ test('parseStorageFleetReplicationOptions resolves defaults and validates every 
   assert.equal(defaults.maxPages, DEFAULT_STORAGE_FLEET_REPLICATION_MAX_PAGES);
   assert.equal(defaults.activityCapacity, DEFAULT_STORAGE_FLEET_ACTIVITY_CAPACITY);
   assert.equal(defaults.jobCapacity, DEFAULT_STORAGE_FLEET_JOB_CAPACITY);
+  assert.equal(defaults.backoffBaseMs, DEFAULT_STORAGE_FLEET_BACKOFF_BASE_MS);
+  assert.equal(defaults.backoffMaxMs, DEFAULT_STORAGE_FLEET_BACKOFF_MAX_MS);
   assert.equal(defaults.fetch, undefined);
   assert.ok(Number.isFinite(defaults.now()));
 
@@ -428,6 +455,48 @@ test('parseStorageFleetReplicationOptions resolves defaults and validates every 
       'storageFleetReplication.jobCapacity',
     );
   }
+  for (const value of [
+    MIN_STORAGE_FLEET_BACKOFF_BASE_MS - 1,
+    MAX_STORAGE_FLEET_BACKOFF_BASE_MS + 1,
+    1.5,
+    '1000',
+  ]) {
+    expectConfigError(
+      () => parseStorageFleetReplicationOptions({ sources, backoffBaseMs: value }),
+      'storageFleetReplication.backoffBaseMs',
+    );
+  }
+  for (const value of [
+    MIN_STORAGE_FLEET_BACKOFF_MAX_MS - 1,
+    MAX_STORAGE_FLEET_BACKOFF_MAX_MS + 1,
+    2.5,
+    '30000',
+  ]) {
+    expectConfigError(
+      () => parseStorageFleetReplicationOptions({ sources, backoffMaxMs: value }),
+      'storageFleetReplication.backoffMaxMs',
+    );
+  }
+  expectConfigError(
+    () => parseStorageFleetReplicationOptions({ sources, backoffBaseMs: 2000, backoffMaxMs: 1000 }),
+    'storageFleetReplication.backoffMaxMs',
+  );
+  const backoffEdges = parseStorageFleetReplicationOptions({
+    sources,
+    backoffBaseMs: MAX_STORAGE_FLEET_BACKOFF_BASE_MS,
+    backoffMaxMs: MAX_STORAGE_FLEET_BACKOFF_MAX_MS,
+  });
+  assert.ok(backoffEdges !== null);
+  assert.equal(backoffEdges.backoffBaseMs, MAX_STORAGE_FLEET_BACKOFF_BASE_MS);
+  assert.equal(backoffEdges.backoffMaxMs, MAX_STORAGE_FLEET_BACKOFF_MAX_MS);
+  assert.equal(
+    parseStorageFleetReplicationOptions({
+      sources,
+      backoffBaseMs: MIN_STORAGE_FLEET_BACKOFF_BASE_MS,
+      backoffMaxMs: MIN_STORAGE_FLEET_BACKOFF_BASE_MS,
+    })!.backoffMaxMs,
+    MIN_STORAGE_FLEET_BACKOFF_BASE_MS,
+  );
   expectConfigError(
     () => parseStorageFleetReplicationOptions({ sources, fetch: 'fetch' }),
     'storageFleetReplication.fetch',
@@ -523,6 +592,7 @@ test('replicator bootstraps, pages, merges and persists activity and schedule jo
     assert.equal(firstSource.sourceId, 'node-a');
     assert.deepEqual(firstSource.activity, {
       ok: true,
+      skipped: false,
       cursor: 5,
       ingested: 5,
       pages: 3,
@@ -530,6 +600,7 @@ test('replicator bootstraps, pages, merges and persists activity and schedule jo
     });
     assert.deepEqual(firstSource.jobs, {
       ok: true,
+      skipped: false,
       cursor: 5,
       ingested: 5,
       pages: 4,
@@ -594,6 +665,7 @@ test('replicator bootstraps, pages, merges and persists activity and schedule jo
     assert.equal(second.jobs, 0);
     assert.deepEqual(second.sources[0]!.activity, {
       ok: true,
+      skipped: false,
       cursor: 5,
       ingested: 0,
       pages: 1,
@@ -601,6 +673,7 @@ test('replicator bootstraps, pages, merges and persists activity and schedule jo
     });
     assert.deepEqual(second.sources[0]!.jobs, {
       ok: true,
+      skipped: false,
       cursor: 5,
       ingested: 0,
       pages: 2,
@@ -711,6 +784,7 @@ test('replicator resets stale activity cursors and isolates failing sources', as
     assert.equal(first.sourceId, 'node-a');
     assert.deepEqual(first.activity, {
       ok: true,
+      skipped: false,
       cursor: 8,
       ingested: 4,
       pages: 3,
@@ -941,7 +1015,7 @@ test('replicator tolerates damaged, foreign and partially invalid state document
       {
         name: 'foreign schema',
         content: JSON.stringify({
-          schema: 2,
+          schema: 3,
           cursors: { 'node-a': { activity: 4, jobs: 4 } },
           activity: [{ source: 'node-a', event: validEvent }],
           jobs: [{ source: 'node-a', scheduleId: 'c1', job: validJob }],
@@ -1452,6 +1526,881 @@ test('HTTP fleet replication mirrors activity and schedule jobs between live nod
     assert.equal(restoredReport['activity'], 0);
     assert.equal(restoredReport['jobs'], 0);
   } finally {
+    for (const handle of handles.reverse()) {
+      await handle.close();
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
+test('source health backs off after consecutive failures and recovers on success or force', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-fleet-health-'));
+  try {
+    const remote = new FakeRemote();
+    remote.events = [remoteEvent(1)];
+    const stateFile = join(root, 'fleet-health.json');
+    let clock = 1000;
+    let failing = true;
+    let calls = 0;
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls += 1;
+      if (failing) return jsonResponse({ code: 'E_INTERNAL' }, 500);
+      return remote.fetch(input, init);
+    }) as typeof fetch;
+    const options = parseStorageFleetReplicationOptions(
+      parseOptions({
+        stateFile,
+        intervalMs: null,
+        backoffBaseMs: 1000,
+        backoffMaxMs: 5000,
+        fetch: fetchImpl,
+        now: () => clock,
+      }),
+    );
+    assert.ok(options !== null);
+    const replicator = new StorageFleetReplicator(options);
+    const health = () => replicator.status().health[0]!;
+    assert.deepEqual(health(), {
+      sourceId: 'node-a',
+      state: 'healthy',
+      consecutiveFailures: 0,
+      lastAttemptAt: null,
+      lastSuccessAt: null,
+      nextAttemptAt: null,
+      lastError: null,
+    });
+
+    const first = await replicator.pullOnce();
+    assert.equal(first.sources[0]!.skipped, false);
+    assert.equal(first.sources[0]!.activity.ok, false);
+    assert.equal(first.sources[0]!.jobs.ok, false);
+    assert.equal(calls, 2);
+    assert.deepEqual(health(), {
+      sourceId: 'node-a',
+      state: 'degraded',
+      consecutiveFailures: 1,
+      lastAttemptAt: 1000,
+      lastSuccessAt: null,
+      nextAttemptAt: 2000,
+      lastError: 'HTTP 500',
+    });
+
+    clock = 1500;
+    const skipped = await replicator.pullOnce();
+    assert.equal(calls, 2);
+    assert.equal(skipped.activity, 0);
+    assert.equal(skipped.jobs, 0);
+    assert.deepEqual(skipped.sources[0], {
+      sourceId: 'node-a',
+      skipped: true,
+      activity: { ok: true, skipped: true, cursor: 0, ingested: 0, pages: 0, reset: false },
+      jobs: { ok: true, skipped: true, cursor: 0, ingested: 0, pages: 0, schedules: 0 },
+    });
+    assert.equal(health().consecutiveFailures, 1);
+
+    clock = 2000;
+    await replicator.pullOnce();
+    assert.equal(health().consecutiveFailures, 2);
+    assert.equal(health().state, 'degraded');
+    assert.equal(health().nextAttemptAt, 4000);
+    clock = 4000;
+    await replicator.pullOnce();
+    assert.equal(health().consecutiveFailures, 3);
+    assert.equal(health().state, 'down');
+    assert.equal(health().nextAttemptAt, 8000);
+    clock = 8000;
+    await replicator.pullOnce();
+    assert.equal(health().consecutiveFailures, 4);
+    assert.equal(health().nextAttemptAt, 13000);
+    const beforeForce = calls;
+    clock = 9000;
+    const forced = await replicator.pullOnce({ force: true });
+    assert.equal(forced.sources[0]!.skipped, false);
+    assert.ok(calls > beforeForce);
+    assert.equal(health().consecutiveFailures, 5);
+    assert.equal(health().nextAttemptAt, 14000);
+
+    failing = false;
+    clock = 10000;
+    const stillSkipped = await replicator.pullOnce();
+    assert.equal(stillSkipped.sources[0]!.skipped, true);
+    clock = 14000;
+    const recovered = await replicator.pullOnce();
+    assert.equal(recovered.sources[0]!.skipped, false);
+    assert.equal(recovered.sources[0]!.activity.ok, true);
+    assert.equal(recovered.activity, 1);
+    assert.deepEqual(health(), {
+      sourceId: 'node-a',
+      state: 'healthy',
+      consecutiveFailures: 0,
+      lastAttemptAt: 14000,
+      lastSuccessAt: 14000,
+      nextAttemptAt: null,
+      lastError: null,
+    });
+    assert.equal(STORAGE_FLEET_SOURCE_DOWN_FAILURES, 3);
+    assert.deepEqual([...STORAGE_FLEET_SOURCE_HEALTH_STATES], ['healthy', 'degraded', 'down']);
+
+    const persisted = JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, unknown>;
+    assert.equal(persisted['schema'], STORAGE_FLEET_REPLICATION_SCHEMA);
+    assert.deepEqual(persisted['health'], {
+      'node-a': {
+        consecutiveFailures: 0,
+        lastAttemptAt: 14000,
+        lastSuccessAt: 14000,
+        nextAttemptAt: null,
+        lastError: null,
+      },
+    });
+
+    const jobsOnly = (async (input: string | URL | Request) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname === '/snapshots/schedules') return jsonResponse({ code: 'E_INTERNAL' }, 500);
+      return jsonResponse({ results: { events: [] } });
+    }) as typeof fetch;
+    const jobsOnlyReplicator = new StorageFleetReplicator(
+      parseStorageFleetReplicationOptions(
+        parseOptions({ stateFile: null, intervalMs: null, fetch: jobsOnly, now: () => 50_000 }),
+      )!,
+    );
+    const jobsOnlyReport = await jobsOnlyReplicator.pullOnce();
+    assert.equal(jobsOnlyReport.sources[0]!.activity.ok, true);
+    assert.equal(jobsOnlyReport.sources[0]!.jobs.ok, false);
+    const jobsOnlyHealth = jobsOnlyReplicator.status().health[0]!;
+    assert.equal(jobsOnlyHealth.state, 'degraded');
+    assert.equal(jobsOnlyHealth.lastError, 'HTTP 500');
+    assert.equal(jobsOnlyHealth.nextAttemptAt, 51_000);
+    assert.equal(jobsOnlyHealth.lastSuccessAt, null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('replicator upgrades schema 1 state, persists local sequences and tolerates invalid health', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-fleet-upgrade-'));
+  try {
+    assert.deepEqual([...STORAGE_FLEET_REPLICATION_READABLE_SCHEMAS], [1, 2]);
+    const stateFile = join(root, 'schema1.json');
+    const validEvent1 = remoteEvent(1);
+    const validEvent2 = remoteEvent(2);
+    const validJob = remoteJob('j1', 'c1');
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        schema: 1,
+        cursors: { 'node-a': { activity: 2, jobs: 1 } },
+        activity: [
+          { source: 'node-a', event: validEvent1 },
+          { source: 'node-a', event: validEvent2 },
+        ],
+        jobs: [{ source: 'node-a', scheduleId: 'c1', job: validJob }],
+      }),
+    );
+    const loaded = new StorageFleetReplicator(
+      parseStorageFleetReplicationOptions(
+        parseOptions({ stateFile, intervalMs: null, now: () => 100 }),
+      )!,
+    );
+    assert.deepEqual(
+      loaded
+        .activity()
+        .map((record) => ({ sequence: record.sequence, eventId: record.event.eventId })),
+      [
+        { sequence: 1, eventId: 'storage-1' },
+        { sequence: 2, eventId: 'storage-2' },
+      ],
+    );
+    assert.deepEqual(
+      loaded.activityBacklog({ after: 1 }).map((record) => record.sequence),
+      [2],
+    );
+    assert.deepEqual(
+      loaded.activityBacklog({ limit: 1 }).map((record) => record.sequence),
+      [2],
+    );
+    assertValidation(() => loaded.activityBacklog({ after: -1 }));
+    assertValidation(() => loaded.activityBacklog({ after: 1.5 }));
+    assertValidation(() => loaded.activityBacklog({ limit: 0 }));
+
+    const pushed = loaded.ingest({
+      source: 'node-a',
+      activity: [remoteEvent(3)],
+      jobs: [],
+    });
+    assert.deepEqual(pushed, {
+      source: 'node-a',
+      activity: { accepted: 1, duplicates: 0 },
+      jobs: { accepted: 0, duplicates: 0 },
+    });
+    assert.deepEqual(
+      loaded.activityBacklog().map((record) => record.sequence),
+      [1, 2, 3],
+    );
+    const upgraded = JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, unknown>;
+    assert.equal(upgraded['schema'], 2);
+    assert.equal(upgraded['nextSequence'], 3);
+    assert.deepEqual(
+      (upgraded['activity'] as Record<string, unknown>[]).map((record) => record['sequence']),
+      [1, 2, 3],
+    );
+
+    const bounded = new StorageFleetReplicator(
+      parseStorageFleetReplicationOptions(
+        parseOptions({ stateFile, intervalMs: null, activityCapacity: 1, now: () => 101 }),
+      )!,
+    );
+    bounded.ingest({ source: 'node-a', activity: [remoteEvent(4)], jobs: [] });
+    assert.deepEqual(bounded.activityBacklog().map((record) => record.sequence), [4]);
+    const reopened = new StorageFleetReplicator(
+      parseStorageFleetReplicationOptions(
+        parseOptions({ stateFile, intervalMs: null, now: () => 102 }),
+      )!,
+    );
+    reopened.ingest({ source: 'node-a', activity: [remoteEvent(5)], jobs: [] });
+    assert.deepEqual(reopened.activityBacklog().map((record) => record.sequence), [4, 5]);
+
+    const corruptFile = join(root, 'corrupt.json');
+    writeFileSync(
+      corruptFile,
+      JSON.stringify({
+        schema: 2,
+        nextSequence: -5,
+        cursors: { 'node-a': { activity: 3, jobs: 1 } },
+        health: {
+          'node-a': {
+            consecutiveFailures: 2,
+            lastAttemptAt: 500,
+            lastSuccessAt: 'bad',
+            nextAttemptAt: null,
+            lastError: 'boom',
+          },
+          'node-b': 'nope',
+        },
+        activity: [
+          { sequence: 0, source: 'node-a', event: validEvent1 },
+          { sequence: 1, source: 'node-a', event: validEvent2 },
+        ],
+        jobs: [],
+      }),
+    );
+    const corrupt = new StorageFleetReplicator(
+      parseStorageFleetReplicationOptions(
+        parseOptions({ stateFile: corruptFile, intervalMs: null, now: () => 200 }),
+      )!,
+    );
+    assert.deepEqual(corrupt.status().health[0], {
+      sourceId: 'node-a',
+      state: 'degraded',
+      consecutiveFailures: 2,
+      lastAttemptAt: 500,
+      lastSuccessAt: null,
+      nextAttemptAt: null,
+      lastError: 'boom',
+    });
+    assert.deepEqual(corrupt.activity().map((record) => record.sequence), [1]);
+    corrupt.ingest({ source: 'node-a', activity: [remoteEvent(3)], jobs: [] });
+    assert.deepEqual(corrupt.activity().map((record) => record.sequence), [1, 2]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('fleet tick and stream query parsers validate closed parameters and resume ids', () => {
+  assert.deepEqual(parseStorageFleetTickQuery(new URL('http://x/snapshots/fleet/replication/tick')), {
+    force: false,
+  });
+  assert.deepEqual(parseStorageFleetTickQuery(new URL('http://x/t?force=true')), { force: true });
+  assert.deepEqual(parseStorageFleetTickQuery(new URL('http://x/t?force=false')), { force: false });
+  for (const raw of ['1', 'TRUE', 'yes', '']) {
+    assertValidation(() => parseStorageFleetTickQuery(new URL(`http://x/t?force=${raw}`)));
+  }
+
+  assert.deepEqual(parseStorageFleetStreamQuery(new URL('http://x/snapshots/fleet/stream')), {
+    limit: 50,
+    source: null,
+    type: null,
+    after: null,
+    heartbeatMs: DEFAULT_STORAGE_FLEET_STREAM_HEARTBEAT_MS,
+    maxEvents: DEFAULT_STORAGE_FLEET_STREAM_MAX_EVENTS,
+  });
+  const custom = parseStorageFleetStreamQuery(
+    new URL(
+      'http://x/stream?limit=10&source=node-a&type=schedule.ran&after=f7&heartbeatMs=250&maxEvents=5',
+    ),
+    'f7',
+  );
+  assert.deepEqual(custom, {
+    limit: 10,
+    source: 'node-a',
+    type: 'schedule.ran',
+    after: 7,
+    heartbeatMs: 250,
+    maxEvents: 5,
+  });
+  assert.equal(parseStorageFleetStreamQuery(new URL('http://x/stream'), 'f9').after, 9);
+  assertValidation(() =>
+    parseStorageFleetStreamQuery(new URL('http://x/stream?after=f7'), 'f8'),
+  );
+  for (const query of [
+    'limit=0',
+    'limit=201',
+    'limit=abc',
+    'heartbeatMs=99',
+    'heartbeatMs=60001',
+    'maxEvents=0',
+    'maxEvents=1001',
+    'source=bad%20id',
+    'type=not.a.type',
+    'after=7',
+    'after=f0',
+    'after=f9999999999999999',
+  ]) {
+    assertValidation(() => parseStorageFleetStreamQuery(new URL(`http://x/stream?${query}`)));
+  }
+  assertValidation(() => parseStorageFleetStreamQuery(new URL('http://x/stream'), 'bad'));
+  assertValidation(() => parseStorageFleetStreamQuery(new URL('http://x/stream'), 'f0'));
+
+  assert.equal(formatStorageFleetSequenceId(12), 'f12');
+  assert.equal(parseStorageFleetSequenceId('f12'), 12);
+  assert.equal(parseStorageFleetSequenceId('f0'), null);
+  assert.equal(parseStorageFleetSequenceId('12'), null);
+  assert.equal(parseStorageFleetSequenceId('f9999999999999999'), null);
+  assert.equal(STORAGE_FLEET_SEQUENCE_ID_PATTERN.test('f1'), true);
+  assert.equal(
+    parseStorageFleetStreamQuery(
+      new URL(
+        `http://x/stream?limit=200&heartbeatMs=${MIN_STORAGE_FLEET_STREAM_HEARTBEAT_MS}&maxEvents=${MAX_STORAGE_FLEET_STREAM_MAX_EVENTS}`,
+      ),
+    ).heartbeatMs,
+    MIN_STORAGE_FLEET_STREAM_HEARTBEAT_MS,
+  );
+  assert.equal(
+    parseStorageFleetStreamQuery(
+      new URL(`http://x/stream?heartbeatMs=${MAX_STORAGE_FLEET_STREAM_HEARTBEAT_MS}`),
+    ).heartbeatMs,
+    MAX_STORAGE_FLEET_STREAM_HEARTBEAT_MS,
+  );
+});
+
+test('parseStorageFleetIngestBody validates the closed push ingestion contract', () => {
+  assert.equal(MAX_STORAGE_FLEET_INGEST_RECORDS, 500);
+  const event = remoteEvent(1);
+  const job = remoteJob('j1', 'c1');
+  const parsed = parseStorageFleetIngestBody({
+    source: 'node-a',
+    activity: [event],
+    jobs: [{ scheduleId: 'c1', job }],
+  });
+  assert.ok(Object.isFrozen(parsed));
+  assert.ok(Object.isFrozen(parsed.activity));
+  assert.ok(Object.isFrozen(parsed.jobs));
+  assert.equal(parsed.source, 'node-a');
+  assert.deepEqual(parsed.activity, [event]);
+  assert.deepEqual(parsed.jobs, [{ scheduleId: 'c1', job }]);
+
+  const minimal = parseStorageFleetIngestBody({ source: 'node-a' });
+  assert.deepEqual(minimal.activity, []);
+  assert.deepEqual(minimal.jobs, []);
+
+  for (const body of [null, [], 'body', 7]) {
+    assertValidation(() => parseStorageFleetIngestBody(body));
+  }
+  for (const [body, pattern] of [
+    [{ source: 'node-a', extra: true }, /body\.extra/],
+    [{}, /body\.source/],
+    [{ source: '' }, /body\.source/],
+    [{ source: 'bad id' }, /body\.source/],
+    [{ source: 'node-a', activity: 'nope' }, /body\.activity/],
+    [{ source: 'node-a', activity: [null] }, /body\.activity\[0\]/],
+    [{ source: 'node-a', activity: [{ ...event, eventId: 'bad' }] }, /body\.activity\[0\]/],
+    [{ source: 'node-a', jobs: 'nope' }, /body\.jobs/],
+    [{ source: 'node-a', jobs: [null] }, /body\.jobs\[0\]/],
+    [{ source: 'node-a', jobs: [{ scheduleId: 'c1', job, extra: 1 }] }, /body\.jobs\[0\]\.extra/],
+    [{ source: 'node-a', jobs: [{ scheduleId: 'bad', job }] }, /body\.jobs\[0\]\.scheduleId/],
+    [{ source: 'node-a', jobs: [{ scheduleId: 'c1', job: { ...job, scheduleId: 'c2' } }] }, /body\.jobs\[0\]\.job/],
+    [{ source: 'node-a', jobs: [{ scheduleId: 'c1', job: { ...job, jobId: 'bad' } }] }, /body\.jobs\[0\]\.job/],
+    [
+      {
+        source: 'node-a',
+        activity: Array.from({ length: MAX_STORAGE_FLEET_INGEST_RECORDS + 1 }, () => event),
+      },
+      /body\.activity/,
+    ],
+    [
+      {
+        source: 'node-a',
+        jobs: Array.from({ length: MAX_STORAGE_FLEET_INGEST_RECORDS + 1 }, () => ({
+          scheduleId: 'c1',
+          job,
+        })),
+      },
+      /body\.jobs/,
+    ],
+  ] as const) {
+    assert.throws(
+      () => parseStorageFleetIngestBody(body),
+      (error: unknown) => {
+        assert.ok(error instanceof NovaError);
+        assert.equal(error.code, 'E_VALIDATION_FAILED');
+        assert.match(error.message, pattern);
+        return true;
+      },
+    );
+  }
+});
+
+interface FakeFleetStreamResponse extends StorageFleetStreamResponse {
+  status: number;
+  headers: Record<string, string>;
+  chunks: string[];
+  ended: boolean;
+  flushed: boolean;
+  emitClose(): void;
+}
+
+function fakeFleetStreamResponse(withFlush = true): FakeFleetStreamResponse {
+  let closeListener: (() => void) | null = null;
+  const response: FakeFleetStreamResponse = {
+    status: 0,
+    headers: {},
+    chunks: [],
+    ended: false,
+    flushed: false,
+    writeHead(status, headers) {
+      response.status = status;
+      response.headers = headers;
+      return response;
+    },
+    write(chunk) {
+      response.chunks.push(chunk);
+      return true;
+    },
+    end() {
+      response.ended = true;
+    },
+    on(_event, listener) {
+      closeListener = listener;
+      return response;
+    },
+    emitClose() {
+      closeListener?.();
+    },
+  };
+  if (withFlush) {
+    response.flushHeaders = () => {
+      response.flushed = true;
+    };
+  }
+  return response;
+}
+
+test('pipeStorageFleetStream replays backlog, streams live records, filters and enforces budgets', async () => {
+  const replicator = new StorageFleetReplicator(
+    parseStorageFleetReplicationOptions(
+      parseOptions({ stateFile: null, intervalMs: null, now: () => 1000 }),
+    )!,
+  );
+  const ingestEvents = (events: StorageEvent[]) =>
+    replicator.ingest({ source: 'node-a', activity: events, jobs: [] });
+  ingestEvents([remoteEvent(1), remoteEvent(2, { type: 'schedule.ran' }), remoteEvent(3)]);
+  const baseRequest: StorageFleetStreamRequest = {
+    limit: 10,
+    source: null,
+    type: null,
+    after: null,
+    heartbeatMs: 60_000,
+    maxEvents: 100,
+  };
+
+  const seen: number[] = [];
+  const unsubscribeThrower = replicator.subscribe(() => {
+    throw new Error('boom');
+  });
+  const unsubscribeSeen = replicator.subscribe((record) => seen.push(record.sequence));
+  ingestEvents([remoteEvent(4)]);
+  assert.deepEqual(seen, [4]);
+  unsubscribeThrower();
+  unsubscribeSeen();
+
+  const response = fakeFleetStreamResponse();
+  pipeStorageFleetStream(replicator, baseRequest, response);
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.headers, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-nova-storage-fleet-stream': 'sse',
+    'x-accel-buffering': 'no',
+  });
+  assert.equal(response.flushed, true);
+  assert.equal(response.chunks.length, 4);
+  assert.match(response.chunks[0]!, /^id: f1\nevent: fleet\ndata: /);
+  assert.match(response.chunks[3]!, /^id: f4\nevent: fleet\ndata: /);
+  const firstPayload = JSON.parse(response.chunks[0]!.split('data: ')[1]!) as Record<string, unknown>;
+  assert.equal(firstPayload['sequence'], 1);
+  assert.equal(firstPayload['source'], 'node-a');
+  assert.equal((firstPayload['event'] as Record<string, unknown>)['eventId'], 'storage-1');
+  assert.equal(response.ended, false);
+
+  ingestEvents([remoteEvent(5)]);
+  assert.equal(response.chunks.length, 5);
+  assert.match(response.chunks[4]!, /^id: f5\nevent: fleet\ndata: /);
+  response.emitClose();
+  response.emitClose();
+  ingestEvents([remoteEvent(6)]);
+  assert.equal(response.chunks.length, 5);
+
+  const resumed = fakeFleetStreamResponse(false);
+  pipeStorageFleetStream(
+    replicator,
+    { ...baseRequest, after: 5, source: 'node-a', type: 'snapshot.created' },
+    resumed,
+  );
+  assert.equal(resumed.flushed, false);
+  assert.equal(resumed.chunks.length, 1);
+  assert.equal(resumed.chunks[0]!.split('\n')[0], 'id: f6');
+  const resumedPayload = JSON.parse(resumed.chunks[0]!.split('data: ')[1]!) as Record<string, unknown>;
+  assert.equal(resumedPayload['sequence'], 6);
+  resumed.emitClose();
+
+  const ahead = fakeFleetStreamResponse();
+  pipeStorageFleetStream(replicator, { ...baseRequest, after: 100 }, ahead);
+  ingestEvents([remoteEvent(7)]);
+  assert.equal(ahead.chunks.length, 0);
+  ahead.emitClose();
+
+  const filtered = fakeFleetStreamResponse();
+  pipeStorageFleetStream(replicator, { ...baseRequest, source: 'node-other' }, filtered);
+  assert.equal(filtered.chunks.length, 0);
+  ingestEvents([remoteEvent(8)]);
+  assert.equal(filtered.chunks.length, 0);
+  filtered.emitClose();
+
+  const typeFiltered = fakeFleetStreamResponse();
+  pipeStorageFleetStream(
+    replicator,
+    { ...baseRequest, source: 'node-a', type: 'snapshot.locked' },
+    typeFiltered,
+  );
+  assert.equal(typeFiltered.chunks.length, 0);
+  ingestEvents([remoteEvent(9, { type: 'schedule.ran' })]);
+  assert.equal(typeFiltered.chunks.length, 0);
+  ingestEvents([remoteEvent(10, { type: 'snapshot.locked' })]);
+  assert.equal(typeFiltered.chunks.length, 1);
+  assert.equal(typeFiltered.chunks[0]!.split('\n')[0], 'id: f10');
+  typeFiltered.emitClose();
+
+  const budgeted = fakeFleetStreamResponse();
+  pipeStorageFleetStream(replicator, { ...baseRequest, limit: 2, maxEvents: 1 }, budgeted);
+  assert.equal(budgeted.ended, true);
+  assert.equal(budgeted.chunks.length, 2);
+  assert.equal(budgeted.chunks[1], 'event: closed\ndata: {"reason":"max_events"}\n\n');
+  budgeted.emitClose();
+  ingestEvents([remoteEvent(11)]);
+  assert.equal(budgeted.chunks.length, 2);
+
+  const budgetedEarly = fakeFleetStreamResponse();
+  pipeStorageFleetStream(replicator, { ...baseRequest, limit: 10, maxEvents: 1 }, budgetedEarly);
+  assert.equal(budgetedEarly.ended, true);
+  assert.equal(budgetedEarly.chunks.length, 2);
+  budgetedEarly.emitClose();
+
+  const heartbeat = fakeFleetStreamResponse();
+  pipeStorageFleetStream(replicator, { ...baseRequest, after: 100, heartbeatMs: 30 }, heartbeat);
+  await sleep(90);
+  heartbeat.emitClose();
+  const heartbeats = heartbeat.chunks.filter((chunk) => chunk === ': heartbeat\n\n').length;
+  assert.ok(heartbeats >= 1);
+  const afterClose = heartbeat.chunks.length;
+  await sleep(60);
+  assert.equal(heartbeat.chunks.length, afterClose);
+});
+
+interface SseHandle {
+  readonly response: Response;
+  buffer(): string;
+  waitFor(predicate: (text: string) => boolean, timeoutMs?: number): Promise<void>;
+  close(): void;
+}
+
+async function openSse(
+  url: string,
+  headers: Record<string, string> = {},
+): Promise<SseHandle> {
+  const controller = new AbortController();
+  const response = await fetch(url, { headers, signal: controller.signal });
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  void (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        text += decoder.decode(value, { stream: true });
+      }
+    } catch {
+      // The test aborted the stream.
+    }
+  })();
+  return {
+    response,
+    buffer: () => text,
+    async waitFor(predicate, timeoutMs = 3000) {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate(text)) {
+        if (Date.now() > deadline) {
+          throw new Error(`timed out waiting for fleet stream; got ${JSON.stringify(text)}`);
+        }
+        await sleep(10);
+      }
+    },
+    close() {
+      controller.abort();
+    },
+  };
+}
+
+test('HTTP fleet replication pushes records, streams increments and backs off unreachable peers', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-fleet-push-http-'));
+  const handles: NodeHandle[] = [];
+  const streams: SseHandle[] = [];
+  let clock = 100_000;
+  try {
+    const nodeA = await startNode(join(root, 'a'), { withArchive: true });
+    handles.push(nodeA);
+    const nodeB = await startNode(join(root, 'b'), {
+      replication: {
+        sources: [{ id: 'node-a', baseUrl: nodeA.base }],
+        intervalMs: null,
+      },
+    });
+    handles.push(nodeB);
+    const nodeC = await startNode(join(root, 'c'), {});
+    handles.push(nodeC);
+    const brokenBase = 'http://127.0.0.1:1';
+    const nodeD = await startNode(join(root, 'd'), {
+      replication: {
+        sources: [{ id: 'node-a', baseUrl: brokenBase }],
+        intervalMs: null,
+        backoffBaseMs: 1000,
+        backoffMaxMs: 4000,
+        now: () => clock,
+      },
+    });
+    handles.push(nodeD);
+
+    assertProblem(
+      await call(nodeC.base, 'GET', '/snapshots/fleet/stream'),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(nodeC.base, 'POST', '/snapshots/fleet/ingest', { source: 'node-a' }),
+      404,
+      'E_NOT_FOUND',
+    );
+
+    await seedOrders(nodeA.base);
+    const created = await call(nodeA.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 5 },
+    });
+    assertOk(created);
+    const run = await call(nodeA.base, 'POST', '/snapshots/schedules/c1/run', {});
+    assertOk(run);
+    const sourceHistory = await call(nodeA.base, 'GET', '/snapshots/events/history?limit=200');
+    assertOk(sourceHistory);
+    const sourceEvents = resultsOf(sourceHistory)['events'] as Record<string, unknown>[];
+    const sourceJobs = await call(nodeA.base, 'GET', '/snapshots/schedules/c1/jobs?limit=20');
+    assertOk(sourceJobs);
+    const sourceJob = (resultsOf(sourceJobs)['jobs'] as Record<string, unknown>[])[0]!;
+    assert.ok(sourceEvents.length > 0);
+
+    const pushed = await call(nodeB.base, 'POST', '/snapshots/fleet/ingest', {
+      source: 'node-a',
+      activity: sourceEvents,
+      jobs: [{ scheduleId: 'c1', job: sourceJob }],
+    });
+    assertOk(pushed);
+    const ingest = resultsOf(pushed)['ingest'] as Record<string, unknown>;
+    assert.equal(ingest['source'], 'node-a');
+    assert.deepEqual(ingest['activity'], { accepted: sourceEvents.length, duplicates: 0 });
+    assert.deepEqual(ingest['jobs'], { accepted: 1, duplicates: 0 });
+
+    const duplicate = await call(nodeB.base, 'POST', '/snapshots/fleet/ingest', {
+      source: 'node-a',
+      activity: sourceEvents,
+      jobs: [{ scheduleId: 'c1', job: sourceJob }],
+    });
+    assertOk(duplicate);
+    const duplicateIngest = resultsOf(duplicate)['ingest'] as Record<string, unknown>;
+    assert.deepEqual(duplicateIngest['activity'], { accepted: 0, duplicates: sourceEvents.length });
+    assert.deepEqual(duplicateIngest['jobs'], { accepted: 0, duplicates: 1 });
+
+    const jobsAfterPush = await call(nodeB.base, 'GET', '/snapshots/fleet/jobs?limit=10');
+    assertOk(jobsAfterPush);
+    assert.equal((resultsOf(jobsAfterPush)['jobs'] as unknown[]).length, 1);
+    const statusAfterPush = await call(nodeB.base, 'GET', '/snapshots/fleet/replication');
+    assertOk(statusAfterPush);
+    const healthAfterPush = (resultsOf(statusAfterPush)['health'] as Record<string, unknown>[])[0]!;
+    assert.equal(healthAfterPush['state'], 'healthy');
+    assert.equal(healthAfterPush['consecutiveFailures'], 0);
+    assert.equal(typeof healthAfterPush['lastSuccessAt'], 'number');
+
+    assertProblem(
+      await call(nodeB.base, 'POST', '/snapshots/fleet/ingest', {
+        source: 'node-unknown',
+        activity: sourceEvents,
+      }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(nodeB.base, 'POST', '/snapshots/fleet/ingest?x=1', {
+        source: 'node-a',
+      }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(nodeB.base, 'POST', '/snapshots/fleet/ingest', { source: 'node-a', activity: [null] }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(nodeB.base, 'POST', '/snapshots/fleet/replication/tick?force=maybe', {}),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    for (const query of ['limit=0', 'source=bad%20id', 'type=weird', 'after=nope']) {
+      assertProblem(
+        await call(nodeB.base, 'GET', `/snapshots/fleet/stream?${query}`),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+    }
+    assertProblem(
+      await call(nodeB.base, 'GET', '/snapshots/fleet/stream?x=1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    const stream = await openSse(`${nodeB.base}/snapshots/fleet/stream?limit=200`);
+    streams.push(stream);
+    assert.equal(stream.response.status, 200);
+    assert.match(stream.response.headers.get('content-type') ?? '', /^text\/event-stream/);
+    assert.equal(stream.response.headers.get('x-nova-storage-fleet-stream'), 'sse');
+    const expectedFrames = sourceEvents.length;
+    await stream.waitFor((text) => (text.match(/event: fleet/g) ?? []).length >= expectedFrames);
+    assert.match(stream.buffer(), /^id: f1\nevent: fleet\ndata: /);
+    const lastFrameId = `f${expectedFrames}`;
+    assert.ok(stream.buffer().includes(`id: ${lastFrameId}\nevent: fleet\n`));
+
+    const liveEvent = {
+      ...sourceEvents[0]!,
+      eventId: formatStorageEventId(999),
+      sequence: 999,
+      summary: 'live pushed activity',
+    };
+    const livePush = await call(nodeB.base, 'POST', '/snapshots/fleet/ingest', {
+      source: 'node-a',
+      activity: [liveEvent],
+    });
+    assertOk(livePush);
+    await stream.waitFor((text) => text.includes(`id: f${expectedFrames + 1}\nevent: fleet\n`));
+    assert.ok(stream.buffer().includes('live pushed activity'));
+    stream.close();
+
+    const resumed = await openSse(`${nodeB.base}/snapshots/fleet/stream?limit=10`, {
+      'last-event-id': `f${expectedFrames + 1}`,
+    });
+    streams.push(resumed);
+    await sleep(80);
+    assert.equal(resumed.buffer(), '');
+    const nextEvent = {
+      ...sourceEvents[0]!,
+      eventId: formatStorageEventId(1000),
+      sequence: 1000,
+      summary: 'resumed pushed activity',
+    };
+    assertOk(
+      await call(nodeB.base, 'POST', '/snapshots/fleet/ingest', {
+        source: 'node-a',
+        activity: [nextEvent],
+      }),
+    );
+    await resumed.waitFor((text) => text.includes(`id: f${expectedFrames + 2}\nevent: fleet\n`));
+    assert.ok(resumed.buffer().includes('resumed pushed activity'));
+    resumed.close();
+
+    const budgeted = await openSse(
+      `${nodeB.base}/snapshots/fleet/stream?limit=200&maxEvents=1&heartbeatMs=${MIN_STORAGE_FLEET_STREAM_HEARTBEAT_MS}`,
+    );
+    streams.push(budgeted);
+    await budgeted.waitFor((text) => text.includes('event: closed\ndata: {"reason":"max_events"}'));
+    budgeted.close();
+
+    const filtered = await openSse(
+      `${nodeB.base}/snapshots/fleet/stream?limit=200&source=node-a&type=schedule.ran`,
+    );
+    streams.push(filtered);
+    await filtered.waitFor((text) => text.includes('event: fleet'));
+    const filteredLines = filtered.buffer().split('\n\n').filter((frame) => frame.length > 0);
+    for (const frame of filteredLines) {
+      const payload = JSON.parse(frame.split('data: ')[1]!) as Record<string, unknown>;
+      assert.equal(payload['source'], 'node-a');
+      assert.equal((payload['event'] as Record<string, unknown>)['type'], 'schedule.ran');
+    }
+    filtered.close();
+
+    const disagree = await fetch(`${nodeB.base}/snapshots/fleet/stream?after=f1`, {
+      headers: { 'last-event-id': 'f2' },
+    });
+    assert.equal(disagree.status, 400);
+    assert.equal((await disagree.json() as Record<string, unknown>)['code'], 'E_VALIDATION_FAILED');
+
+    const invalidHeader = await fetch(`${nodeB.base}/snapshots/fleet/stream`, {
+      headers: { 'last-event-id': 'bad' },
+    });
+    assert.equal(invalidHeader.status, 400);
+
+    const failed = await call(nodeD.base, 'POST', '/snapshots/fleet/replication/tick', {});
+    assertOk(failed);
+    const failedReport = resultsOf(failed)['report'] as Record<string, unknown>;
+    const failedSource = (failedReport['sources'] as Record<string, unknown>[])[0]!;
+    assert.equal(failedSource['skipped'], false);
+    const degradedStatus = resultsOf(await call(nodeD.base, 'GET', '/snapshots/fleet/replication'));
+    const degradedHealth = (degradedStatus['health'] as Record<string, unknown>[])[0]!;
+    assert.equal(degradedHealth['state'], 'degraded');
+    assert.equal(degradedHealth['consecutiveFailures'], 1);
+    assert.equal(degradedHealth['nextAttemptAt'], clock + 1000);
+    assert.match(String(degradedHealth['lastError']), /fetch failed|ECONNREFUSED/);
+
+    clock += 500;
+    const skipped = await call(nodeD.base, 'POST', '/snapshots/fleet/replication/tick', {});
+    assertOk(skipped);
+    const skippedReport = resultsOf(skipped)['report'] as Record<string, unknown>;
+    assert.equal((skippedReport['sources'] as Record<string, unknown>[])[0]!['skipped'], true);
+    const forced = await call(
+      nodeD.base,
+      'POST',
+      '/snapshots/fleet/replication/tick?force=true',
+      {},
+    );
+    assertOk(forced);
+    assert.equal(
+      ((resultsOf(forced)['report'] as Record<string, unknown>)['sources'] as Record<string, unknown>[])[0]!['skipped'],
+      false,
+    );
+    const forcedStatus = resultsOf(await call(nodeD.base, 'GET', '/snapshots/fleet/replication'));
+    assert.equal(
+      ((forcedStatus['health'] as Record<string, unknown>[])[0]!['consecutiveFailures']),
+      2,
+    );
+  } finally {
+    for (const stream of streams) stream.close();
     for (const handle of handles.reverse()) {
       await handle.close();
     }

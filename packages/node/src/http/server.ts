@@ -225,10 +225,16 @@ import {
   STORAGE_FLEET_ACTIVITY_QUERY_KEYS,
   STORAGE_FLEET_JOBS_QUERY_KEYS,
   STORAGE_FLEET_REPLICATION_FILE,
+  STORAGE_FLEET_STREAM_QUERY_KEYS,
+  STORAGE_FLEET_TICK_QUERY_KEYS,
   StorageFleetReplicator,
   parseStorageFleetActivityQuery,
+  parseStorageFleetIngestBody,
   parseStorageFleetJobsQuery,
   parseStorageFleetReplicationOptions,
+  parseStorageFleetStreamQuery,
+  parseStorageFleetTickQuery,
+  pipeStorageFleetStream,
   type StorageFleetReplicationOptions,
 } from './storage-fleet-replication.ts';
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
@@ -4152,11 +4158,36 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   });
 
   router.add('POST', '/snapshots/fleet/replication/tick', async (_params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    checkQueryKeys(ctx.url, STORAGE_FLEET_TICK_QUERY_KEYS);
     requireEmptyBody(ctx.body);
     const replicator = requireFleetReplicator();
-    const report = await replicator.pullOnce();
+    const options = parseStorageFleetTickQuery(ctx.url);
+    const report = await replicator.pullOnce(options);
     return { status: 200, results: { report }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/snapshots/fleet/ingest', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const replicator = requireFleetReplicator();
+    const request = parseStorageFleetIngestBody(ctx.body);
+    const ingest = replicator.ingest(request);
+    return { status: 200, results: { ingest }, applied: engine.lsn };
+  });
+
+  router.add('GET', '/snapshots/fleet/stream', (_params, ctx) => {
+    checkQueryKeys(ctx.url, STORAGE_FLEET_STREAM_QUERY_KEYS);
+    const replicator = requireFleetReplicator();
+    const request = parseStorageFleetStreamQuery(
+      ctx.url,
+      headerValue(ctx.headers['last-event-id']),
+    );
+    return {
+      status: 200,
+      applied: engine.lsn,
+      stream: async (res) => {
+        pipeStorageFleetStream(replicator, request, res);
+      },
+    };
   });
 
   router.add('GET', '/snapshots/:id', (params, ctx) => {
