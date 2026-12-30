@@ -13085,6 +13085,59 @@ document faces over committed ontology records, with an `ontology` startup block
   benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
   publication remain open.
 
+## D-N8b corrections (snapshot schedule starting deadlines)
+
+- **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
+  document to schema 8 with readable schemas `[1, 2, 3, 4, 5, 6, 7, 8]`; schema 1 through 7
+  documents load with `startingDeadlineSeconds: null` and are rewritten as schema 8 on the next
+  mutation. It adds `startingDeadlineSeconds` to `SnapshotSchedule` and
+  `SnapshotScheduleCreateRequest`, accepts the same optional field in `POST /snapshots/schedules`,
+  and exports `MIN_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS` (1),
+  `MAX_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS` (86400),
+  `DEFAULT_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS` (`null`) and
+  `evaluateSnapshotScheduleStartingDeadline(deadlineSeconds, scheduledAtMs, nowMs)`. `index.ts`
+  re-exports the new names. The storage event closed set grows to 29 types with
+  `schedule.run_missed`, and Workbench adds a `Deadline` column plus the `schedule.run_missed`
+  filter option.
+- **Semantics and boundaries.** The starting deadline bounds how late a scheduled tick may begin
+  a due run. A tick whose `nowMs` is later than `nextRunAt + startingDeadlineSeconds * 1000` is
+  recorded as missed: `runSnapshotSchedule` returns `null` without capturing, records
+  `schedule.run_missed`, and calls `SnapshotScheduleCatalog.rescheduleSkippedRun` so `nextRunAt`
+  becomes one interval past the tick while `lastRunAt`, `lastStatus`, `lastSnapshotId`,
+  `lastError` and the job ledger stay untouched. A tick exactly on the deadline still starts, and
+  a persisted `null` deadline waits indefinitely. Manual runs, manual retries and automatic
+  retries ignore the deadline because the deadline only bounds scheduled starts, and the deadline
+  check runs before concurrency admission so a tick that is both late and blocked is reported as
+  missed rather than skipped. Loading schema 8 requires `startingDeadlineSeconds` to be `null` or
+  an integer in `[1, 86400]` and rejects missing, non-integer, out-of-range or cross-version
+  deadline fields as `E_SNAPSHOT_SCHEDULE_STATE_CORRUPT`; `pause`, `resume`, `rescheduleSkippedRun`
+  and `recordJobRun` preserve the field. The pure helper rejects non-finite clocks and an invalid
+  deadline with `E_VALIDATION_FAILED`.
+- **Tests.** `storage-snapshot-schedules.test.ts` reports 27 tests, adding the starting deadline
+  decision matrix (equality boundary, `null`, invalid deadlines and clocks) and the catalog schema
+  7 migration, round-trip bounds, mutation preservation and corrupt or cross-version deadline
+  matrix. `storage-snapshot-schedules-http.test.ts` reports 13 tests with a real HTTP flow driven
+  by an injected clock: invalid deadline rejection, a missed tick past the deadline recording
+  `schedule.run_missed` with no job entry and a rescheduled `nextRunAt`, a tick exactly on the
+  deadline and a manual run outside the deadline capturing, an automatic retry firing past the
+  deadline, and restart persistence of both deadlines and job timelines.
+  `workbench-storage-browser.test.ts` reports 7 real Chromium/axe tests with the `Deadline` column
+  rendering `45 s`, the `schedule.run_missed` filter option and zero axe violations, and
+  `storage-events.test.ts` asserts the 29-type closed set. `npm run verify` exits 0 with **1996**
+  tests (1995 pass, 1 `psql` skip, 0 fail), 191/191 files at or above 95 percent on all four
+  dimensions (150 at 100 percent; `storage-snapshot-schedules.ts` 100/100/100/100, `server.ts`
+  99.26/99.26/100/98.26), total lines 99.83 / statements 99.83 / functions 99.95 / branches 99.38
+  percent, lint 460 modules clean, layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** Schedules still lack an execution timeout for in-flight runs, retry
+  jitter/non-retryable error classification and in-place schedule editing, and the starting
+  deadline only applies to scheduled ticks driven by the local tick loop. Concurrency admission
+  remains process-local with no cross-node or cross-process run lock, no persistence of running
+  state and no recovery ledger for captures interrupted by a crash. Cross-node activity and job
+  ledger replication, KMS/HSM key custody, OIDC/SAML/SCIM directories, multi-stage approvals,
+  ticket/IM adapters, WAL archiving and point-in-time restore, protocol object-store
+  multipart/conditional PUT, zstd/CDC benchmarks, real-endpoint ablations, protocol E2E CI gates,
+  RIF entailment, G8 leaderboards and npm publication remain open.
+
 ## D-N8a corrections (snapshot schedule concurrency policies)
 
 - **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
