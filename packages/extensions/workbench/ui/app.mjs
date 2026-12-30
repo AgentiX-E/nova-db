@@ -3882,6 +3882,14 @@ const ledgerCommitShaEl = document.querySelector('#ledger-commit-sha');
 const ledgerCommitSizeEl = document.querySelector('#ledger-commit-size');
 const ledgerCommitGenerationEl = document.querySelector('#ledger-commit-generation');
 const ledgerCommitCreateEl = document.querySelector('#ledger-commit-create');
+const replicationRefreshEl = document.querySelector('#replication-refresh');
+const replicationStatusEl = document.querySelector('#replication-status');
+const replicationErrorEl = document.querySelector('#replication-error');
+const replicationSummaryEl = document.querySelector('#replication-summary');
+const replicationConflictsEl = document.querySelector('#replication-conflicts');
+const replicationResolveStatusEl = document.querySelector('#replication-resolve-status');
+const replicationResolutionsEl = document.querySelector('#replication-resolutions');
+const replicationRecordsBodyEl = document.querySelector('#replication-records-body');
 
 function appendTextCell(row, text) {
   const cell = document.createElement('td');
@@ -3936,6 +3944,168 @@ function renderRunsTable(runs) {
     return row;
   });
   runsBodyEl.replaceChildren(...rows);
+}
+
+function renderReplicationRecords(records) {
+  if (!Array.isArray(records) || records.length === 0) {
+    renderEmptyRow(replicationRecordsBodyEl, 7, 'No replicated records.');
+    return;
+  }
+  const rows = records.map((entry) => {
+    const row = document.createElement('tr');
+    appendTextCell(row, String(entry.target));
+    appendTextCell(row, String(entry.key));
+    appendTextCell(row, entry.deleted ? 'tombstone' : 'live');
+    appendTextCell(row, entry.sha256 === null ? '-' : String(entry.sha256));
+    appendTextCell(row, String(entry.size));
+    appendTextCell(row, String(entry.origin));
+    appendTextCell(row, String(entry.stamp));
+    return row;
+  });
+  replicationRecordsBodyEl.replaceChildren(...rows);
+}
+
+function renderReplicationConflicts(conflicts) {
+  if (!Array.isArray(conflicts) || conflicts.length === 0) {
+    const item = document.createElement('li');
+    item.textContent = 'No active conflicts.';
+    replicationConflictsEl.replaceChildren(item);
+    return;
+  }
+  const items = conflicts.map((conflict) => {
+    const item = document.createElement('li');
+    const description = document.createElement('p');
+    const winner = conflict.winner.deleted ? 'tombstone' : conflict.winner.sha256;
+    const loser = conflict.loser.deleted ? 'tombstone' : conflict.loser.sha256;
+    description.textContent = `${conflict.id} | ${conflict.target}/${conflict.key} | rule ${conflict.rule} | winner ${conflict.winner.origin} ${conflict.winner.stamp} ${winner} | loser ${conflict.loser.origin} ${conflict.loser.stamp} ${loser}`;
+    item.append(description);
+    for (const [decision, label] of [
+      ['winner', 'Keep winner'],
+      ['loser', 'Adopt loser'],
+    ]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = `${label} for ${conflict.id}`;
+      button.dataset.conflictId = String(conflict.id);
+      button.dataset.decision = decision;
+      item.append(button);
+    }
+    return item;
+  });
+  replicationConflictsEl.replaceChildren(...items);
+}
+
+function renderReplicationResolutions(resolutions) {
+  if (!Array.isArray(resolutions) || resolutions.length === 0) {
+    const item = document.createElement('li');
+    item.textContent = 'No resolutions recorded.';
+    replicationResolutionsEl.replaceChildren(item);
+    return;
+  }
+  const items = resolutions.map((entry) => {
+    const item = document.createElement('li');
+    item.textContent = `${entry.id} | ${entry.target}/${entry.key} | ${entry.decision} | ${entry.resolvedBy ?? 'unattributed'} | ${entry.resolvedAt}`;
+    return item;
+  });
+  replicationResolutionsEl.replaceChildren(...items);
+}
+
+let replicationLoadSequence = 0;
+
+async function loadReplication() {
+  const sequence = ++replicationLoadSequence;
+  const tenant = tenantEl.value.trim() || 'default';
+  const headers = { 'x-nova-tenant': tenant };
+  replicationErrorEl.hidden = true;
+  replicationErrorEl.textContent = '';
+  replicationStatusEl.dataset.state = 'loading';
+  replicationStatusEl.textContent = 'Loading replication...';
+  try {
+    const [recordsResponse, conflictsResponse, resolutionsResponse] = await Promise.all([
+      fetch('/cluster/replication/records?limit=50', { headers }),
+      fetch('/cluster/replication/conflicts?limit=50', { headers }),
+      fetch('/cluster/replication/resolutions?limit=50', { headers }),
+    ]);
+    const [recordsBody, conflictsBody, resolutionsBody] = await Promise.all([
+      readResponseBody(recordsResponse),
+      readResponseBody(conflictsResponse),
+      readResponseBody(resolutionsResponse),
+    ]);
+    if (sequence !== replicationLoadSequence) return;
+    if (
+      recordsResponse.status === 404 &&
+      recordsBody?.detail === 'cluster replication is not configured'
+    ) {
+      renderReplicationRecords([]);
+      renderReplicationConflicts([]);
+      renderReplicationResolutions([]);
+      replicationSummaryEl.textContent = '';
+      replicationStatusEl.dataset.state = 'idle';
+      replicationStatusEl.textContent = 'Cluster replication is not configured.';
+      return;
+    }
+    if (!recordsResponse.ok) {
+      throw responseError(
+        recordsResponse,
+        recordsBody,
+        `replication records failed with HTTP ${recordsResponse.status}`,
+      );
+    }
+    if (!conflictsResponse.ok) {
+      throw responseError(
+        conflictsResponse,
+        conflictsBody,
+        `replication conflicts failed with HTTP ${conflictsResponse.status}`,
+      );
+    }
+    if (!resolutionsResponse.ok) {
+      throw responseError(
+        resolutionsResponse,
+        resolutionsBody,
+        `replication resolutions failed with HTTP ${resolutionsResponse.status}`,
+      );
+    }
+    const records = recordsBody?.results ?? {};
+    const conflicts = conflictsBody?.results ?? {};
+    const resolutions = resolutionsBody?.results ?? {};
+    renderReplicationRecords(records.records);
+    renderReplicationConflicts(conflicts.conflicts);
+    renderReplicationResolutions(resolutions.resolutions);
+    replicationSummaryEl.textContent = `Replication observed: ${records.total ?? 0} record(s), ${conflicts.total ?? 0} active conflict(s), ${resolutions.total ?? 0} resolution(s).`;
+    replicationStatusEl.dataset.state = 'ready';
+    replicationStatusEl.textContent = 'Replication loaded.';
+  } catch (error) {
+    replicationStatusEl.dataset.state = 'error';
+    replicationStatusEl.textContent = 'Replication observation failed.';
+    replicationErrorEl.hidden = false;
+    replicationErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function resolveReplicationConflict(conflictId, decision) {
+  replicationErrorEl.hidden = true;
+  replicationErrorEl.textContent = '';
+  replicationResolveStatusEl.textContent = `Resolving ${conflictId} (${decision})...`;
+  try {
+    const tenant = tenantEl.value.trim() || 'default';
+    const principal = storagePrincipalEl.value.trim();
+    const headers = { 'content-type': 'application/json', 'x-nova-tenant': tenant };
+    if (principal.length > 0) headers['x-nova-principal'] = principal;
+    const response = await fetch(
+      `/cluster/replication/conflicts/${encodeURIComponent(conflictId)}/resolve`,
+      { method: 'POST', headers, body: JSON.stringify({ decision }) },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) {
+      throw responseError(response, body, `replication resolve failed with HTTP ${response.status}`);
+    }
+    await loadReplication();
+    replicationResolveStatusEl.textContent = `Recorded ${decision} for ${conflictId}.`;
+  } catch (error) {
+    replicationResolveStatusEl.textContent = 'Resolution failed.';
+    replicationErrorEl.hidden = false;
+    replicationErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
 }
 
 function renderLedgerTable(entries) {
@@ -4381,6 +4551,19 @@ ledgerHeadFormEl.addEventListener('submit', (event) => {
 ledgerCommitFormEl.addEventListener('submit', (event) => {
   void handleLedgerCommit(event);
 });
+replicationRefreshEl.addEventListener('click', () => {
+  void loadReplication();
+});
+replicationConflictsEl.addEventListener('click', (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const button = target.closest('button[data-conflict-id][data-decision]');
+  if (button === null) return;
+  const conflictId = button.dataset.conflictId;
+  const decision = button.dataset.decision;
+  if (conflictId === undefined || decision === undefined) return;
+  void resolveReplicationConflict(conflictId, decision);
+});
 
 loadManifest()
   .then(() => {
@@ -4397,3 +4580,4 @@ void loadStorage();
 void loadStorageActivityMetrics();
 void loadExtensions();
 void loadRuns();
+void loadReplication();

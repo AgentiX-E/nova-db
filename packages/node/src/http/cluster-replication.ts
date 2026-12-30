@@ -129,6 +129,12 @@ export const CLUSTER_REPLICATION_CONFLICT_QUERY_KEYS: ReadonlySet<string> = new 
   'limit',
 ]);
 
+/** Closed set of fields accepted by `POST /cluster/replication/conflicts/:id/resolve`. */
+export const CLUSTER_REPLICATION_RESOLVE_BODY_KEYS: ReadonlySet<string> = new Set(['decision']);
+
+/** Closed set of reviewer decisions accepted when resolving a conflict. */
+export const CLUSTER_REPLICATION_RESOLVE_DECISIONS = ['winner', 'loser'] as const;
+
 /** Default page size of register and conflict listings. */
 export const DEFAULT_CLUSTER_REPLICATION_LIST_LIMIT = 100;
 
@@ -140,6 +146,9 @@ export const DEFAULT_CLUSTER_REPLICATION_CONFLICT_LIMIT = 100;
 
 /** How a concurrent conflict was resolved. */
 export type ClusterReplicationConflictRule = 'stamp' | 'digest';
+
+/** Reviewer decision recorded for one conflict. */
+export type ClusterReplicationResolveDecision = (typeof CLUSTER_REPLICATION_RESOLVE_DECISIONS)[number];
 
 const UNSAFE_KEY_CHARACTERS = /[\u0000-\u001f\u007f\\]/;
 const RECORD_KEY_SEPARATOR = '\u0000';
@@ -183,6 +192,24 @@ export interface ClusterReplicationConflict {
   readonly rule: ClusterReplicationConflictRule;
   /** Resolution instant as an ISO-8601 UTC timestamp. */
   readonly at: string;
+}
+
+/** One audited human decision that settled a recorded conflict. */
+export interface ClusterReplicationResolution {
+  readonly id: string;
+  readonly target: string;
+  readonly key: string;
+  readonly winner: ClusterReplicationVersion;
+  readonly loser: ClusterReplicationVersion;
+  readonly rule: ClusterReplicationConflictRule;
+  /** Instant the conflict was recorded as an ISO-8601 UTC timestamp. */
+  readonly at: string;
+  /** Reviewer decision: keep the deterministic winner or adopt the loser payload. */
+  readonly decision: ClusterReplicationResolveDecision;
+  /** Principal that recorded the decision, or `null` when unattributed. */
+  readonly resolvedBy: string | null;
+  /** Instant the decision was recorded as an ISO-8601 UTC timestamp. */
+  readonly resolvedAt: string;
 }
 
 /** Configuration accepted under the `clusterReplication` server option. */
@@ -293,6 +320,31 @@ export interface ClusterReplicationConflictQuery {
 /** One page of conflicts, newest first. */
 export interface ClusterReplicationConflictResult {
   readonly conflicts: readonly ClusterReplicationConflict[];
+  readonly total: number;
+}
+
+/** Request resolved by `parseClusterReplicationResolveBody`. */
+export interface ClusterReplicationResolveRequest {
+  readonly decision: ClusterReplicationResolveDecision;
+}
+
+/** Result of recording a human decision for one conflict. */
+export interface ClusterReplicationResolveResult {
+  /** Audited resolution appended to the resolution log. */
+  readonly resolution: ClusterReplicationResolution;
+  /** Register entry stored for the conflict key after the decision, or `null` when absent. */
+  readonly record: ClusterReplicationRecord | null;
+  /** Total register entries retained after the decision. */
+  readonly records: number;
+  /** Total active conflicts retained after the decision. */
+  readonly conflicts: number;
+  /** Total resolutions retained after the decision. */
+  readonly resolutions: number;
+}
+
+/** One page of resolutions, newest first. */
+export interface ClusterReplicationResolutionResult {
+  readonly resolutions: readonly ClusterReplicationResolution[];
   readonly total: number;
 }
 
@@ -617,6 +669,64 @@ function parseConflictValue(raw: unknown, nextConflictSeq: number): ClusterRepli
   });
 }
 
+function parseResolutionValue(
+  raw: unknown,
+  nextConflictSeq: number,
+): ClusterReplicationResolution | null {
+  if (!isPlainObject(raw)) return null;
+  const id = raw['id'];
+  if (typeof id !== 'string' || !CLUSTER_REPLICATION_CONFLICT_ID_PATTERN.test(id)) return null;
+  if (Number(id.slice(1)) >= nextConflictSeq) return null;
+  const target = raw['target'];
+  if (typeof target !== 'string' || !CLUSTER_REPLICATION_TARGET_PATTERN.test(target)) return null;
+  const key = raw['key'];
+  if (typeof key !== 'string' || !isValidKey(key)) return null;
+  const winner = parseVersionValue(raw['winner']);
+  if (winner === null) return null;
+  const loser = parseVersionValue(raw['loser']);
+  if (loser === null) return null;
+  const rule = raw['rule'];
+  if (rule !== 'stamp' && rule !== 'digest') return null;
+  const at = raw['at'];
+  if (typeof at !== 'string' || Number.isNaN(Date.parse(at))) return null;
+  const decision = raw['decision'];
+  if (decision !== 'winner' && decision !== 'loser') return null;
+  const resolvedBy = raw['resolvedBy'];
+  if (resolvedBy !== null && typeof resolvedBy !== 'string') return null;
+  const resolvedAt = raw['resolvedAt'];
+  if (typeof resolvedAt !== 'string' || Number.isNaN(Date.parse(resolvedAt))) return null;
+  return Object.freeze({
+    id,
+    target,
+    key,
+    winner,
+    loser,
+    rule,
+    at: new Date(Date.parse(at)).toISOString(),
+    decision,
+    resolvedBy,
+    resolvedAt: new Date(Date.parse(resolvedAt)).toISOString(),
+  });
+}
+
+/** Parse and validate the body of `POST /cluster/replication/conflicts/:id/resolve`. */
+export function parseClusterReplicationResolveBody(body: unknown): ClusterReplicationResolveRequest {
+  const request = assertBodyObject(body, CLUSTER_REPLICATION_RESOLVE_BODY_KEYS);
+  const decision = request['decision'];
+  if (decision !== 'winner' && decision !== 'loser') {
+    throw new NovaError('E_VALIDATION_FAILED', 'body.decision must be winner or loser');
+  }
+  return Object.freeze({ decision });
+}
+
+/** Validate one conflict identifier taken from a route path. */
+export function parseClusterReplicationConflictId(value: unknown): string {
+  if (typeof value !== 'string' || !CLUSTER_REPLICATION_CONFLICT_ID_PATTERN.test(value)) {
+    throw new NovaError('E_VALIDATION_FAILED', 'conflict id must match c<number>');
+  }
+  return value;
+}
+
 /** Parse one replicated register entry or throw `E_VALIDATION_FAILED`. */
 export function parseClusterReplicationRecord(raw: unknown): ClusterReplicationRecord {
   return parseRecordValue(raw, 'record');
@@ -867,6 +977,7 @@ export class ClusterReplicationLedger {
   readonly #now: () => number;
   #records: Map<string, ClusterReplicationRecord> = new Map();
   #conflicts: ClusterReplicationConflict[] = [];
+  #resolutions: ClusterReplicationResolution[] = [];
   #nextConflictSeq = 1;
   #writeSequence = 0;
 
@@ -967,6 +1078,109 @@ export class ClusterReplicationLedger {
     });
   }
 
+  /**
+   * Record a human decision for one active conflict. `winner` keeps the
+   * deterministic winner and audits the acknowledgement; `loser` adopts the
+   * loser payload as a fresh local version stamped above the stored winner so
+   * it causally overwrites the register entry on this and every later merge.
+   * The conflict leaves the active list and is appended to the bounded
+   * resolution log in the same atomic state transition.
+   */
+  resolve(
+    id: string,
+    decision: ClusterReplicationResolveDecision,
+    actor?: string,
+  ): ClusterReplicationResolveResult {
+    const conflict = this.#conflicts.find((candidate) => candidate.id === id);
+    if (conflict === undefined) {
+      throw new NovaError('E_NOT_FOUND', `cluster replication conflict ${id} is not registered`);
+    }
+    let nextRecords = this.#records;
+    let record = nextRecords.get(recordKey(conflict.target, conflict.key)) ?? null;
+    if (decision === 'loser') {
+      this.#advanceClockPast(record === null ? conflict.winner.stamp : record.stamp);
+      const floor = this.#clock.read();
+      const stamp = this.#clock.now();
+      record = Object.freeze({
+        target: conflict.target,
+        key: conflict.key,
+        sha256: conflict.loser.sha256,
+        size: conflict.loser.size,
+        deleted: conflict.loser.deleted,
+        origin: this.#nodeId,
+        stamp: formatClusterClockStamp(stamp),
+        floor: formatClusterClockStamp(floor),
+      });
+      nextRecords = new Map(nextRecords);
+      nextRecords.set(recordKey(conflict.target, conflict.key), record);
+      nextRecords = this.#boundRecords(nextRecords);
+    }
+    const resolvedAt = new Date(this.#requireNowMs()).toISOString();
+    const resolution: ClusterReplicationResolution = Object.freeze({
+      id: conflict.id,
+      target: conflict.target,
+      key: conflict.key,
+      winner: conflict.winner,
+      loser: conflict.loser,
+      rule: conflict.rule,
+      at: conflict.at,
+      decision,
+      resolvedBy: actor === undefined || actor.length === 0 ? null : actor,
+      resolvedAt,
+    });
+    const nextConflicts = this.#conflicts.filter((candidate) => candidate.id !== id);
+    const nextResolutions = [...this.#resolutions, resolution].slice(-this.#conflictCapacity);
+    this.#persist(nextRecords, nextConflicts, nextResolutions, this.#nextConflictSeq);
+    this.#records = nextRecords;
+    this.#conflicts = nextConflicts;
+    this.#resolutions = nextResolutions;
+    return Object.freeze({
+      resolution,
+      record,
+      records: nextRecords.size,
+      conflicts: nextConflicts.length,
+      resolutions: nextResolutions.length,
+    });
+  }
+
+  /** List audited resolutions newest first, filtered by target and key. */
+  resolutions(options: ClusterReplicationConflictQuery): ClusterReplicationResolutionResult {
+    const matched: ClusterReplicationResolution[] = [];
+    for (const resolution of this.#resolutions) {
+      if (options.target !== null && resolution.target !== options.target) continue;
+      if (options.key !== null && resolution.key !== options.key) continue;
+      matched.push(resolution);
+    }
+    matched.reverse();
+    return Object.freeze({
+      resolutions: Object.freeze(matched.slice(0, options.limit)),
+      total: matched.length,
+    });
+  }
+
+  #advanceClockPast(stamp: string): void {
+    const target = stampOf(stamp);
+    if (compareClusterClockStamps(target, this.#clock.read()) > 0) {
+      this.#clock.observe(target);
+    }
+  }
+
+  #boundRecords(
+    records: Map<string, ClusterReplicationRecord>,
+  ): Map<string, ClusterReplicationRecord> {
+    if (records.size <= this.#capacity) return records;
+    const ranked = [...records.values()].sort(compareEvictionOrder);
+    const kept = ranked.slice(ranked.length - this.#capacity);
+    return new Map(kept.map((record) => [recordKey(record.target, record.key), record]));
+  }
+
+  #boundConflicts(
+    conflicts: ClusterReplicationConflict[],
+  ): ClusterReplicationConflict[] {
+    if (conflicts.length <= this.#conflictCapacity) return conflicts;
+    return conflicts.slice(conflicts.length - this.#conflictCapacity);
+  }
+
   #ingest(
     incoming: readonly ClusterReplicationRecord[],
     observe: readonly ClusterReplicationRecord[] | null,
@@ -1002,16 +1216,8 @@ export class ClusterReplicationLedger {
         }
       }
     }
-    let finalRecords = nextRecords;
-    if (finalRecords.size > this.#capacity) {
-      const ranked = [...finalRecords.values()].sort(compareEvictionOrder);
-      const kept = ranked.slice(ranked.length - this.#capacity);
-      finalRecords = new Map(kept.map((record) => [recordKey(record.target, record.key), record]));
-    }
-    let finalConflicts = nextConflicts;
-    if (finalConflicts.length > this.#conflictCapacity) {
-      finalConflicts = finalConflicts.slice(finalConflicts.length - this.#conflictCapacity);
-    }
+    const finalRecords = this.#boundRecords(nextRecords);
+    const finalConflicts = this.#boundConflicts(nextConflicts);
     if (applied > 0 || created.length > 0) {
       if (observe !== null) {
         const top = highestStamp(observe);
@@ -1019,7 +1225,7 @@ export class ClusterReplicationLedger {
           this.#clock.observe(top);
         }
       }
-      this.#persist(finalRecords, finalConflicts, nextSeq);
+      this.#persist(finalRecords, finalConflicts, this.#resolutions, nextSeq);
       this.#records = finalRecords;
       this.#conflicts = finalConflicts;
       this.#nextConflictSeq = nextSeq;
@@ -1086,11 +1292,37 @@ export class ClusterReplicationLedger {
       conflicts.sort(
         (left, right) => Number(left.id.slice(1)) - Number(right.id.slice(1)),
       );
+      const rawResolutions = raw['resolutions'];
+      const resolutions: ClusterReplicationResolution[] = [];
+      if (rawResolutions !== undefined) {
+        if (!Array.isArray(rawResolutions) || rawResolutions.length > this.#conflictCapacity) {
+          return;
+        }
+        const resolutionIds = new Set<string>();
+        for (const item of rawResolutions) {
+          const resolution = parseResolutionValue(item, nextConflictSeq);
+          if (
+            resolution === null ||
+            resolutionIds.has(resolution.id) ||
+            conflictIds.has(resolution.id)
+          ) {
+            return;
+          }
+          resolutionIds.add(resolution.id);
+          resolutions.push(resolution);
+        }
+        resolutions.sort((left, right) => {
+          const timeOrder = Date.parse(left.resolvedAt) - Date.parse(right.resolvedAt);
+          if (timeOrder !== 0) return timeOrder;
+          return Number(left.id.slice(1)) - Number(right.id.slice(1));
+        });
+      }
       const sortedRecords = [...records.values()].sort(compareRecordIdentity);
       const next = new Map<string, ClusterReplicationRecord>();
       for (const record of sortedRecords) next.set(recordKey(record.target, record.key), record);
       this.#records = next;
       this.#conflicts = conflicts;
+      this.#resolutions = resolutions;
       this.#nextConflictSeq = nextConflictSeq;
     } catch {
       // A damaged or unreadable document starts an empty register.
@@ -1100,6 +1332,7 @@ export class ClusterReplicationLedger {
   #persist(
     records: Map<string, ClusterReplicationRecord>,
     conflicts: readonly ClusterReplicationConflict[],
+    resolutions: readonly ClusterReplicationResolution[],
     nextConflictSeq: number,
   ): void {
     const file = this.#stateFile;
@@ -1142,6 +1375,30 @@ export class ClusterReplicationLedger {
           },
           rule: conflict.rule,
           at: conflict.at,
+        })),
+        resolutions: resolutions.map((resolution) => ({
+          id: resolution.id,
+          target: resolution.target,
+          key: resolution.key,
+          winner: {
+            origin: resolution.winner.origin,
+            stamp: resolution.winner.stamp,
+            sha256: resolution.winner.sha256,
+            size: resolution.winner.size,
+            deleted: resolution.winner.deleted,
+          },
+          loser: {
+            origin: resolution.loser.origin,
+            stamp: resolution.loser.stamp,
+            sha256: resolution.loser.sha256,
+            size: resolution.loser.size,
+            deleted: resolution.loser.deleted,
+          },
+          rule: resolution.rule,
+          at: resolution.at,
+          decision: resolution.decision,
+          resolvedBy: resolution.resolvedBy,
+          resolvedAt: resolution.resolvedAt,
         })),
       };
       writeFileSync(temporary, `${JSON.stringify(document)}\n`, {

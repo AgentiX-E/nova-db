@@ -26,6 +26,8 @@ import {
   CLUSTER_REPLICATION_MERGE_BODY_KEYS,
   CLUSTER_REPLICATION_OPTION_KEYS,
   CLUSTER_REPLICATION_RECORD_KEYS,
+  CLUSTER_REPLICATION_RESOLVE_BODY_KEYS,
+  CLUSTER_REPLICATION_RESOLVE_DECISIONS,
   CLUSTER_REPLICATION_SCHEMA,
   CLUSTER_REPLICATION_SHA256_PATTERN,
   CLUSTER_REPLICATION_TARGET_PATTERN,
@@ -41,11 +43,13 @@ import {
   MAX_CLUSTER_REPLICATION_MERGE_RECORDS,
   MIN_CLUSTER_REPLICATION_CAPACITY,
   MIN_CLUSTER_REPLICATION_CONFLICT_CAPACITY,
+  parseClusterReplicationConflictId,
   parseClusterReplicationConflictQuery,
   parseClusterReplicationListQuery,
   parseClusterReplicationMergeBody,
   parseClusterReplicationOptions,
   parseClusterReplicationRecord,
+  parseClusterReplicationResolveBody,
   parseClusterReplicationWriteBody,
   type ClusterReplicationLedgerOptions,
   type ClusterReplicationOptions,
@@ -79,6 +83,14 @@ function assertStateFailed(fn: () => unknown): void {
   assert.throws(fn, (error: unknown) => {
     assert.ok(error instanceof NovaError);
     assert.equal(error.code, 'E_CLUSTER_REPLICATION_STATE_FAILED');
+    return true;
+  });
+}
+
+function assertNotFound(fn: () => unknown): void {
+  assert.throws(fn, (error: unknown) => {
+    assert.ok(error instanceof NovaError);
+    assert.equal(error.code, 'E_NOT_FOUND');
     return true;
   });
 }
@@ -1820,6 +1832,651 @@ test('cluster replication serves bidirectional merge and conflicts across two no
     await defaultNode.close();
     await nodeA.close();
     await nodeB.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cluster replication records audited reviewer decisions and applies adopted payloads', () => {
+  assert.deepEqual([...CLUSTER_REPLICATION_RESOLVE_BODY_KEYS], ['decision']);
+  assert.deepEqual([...CLUSTER_REPLICATION_RESOLVE_DECISIONS], ['winner', 'loser']);
+  assert.equal(parseClusterReplicationConflictId('c12'), 'c12');
+  for (const bad of [undefined, null, 17, '', 'c0', 'c01', 'x1', 'c1x', 'c1 ']) {
+    assertValidation(() => parseClusterReplicationConflictId(bad), /conflict id/);
+  }
+  assert.deepEqual(parseClusterReplicationResolveBody({ decision: 'winner' }), { decision: 'winner' });
+  assert.deepEqual(parseClusterReplicationResolveBody({ decision: 'loser' }), { decision: 'loser' });
+  for (const body of [
+    null,
+    [],
+    {},
+    { decision: 'keep' },
+    { decision: 1 },
+    { decision: 'winner', extra: 1 },
+  ]) {
+    assertValidation(() => parseClusterReplicationResolveBody(body));
+  }
+
+  const root = mkdtempSync(join(tmpdir(), 'nova-cluster-replication-resolve-'));
+  try {
+    const replicateNow = (): number => BASE_MS + 5;
+    const ledger = makeLedger(root, 'node-a', {
+      replicationNow: replicateNow,
+      conflictCapacity: 2,
+    });
+    assert.equal(
+      ledger.write({ target: 'bucket', key: 'obj', sha256: H1, size: 10, deleted: false }).record
+        .stamp,
+      `${BASE_MS}-1-node-a`,
+    );
+    const remote = record({
+      origin: 'node-b',
+      stamp: `${BASE_MS}-1-node-b`,
+      floor: `${BASE_MS}-0-node-b`,
+      sha256: H2,
+      size: 20,
+    });
+    assert.deepEqual(ledger.merge({ peerId: 'node-b', records: [remote] }).conflicts, ['c1']);
+    assertNotFound(() => ledger.resolve('c9', 'winner'));
+
+    const kept = ledger.resolve('c1', 'winner');
+    assert.deepEqual(kept.resolution, {
+      id: 'c1',
+      target: 'bucket',
+      key: 'obj',
+      winner: {
+        origin: 'node-b',
+        stamp: `${BASE_MS}-1-node-b`,
+        sha256: H2,
+        size: 20,
+        deleted: false,
+      },
+      loser: {
+        origin: 'node-a',
+        stamp: `${BASE_MS}-1-node-a`,
+        sha256: H1,
+        size: 10,
+        deleted: false,
+      },
+      rule: 'stamp',
+      at: new Date(BASE_MS + 5).toISOString(),
+      decision: 'winner',
+      resolvedBy: null,
+      resolvedAt: new Date(BASE_MS + 5).toISOString(),
+    });
+    assert.equal(kept.record?.origin, 'node-b');
+    assert.equal(kept.records, 1);
+    assert.equal(kept.conflicts, 0);
+    assert.equal(kept.resolutions, 1);
+    assert.deepEqual(ledger.conflicts({ target: null, key: null, limit: 100 }), {
+      conflicts: [],
+      total: 0,
+    });
+    assert.deepEqual(ledger.resolutions({ target: 'bucket', key: 'obj', limit: 100 }), {
+      resolutions: [kept.resolution],
+      total: 1,
+    });
+    assert.deepEqual(ledger.resolutions({ target: 'other', key: null, limit: 100 }), {
+      resolutions: [],
+      total: 0,
+    });
+    assert.deepEqual(ledger.resolutions({ target: null, key: 'other', limit: 100 }), {
+      resolutions: [],
+      total: 0,
+    });
+    assert.equal(ledger.resolutions({ target: null, key: null, limit: 100 }).total, 1);
+    assertNotFound(() => ledger.resolve('c1', 'winner'));
+
+    // A later local write observes the merged stamp, then a concurrent remote
+    // write reopens the conflict; adopting the loser writes a causal successor.
+    const secondLocal = ledger.write({
+      target: 'bucket',
+      key: 'k2',
+      sha256: H3,
+      size: 30,
+      deleted: false,
+    });
+    assert.equal(secondLocal.record.floor, `${BASE_MS}-2-node-a`);
+    assert.equal(secondLocal.record.stamp, `${BASE_MS}-3-node-a`);
+    const remoteTwo = record({
+      target: 'bucket',
+      key: 'k2',
+      origin: 'node-b',
+      stamp: `${BASE_MS}-3-node-b`,
+      floor: `${BASE_MS}-0-node-b`,
+      sha256: H4,
+      size: 40,
+    });
+    assert.deepEqual(ledger.merge({ peerId: 'node-b', records: [remoteTwo] }).conflicts, ['c2']);
+    const adopted = ledger.resolve('c2', 'loser', 'reviewer@example');
+    assert.equal(adopted.resolution.decision, 'loser');
+    assert.equal(adopted.resolution.resolvedBy, 'reviewer@example');
+    assert.equal(adopted.resolution.winner.origin, 'node-b');
+    assert.equal(adopted.resolution.loser.sha256, H3);
+    assert.equal(adopted.resolution.rule, 'stamp');
+    assert.equal(adopted.record?.origin, 'node-a');
+    assert.equal(adopted.record?.sha256, H3);
+    assert.equal(adopted.record?.size, 30);
+    assert.equal(adopted.record?.deleted, false);
+    assert.equal(adopted.record?.floor, `${BASE_MS}-4-node-a`);
+    assert.equal(adopted.record?.stamp, `${BASE_MS}-5-node-a`);
+    assert.equal(adopted.records, 2);
+    assert.equal(adopted.conflicts, 0);
+    assert.equal(adopted.resolutions, 2);
+    const listed = ledger.resolutions({ target: null, key: null, limit: 1 });
+    assert.equal(listed.total, 2);
+    assert.deepEqual(
+      listed.resolutions.map((entry) => entry.id),
+      ['c2'],
+    );
+
+    // An empty principal is unattributed; the resolution log stays bounded.
+    ledger.write({ target: 'bucket', key: 'k3', sha256: H1, size: 1, deleted: false });
+    assert.deepEqual(
+      ledger.merge({
+        peerId: 'node-b',
+        records: [
+          record({
+            target: 'bucket',
+            key: 'k3',
+            origin: 'node-b',
+            stamp: `${BASE_MS}-6-node-b`,
+            floor: `${BASE_MS}-0-node-b`,
+            sha256: H2,
+            size: 2,
+          }),
+        ],
+      }).conflicts,
+      ['c3'],
+    );
+    const blankActor = ledger.resolve('c3', 'winner', '');
+    assert.equal(blankActor.resolution.resolvedBy, null);
+    assert.deepEqual(
+      ledger
+        .resolutions({ target: null, key: null, limit: 10 })
+        .resolutions.map((entry) => entry.id),
+      ['c3', 'c2'],
+    );
+
+    // A failed resolution write leaves the active conflict and log untouched.
+    ledger.write({ target: 'bucket', key: 'k4', sha256: H1, size: 1, deleted: false });
+    assert.deepEqual(
+      ledger.merge({
+        peerId: 'node-b',
+        records: [
+          record({
+            target: 'bucket',
+            key: 'k4',
+            origin: 'node-b',
+            stamp: `${BASE_MS}-8-node-b`,
+            floor: `${BASE_MS}-0-node-b`,
+            sha256: H2,
+            size: 2,
+          }),
+        ],
+      }).conflicts,
+      ['c4'],
+    );
+    const stateFile = join(root, CLUSTER_REPLICATION_FILE);
+    rmSync(stateFile);
+    mkdirSync(stateFile);
+    assertStateFailed(() => ledger.resolve('c4', 'winner'));
+    assert.deepEqual(
+      ledger
+        .conflicts({ target: null, key: null, limit: 10 })
+        .conflicts.map((conflict) => conflict.id),
+      ['c4'],
+    );
+    assert.equal(ledger.resolutions({ target: null, key: null, limit: 10 }).total, 2);
+    rmSync(stateFile, { recursive: true });
+    assert.equal(ledger.resolve('c4', 'winner').resolutions, 2);
+
+    // A fresh clock below the persisted winner is advanced before the loser
+    // version is stamped, so the adopted payload dominates causally.
+    const reloadRoot = join(root, 'reload');
+    mkdirSync(reloadRoot, { recursive: true });
+    const writer = makeLedger(reloadRoot, 'node-a', {
+      replicationNow: replicateNow,
+      capacity: 2,
+      conflictCapacity: 2,
+    });
+    writer.write({ target: 'bucket', key: 'stale', sha256: H1, size: 1, deleted: false });
+    assert.deepEqual(
+      writer.merge({
+        peerId: 'node-b',
+        records: [
+          record({
+            target: 'bucket',
+            key: 'stale',
+            origin: 'node-b',
+            stamp: `${BASE_MS}-9-node-b`,
+            floor: `${BASE_MS}-0-node-b`,
+            sha256: H2,
+            size: 2,
+          }),
+        ],
+      }).conflicts,
+      ['c1'],
+    );
+    const fresh = makeLedger(reloadRoot, 'node-a', {
+      replicationNow: replicateNow,
+      capacity: 2,
+      conflictCapacity: 2,
+    });
+    assert.equal(fresh.export().records[0]!.stamp, `${BASE_MS}-9-node-b`);
+    const adoptedFresh = fresh.resolve('c1', 'loser');
+    assert.equal(adoptedFresh.record?.floor, `${BASE_MS}-10-node-a`);
+    assert.equal(adoptedFresh.record?.stamp, `${BASE_MS}-11-node-a`);
+
+    // Adopting the loser of an evicted key revives it and re-applies the bound.
+    const evictRoot = join(root, 'evict');
+    mkdirSync(evictRoot, { recursive: true });
+    const tiny = makeLedger(evictRoot, 'node-a', {
+      replicationNow: replicateNow,
+      capacity: 1,
+      conflictCapacity: 1,
+    });
+    tiny.write({ target: 'bucket', key: 'kept1', sha256: H1, size: 1, deleted: false });
+    assert.deepEqual(
+      tiny.merge({
+        peerId: 'node-b',
+        records: [
+          record({
+            target: 'bucket',
+            key: 'kept1',
+            origin: 'node-b',
+            stamp: `${BASE_MS}-1-node-b`,
+            floor: `${BASE_MS}-0-node-b`,
+            sha256: H2,
+            size: 2,
+          }),
+        ],
+      }).conflicts,
+      ['c1'],
+    );
+    tiny.write({ target: 'bucket', key: 'other', sha256: H3, size: 3, deleted: false });
+    assert.equal(tiny.export().records[0]!.key, 'other');
+    const revived = tiny.resolve('c1', 'loser');
+    assert.equal(revived.record?.key, 'kept1');
+    assert.equal(revived.record?.sha256, H1);
+    assert.equal(revived.record?.origin, 'node-a');
+    assert.equal(revived.records, 1);
+    assert.equal(tiny.export().records[0]!.key, 'kept1');
+    assert.equal(revived.resolutions, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cluster replication serves reviewer resolution and audit over HTTP across two nodes', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'nova-cluster-replication-resolve-http-'));
+  const clockNow = (): number => BASE_MS;
+  const replicationNow = (): number => BASE_MS + 9;
+  const unconfigured = await startNode(join(root, 'unconfigured'), {
+    clusterClock: { nodeId: 'node-u', now: clockNow },
+  });
+  const nodeA = await startNode(join(root, 'a'), {
+    clusterClock: { nodeId: 'node-a', now: clockNow },
+    clusterReplication: { capacity: 8, conflictCapacity: 4, now: replicationNow },
+  });
+  const nodeB = await startNode(join(root, 'b'), {
+    clusterClock: { nodeId: 'node-b', now: clockNow },
+    clusterReplication: { capacity: 8, conflictCapacity: 4, now: replicationNow },
+  });
+  try {
+    for (const [method, path] of [
+      ['POST', '/cluster/replication/conflicts/c1/resolve'],
+      ['GET', '/cluster/replication/resolutions'],
+    ] as const) {
+      const result = await call(
+        unconfigured.base,
+        method,
+        path,
+        method === 'GET' ? undefined : { decision: 'winner' },
+      );
+      assertProblem(result, 404, 'E_NOT_FOUND');
+      assert.ok(JSON.stringify(result.json).includes('cluster replication is not configured'));
+    }
+
+    assert.equal(
+      (await call(nodeA.base, 'POST', '/cluster/replication/records', {
+        target: 'bucket',
+        key: 'obj',
+        sha256: H1,
+        size: 10,
+      })).status,
+      201,
+    );
+    assert.equal(
+      (await call(nodeB.base, 'POST', '/cluster/replication/records', {
+        target: 'bucket',
+        key: 'obj',
+        sha256: H2,
+        size: 20,
+      })).status,
+      201,
+    );
+    const exportB = resultsOf(assertOk(await call(nodeB.base, 'GET', '/cluster/replication/export')));
+    const mergedA = resultsOf(
+      assertOk(
+        await call(nodeA.base, 'POST', '/cluster/replication/merge', {
+          peerId: 'node-b',
+          records: exportB['records'],
+        }),
+      ),
+    );
+    assert.deepEqual(mergedA['conflicts'], ['c1']);
+
+    for (const body of [
+      null,
+      [],
+      {},
+      { decision: 'keep' },
+      { decision: 'winner', extra: 1 },
+    ]) {
+      assertProblem(
+        await call(nodeA.base, 'POST', '/cluster/replication/conflicts/c1/resolve', body),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+    }
+    for (const path of [
+      '/cluster/replication/conflicts/c0/resolve',
+      '/cluster/replication/conflicts/x1/resolve',
+    ]) {
+      assertProblem(
+        await call(nodeA.base, 'POST', path, { decision: 'winner' }),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+    }
+    assertProblem(
+      await call(nodeA.base, 'POST', '/cluster/replication/conflicts/c1/resolve?extra=1', {
+        decision: 'winner',
+      }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(nodeA.base, 'POST', '/cluster/replication/conflicts/c9/resolve', {
+        decision: 'winner',
+      }),
+      404,
+      'E_NOT_FOUND',
+    );
+    assert.equal(
+      resultsOf(assertOk(await call(nodeA.base, 'GET', '/cluster/replication/conflicts')))['total'],
+      1,
+    );
+
+    const resolvedResults = resultsOf(
+      assertOk(
+        await call(nodeA.base, 'POST', '/cluster/replication/conflicts/c1/resolve', {
+          decision: 'winner',
+        }),
+      ),
+    );
+    const resolution = resolvedResults['resolution'] as Record<string, unknown>;
+    assert.equal(resolution['id'], 'c1');
+    assert.equal(resolution['decision'], 'winner');
+    assert.equal(resolution['resolvedBy'], 'root@platform');
+    assert.equal(resolution['resolvedAt'], new Date(BASE_MS + 9).toISOString());
+    assert.equal((resolvedResults['record'] as Record<string, unknown>)['sha256'], H2);
+    assert.equal(resolvedResults['conflicts'], 0);
+    assert.equal(resolvedResults['resolutions'], 1);
+    assert.equal(
+      resultsOf(assertOk(await call(nodeA.base, 'GET', '/cluster/replication/conflicts')))['total'],
+      0,
+    );
+    const audit = resultsOf(assertOk(await call(nodeA.base, 'GET', '/cluster/replication/resolutions')));
+    assert.equal(audit['total'], 1);
+    assert.deepEqual(
+      (audit['resolutions'] as Record<string, unknown>[]).map((entry) => entry['id']),
+      ['c1'],
+    );
+    assertProblem(
+      await call(nodeA.base, 'GET', '/cluster/replication/resolutions?extra=1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+
+    // A second concurrent key is settled by adopting the loser payload; the
+    // peer converges on that payload after a merge without a new conflict.
+    assert.equal(
+      (await call(nodeA.base, 'POST', '/cluster/replication/records', {
+        target: 'bucket',
+        key: 'obj2',
+        sha256: H3,
+        size: 30,
+      })).status,
+      201,
+    );
+    assert.equal(
+      (await call(nodeB.base, 'POST', '/cluster/replication/records', {
+        target: 'bucket',
+        key: 'obj2',
+        sha256: H4,
+        size: 40,
+      })).status,
+      201,
+    );
+    const exportBTwo = resultsOf(
+      assertOk(await call(nodeB.base, 'GET', '/cluster/replication/export')),
+    );
+    const mergedTwo = resultsOf(
+      assertOk(
+        await call(nodeA.base, 'POST', '/cluster/replication/merge', {
+          peerId: 'node-b',
+          records: exportBTwo['records'],
+        }),
+      ),
+    );
+    assert.deepEqual(mergedTwo['conflicts'], ['c2']);
+    const adoptedResults = resultsOf(
+      assertOk(
+        await call(nodeA.base, 'POST', '/cluster/replication/conflicts/c2/resolve', {
+          decision: 'loser',
+        }),
+      ),
+    );
+    const adoptedRecord = adoptedResults['record'] as Record<string, unknown>;
+    assert.equal(adoptedRecord['origin'], 'node-a');
+    assert.equal(adoptedRecord['sha256'], H4);
+    assert.equal(adoptedRecord['size'], 40);
+    assert.equal((adoptedResults['resolution'] as Record<string, unknown>)['decision'], 'loser');
+
+    const exportA = resultsOf(assertOk(await call(nodeA.base, 'GET', '/cluster/replication/export')));
+    const mergedB = resultsOf(
+      assertOk(
+        await call(nodeB.base, 'POST', '/cluster/replication/merge', {
+          peerId: 'node-a',
+          records: exportA['records'],
+        }),
+      ),
+    );
+    assert.deepEqual(mergedB['conflicts'], []);
+    const listedB = resultsOf(
+      assertOk(await call(nodeB.base, 'GET', '/cluster/replication/records?target=bucket')),
+    );
+    const obj2OnB = (listedB['records'] as Record<string, unknown>[]).find(
+      (entry) => entry['key'] === 'obj2',
+    );
+    assert.equal(obj2OnB?.['sha256'], H4);
+    const exportBThree = resultsOf(
+      assertOk(await call(nodeB.base, 'GET', '/cluster/replication/export')),
+    );
+    const mergedAgain = resultsOf(
+      assertOk(
+        await call(nodeA.base, 'POST', '/cluster/replication/merge', {
+          peerId: 'node-b',
+          records: exportBThree['records'],
+        }),
+      ),
+    );
+    assert.deepEqual(mergedAgain['conflicts'], []);
+    const auditFinal = resultsOf(
+      assertOk(await call(nodeA.base, 'GET', '/cluster/replication/resolutions?target=bucket')),
+    );
+    assert.equal(auditFinal['total'], 2);
+    assert.deepEqual(
+      (auditFinal['resolutions'] as Record<string, unknown>[]).map((entry) => entry.id),
+      ['c2', 'c1'],
+    );
+  } finally {
+    await unconfigured.close();
+    await nodeA.close();
+    await nodeB.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cluster replication validates and reloads resolution audit documents', () => {
+  const root = mkdtempSync(join(tmpdir(), 'nova-cluster-replication-audit-'));
+  try {
+    const stateFile = join(root, CLUSTER_REPLICATION_FILE);
+    const ledger = makeLedger(null, 'node-p', {
+      stateFile,
+      conflictCapacity: 2,
+      replicationNow: (): number => BASE_MS + 5,
+    });
+    ledger.write({ target: 'bucket', key: 'p1', sha256: H1, size: 9, deleted: false });
+    assert.deepEqual(
+      ledger.merge({
+        peerId: 'node-q',
+        records: [
+          record({
+            key: 'p1',
+            sha256: H2,
+            size: 4,
+            origin: 'node-q',
+            stamp: `${BASE_MS}-9-node-q`,
+            floor: `${BASE_MS}-0-node-q`,
+          }),
+        ],
+      }).conflicts,
+      ['c1'],
+    );
+    const resolved = ledger.resolve('c1', 'winner', 'reviewer@example');
+    const doc = JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(doc['resolutions'], [resolved.resolution]);
+
+    const reloaded = makeLedger(null, 'node-p', { stateFile, conflictCapacity: 2 });
+    assert.deepEqual(reloaded.resolutions({ target: null, key: null, limit: 10 }), {
+      resolutions: [resolved.resolution],
+      total: 1,
+    });
+    assert.equal(reloaded.export().records[0]!.sha256, H2);
+    assert.equal(reloaded.conflicts({ target: null, key: null, limit: 10 }).total, 0);
+
+    const versionP = {
+      origin: 'node-p',
+      stamp: `${BASE_MS}-1-node-p`,
+      sha256: H1,
+      size: 9,
+      deleted: false,
+    };
+    const versionQ = {
+      origin: 'node-q',
+      stamp: `${BASE_MS}-9-node-q`,
+      sha256: H2,
+      size: 4,
+      deleted: false,
+    };
+    const entryOne = {
+      id: 'c1',
+      target: 'bucket',
+      key: 'p1',
+      winner: versionQ,
+      loser: versionP,
+      rule: 'digest',
+      at: new Date(BASE_MS).toISOString(),
+      decision: 'loser',
+      resolvedBy: null,
+      resolvedAt: new Date(BASE_MS + 1_000).toISOString(),
+    };
+    const entryTwo = {
+      id: 'c2',
+      target: 'bucket',
+      key: 'p2',
+      winner: versionP,
+      loser: versionQ,
+      rule: 'stamp',
+      at: new Date(BASE_MS).toISOString(),
+      decision: 'winner',
+      resolvedBy: 'reviewer',
+      resolvedAt: new Date(BASE_MS + 2_000).toISOString(),
+    };
+    const validDocument = {
+      schema: CLUSTER_REPLICATION_SCHEMA,
+      nodeId: 'node-p',
+      nextConflictSeq: 3,
+      records: [],
+      conflicts: [],
+      resolutions: [entryTwo, entryOne],
+    };
+    writeFileSync(stateFile, JSON.stringify(validDocument));
+    const ordered = makeLedger(null, 'node-p', { stateFile, conflictCapacity: 2 });
+    assert.deepEqual(ordered.resolutions({ target: null, key: null, limit: 10 }), {
+      resolutions: [entryTwo, entryOne],
+      total: 2,
+    });
+    const tieDocument = {
+      ...validDocument,
+      resolutions: [
+        { ...entryTwo, resolvedAt: entryOne.resolvedAt },
+        entryOne,
+      ],
+    };
+    writeFileSync(stateFile, JSON.stringify(tieDocument));
+    const tied = makeLedger(null, 'node-p', { stateFile, conflictCapacity: 2 });
+    assert.deepEqual(
+      tied
+        .resolutions({ target: null, key: null, limit: 10 })
+        .resolutions.map((entry) => entry.id),
+      ['c2', 'c1'],
+    );
+
+    const resolution = (doc['resolutions'] as unknown as Record<string, unknown>[])[0]!;
+    const activeConflict = {
+      id: 'c1',
+      target: 'bucket',
+      key: 'p1',
+      winner: versionQ,
+      loser: versionP,
+      rule: 'stamp',
+      at: new Date(BASE_MS).toISOString(),
+    };
+    const invalidDocuments: Record<string, unknown>[] = [
+      { ...doc, resolutions: null },
+      { ...doc, resolutions: {} },
+      { ...doc, resolutions: [null] },
+      { ...doc, resolutions: [resolution, resolution] },
+      { ...doc, resolutions: [resolution, resolution, resolution] },
+      { ...doc, resolutions: [{ ...resolution, id: 5 }] },
+      { ...doc, resolutions: [{ ...resolution, id: 'bad' }] },
+      { ...doc, resolutions: [{ ...resolution, id: 'c2' }] },
+      { ...doc, resolutions: [{ ...resolution, target: 5 }] },
+      { ...doc, resolutions: [{ ...resolution, target: 'bad target' }] },
+      { ...doc, resolutions: [{ ...resolution, key: 5 }] },
+      { ...doc, resolutions: [{ ...resolution, key: '' }] },
+      { ...doc, resolutions: [{ ...resolution, winner: null }] },
+      { ...doc, resolutions: [{ ...resolution, loser: null }] },
+      { ...doc, resolutions: [{ ...resolution, rule: 'other' }] },
+      { ...doc, resolutions: [{ ...resolution, at: 5 }] },
+      { ...doc, resolutions: [{ ...resolution, at: 'not-a-date' }] },
+      { ...doc, resolutions: [{ ...resolution, decision: 'keep' }] },
+      { ...doc, resolutions: [{ ...resolution, resolvedBy: 5 }] },
+      { ...doc, resolutions: [{ ...resolution, resolvedAt: 5 }] },
+      { ...doc, resolutions: [{ ...resolution, resolvedAt: 'not-a-date' }] },
+      { ...doc, conflicts: [activeConflict] },
+    ];
+    for (const invalid of invalidDocuments) {
+      writeFileSync(stateFile, JSON.stringify(invalid));
+      const empty = makeLedger(null, 'node-p', { stateFile, conflictCapacity: 2 });
+      assert.equal(empty.export().records.length, 0);
+      assert.equal(empty.conflicts({ target: null, key: null, limit: 10 }).total, 0);
+      assert.equal(empty.resolutions({ target: null, key: null, limit: 10 }).total, 0);
+    }
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

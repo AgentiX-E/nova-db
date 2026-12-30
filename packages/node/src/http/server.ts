@@ -261,10 +261,12 @@ import {
   CLUSTER_REPLICATION_FILE,
   CLUSTER_REPLICATION_LIST_QUERY_KEYS,
   ClusterReplicationLedger,
+  parseClusterReplicationConflictId,
   parseClusterReplicationConflictQuery,
   parseClusterReplicationListQuery,
   parseClusterReplicationMergeBody,
   parseClusterReplicationOptions,
+  parseClusterReplicationResolveBody,
   parseClusterReplicationWriteBody,
   type ClusterReplicationOptions,
 } from './cluster-replication.ts';
@@ -1224,15 +1226,20 @@ export interface NovaServerOptions {
   /**
    * Bidirectional object-manifest replication register served by
    * `POST /cluster/replication/records`, `GET /cluster/replication/records`,
-   * `GET /cluster/replication/export`, `POST /cluster/replication/merge` and
-   * `GET /cluster/replication/conflicts`. Local writes are stamped by the
+   * `GET /cluster/replication/export`, `POST /cluster/replication/merge`,
+   * `GET /cluster/replication/conflicts`,
+   * `POST /cluster/replication/conflicts/:id/resolve` and
+   * `GET /cluster/replication/resolutions`. Local writes are stamped by the
    * cluster clock and merge folds peer exports into one register with
    * deterministic conflict resolution: causal overwrites resolve silently,
    * concurrent differing payloads are recorded and resolved by stamp (or by
-   * payload digest when a corrupted pair reuses one stamp). Optional
-   * `stateFile` overrides `cluster-replication.json` under `dataDir`,
-   * `capacity` and `conflictCapacity` bound retention and `now` injects the
-   * clock used for conflict timestamps. Requires `clusterClock`; omit this
+   * payload digest when a corrupted pair reuses one stamp). A reviewer can
+   * settle one active conflict by keeping the deterministic winner or adopting
+   * the loser payload as a fresh local version; every decision is appended to
+   * a bounded resolution audit log. Optional `stateFile` overrides
+   * `cluster-replication.json` under `dataDir`, `capacity` and
+   * `conflictCapacity` bound retention and `now` injects the clock used for
+   * conflict and resolution timestamps. Requires `clusterClock`; omit this
    * option to disable the routes (they answer `404`).
    */
   readonly clusterReplication?: ClusterReplicationOptions;
@@ -4777,6 +4784,25 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const ledger = requireClusterReplication();
     const query = parseClusterReplicationConflictQuery(ctx.url);
     return { status: 200, results: ledger.conflicts(query), applied: engine.lsn };
+  });
+
+  router.add('POST', '/cluster/replication/conflicts/:id/resolve', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const ledger = requireClusterReplication();
+    const id = parseClusterReplicationConflictId(params.id);
+    const request = parseClusterReplicationResolveBody(ctx.body);
+    return {
+      status: 200,
+      results: ledger.resolve(id, request.decision, ctx.principal),
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/cluster/replication/resolutions', (_params, ctx) => {
+    checkQueryKeys(ctx.url, CLUSTER_REPLICATION_CONFLICT_QUERY_KEYS);
+    const ledger = requireClusterReplication();
+    const query = parseClusterReplicationConflictQuery(ctx.url);
+    return { status: 200, results: ledger.resolutions(query), applied: engine.lsn };
   });
 
   const requireObjectWriteLedger = (): ObjectWriteLedger => {

@@ -1036,3 +1036,99 @@ test('workbench table views resize columns and delegate sorting to the server', 
     await ts.close();
   }
 });
+
+test('workbench replication panel lists conflicts and resolves them through the audited route', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-replication-'));
+  const baseMs = Date.parse('2026-12-30T00:00:00.000Z');
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+  });
+  const server = createNovaServer(config, {
+    clusterClock: { nodeId: 'node-a', now: () => baseMs },
+    clusterReplication: { capacity: 8, conflictCapacity: 4, now: () => baseMs + 5 },
+  });
+  const { host, port } = await server.listen();
+  const base = `http://${host}:${port}`;
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const local = await fetch(`${base}/cluster/replication/records`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ target: 'bucket', key: 'obj', sha256: 'a'.repeat(64), size: 10 }),
+    });
+    assert.equal(local.status, 201);
+    const merged = await fetch(`${base}/cluster/replication/merge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        peerId: 'node-b',
+        records: [
+          {
+            target: 'bucket',
+            key: 'obj',
+            sha256: 'b'.repeat(64),
+            size: 20,
+            deleted: false,
+            origin: 'node-b',
+            stamp: `${baseMs}-1-node-b`,
+            floor: `${baseMs}-0-node-b`,
+          },
+        ],
+      }),
+    });
+    assert.equal(merged.status, 200);
+
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    await page.waitForSelector('#replication-status[data-state="ready"]');
+    const runAxe = await attachAxe(page);
+
+    assert.match(
+      (await page.locator('#replication-summary').textContent()) ?? '',
+      /1 record\(s\), 1 active conflict\(s\), 0 resolution\(s\)/,
+    );
+    assert.equal(await page.locator('#replication-conflicts li').count(), 1);
+    assert.match(
+      (await page.locator('#replication-conflicts li').textContent()) ?? '',
+      /c1 \| bucket\/obj \| rule stamp \| winner node-b/,
+    );
+
+    await page.click('button[data-conflict-id="c1"][data-decision="loser"]');
+    await page.waitForSelector('#replication-resolve-status:has-text("Recorded loser for c1.")');
+    assert.equal(
+      await page.locator('#replication-conflicts li').textContent(),
+      'No active conflicts.',
+    );
+    assert.match(
+      (await page.locator('#replication-resolutions li').textContent()) ?? '',
+      /c1 \| bucket\/obj \| loser \| root@platform/,
+    );
+    assert.match(
+      (await page.locator('#replication-records-body tr').textContent()) ?? '',
+      /bucketobjlive/,
+    );
+    const listed = await fetch(`${base}/cluster/replication/records?target=bucket`);
+    const listedBody = (await listed.json()) as {
+      results: { records: Record<string, unknown>[] };
+    };
+    assert.equal(listedBody.results.records[0]?.['sha256'], 'a'.repeat(64));
+    assert.equal(listedBody.results.records[0]?.['origin'], 'node-a');
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
