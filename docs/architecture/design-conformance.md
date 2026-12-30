@@ -13143,6 +13143,57 @@ document faces over committed ontology records, with an `ontology` startup block
   not replicated, there is no cross-process or cross-node run lock with lease heartbeats, and
   running-state recovery after a crash is not persisted.
 
+## D-N12j corrections (fleet replication push, SSE stream and source health backoff)
+
+- **Surface.** `storage-fleet-replication.ts` exports `STORAGE_FLEET_REPLICATION_SCHEMA` (2),
+  `STORAGE_FLEET_REPLICATION_READABLE_SCHEMAS` (`[1, 2]`),
+  `DEFAULT_STORAGE_FLEET_BACKOFF_BASE_MS` (1000), `MIN_STORAGE_FLEET_BACKOFF_BASE_MS` (100),
+  `MAX_STORAGE_FLEET_BACKOFF_BASE_MS` (60000), `DEFAULT_STORAGE_FLEET_BACKOFF_MAX_MS` (30000),
+  `MIN_STORAGE_FLEET_BACKOFF_MAX_MS` (100), `MAX_STORAGE_FLEET_BACKOFF_MAX_MS` (600000),
+  `STORAGE_FLEET_SOURCE_DOWN_FAILURES` (3), `STORAGE_FLEET_SOURCE_HEALTH_STATES`,
+  `DEFAULT_STORAGE_FLEET_STREAM_HEARTBEAT_MS` (15000),
+  `MIN_STORAGE_FLEET_STREAM_HEARTBEAT_MS` (100), `MAX_STORAGE_FLEET_STREAM_HEARTBEAT_MS` (60000),
+  `DEFAULT_STORAGE_FLEET_STREAM_MAX_EVENTS` (100), `MAX_STORAGE_FLEET_STREAM_MAX_EVENTS` (1000),
+  `MAX_STORAGE_FLEET_INGEST_RECORDS` (500), `STORAGE_FLEET_SEQUENCE_ID_PATTERN`,
+  `formatStorageFleetSequenceId`, `parseStorageFleetSequenceId`, `STORAGE_FLEET_TICK_QUERY_KEYS`
+  (`force`), `STORAGE_FLEET_INGEST_BODY_KEYS` (`source`, `activity`, `jobs`),
+  `STORAGE_FLEET_STREAM_QUERY_KEYS` (`limit`, `source`, `type`, `after`, `heartbeatMs`, `maxEvents`),
+  `parseStorageFleetTickQuery`, `parseStorageFleetStreamQuery`, `parseStorageFleetIngestBody`,
+  `pipeStorageFleetStream`, the option fields `backoffBaseMs` and `backoffMaxMs`, the result field
+  `skipped`, the `StorageFleetSourceHealth`, `StorageFleetSourceHealthState`, `StorageFleetPullOptions`,
+  `StorageFleetIngestJob`, `StorageFleetIngestRequest`, `StorageFleetIngestCounts`,
+  `StorageFleetIngestResult`, `StorageFleetStreamRequest`, `StorageFleetActivityBacklogOptions` and
+  `StorageFleetStreamResponse` types, and the `activityBacklog(options)` and `subscribe(listener)`
+  methods of `StorageFleetReplicator`. `StorageFleetActivityRecord` gains a durable local `sequence`.
+  All new symbols are re-exported from `packages/node/src/index.ts`. New routes:
+  `POST /snapshots/fleet/ingest` and `GET /snapshots/fleet/stream`; `POST
+  /snapshots/fleet/replication/tick` accepts `?force=true|false`.
+- **Semantics and boundaries.** The replication state document schema is 2: `nextSequence` and each
+  stored record's `sequence` preserve the monotonic local ingestion order across restarts and capacity
+  evictions, and stored records without a sequence (schema 1) are assigned sequences in order before
+  the document upgrades on the next write. Per-source health (`consecutiveFailures`, `lastAttemptAt`,
+  `lastSuccessAt`, `nextAttemptAt`, `lastError`) persists; corrupt individual health fields are ignored.
+  A round that fails either the activity or the jobs pass increments the failure streak and sets
+  `nextAttemptAt` with a capped exponential delay; `healthy` means zero failures, `degraded` one or two
+  and `down` three or more. Skipped sources are reported with `skipped: true`, `ok: true` and zeroed
+  activity and jobs results without contacting the peer. Push ingestion validates the whole closed body
+  before mutating, rejects source ids that are not configured with `E_VALIDATION_FAILED`, deduplicates
+  by source plus native record id, advances the job cursor, marks the source healthy, persists and
+  reports accepted and duplicate counts. The SSE stream assigns `f<n>` event ids, accepts `after` and
+  `Last-Event-ID` (both must parse to `f<n>` and agree when both are given), replays from
+  `activityBacklog` in local sequence order and then streams live ingestions, supports `source` and
+  `type` filters, `heartbeatMs` and `maxEvents`, closes with `event: closed` `{"reason":"max_events"}`
+  after the frame budget and unsubscribes on disconnect. No event type, schedule schema field or
+  workbench surface is added.
+- **Tests.** `storage-fleet-replication.test.ts` reports 15 tests (6 new: health backoff, skip window,
+  force bypass, job-only failure reporting and persisted health; schema 1 to 2 upgrade with sequence
+  monotonicity, capacity eviction and corrupt health; tick and stream query parsing with sequence id
+  matrix; closed ingest body validation; `pipeStorageFleetStream` branch matrix; and live two-node HTTP
+  push, stream, resume, filter and unreachable-peer backoff). `npm run verify` exits 0 with **2070**
+  tests (2069 pass, 1 `psql` skip, 0 fail), 195/195 files at or above 95 percent on all four dimensions
+  (151 at 100 percent; `storage-fleet-replication.ts` 100/100/100/99.27, `server.ts`
+  99.19/99.19/100/97.99), total lines 99.83 / statements 99.83 / functions 99.95 / branches 99.37
+  percent, lint 469 modules clean, layout gate 11 packages with zero deviations and docs gate OK.
 ## D-N12i corrections (cancellation reasons and run ledger metrics)
 
 - **Surface.** `storage-snapshot-schedules.ts` exports `SNAPSHOT_SCHEDULES_SCHEMA` (13),
