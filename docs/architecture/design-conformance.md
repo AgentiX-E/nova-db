@@ -13143,6 +13143,117 @@ document faces over committed ontology records, with an `ontology` startup block
   not replicated, there is no cross-process or cross-node run lock with lease heartbeats, and
   running-state recovery after a crash is not persisted.
 
+## D-N12n corrections (cross-process object conditional-write ledger)
+
+- **Surface.** `packages/node/src/http/storage-write-ledger.ts` exports
+  `STORAGE_WRITE_LEDGER_FILE` (`storage-write-ledger.json`), `STORAGE_WRITE_LEDGER_SCHEMA` (1),
+  `STORAGE_WRITE_LEDGER_READABLE_SCHEMAS` (`[1]`), `STORAGE_WRITE_LEDGER_OPTION_KEYS` (`stateFile`,
+  `capacity`, `now`, `lockTimeoutMs`, `lockStaleMs`), `STORAGE_WRITE_LEDGER_LIST_QUERY_KEYS`
+  (`target`, `prefix`, `limit`), `STORAGE_WRITE_LEDGER_HEAD_QUERY_KEYS` (`target`, `key`),
+  `STORAGE_WRITE_LEDGER_COMMIT_BODY_KEYS` (`ops`), `STORAGE_WRITE_OPERATION_KEYS` (`target`,
+  `key`, `sha256`, `size`, `ifMatch`, `ifNoneMatch`, `expectedGeneration`),
+  `MIN_STORAGE_WRITE_LEDGER_CAPACITY` (16), `MAX_STORAGE_WRITE_LEDGER_CAPACITY` (4096),
+  `DEFAULT_STORAGE_WRITE_LEDGER_CAPACITY` (256), `MAX_STORAGE_WRITE_COMMIT_OPS` (64),
+  `DEFAULT_STORAGE_WRITE_LEDGER_LIST_LIMIT` (100), `MAX_STORAGE_WRITE_LEDGER_LIST_LIMIT` (500),
+  `MAX_STORAGE_WRITE_KEY_LENGTH` (1024), `STORAGE_WRITE_TARGET_PATTERN`,
+  `STORAGE_WRITE_ETAG_PATTERN`, `formatStorageWriteEtag`, `compareStorageWriteEntries`,
+  `parseStorageWriteLedgerOptions`, `parseStorageWriteLedgerListQuery`,
+  `parseStorageWriteLedgerHeadQuery`, `parseStorageWriteCommitBody`, `ObjectWriteLedger`, and the
+  types `StorageWriteLedgerEntry`, `StorageWriteLedgerOptions`,
+  `ResolvedStorageWriteLedgerOptions`, `StorageWriteCommitOperation`, `StorageWriteCommitResult`,
+  `StorageWriteLedgerListOptions`, `StorageWriteLedgerListResult` and
+  `ObjectWriteLedgerStoreOptions`. `server.ts` adds the `storageWriteLedger` server option and three
+  routes: `GET /storage/object-ledger`, `GET /storage/object-ledger/head` and
+  `POST /storage/object-ledger/commit`. `errors.ts` adds `E_STORAGE_WRITE_LEDGER_STATE_FAILED` (500,
+  retryable). All new symbols are re-exported from `packages/node/src/index.ts`.
+- **Semantics and boundaries.** Every committed write owns one entry keyed by the `target` namespace
+  and object `key`: a monotonic per-object `generation` starting at 1, the content `sha256`, byte
+  `size`, the strong ETag `"<sha256>"` and the ISO-8601 `updatedAt` commit instant. A commit batch
+  carries 1 to 64 operations with unique identities; each operation validates `ifMatch` (quoted
+  lowercase SHA-256 ETag equality), `ifNoneMatch` (object must be absent, exclusive with the other
+  preconditions) and `expectedGeneration` (compare-and-swap where an absent object has generation 0)
+  against the pre-commit snapshot while holding the shared cross-process ledger lock. Any failed
+  precondition answers 412 `E_PRECONDITION_FAILED` naming the key and the failed condition and
+  writes nothing; unconditional operations in one batch apply in order. The document is bounded by
+  `capacity` (evicting the stalest `updatedAt`, then `target`, then `key`), sorted canonically by
+  identity, written atomically (temporary sibling with mode 0600, then rename) and reloaded on every
+  read; missing, damaged, wrong-schema, duplicate-identity or foreign documents load as empty and a
+  write failure answers 500 `E_STORAGE_WRITE_LEDGER_STATE_FAILED` after cleaning up its temporary
+  file. List queries filter by `target` and `prefix` and clamp `limit` to [1, 500]; head queries
+  require both parameters; unknown query keys or body fields answer 400 `E_VALIDATION_FAILED`, and
+  without `storageWriteLedger` all three routes answer 404 `E_NOT_FOUND` (`storage write ledger is
+  not configured`). The injected `now` clock must read a finite non-negative millisecond value at
+  commit time.
+- **Tests.** `storage-write-ledger.test.ts` reports 7 tests (etag formatting, generation tracking,
+  ordering and listing filters with totals; stalest-first capacity eviction including revival of an
+  evicted key and tie-breaking by identity; `ifMatch`, `ifNoneMatch` and `expectedGeneration`
+  preconditions with atomic batch rollback, repeated identities inside one batch and invalid clocks;
+  persistence, restart reload, sixteen damaged-document shapes, unreadable paths, write-failure
+  cleanup and foreign lock timeouts; closed option, query and commit-body validation for every
+  field; 404 before configuration plus HTTP commit, head, list, update and conflict flow; two real
+  child processes racing compare-and-swap commits to generation 12 under the cross-process lock).
+  `npm run verify` exits 0 with **2105** tests (2104 pass, 1 `psql` skip, 0 fail), 198/198 files at
+  or above 95 percent on all four dimensions (151 at 100 percent; `storage-write-ledger.ts`
+  100/99.56/100/100, `run-progress.ts` 100/96.99/100/100, `server.ts` 99.24/97.93/100/99.24), total
+  lines 99.83 / statements 99.83 / functions 99.96 / branches 99.33 percent, lint 475 modules clean,
+  layout gate 11 packages with zero deviations and docs gate OK.
+
+## D-N12o corrections (step-level run progress journal with event replay and Prometheus metrics)
+
+- **Surface.** `packages/node/src/http/run-progress.ts` exports `RUN_PROGRESS_FILE`
+  (`run-progress.json`), `RUN_PROGRESS_SCHEMA` (1), `RUN_PROGRESS_READABLE_SCHEMAS` (`[1]`),
+  `RUN_PROGRESS_OPTION_KEYS` (`stateFile`, `capacity`, `now`, `lockTimeoutMs`, `lockStaleMs`),
+  `RUN_PROGRESS_BEGIN_BODY_KEYS` (`runId`, `steps`), `RUN_PROGRESS_STEP_BODY_KEYS` (`step`,
+  `status`, `reason`, `detail`), `RUN_PROGRESS_COMPLETE_BODY_KEYS` (`status`, `reason`, `detail`),
+  `RUN_PROGRESS_QUERY_KEYS` (`afterSeq`), `RUN_PROGRESS_METRICS_QUERY_KEYS` (`format`),
+  `RUN_PROGRESS_ID_PATTERN`, `RUN_PROGRESS_STEP_STATUSES` (`pending`, `running`, `succeeded`,
+  `failed`, `skipped`, `cancelled`), `RUN_PROGRESS_RUN_STATUSES` (`running`, `succeeded`, `failed`,
+  `cancelled`), `RUN_PROGRESS_TERMINAL_STEP_STATUSES`, `RUN_PROGRESS_STEP_UPDATE_STATUSES`,
+  `RUN_PROGRESS_COMPLETE_STATUSES`, `RUN_PROGRESS_REASONS` (`timeout`, `cancelled`, `lease-lost`,
+  `backend-error`, `validation-error`, `precondition-failed`, `not-found`, `unknown`),
+  `RUN_PROGRESS_EVENT_TYPES` (`run.started`, `step.updated`, `run.completed`),
+  `RUN_PROGRESS_METRICS_FORMATS` (`json`, `prometheus`), `MAX_RUN_PROGRESS_STEPS` (32),
+  `RUN_PROGRESS_DETAIL_MAX_LENGTH` (240), `MIN_RUN_PROGRESS_CAPACITY` (4),
+  `MAX_RUN_PROGRESS_CAPACITY` (1024), `DEFAULT_RUN_PROGRESS_CAPACITY` (64), `RunProgressJournal`,
+  `parseRunProgressOptions`, `parseRunProgressBeginBody`, `parseRunProgressStepBody`,
+  `parseRunProgressCompleteBody`, `parseRunProgressQuery`, `parseRunProgressMetricsQuery`,
+  `formatRunProgressMetricsPrometheus`, and the types `RunProgressRun`, `RunProgressStep`,
+  `RunProgressEvent`, `RunProgressSnapshot`, `RunProgressBeginRequest`, `RunProgressStepRequest`,
+  `RunProgressCompleteRequest`, `RunProgressMetrics`, `RunProgressOptions`,
+  `ResolvedRunProgressOptions` and `RunProgressJournalOptions`. `server.ts` adds the `runProgress`
+  server option and five routes: `POST /snapshots/runs/progress`,
+  `POST /snapshots/runs/progress/:runId/steps`, `POST /snapshots/runs/progress/:runId/complete`,
+  `GET /snapshots/runs/progress/:runId` and `GET /snapshots/runs/progress/metrics`. `errors.ts`
+  adds `E_RUN_PROGRESS_STATE_FAILED` (500, retryable) and `E_RUN_PROGRESS_TRANSITION` (409,
+  not retryable). All new symbols are re-exported from `packages/node/src/index.ts`.
+- **Semantics and boundaries.** A run opens with 1 to 32 unique pending steps and a duplicate run
+  identifier answers 412 `E_PRECONDITION_FAILED`. Step updates move `pending` or `running` steps to
+  `running` or a terminal status; `failed` and `cancelled` require a typed reason from
+  `RUN_PROGRESS_REASONS`, the other statuses reject a reason, and `detail` is 1 to 240 printable
+  characters. Replaying the identical transition on a terminal step is a no-op that writes nothing;
+  any other change to a terminal step or settled run answers 409 `E_RUN_PROGRESS_TRANSITION`, and
+  unknown runs answer 404 `E_NOT_FOUND`. Completion closes every open step as `skipped` (stamping
+  its start when it never started) before recording `run.completed`, and replaying the identical
+  completion is a no-op. Every transition records a globally monotonic event `seq`, so
+  `GET /snapshots/runs/progress/:runId?afterSeq=N` replays only events after `N`; the first event
+  sequence is 1 and the counter persists across restarts. The journal is bounded by `capacity`,
+  evicting the oldest settled runs by `finishedAt` then run identifier before evicting active runs
+  by `startedAt` then run identifier, written atomically under the cross-process ledger lock, loads
+  empty when damaged or foreign, and answers 500 `E_RUN_PROGRESS_STATE_FAILED` on write failure.
+  `metrics()` reports retained run and step counts, failed or cancelled steps by typed reason and
+  the lifetime event count; the Prometheus exposition always emits every run status, step status
+  and reason series plus `novadb_run_progress_events_total` and ends with a newline. Without
+  `runProgress` all five routes answer 404 `E_NOT_FOUND` (`run progress is not configured`), a bad
+  path run identifier answers 400, and unknown query parameters or body fields answer 400.
+- **Tests.** `run-progress.test.ts` reports 6 tests (closed option, begin, step, complete, replay
+  cursor and metrics query validation across every rule; step transition tracking with typed
+  reasons, terminal no-op replay, transition conflicts and typed clock failures; capacity eviction
+  of oldest settled runs before active runs with settlement and start tie-breaking; persistence,
+  restart reload with continued event sequence, 37 damaged-document variants, unreadable paths,
+  write-failure cleanup and foreign lock timeout; 404 before configuration, HTTP begin, step,
+  complete, replay cursor, metrics JSON and Prometheus flow, error paths and restart persistence;
+  Prometheus exposition series for every status and reason).
+
 ## D-N12m corrections (cross-node unified causal watermark and hybrid logical clock)
 
 - **Surface.** `packages/node/src/http/cluster-clock.ts` exports `CLUSTER_CLOCK_FILE`
