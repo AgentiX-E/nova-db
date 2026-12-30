@@ -13226,12 +13226,18 @@ document faces over committed ontology records, with an `ontology` startup block
   self-rescheduling unref'd timer and stop after `dispose`. There is no pull-side delta cursor
   (each pull reads the full bounded export), no peer discovery, no multi-hop forwarding and no
   signed peer attestation.
+- **Live status precedence.** The Workbench extension status text now derives from the active
+  live stream while attached: a manual refresh or lifecycle action that runs concurrently with
+  the stream renders the `Live:` form instead of the static `Extensions observed:` form, so a
+  quiet period with no digest change cannot leave the panel on a stale non-live status.
 - **Tests.** `packages/node/test/cluster-replication-sync.test.ts` adds 6 tests (parser contracts,
   a two-node real HTTP convergence/conflict/causal-overwrite/restart flow with route validation,
   chunked push plus pull-only and push-only peers, remote response validation and backoff
   recovery, persisted/damaged state and write failures, and scheduled rounds with disposal).
   `workbench-browser.test.ts` adds 1 Chromium/axe test for the sync summary and `Sync now`
-  action. `npm run verify` exits 0 with **2133** tests (2132 pass, 1 `psql` skip, 0 fail), 202/202
+  action. `workbench-extensions-browser.test.ts` adds 1 deterministic Chromium regression test
+  proving a manual refresh overlapping an active live stream keeps the `Live:` status. `npm run
+  verify` exits 0 with **2134** tests (2133 pass, 1 `psql` skip, 0 fail), 202/202
   files at or above 95 percent on all four dimensions (155 at 100 percent;
   `cluster-replication-sync.ts` 100/100/100/100, `cluster-replication.ts` 100/100/100/100,
   `server.ts` 99.27/99.27/100/98.05), total lines 99.84 / statements 99.84 / functions 99.96 /
