@@ -204,6 +204,16 @@ import {
   pipeStorageEventStream,
   validateStorageEventStreamQueueMaxBytes,
 } from './storage-events.ts';
+import {
+  STORAGE_FLEET_ACTIVITY_QUERY_KEYS,
+  STORAGE_FLEET_JOBS_QUERY_KEYS,
+  STORAGE_FLEET_REPLICATION_FILE,
+  StorageFleetReplicator,
+  parseStorageFleetActivityQuery,
+  parseStorageFleetJobsQuery,
+  parseStorageFleetReplicationOptions,
+  type StorageFleetReplicationOptions,
+} from './storage-fleet-replication.ts';
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
   createWorkbenchGateway,
@@ -1063,6 +1073,18 @@ export interface NovaServerOptions {
    */
   readonly snapshotSchedules?: SnapshotSchedulesOptions;
   /**
+   * Cross-node replication of the storage activity journal and the snapshot
+   * schedule job ledger: `sources` names the peer nodes pulled in order on
+   * every round, each through `GET /snapshots/events/history`,
+   * `GET /snapshots/schedules` and `GET /snapshots/schedules/:id/jobs`.
+   * Optional `intervalMs` sets the background pull interval (default 2
+   * seconds, `null` disables the timer); `stateFile` overrides the state
+   * document `storage-fleet-replication.json` under `dataDir`. Omit this
+   * option to disable replication and answer `404` on `/snapshots/fleet`
+   * routes.
+   */
+  readonly storageFleetReplication?: StorageFleetReplicationOptions;
+  /**
    * Human-in-the-loop approval gates for destructive snapshot operations.
    * `operations` names which of `restore`, `delete` and `recycle` open a
    * pending approval record and answer `202` instead of executing
@@ -1318,6 +1340,18 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         });
   const storageUploads = parseStorageUploadsOptions(options.storageUploads);
   const snapshotSchedules = parseSnapshotSchedulesOptions(options.snapshotSchedules);
+  const storageFleetReplication = parseStorageFleetReplicationOptions(
+    options.storageFleetReplication,
+  );
+  const fleetReplicator =
+    storageFleetReplication === null
+      ? null
+      : new StorageFleetReplicator({
+          ...storageFleetReplication,
+          stateFile:
+            storageFleetReplication.stateFile ??
+            join(config.dataDir, STORAGE_FLEET_REPLICATION_FILE),
+        });
   const snapshotApprovals = parseSnapshotApprovalsOptions(options.snapshotApprovals);
   const snapshotNow = snapshotSchedules.nowMs;
   const storageEventCapacity =
@@ -3930,6 +3964,45 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     };
   });
 
+  const requireFleetReplicator = (): StorageFleetReplicator => {
+    if (fleetReplicator === null) {
+      throw new NovaError('E_NOT_FOUND', 'storage fleet replication is not configured');
+    }
+    return fleetReplicator;
+  };
+
+  router.add('GET', '/snapshots/fleet/activity', (_params, ctx) => {
+    checkQueryKeys(ctx.url, STORAGE_FLEET_ACTIVITY_QUERY_KEYS);
+    const replicator = requireFleetReplicator();
+    const query = parseStorageFleetActivityQuery(ctx.url);
+    return {
+      status: 200,
+      results: { activity: replicator.activity(query) },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/snapshots/fleet/jobs', (_params, ctx) => {
+    checkQueryKeys(ctx.url, STORAGE_FLEET_JOBS_QUERY_KEYS);
+    const replicator = requireFleetReplicator();
+    const query = parseStorageFleetJobsQuery(ctx.url);
+    return { status: 200, results: { jobs: replicator.jobs(query) }, applied: engine.lsn };
+  });
+
+  router.add('GET', '/snapshots/fleet/replication', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const replicator = requireFleetReplicator();
+    return { status: 200, results: replicator.status(), applied: engine.lsn };
+  });
+
+  router.add('POST', '/snapshots/fleet/replication/tick', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const replicator = requireFleetReplicator();
+    const report = await replicator.pullOnce();
+    return { status: 200, results: { report }, applied: engine.lsn };
+  });
+
   router.add('GET', '/snapshots/:id', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const descriptor = snapshotCatalog.active(ctx.tenant, params.id!);
@@ -6477,6 +6550,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     closing = (async (): Promise<void> => {
       if (snapshotSchedulerTimer !== null) clearInterval(snapshotSchedulerTimer);
       if (approvalOutboxTimer !== null) clearInterval(approvalOutboxTimer);
+      fleetReplicator?.dispose();
       storageEvents.close();
       extensionLifecycle?.close();
       extensionUpgrades?.close();
