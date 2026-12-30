@@ -13143,6 +13143,47 @@ document faces over committed ontology records, with an `ontology` startup block
   not replicated, there is no cross-process or cross-node run lock with lease heartbeats, and
   running-state recovery after a crash is not persisted.
 
+## D-N12k corrections (explicit cancellation of in-flight schedule captures)
+
+- **Surface.** `snapshot-schedule-run-ledger.ts` exports `SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA` (3),
+  `SNAPSHOT_SCHEDULE_RUN_LEDGER_READABLE_SCHEMAS` (`[1, 2, 3]`),
+  `SNAPSHOT_SCHEDULE_RUN_CANCEL_QUERY_KEYS` (`reason`),
+  `SNAPSHOT_SCHEDULE_RUN_CANCEL_DEFAULT_REASON` (`cancelled by operator`) and
+  `parseSnapshotScheduleRunCancelQuery`; `SNAPSHOT_SCHEDULE_RUN_STATUSES` adds `cancelled` and
+  `SnapshotScheduleRunCompletionStatus` adds `cancelled`. `errors.ts` adds
+  `E_SNAPSHOT_SCHEDULE_RUN_CANCELLED` (409) and `E_SNAPSHOT_SCHEDULE_RUN_NOT_ACTIVE` (409).
+  `storage-events.ts` adds `schedule.run_cancelled` (closed set 33). New route:
+  `POST /snapshots/schedules/runs/:runId/cancel?reason=`. All new symbols are re-exported from
+  `packages/node/src/index.ts`.
+- **Semantics and boundaries.** A `cancelled` completion requires a non-empty reason of at most 200
+  characters (`E_VALIDATION_FAILED` otherwise); `captured` completions still reject reasons; settled
+  records stay immutable; schema 1 and 2 documents load and upgrade to schema 3 on the next write;
+  loading rejects `cancelled` records from schema 2 documents and `cancelled` records with a null
+  reason. Summaries count `cancelled` per tenant and per schedule and include it in `unsuccessful`.
+  The cancel route requires an empty body and only the `reason` query parameter, validates the run
+  identifier against `SNAPSHOT_SCHEDULE_RUN_ID_PATTERN`, answers 409 `E_SNAPSHOT_SCHEDULE_RUN_NOT_ACTIVE`
+  when the identifier is well formed but no active run of the caller's tenant matches, marks the run
+  cancelled, aborts its capture signal with a `NovaError` (`E_SNAPSHOT_SCHEDULE_RUN_CANCELLED`) whose
+  message carries the reason, waits for the run to settle and returns the terminal ledger record.
+  Chunk uploads race the cancel signal: aborting calls `controller.abort` with that error so
+  `signal.reason` on the storage transport carries the cancellation and reason, uploaded chunks are
+  rolled back, an upload that settles after the abort best-effort deletes its key, and a cancelled
+  capture throws `E_SNAPSHOT_SCHEDULE_RUN_CANCELLED` instead of recording a failure or job. Manual and
+  retry runs answer 409 `E_SNAPSHOT_SCHEDULE_RUN_CANCELLED`; `schedule` and `catchup` runs advance
+  `nextRunAt` by one interval through `rescheduleSkippedRun` and record `schedule.run_cancelled`.
+  Workbench renders the `cancelled` summary count and the `schedule.run_cancelled` activity filter.
+- **Tests.** `snapshot-schedule-run-ledger.test.ts` reports 16 tests (1 new: cancelled completion
+  reason rules, idempotent late completion, summary counts and reasons, schema 3 loading with valid
+  and malformed cancelled records, schema 2 rejection and upgrade). `storage-snapshot-schedules-http.test.ts`
+  reports 24 tests (1 new: cancel validation matrix, tenant isolation, real blocked upload aborted
+  through the transport with `signal.reason` carrying the code and reason, 409 for the cancelled
+  manual run, no snapshot or job recorded, persisted ledger schema 3, and a cancelled due tick
+  rescheduling the next grid point before a later capture succeeds). `workbench-storage-browser.test.ts`
+  asserts the cancelled summary count and `schedule.run_cancelled` filter. `npm run verify` exits 0
+  with **2072** tests (2071 pass, 1 `psql` skip, 0 fail), 195/195 files at or above 95 percent on all
+  four dimensions (151 at 100 percent; `snapshot-schedule-run-ledger.ts` 100/100/100/99.64,
+  `server.ts` 99.2/99.2/100/98.02), total lines 99.83 / statements 99.83 / functions 99.95 / branches
+  99.37 percent, lint 469 modules clean, layout gate 11 packages with zero deviations and docs gate OK.
 ## D-N12j corrections (fleet replication push, SSE stream and source health backoff)
 
 - **Surface.** `storage-fleet-replication.ts` exports `STORAGE_FLEET_REPLICATION_SCHEMA` (2),
