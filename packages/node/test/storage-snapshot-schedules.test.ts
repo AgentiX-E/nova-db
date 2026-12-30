@@ -12,6 +12,7 @@ import {
   DEFAULT_SNAPSHOT_SCHEDULE_CONCURRENCY_POLICY,
   DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT,
   DEFAULT_SNAPSHOT_SCHEDULE_JOB_LIMIT,
+  DEFAULT_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
   DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT,
   DEFAULT_SNAPSHOT_TICK_INTERVAL_MS,
   MAX_SNAPSHOT_INTERVAL_SECONDS,
@@ -25,11 +26,13 @@ import {
   MAX_SNAPSHOT_SCHEDULE_RETRY_BASE_DELAY_SECONDS,
   MAX_SNAPSHOT_SCHEDULE_RETRY_MAX_DELAY_SECONDS,
   MAX_SNAPSHOT_SCHEDULE_RETRY_MAX_RETRIES,
+  MAX_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
   MAX_SNAPSHOT_SCHEDULES,
   MAX_SNAPSHOT_TICK_INTERVAL_MS,
   MIN_SNAPSHOT_INTERVAL_SECONDS,
   MIN_SNAPSHOT_MAX_AGE_SECONDS,
   MIN_SNAPSHOT_SCHEDULE_HISTORY_LIMIT,
+  MIN_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
   MIN_SNAPSHOT_TICK_INTERVAL_MS,
   SNAPSHOT_SCHEDULES_FILE,
   SNAPSHOT_SCHEDULES_SCHEMA,
@@ -39,6 +42,7 @@ import {
   applySnapshotRetention,
   describeSnapshotScheduleFailure,
   evaluateSnapshotScheduleConcurrency,
+  evaluateSnapshotScheduleStartingDeadline,
   parseSnapshotRetentionBody,
   parseSnapshotScheduleCreateBody,
   parseSnapshotScheduleJobsQuery,
@@ -98,6 +102,7 @@ function scheduleRecord(overrides: Partial<SnapshotSchedule> = {}): SnapshotSche
     successfulJobsHistoryLimit: 20,
     failedJobsHistoryLimit: 20,
     concurrencyPolicy: 'allow',
+    startingDeadlineSeconds: null,
     ...overrides,
   };
 }
@@ -120,6 +125,7 @@ function rawPending(overrides: Record<string, unknown> = {}): Record<string, unk
     successfulJobsHistoryLimit: 20,
     failedJobsHistoryLimit: 20,
     concurrencyPolicy: 'allow',
+    startingDeadlineSeconds: null,
     ...overrides,
   };
 }
@@ -147,6 +153,7 @@ function rawStateV1(schedules: unknown[], nextSequence = 2): Record<string, unkn
       delete copy['successfulJobsHistoryLimit'];
       delete copy['failedJobsHistoryLimit'];
       delete copy['concurrencyPolicy'];
+      delete copy['startingDeadlineSeconds'];
       return copy;
     }),
   };
@@ -215,7 +222,23 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
     successfulJobsHistoryLimit: DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT,
     failedJobsHistoryLimit: DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT,
     concurrencyPolicy: DEFAULT_SNAPSHOT_SCHEDULE_CONCURRENCY_POLICY,
+    startingDeadlineSeconds: DEFAULT_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
   });
+  for (const deadline of [
+    null,
+    MIN_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
+    MAX_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
+  ]) {
+    assert.equal(
+      parseSnapshotScheduleCreateBody({
+        table: 'orders',
+        intervalSeconds: 60,
+        retention: { keepLast: 1 },
+        startingDeadlineSeconds: deadline,
+      }).startingDeadlineSeconds,
+      deadline,
+    );
+  }
   for (const policy of SNAPSHOT_SCHEDULE_CONCURRENCY_POLICIES) {
     assert.equal(
       parseSnapshotScheduleCreateBody({
@@ -376,6 +399,42 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
     { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, concurrencyPolicy: null },
     { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, concurrencyPolicy: 'ALLOW' },
     { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, concurrencyPolicy: 1 },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      startingDeadlineSeconds: 0,
+    },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      startingDeadlineSeconds: -1,
+    },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      startingDeadlineSeconds: MAX_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS + 1,
+    },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      startingDeadlineSeconds: 1.5,
+    },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      startingDeadlineSeconds: '30',
+    },
+    {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      startingDeadlineSeconds: true,
+    },
   ];
   for (const input of invalidInputs) {
     expectSyncError(
@@ -728,7 +787,7 @@ test('SnapshotScheduleCatalog rejects corrupt state and rolls back failed writes
     expectCorrupt(null);
     expectCorrupt([]);
     expectCorrupt({ ...rawState([]), extra: true });
-    expectCorrupt({ ...rawState([]), schema: 8 });
+    expectCorrupt({ ...rawState([]), schema: SNAPSHOT_SCHEDULES_SCHEMA + 1 });
     expectCorrupt({ ...rawState([]), schema: '1' });
     expectCorrupt({ ...rawStateV1([]), jobs: [] });
     expectCorrupt({ ...rawStateV1([]), nextJobSequence: 1 });
@@ -1366,6 +1425,7 @@ function stripPaused(schedules: unknown[]): unknown[] {
     delete copy['successfulJobsHistoryLimit'];
     delete copy['failedJobsHistoryLimit'];
     delete copy['concurrencyPolicy'];
+    delete copy['startingDeadlineSeconds'];
     return copy;
   });
 }
@@ -1377,6 +1437,7 @@ function stripHistoryQuota(schedules: unknown[]): unknown[] {
     delete copy['successfulJobsHistoryLimit'];
     delete copy['failedJobsHistoryLimit'];
     delete copy['concurrencyPolicy'];
+    delete copy['startingDeadlineSeconds'];
     return copy;
   });
 }
@@ -1386,8 +1447,33 @@ function stripConcurrencyPolicy(schedules: unknown[]): unknown[] {
     if (typeof schedule !== 'object' || schedule === null) return schedule;
     const copy = { ...(schedule as Record<string, unknown>) };
     delete copy['concurrencyPolicy'];
+    delete copy['startingDeadlineSeconds'];
     return copy;
   });
+}
+
+function stripStartingDeadline(schedules: unknown[]): unknown[] {
+  return schedules.map((schedule) => {
+    if (typeof schedule !== 'object' || schedule === null) return schedule;
+    const copy = { ...(schedule as Record<string, unknown>) };
+    delete copy['startingDeadlineSeconds'];
+    return copy;
+  });
+}
+
+function rawStateV7(
+  schedules: unknown[],
+  jobs: unknown[] = [],
+  nextSequence = 2,
+  nextJobSequence = 1,
+): Record<string, unknown> {
+  return {
+    schema: 7,
+    nextSequence,
+    nextJobSequence,
+    schedules: stripStartingDeadline(schedules),
+    jobs,
+  };
 }
 
 function rawStateV6(
@@ -2521,6 +2607,145 @@ test('SnapshotScheduleCatalog preserves concurrency policy across mutations and 
     expectCorrupt({ ...rawStateV6([]), schedules: [legacyWithPolicy] });
     const v5WithPolicy = rawPending({ concurrencyPolicy: 'replace' });
     expectCorrupt({ ...rawStateV5([]), schedules: [v5WithPolicy] });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('evaluateSnapshotScheduleStartingDeadline classifies late ticks and validates inputs', () => {
+  assert.equal(evaluateSnapshotScheduleStartingDeadline(null, 0, Number.MAX_SAFE_INTEGER), false);
+  assert.equal(evaluateSnapshotScheduleStartingDeadline(30, 60_000, 90_000), false);
+  assert.equal(evaluateSnapshotScheduleStartingDeadline(30, 60_000, 90_001), true);
+  assert.equal(
+    evaluateSnapshotScheduleStartingDeadline(
+      MIN_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
+      BASE_MS,
+      BASE_MS + 999,
+    ),
+    false,
+  );
+  assert.equal(
+    evaluateSnapshotScheduleStartingDeadline(
+      MIN_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
+      BASE_MS,
+      BASE_MS + 1_001,
+    ),
+    true,
+  );
+  const maxDeadline = MAX_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS;
+  assert.equal(
+    evaluateSnapshotScheduleStartingDeadline(maxDeadline, BASE_MS, BASE_MS + maxDeadline * 1000),
+    false,
+  );
+  assert.equal(
+    evaluateSnapshotScheduleStartingDeadline(maxDeadline, BASE_MS, BASE_MS + maxDeadline * 1000 + 1),
+    true,
+  );
+  for (const bad of [0, -1, 1.5, maxDeadline + 1, '30', true]) {
+    expectSyncError(
+      () => evaluateSnapshotScheduleStartingDeadline(bad as number, 0, 1),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+  }
+  expectSyncError(
+    () => evaluateSnapshotScheduleStartingDeadline(null, Number.NaN, 1),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  expectSyncError(
+    () => evaluateSnapshotScheduleStartingDeadline(30, 0, Number.POSITIVE_INFINITY),
+    'E_VALIDATION_FAILED',
+    400,
+  );
+  assert.equal(MIN_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS, 1);
+  assert.equal(MAX_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS, 86_400);
+  assert.equal(DEFAULT_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS, null);
+});
+
+test('SnapshotScheduleCatalog preserves the starting deadline across mutations and migrations', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-deadline-schema-'));
+  try {
+    const file = join(root, SNAPSHOT_SCHEDULES_FILE);
+    writeFileSync(file, JSON.stringify(rawStateV7([rawPending()])));
+    const migrated = new SnapshotScheduleCatalog({ file });
+    assert.equal(
+      migrated.get('acme', 'c1')?.startingDeadlineSeconds,
+      DEFAULT_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
+    );
+    const recorded = migrated.recordJobRun(
+      'acme',
+      'c1',
+      BASE_MS,
+      { snapshotId: 's1' },
+      { trigger: 'manual' },
+    );
+    assert.equal(recorded.schedule?.startingDeadlineSeconds, null);
+    assert.equal(migrated.pause('acme', 'c1').startingDeadlineSeconds, null);
+    assert.equal(
+      migrated.resume('acme', 'c1', BASE_MS + 1_000).startingDeadlineSeconds,
+      null,
+    );
+    const doc = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(doc['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
+    const stored = (doc['schedules'] as Record<string, unknown>[])[0]!;
+    assert.equal(stored['startingDeadlineSeconds'], null);
+
+    for (const deadline of [
+      MIN_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
+      MAX_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
+    ]) {
+      writeFileSync(file, JSON.stringify(rawState([rawPending({ startingDeadlineSeconds: deadline })])));
+      const loaded = new SnapshotScheduleCatalog({ file });
+      assert.equal(loaded.get('acme', 'c1')?.startingDeadlineSeconds, deadline);
+      assert.equal(
+        loaded.rescheduleSkippedRun('acme', 'c1', BASE_MS + 120_000)?.startingDeadlineSeconds,
+        deadline,
+      );
+      const afterRun = loaded.recordJobRun(
+        'acme',
+        'c1',
+        BASE_MS,
+        { snapshotId: 's2' },
+        { trigger: 'schedule' },
+      );
+      assert.equal(afterRun.schedule?.startingDeadlineSeconds, deadline);
+    }
+    const persisted = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(
+      (persisted['schedules'] as Record<string, unknown>[])[0]!['startingDeadlineSeconds'],
+      MAX_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
+    );
+
+    const expectCorrupt = (state: Record<string, unknown>): void => {
+      writeFileSync(file, JSON.stringify(state));
+      expectSyncError(
+        () => new SnapshotScheduleCatalog({ file }),
+        'E_SNAPSHOT_SCHEDULE_STATE_CORRUPT',
+        500,
+      );
+    };
+    const missingDeadline = rawPending();
+    delete missingDeadline['startingDeadlineSeconds'];
+    expectCorrupt(rawState([missingDeadline]));
+    for (const bad of [
+      0,
+      -1,
+      MAX_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS + 1,
+      1.5,
+      '30',
+      true,
+      [],
+    ]) {
+      expectCorrupt(rawState([rawPending({ startingDeadlineSeconds: bad })]));
+    }
+    expectCorrupt({
+      ...rawStateV7([]),
+      schedules: [rawPending({ startingDeadlineSeconds: 30 })],
+    });
+    const v6WithDeadline = rawPending({ startingDeadlineSeconds: 30 });
+    delete v6WithDeadline['concurrencyPolicy'];
+    expectCorrupt({ ...rawStateV6([]), schedules: [v6WithDeadline] });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

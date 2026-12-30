@@ -89,6 +89,7 @@ import {
   applySnapshotRetention,
   describeSnapshotScheduleFailure,
   evaluateSnapshotScheduleConcurrency,
+  evaluateSnapshotScheduleStartingDeadline,
   parseSnapshotRetentionBody,
   parseSnapshotScheduleCreateBody,
   parseSnapshotScheduleJobsQuery,
@@ -1614,6 +1615,27 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   ): Promise<SnapshotScheduleRunResult | null> => {
     const current = scheduleCatalog.get(schedule.tenant, schedule.scheduleId);
     if (current === null) return null;
+    if (
+      trigger === 'schedule' &&
+      evaluateSnapshotScheduleStartingDeadline(
+        current.startingDeadlineSeconds,
+        Date.parse(current.nextRunAt),
+        nowMs,
+      )
+    ) {
+      const rescheduled = scheduleCatalog.rescheduleSkippedRun(
+        current.tenant,
+        current.scheduleId,
+        nowMs,
+      )!;
+      storageEvents.record({
+        type: 'schedule.run_missed',
+        tenant: current.tenant,
+        subjectId: current.scheduleId,
+        summary: `Schedule ${current.scheduleId} missed its starting deadline of ${current.startingDeadlineSeconds} s; next run at ${rescheduled.nextRunAt}`,
+      });
+      return null;
+    }
     const key = `${current.tenant}\0${current.scheduleId}`;
     const active = activeScheduleRuns.get(key);
     const decision = evaluateSnapshotScheduleConcurrency(
@@ -3011,6 +3033,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       successfulJobsHistoryLimit: request.successfulJobsHistoryLimit,
       failedJobsHistoryLimit: request.failedJobsHistoryLimit,
       concurrencyPolicy: request.concurrencyPolicy,
+      startingDeadlineSeconds: request.startingDeadlineSeconds,
     });
     scheduleCatalog.add(schedule);
     storageEvents.record({

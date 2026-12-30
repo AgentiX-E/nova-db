@@ -1890,3 +1890,153 @@ test('replace concurrency policy terminates active runs while allow runs them co
     await started.close();
   }
 });
+
+test('starting deadlines miss late ticks while timely, manual and automatic retry runs execute', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new HookBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(backend)]);
+  let clockMs = BASE_MS;
+  const started = await startServer({ registry, clock: () => clockMs, autoTickMs: null });
+  try {
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules', {
+        table: 'orders',
+        intervalSeconds: 60,
+        retention: { keepLast: 1 },
+        startingDeadlineSeconds: 0,
+      }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      startingDeadlineSeconds: 30,
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['startingDeadlineSeconds'], 30);
+    assert.equal(
+      resultsOf(created)['nextRunAt'],
+      new Date(BASE_MS + 60_000).toISOString(),
+    );
+
+    clockMs = BASE_MS + 90_001;
+    const missed = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(missed);
+    assert.deepEqual(resultsOf(missed)['runs'], []);
+    const afterMiss = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(afterMiss);
+    assert.equal(
+      resultsOf(afterMiss)['nextRunAt'],
+      new Date(clockMs + 60_000).toISOString(),
+    );
+    assert.equal(resultsOf(afterMiss)['lastStatus'], 'pending');
+    assert.equal(resultsOf(afterMiss)['lastRunAt'], null);
+    const jobsAfterMiss = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10');
+    assertOk(jobsAfterMiss);
+    assert.deepEqual(resultsOf(jobsAfterMiss)['jobs'], []);
+    const missedHistory = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.run_missed&limit=10',
+    );
+    assertOk(missedHistory);
+    const missedEvents = resultsOf(missedHistory)['events'] as Record<string, unknown>[];
+    assert.equal(missedEvents.length, 1);
+    assert.match(
+      String(missedEvents[0]!['summary']),
+      /c1 missed its starting deadline of 30 s; next run at /,
+    );
+
+    clockMs = BASE_MS + 150_001 + 30_000;
+    await seedRows(started.base, 'orders', [{ pk: 'b', value: { n: 2 } }]);
+    const timely = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(timely);
+    const timelyRuns = resultsOf(timely)['runs'] as Record<string, unknown>[];
+    assert.equal(timelyRuns.length, 1);
+    assert.equal(timelyRuns[0]!['jobId'], 'j1');
+    assert.equal(timelyRuns[0]!['trigger'], 'schedule');
+    assert.equal(timelyRuns[0]!['status'], 'captured');
+    assert.equal(
+      timelyRuns[0]!['nextRunAt'],
+      new Date(clockMs + 60_000).toISOString(),
+    );
+
+    const retrying = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 3600,
+      retention: { keepLast: 1 },
+      retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 60 },
+      startingDeadlineSeconds: 5,
+    });
+    assertOk(retrying);
+    assert.equal(resultsOf(retrying)['scheduleId'], 'c2');
+    assert.equal(resultsOf(retrying)['startingDeadlineSeconds'], 5);
+    await seedRows(started.base, 'orders', [{ pk: 'b2', value: { n: 5 } }]);
+    backend.failUpload = true;
+    const failed = await call(started.base, 'POST', '/snapshots/schedules/c2/run');
+    assertOk(failed);
+    assert.equal(resultsOf(failed)['jobId'], 'j2');
+    assert.equal(resultsOf(failed)['status'], 'failed');
+    assert.equal(
+      resultsOf(failed)['nextRetryAt'],
+      new Date(clockMs + 10_000).toISOString(),
+    );
+    backend.failUpload = false;
+    await seedRows(started.base, 'orders', [{ pk: 'c', value: { n: 3 } }]);
+    clockMs += 30_000;
+    const retried = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(retried);
+    const retriedRuns = resultsOf(retried)['runs'] as Record<string, unknown>[];
+    assert.equal(retriedRuns.length, 1);
+    assert.equal(retriedRuns[0]!['jobId'], 'j3');
+    assert.equal(retriedRuns[0]!['trigger'], 'auto');
+    assert.equal(retriedRuns[0]!['retryOf'], 'j2');
+    assert.equal(retriedRuns[0]!['status'], 'captured');
+
+    clockMs = BASE_MS + 400_000;
+    await seedRows(started.base, 'orders', [{ pk: 'd', value: { n: 4 } }]);
+    const manual = await call(started.base, 'POST', '/snapshots/schedules/c1/run');
+    assertOk(manual);
+    assert.equal(resultsOf(manual)['jobId'], 'j4');
+    assert.equal(resultsOf(manual)['trigger'], 'manual');
+    assert.equal(resultsOf(manual)['status'], 'captured');
+    assert.equal(
+      resultsOf(manual)['nextRunAt'],
+      new Date(clockMs + 60_000).toISOString(),
+    );
+
+    await started.closeKeep();
+    const restarted = await startServer({
+      registry: new ObjectStoreRegistry([registration(inner)]),
+      root: started.root,
+      clock: () => clockMs,
+      autoTickMs: null,
+    });
+    try {
+      const reloadedC1 = await call(restarted.base, 'GET', '/snapshots/schedules/c1');
+      assertOk(reloadedC1);
+      assert.equal(resultsOf(reloadedC1)['startingDeadlineSeconds'], 30);
+      assert.equal(
+        resultsOf(reloadedC1)['nextRunAt'],
+        new Date(clockMs + 60_000).toISOString(),
+      );
+      const reloadedC2 = await call(restarted.base, 'GET', '/snapshots/schedules/c2');
+      assertOk(reloadedC2);
+      assert.equal(resultsOf(reloadedC2)['startingDeadlineSeconds'], 5);
+      const jobs = await call(restarted.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10');
+      assertOk(jobs);
+      assert.deepEqual(
+        (resultsOf(jobs)['jobs'] as Record<string, unknown>[]).map((job) => job['jobId']),
+        ['j4', 'j1'],
+      );
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await started.close();
+  }
+});
