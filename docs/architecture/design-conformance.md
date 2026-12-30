@@ -13143,6 +13143,58 @@ document faces over committed ontology records, with an `ontology` startup block
   not replicated, there is no cross-process or cross-node run lock with lease heartbeats, and
   running-state recovery after a crash is not persisted.
 
+## D-N12f corrections (cross-process snapshot schedule run leases)
+
+- **Surface.** New `packages/node/src/http/snapshot-schedule-runs.ts` exports
+  `SNAPSHOT_SCHEDULE_RUN_LEASE_DIRECTORY` (`snapshot-schedule-runs`),
+  `SNAPSHOT_SCHEDULE_RUN_LEASE_SUFFIX` (`.lease`),
+  `MIN_SNAPSHOT_SCHEDULE_RUN_LEASE_MS` (100), `MAX_SNAPSHOT_SCHEDULE_RUN_LEASE_MS`
+  (600000), `DEFAULT_SNAPSHOT_SCHEDULE_RUN_LEASE_MS` (15000),
+  `SNAPSHOT_SCHEDULE_RUN_LEASE_OPTION_KEYS` (`leaseMs`, `heartbeatMs`, `holderId`),
+  `SnapshotScheduleRunLeaseStore`, `defaultSnapshotScheduleRunHolderId`,
+  `parseSnapshotScheduleRunLeaseOptions`, `snapshotScheduleRunLeaseFile` and the types
+  `SnapshotScheduleRunLeaseOptions`, `ResolvedSnapshotScheduleRunLeaseOptions`,
+  `SnapshotScheduleRunLease`, `SnapshotScheduleRunLeaseOutcome`,
+  `SnapshotScheduleRunLeaseStoreOptions`; `packages/node/src/index.ts` re-exports all of
+  them. `SnapshotSchedulesOptions` gains optional `runLease` and
+  `ResolvedSnapshotSchedulesOptions` gains resolved `runLease`; `parseSnapshotSchedulesOptions`
+  validates the closed option set. `SnapshotScheduleRunLeaseStore` reuses
+  `extension-ledger-lease.ts` (`acquireExtensionLedgerLease`, `renewExtensionLedgerLease`,
+  `releaseExtensionLedgerLease`) so each acquisition advances a fencing token. No new HTTP
+  route, event type (closed set stays 31) or persisted schedule schema field is introduced.
+- **Semantics and boundaries.** Lease documents live under
+  `<dataDir>/snapshot-schedule-runs/<scheduleId>.<encodeURIComponent(tenant)>.lease`. Leases
+  default to 15000 ms lifetime, renew every `heartbeatMs` (default a third of `leaseMs`) and
+  identify the holder by `holderId` (default sanitized `hostname:pid`). Every due-schedule tick
+  (`runDueSchedule`) acquires the schedule lease before recording misfires or running catch-up
+  and every capture run (`performScheduleRun`) acquires it before touching job history, so a
+  second process sharing the data directory skips the schedule and records
+  `schedule.run_skipped` (`run lease is held by <holderId> for another <remainingMs> ms`);
+  manual run and job retry triggers fail with 409 `E_SNAPSHOT_SCHEDULE_RUN_IN_PROGRESS`
+  naming the holder and remaining time. Concurrent runs of one schedule inside the same
+  process share a single claim by reference count instead of issuing a new token. When a
+  renewal finds the lease released, expired or taken over (or the renewal itself fails), the
+  claim is marked lost: a captured snapshot is tombstoned, no job is recorded, a
+  `schedule.run_skipped` event describes the discard, manual and retry triggers fail with 500
+  `E_SNAPSHOT_SCHEDULE_STATE_FAILED`, and automatic triggers return no result. Release is
+  idempotent; a stale holder cannot renew or release a newer holder's token because the
+  document is checked under the shared ledger lock. The lease uses the same injectable clock as
+  the scheduler (`snapshotSchedules.now`).
+- **Tests.** `snapshot-schedule-runs.test.ts` reports 7 tests (options parsing, default holder
+  id and file encoding, per-schedule serialization with shared local claims and fencing tokens,
+  heartbeat renewal past lease expiry, expired takeover marking the claim lost, failed
+  renewal/release handling including acquire error propagation, and a real child process
+  holding a lease that blocks the parent until released); `snapshot-schedule-runs-http.test.ts`
+  reports 2 tests (live foreign lease deferring ticks and rejecting manual runs until release,
+  and mid-flight lease loss discarding captures for both manual and automatic triggers);
+  `storage-snapshot-schedules.test.ts` reports 39 tests (including `runLease` parsing).
+  `npm run verify` exits 0 with **2038** tests (2037 pass, 1 `psql` skip, 0 fail), 193/193 files
+  at or above 95 percent on all four dimensions (151 at 100 percent;
+  `snapshot-schedule-runs.ts` 99.14/99.14/100/96.77, `server.ts` 99.17/99.17/100/98,
+  `storage-snapshot-schedules.ts` 100/100/100/100), total lines 99.83 / statements 99.83 /
+  functions 99.95 / branches 99.37 percent, lint 465 modules clean, layout gate 11 packages
+  with zero deviations and docs gate OK.
+
 ## D-N12e corrections (storage transport AbortSignal cancellation)
 
 - **Surface.** New `packages/node/src/http/storage-abort.ts` exports
