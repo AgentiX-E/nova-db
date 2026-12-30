@@ -1351,3 +1351,75 @@ test('run progress Prometheus exposition renders every status and reason series'
   assert.ok(text.includes('# TYPE novadb_run_progress_events_total counter'));
   assert.match(text, /novadb_run_progress_step_failures\{reason="unknown"\} 3\n/);
 });
+
+test('run progress journal exposes ordered events and process-local subscriptions', () => {
+  const journal = new RunProgressJournal({ now: () => BASE_MS });
+  const seen: string[][] = [];
+  const failing = (): void => {
+    throw new Error('listener failed');
+  };
+  const unsubscribeFailing = journal.subscribe(failing);
+  const unsubscribe = journal.subscribe((events) => {
+    seen.push(events.map((event) => `${String(event.seq)}:${String(event.type)}`));
+  });
+  journal.begin({ runId: 'r1', steps: ['a'] });
+  journal.begin({ runId: 'r2', steps: ['a'] });
+  journal.updateStep('r1', { step: 'a', status: 'succeeded', reason: null, detail: null });
+  assert.deepEqual(seen, [['1:run.started'], ['2:run.started'], ['3:step.updated']]);
+
+  const all = journal.events();
+  assert.deepEqual(
+    all.map((event) => event.seq),
+    [1, 2, 3],
+  );
+  assert.equal(Object.isFrozen(all), true);
+  assert.deepEqual(
+    journal.events(1).map((event) => event.seq),
+    [2, 3],
+  );
+  assert.deepEqual(
+    journal.events(0, 'r1').map((event) => event.seq),
+    [1, 3],
+  );
+  assert.deepEqual(
+    journal.events(0, 'missing').map((event) => event.seq),
+    [],
+  );
+
+  const replay = journal.updateStep('r1', {
+    step: 'a',
+    status: 'succeeded',
+    reason: null,
+    detail: null,
+  });
+  assert.equal(replay.events.length, 2);
+  assert.equal(seen.length, 3);
+  journal.complete('r2', { status: 'cancelled', reason: 'cancelled', detail: null });
+  assert.deepEqual(seen[3], ['4:step.updated', '5:run.completed']);
+  unsubscribe();
+  unsubscribeFailing();
+  journal.begin({ runId: 'r3', steps: ['a'] });
+  assert.equal(seen.length, 4);
+  assert.equal(journal.events(5).length, 1);
+
+  const root = mkdtempSync(join(tmpdir(), 'nova-run-progress-events-'));
+  try {
+    const file = join(root, RUN_PROGRESS_FILE);
+    const durable = new RunProgressJournal({ file, now: () => BASE_MS });
+    const durableSeen: number[] = [];
+    const unsubscribeDurable = durable.subscribe((events) => {
+      durableSeen.push(...events.map((event) => event.seq));
+    });
+    durable.begin({ runId: 'f1', steps: ['a'] });
+    assert.deepEqual(durableSeen, [1]);
+    assert.deepEqual(
+      durable.events(0, 'f1').map((event) => event.seq),
+      [1],
+    );
+    unsubscribeDurable();
+    durable.begin({ runId: 'f2', steps: ['a'] });
+    assert.deepEqual(durableSeen, [1]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

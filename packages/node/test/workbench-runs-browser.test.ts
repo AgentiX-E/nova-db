@@ -128,6 +128,36 @@ test('workbench runs and object ledger panels drive run progress and conditional
     assert.match(tailEvents, /3 \| step\.updated \| load \| skipped \| -/);
     assert.match(tailEvents, /4 \| run\.completed \| - \| succeeded \| -/);
 
+    // Follow the live stream so a new run appears without manual refresh.
+    await page.click('#runs-follow');
+    await waitText(page, '#runs-follow-status', /Live follow connected/);
+    await page.fill('#runs-begin-id', 'live-1');
+    await page.fill('#runs-begin-steps', 'scan, report');
+    await page.click('#runs-begin-submit');
+    await waitText(page, '#runs-follow-status', /Live follow connected; 5 event\(s\), last seq 5\./);
+    await waitText(page, '#runs-body', /live-1[\s\S]*running/);
+    await waitText(page, '#runs-events', /5 \| run\.started \| - \| running \| -/);
+
+    await page.fill('#runs-step-id', 'live-1');
+    await page.fill('#runs-step-name', 'scan');
+    await page.selectOption('#runs-step-status', 'succeeded');
+    await page.click('#runs-step-submit');
+    await waitText(page, '#runs-follow-status', /Live follow connected; 6 event\(s\), last seq 6\./);
+    await waitText(page, '#runs-events', /6 \| step\.updated \| scan \| succeeded \| -/);
+
+    await page.fill('#runs-complete-id', 'live-1');
+    await page.selectOption('#runs-complete-status', 'failed');
+    await page.selectOption('#runs-complete-reason', 'backend-error');
+    await page.click('#runs-complete-submit');
+    await waitText(page, '#runs-follow-status', /Live follow connected; 8 event\(s\), last seq 8\./);
+    await waitText(page, '#runs-events', /7 \| step\.updated \| report \| skipped \| -/);
+    await waitText(page, '#runs-events', /8 \| run\.completed \| - \| failed \| backend-error/);
+    await waitText(page, '#runs-body', /live-1[\s\S]*failed[\s\S]*backend-error/);
+    await waitText(page, '#runs-metrics', /Run metrics: 8 events/);
+
+    await page.click('#runs-follow');
+    await waitText(page, '#runs-follow-status', /Live follow stopped\./);
+
     // Client-side validation surfaces without calling the server.
     await page.fill('#runs-begin-id', 'bad');
     await page.fill('#runs-begin-steps', '');

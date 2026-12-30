@@ -3844,6 +3844,8 @@ extensionsApprovalsEl.addEventListener('click', (event) => {
 });
 
 const runsRefreshEl = document.querySelector('#runs-refresh');
+const runsFollowEl = document.querySelector('#runs-follow');
+const runsFollowStatusEl = document.querySelector('#runs-follow-status');
 const runsStatusEl = document.querySelector('#runs-status');
 const runsErrorEl = document.querySelector('#runs-error');
 const runsMetricsEl = document.querySelector('#runs-metrics');
@@ -3981,7 +3983,10 @@ function runMetricsLabel(metrics) {
   return `Run metrics: ${metrics.events ?? 0} events; runs running ${runs.running ?? 0}, succeeded ${runs.succeeded ?? 0}, failed ${runs.failed ?? 0}, cancelled ${runs.cancelled ?? 0}; steps pending ${steps.pending ?? 0}, running ${steps.running ?? 0}, succeeded ${steps.succeeded ?? 0}, failed ${steps.failed ?? 0}, skipped ${steps.skipped ?? 0}, cancelled ${steps.cancelled ?? 0}.`;
 }
 
+let runsLoadSequence = 0;
+
 async function loadRuns() {
+  const sequence = ++runsLoadSequence;
   const tenant = tenantEl.value.trim() || 'default';
   const headers = { 'x-nova-tenant': tenant };
   runsErrorEl.hidden = true;
@@ -4001,6 +4006,7 @@ async function loadRuns() {
       readResponseBody(metricsResponse),
       readResponseBody(ledgerResponse),
     ]);
+    if (sequence !== runsLoadSequence) return;
     if (runsResponse.status === 404 && runsBody?.detail === 'run progress is not configured') {
       renderRunsTable([]);
       runsMetricsEl.textContent = 'Run metrics: unavailable.';
@@ -4039,6 +4045,92 @@ async function loadRuns() {
     runsStatusEl.textContent = 'Runs observation failed.';
     runsErrorEl.hidden = false;
     runsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+let runsFollowAbort = null;
+let runsFollowLastSeq = 0;
+let runsFollowEvents = [];
+
+function sseFramePayload(frame) {
+  const data = [];
+  for (const rawLine of frame.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+  }
+  if (data.length === 0) return null;
+  return JSON.parse(data.join('\n'));
+}
+
+function acceptRunStreamEvent(event) {
+  if (typeof event !== 'object' || event === null || typeof event.seq !== 'number') return;
+  if (event.seq <= runsFollowLastSeq) return;
+  runsFollowLastSeq = event.seq;
+  runsFollowEvents = [...runsFollowEvents, event];
+  renderRunEvents(runsFollowEvents);
+  runsFollowStatusEl.textContent = `Live follow connected; ${runsFollowEvents.length} event(s), last seq ${runsFollowLastSeq}.`;
+  void loadRuns();
+}
+
+async function startRunsFollow() {
+  if (runsFollowAbort !== null) {
+    runsFollowAbort.abort();
+    return;
+  }
+  const controller = new AbortController();
+  runsFollowAbort = controller;
+  const tenant = tenantEl.value.trim() || 'default';
+  runsFollowEl.textContent = 'Stop live follow';
+  runsFollowEl.setAttribute('aria-pressed', 'true');
+  runsFollowStatusEl.dataset.state = 'loading';
+  runsFollowStatusEl.textContent = 'Live follow connecting...';
+  try {
+    const response = await fetch(`/snapshots/runs/progress/stream?afterSeq=${runsFollowLastSeq}`, {
+      headers: { 'x-nova-tenant': tenant, accept: 'text/event-stream' },
+      signal: controller.signal,
+    });
+    if (!response.ok || response.body === null) {
+      const body = await readResponseBody(response);
+      throw responseError(response, body, `run stream failed with HTTP ${response.status}`);
+    }
+    runsFollowStatusEl.dataset.state = 'ready';
+    runsFollowStatusEl.textContent = 'Live follow connected.';
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let boundary = buffer.indexOf('\n\n');
+      while (boundary >= 0) {
+        const frame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        const event = sseFramePayload(frame);
+        if (event !== null) acceptRunStreamEvent(event);
+        boundary = buffer.indexOf('\n\n');
+      }
+    }
+    if (!controller.signal.aborted) {
+      runsFollowStatusEl.dataset.state = 'idle';
+      runsFollowStatusEl.textContent = 'Live follow ended.';
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      runsFollowStatusEl.dataset.state = 'error';
+      runsFollowStatusEl.textContent = 'Live follow failed.';
+      reportRunsError(error);
+    }
+  } finally {
+    if (runsFollowAbort === controller) {
+      runsFollowAbort = null;
+      runsFollowEl.textContent = 'Follow live events';
+      runsFollowEl.setAttribute('aria-pressed', 'false');
+      if (controller.signal.aborted) {
+        runsFollowStatusEl.dataset.state = 'idle';
+        runsFollowStatusEl.textContent = 'Live follow stopped.';
+      }
+    }
   }
 }
 
@@ -4263,6 +4355,10 @@ async function handleLedgerCommit(event) {
     reportLedgerError(error);
   }
 }
+
+runsFollowEl.addEventListener('click', () => {
+  void startRunsFollow();
+});
 
 runsRefreshEl.addEventListener('click', () => {
   void loadRuns();

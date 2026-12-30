@@ -260,6 +260,9 @@ export interface ResolvedRunProgressOptions {
   readonly lockStaleMs: number;
 }
 
+/** Listener notified with the events appended by one successful mutation. */
+export type RunProgressEventListener = (events: readonly RunProgressEvent[]) => void;
+
 /** Options of `RunProgressJournal`. */
 export interface RunProgressJournalOptions {
   readonly file?: string | null;
@@ -840,6 +843,7 @@ export class RunProgressJournal {
   readonly #now: () => number;
   readonly #lockTimeoutMs: number;
   readonly #lockStaleMs: number;
+  readonly #listeners = new Set<RunProgressEventListener>();
   #memory: RunProgressState = EMPTY_STATE;
 
   constructor(options: RunProgressJournalOptions = {}) {
@@ -898,7 +902,7 @@ export class RunProgressJournal {
         nextSeq: state.nextSeq + 1,
         runs: trimRuns([...state.runs, run], this.#capacity),
       });
-      return { next, result: snapshotOf(run, 0) };
+      return { next, result: snapshotOf(run, 0), events: Object.freeze([event]) };
     });
   }
 
@@ -937,7 +941,7 @@ export class RunProgressJournal {
         step.reason === request.reason &&
         step.detail === request.detail;
       if (isStepTerminal(step.status)) {
-        if (identical) return { next: null, result: snapshotOf(run, 0) };
+        if (identical) return { next: null, result: snapshotOf(run, 0), events: [] };
         throw new NovaError(
           'E_RUN_PROGRESS_TRANSITION',
           `step ${request.step} is already ${step.status}`,
@@ -976,7 +980,7 @@ export class RunProgressJournal {
         nextSeq: state.nextSeq + 1,
         runs: Object.freeze(runs),
       });
-      return { next, result: snapshotOf(updatedRun, 0) };
+      return { next, result: snapshotOf(updatedRun, 0), events: Object.freeze([event]) };
     });
   }
 
@@ -1002,7 +1006,7 @@ export class RunProgressJournal {
           run.status === request.status &&
           run.reason === request.reason &&
           run.detail === request.detail;
-        if (identical) return { next: null, result: snapshotOf(run, 0) };
+        if (identical) return { next: null, result: snapshotOf(run, 0), events: [] };
         throw new NovaError(
           'E_RUN_PROGRESS_TRANSITION',
           `run ${runId} is already ${run.status}`,
@@ -1070,8 +1074,40 @@ export class RunProgressJournal {
         nextSeq: seq,
         runs: Object.freeze(runs),
       });
-      return { next, result: snapshotOf(updatedRun, 0) };
+      return {
+        next,
+        result: snapshotOf(updatedRun, 0),
+        events: Object.freeze(events.slice(run.events.length)),
+      };
     });
+  }
+
+  /**
+   * Return events after `afterSeq` (exclusive), optionally narrowed to one
+   * run, ordered by the journal sequence number.
+   */
+  events(afterSeq = 0, runId: string | null = null): readonly RunProgressEvent[] {
+    const state = this.#currentState();
+    const events: RunProgressEvent[] = [];
+    for (const run of state.runs) {
+      if (runId !== null && run.runId !== runId) continue;
+      for (const event of run.events) {
+        if (event.seq > afterSeq) events.push(event);
+      }
+    }
+    events.sort((left, right) => (left.seq < right.seq ? -1 : 1));
+    return Object.freeze(events);
+  }
+
+  /**
+   * Subscribe to events appended by successful mutations in this process.
+   * Returns the unsubscribe callback.
+   */
+  subscribe(listener: RunProgressEventListener): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
   }
 
   /**
@@ -1185,14 +1221,31 @@ export class RunProgressJournal {
     }
   }
 
-  #mutate<T>(action: (state: RunProgressState) => { next: RunProgressState | null; result: T }): T {
+  #mutate<T>(
+    action: (state: RunProgressState) => {
+      next: RunProgressState | null;
+      result: T;
+      readonly events: readonly RunProgressEvent[];
+    },
+  ): T {
+    const notify = (events: readonly RunProgressEvent[]): void => {
+      for (const listener of [...this.#listeners]) {
+        try {
+          listener(events);
+        } catch {
+          // A listener failure never rolls back or fails a persisted mutation.
+        }
+      }
+    };
     const file = this.#file;
     if (file === null) {
       const mutation = action(this.#memory);
       if (mutation.next !== null) this.#memory = mutation.next;
+      if (mutation.events.length > 0) notify(mutation.events);
       return mutation.result;
     }
-    return withExtensionLedgerLock(
+    let recorded: readonly RunProgressEvent[] = [];
+    const result = withExtensionLedgerLock(
       {
         file,
         lockTimeoutMs: this.#lockTimeoutMs,
@@ -1203,8 +1256,11 @@ export class RunProgressJournal {
       () => {
         const mutation = action(this.#readState(file));
         if (mutation.next !== null) this.#writeState(file, mutation.next);
+        recorded = mutation.events;
         return mutation.result;
       },
     );
+    if (recorded.length > 0) notify(recorded);
+    return result;
   }
 }

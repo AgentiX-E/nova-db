@@ -271,6 +271,11 @@ import {
   type RunProgressOptions,
 } from './run-progress.ts';
 import {
+  RUN_PROGRESS_STREAM_QUERY_KEYS,
+  parseRunProgressStreamRequest,
+  pipeRunProgressStream,
+} from './run-progress-stream.ts';
+import {
   STORAGE_FLEET_ACTIVITY_QUERY_KEYS,
   STORAGE_FLEET_JOBS_QUERY_KEYS,
   STORAGE_FLEET_REPLICATION_FILE,
@@ -4651,6 +4656,22 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const journal = requireRunProgress();
     const runs = journal.list();
     return { status: 200, results: { runs, total: runs.length }, applied: engine.lsn };
+  });
+
+  router.add('GET', '/snapshots/runs/progress/stream', (_params, ctx) => {
+    checkQueryKeys(ctx.url, RUN_PROGRESS_STREAM_QUERY_KEYS);
+    const journal = requireRunProgress();
+    const request = parseRunProgressStreamRequest(
+      ctx.url,
+      headerValue(ctx.headers['last-event-id']),
+    );
+    return {
+      status: 200,
+      applied: engine.lsn,
+      stream: async (res) => {
+        pipeRunProgressStream(journal, request, res);
+      },
+    };
   });
 
   router.add('GET', '/snapshots/runs/progress/:runId', (params, ctx) => {
