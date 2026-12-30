@@ -37,6 +37,7 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { dirname } from 'node:path';
 import { isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError } from '../errors.ts';
+import { parseClusterClockStamp } from './cluster-clock.ts';
 import {
   DEFAULT_STORAGE_EVENT_REPLAY_LIMIT,
   MAX_STORAGE_EVENT_REPLAY_LIMIT,
@@ -168,6 +169,7 @@ export const STORAGE_FLEET_REPLICATION_OPTION_KEYS: ReadonlySet<string> = new Se
   'backoffMaxMs',
   'fetch',
   'now',
+  'onRemoteClock',
 ]);
 
 /** Query parameters accepted by `GET /snapshots/fleet/activity`. */
@@ -193,6 +195,7 @@ export const STORAGE_FLEET_INGEST_BODY_KEYS: ReadonlySet<string> = new Set([
   'source',
   'activity',
   'jobs',
+  'clock',
 ]);
 
 /** Query parameters accepted by `GET /snapshots/fleet/stream`. */
@@ -245,6 +248,8 @@ export interface StorageFleetReplicationOptions {
   readonly fetch?: typeof fetch;
   /** Clock returning epoch milliseconds; defaults to `Date.now`. */
   readonly now?: () => number;
+  /** Observer called with every peer clock learned by pull or push replication. */
+  readonly onRemoteClock?: (sourceId: string, clock: string) => void;
 }
 
 /** Validated replication settings with every default resolved. */
@@ -261,6 +266,7 @@ export interface ResolvedStorageFleetReplicationOptions {
   readonly backoffMaxMs: number;
   readonly fetch: typeof fetch | undefined;
   readonly now: () => number;
+  readonly onRemoteClock: ((sourceId: string, clock: string) => void) | null;
 }
 
 /** Observed health of one followed source. */
@@ -390,6 +396,8 @@ export interface StorageFleetIngestRequest {
   readonly source: string;
   readonly activity: readonly StorageEvent[];
   readonly jobs: readonly StorageFleetIngestJob[];
+  /** Optional hybrid logical clock stamp of the pushing peer. */
+  readonly clock?: string | null;
 }
 
 /** Accepted and duplicate counts of one pushed record family. */
@@ -647,6 +655,10 @@ export function parseStorageFleetReplicationOptions(
   if (rawNow !== undefined && typeof rawNow !== 'function') {
     throw new ConfigError('storageFleetReplication.now', 'must be a function');
   }
+  const rawOnRemoteClock = value['onRemoteClock'];
+  if (rawOnRemoteClock !== undefined && typeof rawOnRemoteClock !== 'function') {
+    throw new ConfigError('storageFleetReplication.onRemoteClock', 'must be a function');
+  }
   return Object.freeze({
     sources,
     stateFile,
@@ -660,6 +672,8 @@ export function parseStorageFleetReplicationOptions(
     backoffMaxMs,
     fetch: rawFetch as typeof fetch | undefined,
     now: (rawNow as (() => number) | undefined) ?? Date.now,
+    onRemoteClock:
+      (rawOnRemoteClock as ((sourceId: string, clock: string) => void) | undefined) ?? null,
   });
 }
 
@@ -861,6 +875,7 @@ export class StorageFleetReplicator {
   readonly #backoffMaxMs: number;
   readonly #fetch: typeof fetch;
   readonly #now: () => number;
+  readonly #onRemoteClock: ((sourceId: string, clock: string) => void) | null;
   readonly #activity: StorageFleetActivityRecord[] = [];
   readonly #jobs: StorageFleetJobRecord[] = [];
   readonly #activityKeys = new Set<string>();
@@ -886,6 +901,7 @@ export class StorageFleetReplicator {
     this.#backoffMaxMs = options.backoffMaxMs;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#now = options.now;
+    this.#onRemoteClock = options.onRemoteClock;
     for (const source of this.#sources) {
       this.#cursors.set(source.id, {
         activity: 0,
@@ -1111,6 +1127,13 @@ export class StorageFleetReplicator {
     state.lastSuccessAt = now;
     state.lastAttemptAt = now;
     this.#persist();
+    if (this.#onRemoteClock !== null && typeof request.clock === 'string') {
+      try {
+        this.#onRemoteClock(request.source, request.clock);
+      } catch {
+        // A failing clock observer must never turn a successful merge into an error.
+      }
+    }
     return Object.freeze({
       source: request.source,
       activity: Object.freeze({ accepted: acceptedActivity, duplicates: duplicateActivity }),
@@ -1135,7 +1158,35 @@ export class StorageFleetReplicator {
   async #pullSource(source: StorageFleetReplicationSource): Promise<StorageFleetReplicationSourceResult> {
     const activity = await this.#pullActivity(source);
     const jobs = await this.#pullJobs(source);
+    if (this.#onRemoteClock !== null) {
+      const clock = await this.#pullClock(source);
+      if (clock !== null) {
+        try {
+          this.#onRemoteClock(source.id, clock);
+        } catch {
+          // A failing clock observer must never turn a successful pull into an error.
+        }
+      }
+    }
     return Object.freeze({ sourceId: source.id, skipped: false, activity, jobs });
+  }
+
+  async #pullClock(source: StorageFleetReplicationSource): Promise<string | null> {
+    try {
+      const response = await this.#fetch(`${source.baseUrl}/cluster/clock`, {
+        headers: { accept: 'application/json', ...source.headers },
+      });
+      if (!response.ok) return null;
+      const payload = (await response.json()) as unknown;
+      if (!isPlainObject(payload)) return null;
+      const results = payload['results'];
+      if (!isPlainObject(results)) return null;
+      const clock = results['clock'];
+      if (typeof clock !== 'string' || parseClusterClockStamp(clock) === null) return null;
+      return clock;
+    } catch {
+      return null;
+    }
   }
 
   #healthOf(sourceId: string): StorageFleetSourceHealth {
@@ -1744,10 +1795,19 @@ export function parseStorageFleetIngestBody(body: unknown): StorageFleetIngestRe
       jobs.push(Object.freeze({ scheduleId, job }));
     }
   }
+  const rawClock = body['clock'];
+  let clock: string | null = null;
+  if (rawClock !== undefined && rawClock !== null) {
+    if (typeof rawClock !== 'string' || parseClusterClockStamp(rawClock) === null) {
+      throw new NovaError('E_VALIDATION_FAILED', 'body.clock must be a cluster clock stamp');
+    }
+    clock = rawClock;
+  }
   return Object.freeze({
     source,
     activity: Object.freeze(activity),
     jobs: Object.freeze(jobs),
+    clock,
   });
 }
 

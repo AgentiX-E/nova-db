@@ -234,6 +234,18 @@ import {
   validateStorageEventStreamQueueMaxBytes,
 } from './storage-events.ts';
 import {
+  CLUSTER_CLOCK_FILE,
+  CLUSTER_WATERMARK_FILE,
+  CausalWatermark,
+  ClusterClock,
+  formatClusterClockStamp,
+  parseClusterClockObserveBody,
+  parseClusterClockOptions,
+  parseClusterClockStamp,
+  parseClusterWatermarkWaitBody,
+  type ClusterClockOptions,
+} from './cluster-clock.ts';
+import {
   STORAGE_FLEET_ACTIVITY_QUERY_KEYS,
   STORAGE_FLEET_JOBS_QUERY_KEYS,
   STORAGE_FLEET_REPLICATION_FILE,
@@ -1132,6 +1144,18 @@ export interface NovaServerOptions {
    */
   readonly storageFleetReplication?: StorageFleetReplicationOptions;
   /**
+   * Cluster-wide hybrid logical clock and causal watermark served by
+   * `GET /cluster/clock`, `POST /cluster/clock/observe`,
+   * `GET /cluster/watermark` and `POST /cluster/watermark/wait`. `nodeId` is
+   * required and embeds every local stamp; optional `stateFile` and
+   * `watermarkStateFile` override the state documents under `dataDir` and
+   * `now` injects the physical clock for deterministic tests. Omit this
+   * option to disable the routes (they answer `404`). When fleet replication
+   * is configured the peer clock observed by every pull or push ingestion
+   * also feeds the clock and the causal watermark.
+   */
+  readonly clusterClock?: ClusterClockOptions;
+  /**
    * Human-in-the-loop approval gates for destructive snapshot operations.
    * `operations` names which of `restore`, `delete` and `recycle` open a
    * pending approval record and answer `202` instead of executing
@@ -1394,6 +1418,25 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const storageFleetReplication = parseStorageFleetReplicationOptions(
     options.storageFleetReplication,
   );
+  const clusterClockOptions = parseClusterClockOptions(options.clusterClock);
+  const clusterClock =
+    clusterClockOptions === null
+      ? null
+      : new ClusterClock({
+          nodeId: clusterClockOptions.nodeId,
+          stateFile:
+            clusterClockOptions.stateFile ?? join(config.dataDir, CLUSTER_CLOCK_FILE),
+          ...(clusterClockOptions.now === null ? {} : { now: clusterClockOptions.now }),
+        });
+  const causalWatermark =
+    clusterClock === null || clusterClockOptions === null
+      ? null
+      : new CausalWatermark({
+          clock: clusterClock,
+          stateFile:
+            clusterClockOptions.watermarkStateFile ??
+            join(config.dataDir, CLUSTER_WATERMARK_FILE),
+        });
   const fleetReplicator =
     storageFleetReplication === null
       ? null
@@ -1402,6 +1445,18 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           stateFile:
             storageFleetReplication.stateFile ??
             join(config.dataDir, STORAGE_FLEET_REPLICATION_FILE),
+          ...(clusterClock === null || causalWatermark === null
+            ? {}
+            : {
+                onRemoteClock: (sourceId: string, clock: string) => {
+                  const stamp = parseClusterClockStamp(clock);
+                  if (stamp !== null) {
+                    causalWatermark.observePeer(sourceId, stamp);
+                    clusterClock.observe(stamp);
+                  }
+                  storageFleetReplication.onRemoteClock?.(sourceId, clock);
+                },
+              }),
         });
   const snapshotApprovals = parseSnapshotApprovalsOptions(options.snapshotApprovals);
   const snapshotNow = snapshotSchedules.nowMs;
@@ -4397,6 +4452,51 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         pipeStorageFleetStream(replicator, request, res);
       },
     };
+  });
+
+  const requireClusterClock = (): { clock: ClusterClock; watermark: CausalWatermark } => {
+    if (clusterClock === null || causalWatermark === null) {
+      throw new NovaError('E_NOT_FOUND', 'cluster clock is not configured');
+    }
+    return { clock: clusterClock, watermark: causalWatermark };
+  };
+
+  router.add('GET', '/cluster/clock', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const { clock } = requireClusterClock();
+    const stamp = clock.now();
+    return {
+      status: 200,
+      results: { clock: formatClusterClockStamp(stamp) },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/cluster/clock/observe', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const { clock, watermark } = requireClusterClock();
+    const remote = parseClusterClockObserveBody(ctx.body);
+    watermark.observePeer(remote.nodeId, remote);
+    const merged = clock.observe(remote);
+    return {
+      status: 200,
+      results: { clock: formatClusterClockStamp(merged) },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/cluster/watermark', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const { watermark } = requireClusterClock();
+    return { status: 200, results: { watermark: watermark.snapshot() }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/cluster/watermark/wait', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const { watermark } = requireClusterClock();
+    const request = parseClusterWatermarkWaitBody(ctx.body);
+    const wait = await watermark.waitFor(request.minStamp, request.timeoutMs);
+    return { status: 200, results: { wait }, applied: engine.lsn };
   });
 
   router.add('GET', '/snapshots/:id', (params, ctx) => {

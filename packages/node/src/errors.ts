@@ -118,6 +118,8 @@ export type NovaErrorCode =
   | 'E_FEDERATION_UNAVAILABLE'
   | 'E_FEDERATION_BAD_RESPONSE'
   | 'E_FEDERATION_BUCKET_MISMATCH'
+  | 'E_CLUSTER_CLOCK_STATE_FAILED'
+  | 'E_CLUSTER_WATERMARK_STATE_FAILED'
   | 'FANOUT_SUM_REJECTED'
   | 'SPARQL_PARSE_ERROR'
   | 'SPARQL_OFFSET_FORBIDDEN'
@@ -692,6 +694,16 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     status: 409,
     title: 'Federation bucket counts differ between peers',
     retryable: false,
+  },
+  E_CLUSTER_CLOCK_STATE_FAILED: {
+    status: 500,
+    title: 'Cluster clock state could not be persisted',
+    retryable: true,
+  },
+  E_CLUSTER_WATERMARK_STATE_FAILED: {
+    status: 500,
+    title: 'Cluster watermark state could not be persisted',
+    retryable: true,
   },
   FANOUT_SUM_REJECTED: {
     status: 422,
