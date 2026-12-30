@@ -13198,6 +13198,45 @@ document faces over committed ontology records, with an `ontology` startup block
   lines 99.83 / statements 99.83 / functions 99.96 / branches 99.33 percent, lint 475 modules clean,
   layout gate 11 packages with zero deviations and docs gate OK.
 
+## D-N12u corrections (background replication sync with peer health backoff and Workbench sync console)
+
+- **Surface.** `packages/node/src/http/cluster-replication-sync.ts` exports the sync state file
+  `cluster-replication-sync.json`, schema 1, option keys (`peers`, `stateFile`, `intervalMs`,
+  `backoffBaseMs`, `backoffMaxMs`, `timeoutMs`, `fetch`, `now`), peer keys (`peerId`, `baseUrl`,
+  `mode`, `headers`), modes (`pull`, `push`, `both`), health states (`healthy`, `degraded`,
+  `down`), bounds (`MAX_CLUSTER_REPLICATION_SYNC_PEERS = 16`, `intervalMs` 100 to 60000 default
+  5000, `backoffBaseMs` 100 to 60000 default 1000, `backoffMaxMs` 100 to 600000 default 30000,
+  `timeoutMs` 100 to 60000 default 5000, down at 3 failures), `parseClusterReplicationSyncOptions`,
+  `parseClusterReplicationSyncTickQuery` and `ClusterReplicationSync` (`status`, `syncOnce`,
+  `dispose`, `disposed`). `server.ts` adds the `clusterReplicationSync` option (requires
+  `clusterReplication`) and routes `GET /cluster/replication/sync` and
+  `POST /cluster/replication/sync/tick`; the Workbench page gains a sync summary and `Sync now`
+  button. No new error code is introduced: unconfigured routes answer 404 `E_NOT_FOUND`, invalid
+  queries bodies answer 400 `E_VALIDATION_FAILED`, and config problems raise `ConfigError`.
+- **Semantics and boundaries.** Each round visits peers in order, pushes the local export to a
+  peer in chunks of at most 512 entries and then pulls the peer export into the local ledger.
+  Pushing first lets the peer observe a concurrent loser before the local winner replaces the
+  local entry, so both nodes record the same deterministic conflict. Pulls require the export
+  `nodeId` to equal the configured `peerId` and at most 4096 valid records. Each direction fails
+  independently; failures accumulate per peer, schedule exponential backoff (state `degraded` at
+  one or two failures, `down` at three or more) and are skipped on later ticks unless `force` is
+  requested, while success resets the streak. Health and applied counters persist best effort to
+  schema 1 with temporary-file rename; damaged or foreign documents are ignored and persistence
+  failures never fail a round. Rounds serialize through a queue; scheduled rounds use a
+  self-rescheduling unref'd timer and stop after `dispose`. There is no pull-side delta cursor
+  (each pull reads the full bounded export), no peer discovery, no multi-hop forwarding and no
+  signed peer attestation.
+- **Tests.** `packages/node/test/cluster-replication-sync.test.ts` adds 6 tests (parser contracts,
+  a two-node real HTTP convergence/conflict/causal-overwrite/restart flow with route validation,
+  chunked push plus pull-only and push-only peers, remote response validation and backoff
+  recovery, persisted/damaged state and write failures, and scheduled rounds with disposal).
+  `workbench-browser.test.ts` adds 1 Chromium/axe test for the sync summary and `Sync now`
+  action. `npm run verify` exits 0 with **2133** tests (2132 pass, 1 `psql` skip, 0 fail), 202/202
+  files at or above 95 percent on all four dimensions (155 at 100 percent;
+  `cluster-replication-sync.ts` 100/100/100/100, `cluster-replication.ts` 100/100/100/100,
+  `server.ts` 99.27/99.27/100/98.05), total lines 99.84 / statements 99.84 / functions 99.96 /
+  branches 99.35 percent, lint 484 modules clean and layout gate 11 packages with zero deviations.
+
 ## D-N12t corrections (audited conflict resolution and Workbench replication console)
 
 - **Surface.** `cluster-replication.ts` exports the resolve body keys (`decision`), the closed
