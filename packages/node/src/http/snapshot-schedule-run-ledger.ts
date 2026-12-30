@@ -20,7 +20,17 @@
  * a superseded run, a lost lease, an explicit cancellation, a failed capture
  * or an abandoned attempt. `summary` aggregates those outcomes per tenant and
  * schedule so operators read cancellation and failure metrics straight from
- * the ledger.
+ * the ledger. Recovery also reports a requeue decision per abandoned run so
+ * the scheduler can re-arm scheduled runs at the recovery instant while
+ * catchup policies, paused or removed schedules and already scheduled next
+ * instants are skipped with a named reason.
+ *
+ * A configured retention window prunes settled records once their settlement
+ * instant (`finishedAt`, or `abandonedAt` for abandoned runs) leaves the
+ * window; running records and records without a settlement instant are never
+ * expired. `compact` applies retention and capacity pruning with an optional
+ * tenant scope and rewrites the stored document canonically when its bytes
+ * differ.
  *
  * Identity is durable: run identifiers come from a persisted monotonic
  * sequence, so identifiers stay unique across restarts and across nodes that
@@ -71,6 +81,9 @@ export const SNAPSHOT_SCHEDULE_RUN_LEDGER_SUMMARY_QUERY_KEYS: ReadonlySet<string
 /** Query parameters accepted by `POST /snapshots/schedules/runs/:runId/cancel`. */
 export const SNAPSHOT_SCHEDULE_RUN_CANCEL_QUERY_KEYS: ReadonlySet<string> = new Set(['reason']);
 
+/** Query parameters accepted by `POST /snapshots/schedules/runs/compact`. */
+export const SNAPSHOT_SCHEDULE_RUN_COMPACT_QUERY_KEYS: ReadonlySet<string> = new Set(['retentionMs']);
+
 /** Reason recorded when an in-flight run is cancelled without an explicit reason. */
 export const SNAPSHOT_SCHEDULE_RUN_CANCEL_DEFAULT_REASON = 'cancelled by operator';
 
@@ -86,6 +99,24 @@ export const SNAPSHOT_SCHEDULE_RUN_SCHEDULE_REMOVED_REASON = 'schedule removed b
 /** Reason recorded when crash recovery marks a leftover run abandoned. */
 export const SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON = 'owner inactive or run lease expired';
 
+/** Closed set of recovery requeue outcomes reported by the scheduler. */
+export const SNAPSHOT_SCHEDULE_RUN_REQUEUE_STATUSES = Object.freeze(['requeued', 'skipped'] as const);
+
+/** Skip reason: only runs that started from the schedule grid are requeued. */
+export const SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_TRIGGER = 'only scheduled runs are requeued';
+
+/** Skip reason: the catchup policy backfills the abandoned grid point itself. */
+export const SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_CATCHUP = 'catchup policy backfills the run';
+
+/** Skip reason: the schedule was removed before recovery. */
+export const SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_SCHEDULE_MISSING = 'schedule not found';
+
+/** Skip reason: the schedule is paused so it is not re-armed. */
+export const SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_SCHEDULE_PAUSED = 'schedule paused';
+
+/** Skip reason: the schedule already has a later next run instant. */
+export const SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_ALREADY_SCHEDULED = 'next run already scheduled';
+
 /** Smallest retained run capacity accepted, in records. */
 export const MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY = 10;
 
@@ -94,6 +125,12 @@ export const MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY = 4096;
 
 /** Default retained run capacity, in records. */
 export const DEFAULT_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY = 256;
+
+/** Smallest retention window accepted for settled runs, in milliseconds. */
+export const MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS = 60_000;
+
+/** Largest retention window accepted for settled runs, in milliseconds. */
+export const MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS = 2_592_000_000;
 
 /** Default number of runs returned by the run ledger endpoint. */
 export const DEFAULT_SNAPSHOT_SCHEDULE_RUN_LEDGER_LIMIT = 20;
@@ -116,6 +153,7 @@ export const SNAPSHOT_SCHEDULE_RUN_STATUSES = Object.freeze([
 export const SNAPSHOT_SCHEDULE_RUN_LEDGER_OPTION_KEYS = Object.freeze([
   'stateFile',
   'capacity',
+  'retentionMs',
 ] as const);
 
 /** Query parameters accepted by `GET /snapshots/schedules/runs`. */
@@ -144,12 +182,18 @@ export interface SnapshotScheduleRunLedgerOptions {
   readonly stateFile?: string | null;
   /** Retained run records, an integer in `[10, 4096]`; defaults to 256. */
   readonly capacity?: number;
+  /**
+   * Age in milliseconds after which settled runs are pruned, an integer in
+   * `[60000, 2592000000]`; `null` or omitted keeps them until capacity trims.
+   */
+  readonly retentionMs?: number | null;
 }
 
 /** Validated run ledger options with defaults resolved. */
 export interface ResolvedSnapshotScheduleRunLedgerOptions {
   readonly stateFile: string | null;
   readonly capacity: number;
+  readonly retentionMs: number | null;
 }
 
 /** One durable snapshot schedule run record. */
@@ -278,12 +322,51 @@ export interface SnapshotScheduleRunLedgerQuery {
   readonly status: SnapshotScheduleRunStatus | null;
 }
 
+/** Options accepted by `SnapshotScheduleRunLedger.compact`. */
+export interface SnapshotScheduleRunLedgerCompactOptions {
+  /** One-off retention window in ms; omitted reuses the ledger option. */
+  readonly retentionMs?: number | null;
+  /** Compaction instant in epoch milliseconds; defaults to the ledger clock. */
+  readonly nowMs?: number;
+  /** Narrow age pruning to one tenant; omitted prunes every tenant. */
+  readonly tenant?: string;
+}
+
+/** Outcome of one ledger compaction pass. */
+export interface SnapshotScheduleRunLedgerCompactionResult {
+  /** Run records left in the ledger after compaction. */
+  readonly kept: number;
+  /** Identifiers of the records pruned by retention or capacity, oldest first. */
+  readonly removed: readonly string[];
+  /** Whether the stored document changed and was rewritten. */
+  readonly rewritten: boolean;
+}
+
+/** Outcome of recovery requeue for one abandoned run. */
+export type SnapshotScheduleRunRequeueStatus =
+  (typeof SNAPSHOT_SCHEDULE_RUN_REQUEUE_STATUSES)[number];
+
+/** Recovery requeue decision reported for one abandoned run. */
+export interface SnapshotScheduleRunRequeue {
+  readonly runId: string;
+  readonly tenant: string;
+  readonly scheduleId: string;
+  readonly trigger: SnapshotScheduleJobTrigger;
+  readonly status: SnapshotScheduleRunRequeueStatus;
+  /** Why the run was not requeued, or `null` when it was requeued. */
+  readonly reason: string | null;
+  /** Re-armed schedule instant, or `null` when the run was skipped. */
+  readonly nextRunAt: string | null;
+}
+
 /** Options accepted by `SnapshotScheduleRunLedger`. */
 export interface SnapshotScheduleRunLedgerStoreOptions {
   /** Ledger document path, or `null` to keep a process-local ledger in memory. */
   readonly file?: string | null;
   /** Retained run records; defaults to 256. */
   readonly capacity?: number;
+  /** Age in ms after which settled runs are pruned; `null` keeps them. */
+  readonly retentionMs?: number | null;
   /** Clock returning epoch milliseconds; defaults to `Date.now`. */
   readonly now?: () => number;
   /** Longest wait for the ledger lock in ms; defaults to the shared budget. */
@@ -458,6 +541,64 @@ function trimLedgerRuns(
   return Object.freeze(ordered.filter((record) => !evicted.has(record.runId)));
 }
 
+function isValidRetentionMs(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS &&
+    value <= MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS
+  );
+}
+
+/**
+ * Drop settled records whose settlement instant (`finishedAt`, or
+ * `abandonedAt` for abandoned runs) falls at or before `nowMs - retentionMs`.
+ * Running records and records of other tenants (when `tenant` is set) always
+ * stay; records without a settlement instant are never expired.
+ */
+function trimLedgerByRetention(
+  runs: readonly SnapshotScheduleRunRecord[],
+  nowMs: number,
+  retentionMs: number | null,
+  tenant?: string,
+): readonly SnapshotScheduleRunRecord[] {
+  if (retentionMs === null) return runs;
+  const cutoffMs = nowMs - retentionMs;
+  return runs.filter((record) => {
+    if (record.status === 'running') return true;
+    if (tenant !== undefined && record.tenant !== tenant) return true;
+    const settled = record.finishedAt ?? record.abandonedAt;
+    if (settled === null) return true;
+    return Date.parse(settled) > cutoffMs;
+  });
+}
+
+/** Apply age retention first, then capacity eviction, and keep the sequence. */
+function trimLedgerState(
+  state: LedgerState,
+  capacity: number,
+  retentionMs: number | null,
+  nowMs: number,
+  tenant?: string,
+): LedgerState {
+  const retained = trimLedgerByRetention(state.runs, nowMs, retentionMs, tenant);
+  return Object.freeze({
+    nextSequence: state.nextSequence,
+    runs: trimLedgerRuns(retained, capacity),
+  });
+}
+
+function serializeLedgerDocument(state: LedgerState): string {
+  const runs = [...state.runs].sort(
+    (left, right) => runSequence(left.runId) - runSequence(right.runId),
+  );
+  return canonicalJson({
+    schema: SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA,
+    nextSequence: state.nextSequence,
+    runs,
+  });
+}
+
 /** Validate `snapshotScheduleRunLedger` and resolve its defaults. */
 export function parseSnapshotScheduleRunLedgerOptions(
   value: unknown,
@@ -466,6 +607,7 @@ export function parseSnapshotScheduleRunLedgerOptions(
     return Object.freeze({
       stateFile: null,
       capacity: DEFAULT_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY,
+      retentionMs: null,
     });
   }
   if (!isPlainObject(value)) {
@@ -503,7 +645,18 @@ export function parseSnapshotScheduleRunLedgerOptions(
     }
     capacity = rawCapacity;
   }
-  return Object.freeze({ stateFile, capacity });
+  let retentionMs: number | null = null;
+  const rawRetentionMs = value['retentionMs'];
+  if (rawRetentionMs !== undefined && rawRetentionMs !== null) {
+    if (!isValidRetentionMs(rawRetentionMs)) {
+      throw new ConfigError(
+        'snapshotScheduleRunLedger.retentionMs',
+        `must be null or an integer in [${MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS}, ${MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS}]`,
+      );
+    }
+    retentionMs = rawRetentionMs;
+  }
+  return Object.freeze({ stateFile, capacity, retentionMs });
 }
 
 /** Parse the query of `GET /snapshots/schedules/runs`. */
@@ -586,6 +739,25 @@ export function parseSnapshotScheduleRunCancelQuery(url: URL): string {
   return rawReason;
 }
 
+/** Parse the query of `POST /snapshots/schedules/runs/compact`. */
+export function parseSnapshotScheduleRunCompactQuery(url: URL): number | null {
+  for (const key of url.searchParams.keys()) {
+    if (!(SNAPSHOT_SCHEDULE_RUN_COMPACT_QUERY_KEYS as ReadonlySet<string>).has(key)) {
+      throw new NovaError('E_VALIDATION_FAILED', `query parameter ${key} is not supported here`);
+    }
+  }
+  const rawRetention = url.searchParams.get('retentionMs');
+  if (rawRetention === null) return null;
+  const numeric = Number(rawRetention);
+  if (!/^[0-9]+$/.test(rawRetention) || !isValidRetentionMs(numeric)) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `query retentionMs must be an integer in [${MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS}, ${MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS}]`,
+    );
+  }
+  return numeric;
+}
+
 function normalizeRunReason(value: string | null | undefined): string | null {
   if (value === undefined || value === null) return null;
   if (value.length === 0 || value.length > SNAPSHOT_SCHEDULE_CANCEL_REASON_MAX_LENGTH) {
@@ -656,6 +828,7 @@ function finalizeStatusCounts(counts: MutableStatusCounts): SnapshotScheduleRunS
 export class SnapshotScheduleRunLedger {
   readonly #file: string | null;
   readonly #capacity: number;
+  readonly #retentionMs: number | null;
   readonly #now: () => number;
   readonly #lockTimeoutMs: number;
   readonly #lockStaleMs: number;
@@ -664,6 +837,7 @@ export class SnapshotScheduleRunLedger {
   constructor(options: SnapshotScheduleRunLedgerStoreOptions = {}) {
     this.#file = options.file ?? null;
     this.#capacity = options.capacity ?? DEFAULT_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY;
+    this.#retentionMs = options.retentionMs ?? null;
     this.#now = options.now ?? Date.now;
     this.#lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_EXTENSION_LEDGER_LOCK_TIMEOUT_MS;
     this.#lockStaleMs = options.lockStaleMs ?? DEFAULT_EXTENSION_LEDGER_LOCK_STALE_MS;
@@ -696,10 +870,12 @@ export class SnapshotScheduleRunLedger {
         jobId: null,
       });
       return {
-        next: {
-          nextSequence: state.nextSequence + 1,
-          runs: trimLedgerRuns([...state.runs, record], this.#capacity),
-        },
+        next: trimLedgerState(
+          { nextSequence: state.nextSequence + 1, runs: [...state.runs, record] },
+          this.#capacity,
+          this.#retentionMs,
+          startedMs,
+        ),
         result: record,
       };
     });
@@ -726,14 +902,12 @@ export class SnapshotScheduleRunLedger {
       if (completion.status === 'cancelled' && reason === null) {
         throw new NovaError('E_VALIDATION_FAILED', 'cancelled schedule runs require a reason');
       }
+      const finishedMs = completion.finishedAtMs ?? this.#now();
       const updated: SnapshotScheduleRunRecord = Object.freeze({
         ...existing,
         status: completion.status,
         reason,
-        finishedAt: isoTimestamp(
-          completion.finishedAtMs ?? this.#now(),
-          'schedule run finish',
-        ),
+        finishedAt: isoTimestamp(finishedMs, 'schedule run finish'),
         snapshotId: completion.snapshotId ?? null,
         error: completion.error ?? null,
         jobId: completion.jobId ?? null,
@@ -741,7 +915,12 @@ export class SnapshotScheduleRunLedger {
       const runs = [...state.runs];
       runs[index] = updated;
       return {
-        next: { nextSequence: state.nextSequence, runs: Object.freeze(runs) },
+        next: trimLedgerState(
+          { nextSequence: state.nextSequence, runs },
+          this.#capacity,
+          this.#retentionMs,
+          finishedMs,
+        ),
         result: updated,
       };
     });
@@ -769,7 +948,8 @@ export class SnapshotScheduleRunLedger {
         recoverable.push(index);
       }
       if (recoverable.length === 0) return { next: null, result: Object.freeze([]) };
-      const abandonedAt = isoTimestamp(nowMs ?? this.#now(), 'schedule run recovery');
+      const abandonedAtMs = nowMs ?? this.#now();
+      const abandonedAt = isoTimestamp(abandonedAtMs, 'schedule run recovery');
       const runs = [...state.runs];
       const abandoned = recoverable.map((index) => {
         const updated: SnapshotScheduleRunRecord = Object.freeze({
@@ -782,7 +962,12 @@ export class SnapshotScheduleRunLedger {
         return updated;
       });
       return {
-        next: { nextSequence: state.nextSequence, runs: Object.freeze(runs) },
+        next: trimLedgerState(
+          { nextSequence: state.nextSequence, runs },
+          this.#capacity,
+          this.#retentionMs,
+          abandonedAtMs,
+        ),
         result: Object.freeze(abandoned),
       };
     });
@@ -873,6 +1058,75 @@ export class SnapshotScheduleRunLedger {
     });
   }
 
+  /**
+   * Compact the ledger: drop settled records past the retention window,
+   * enforce capacity and rewrite the stored document canonically when its
+   * bytes differ. Running records are never pruned. With `tenant`, age
+   * pruning only considers that tenant's runs; capacity and the canonical
+   * rewrite stay document-wide.
+   */
+  compact(
+    options: SnapshotScheduleRunLedgerCompactOptions = {},
+  ): SnapshotScheduleRunLedgerCompactionResult {
+    const retentionMs = options.retentionMs === undefined ? this.#retentionMs : options.retentionMs;
+    if (retentionMs !== null && !isValidRetentionMs(retentionMs)) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `schedule run ledger retentionMs must be null or an integer in [${MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS}, ${MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS}]`,
+      );
+    }
+    const nowMs = options.nowMs ?? this.#now();
+    if (!Number.isFinite(nowMs)) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'schedule run ledger compaction clock must be a finite millisecond value',
+      );
+    }
+    const tenant = options.tenant ?? undefined;
+    const file = this.#file;
+    if (file === null) {
+      const next = trimLedgerState(this.#memory, this.#capacity, retentionMs, nowMs, tenant);
+      const keptIds = new Set(next.runs.map((record) => record.runId));
+      const removed = Object.freeze(
+        this.#memory.runs
+          .filter((record) => !keptIds.has(record.runId))
+          .map((record) => record.runId),
+      );
+      const rewritten = next.runs.length !== this.#memory.runs.length;
+      if (rewritten) this.#memory = next;
+      return Object.freeze({ kept: next.runs.length, removed, rewritten });
+    }
+    return withExtensionLedgerLock(
+      {
+        file,
+        lockTimeoutMs: this.#lockTimeoutMs,
+        lockStaleMs: this.#lockStaleMs,
+        errorCode: RUN_LEDGER_ERROR_CODE,
+        label: RUN_LEDGER_LABEL,
+      },
+      () => {
+        if (!existsSync(file)) {
+          return Object.freeze({
+            kept: 0,
+            removed: Object.freeze([] as string[]),
+            rewritten: false,
+          });
+        }
+        const state = this.#readState(file);
+        const next = trimLedgerState(state, this.#capacity, retentionMs, nowMs, tenant);
+        const keptIds = new Set(next.runs.map((record) => record.runId));
+        const removed = Object.freeze(
+          state.runs
+            .filter((record) => !keptIds.has(record.runId))
+            .map((record) => record.runId),
+        );
+        const rewritten = readFileSync(file, 'utf8') !== serializeLedgerDocument(next);
+        if (rewritten) this.#writeState(file, next);
+        return Object.freeze({ kept: next.runs.length, removed, rewritten });
+      },
+    );
+  }
+
   #currentState(): LedgerState {
     const file = this.#file;
     if (file === null) return this.#memory;
@@ -899,14 +1153,7 @@ export class SnapshotScheduleRunLedger {
   #writeState(file: string, state: LedgerState): void {
     ledgerWriteSequence += 1;
     const temporary = `${file}.${process.pid}.${ledgerWriteSequence}.tmp`;
-    const runs = [...state.runs].sort(
-      (left, right) => runSequence(left.runId) - runSequence(right.runId),
-    );
-    const text = canonicalJson({
-      schema: SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA,
-      nextSequence: state.nextSequence,
-      runs,
-    });
+    const text = serializeLedgerDocument(state);
     try {
       writeFileSync(temporary, text, { encoding: 'utf8', mode: 0o600 });
       chmodSync(temporary, 0o600);

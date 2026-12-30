@@ -116,20 +116,28 @@ import { readExtensionLedgerLease } from './extension-ledger-lease.ts';
 import {
   SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON,
   SNAPSHOT_SCHEDULE_RUN_CANCEL_QUERY_KEYS,
+  SNAPSHOT_SCHEDULE_RUN_COMPACT_QUERY_KEYS,
   SNAPSHOT_SCHEDULE_RUN_ID_PATTERN,
   SNAPSHOT_SCHEDULE_RUN_LEASE_LOST_REASON,
   SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE,
   MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_LIMIT,
   SNAPSHOT_SCHEDULE_RUN_REPLACED_REASON,
+  SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_ALREADY_SCHEDULED,
+  SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_CATCHUP,
+  SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_SCHEDULE_MISSING,
+  SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_SCHEDULE_PAUSED,
+  SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_TRIGGER,
   SNAPSHOT_SCHEDULE_RUN_SCHEDULE_REMOVED_REASON,
   SnapshotScheduleRunLedger,
   parseSnapshotScheduleRunCancelQuery,
+  parseSnapshotScheduleRunCompactQuery,
   parseSnapshotScheduleRunLedgerOptions,
   parseSnapshotScheduleRunLedgerQuery,
   parseSnapshotScheduleRunLedgerSummaryQuery,
   type SnapshotScheduleRunCompletion,
   type SnapshotScheduleRunLedgerOptions,
   type SnapshotScheduleRunRecord,
+  type SnapshotScheduleRunRequeue,
 } from './snapshot-schedule-run-ledger.ts';
 import {
   assertSnapshotPitrTarget,
@@ -1441,6 +1449,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const scheduleRunLedger = new SnapshotScheduleRunLedger({
     file: snapshotRunLedger.stateFile ?? join(config.dataDir, SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE),
     capacity: snapshotRunLedger.capacity,
+    retentionMs: snapshotRunLedger.retentionMs,
     now: snapshotNow,
   });
   const approvalCatalog = new SnapshotApprovalCatalog({
@@ -2301,9 +2310,53 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     }
     return null;
   };
+  const requeueAbandonedScheduleRun = (
+    record: SnapshotScheduleRunRecord,
+    nowMs: number,
+  ): SnapshotScheduleRunRequeue => {
+    const base = {
+      runId: record.runId,
+      tenant: record.tenant,
+      scheduleId: record.scheduleId,
+      trigger: record.trigger,
+    };
+    const skip = (reason: string): SnapshotScheduleRunRequeue =>
+      Object.freeze({ ...base, status: 'skipped' as const, reason, nextRunAt: null });
+    if (record.trigger === 'catchup') return skip(SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_CATCHUP);
+    if (record.trigger !== 'schedule') return skip(SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_TRIGGER);
+    const schedule = scheduleCatalog.get(record.tenant, record.scheduleId);
+    if (schedule === null) return skip(SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_SCHEDULE_MISSING);
+    if (schedule.paused) return skip(SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_SCHEDULE_PAUSED);
+    if (schedule.misfirePolicy === 'catchup') {
+      return skip(SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_CATCHUP);
+    }
+    if (Date.parse(schedule.nextRunAt) > nowMs) {
+      return skip(SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_ALREADY_SCHEDULED);
+    }
+    const requeued = scheduleCatalog.requeueAbandonedRun(
+      record.tenant,
+      record.scheduleId,
+      nowMs,
+    )!;
+    storageEvents.record({
+      type: 'schedule.run_requeued',
+      tenant: record.tenant,
+      subjectId: record.scheduleId,
+      summary: `Schedule ${record.scheduleId} run ${record.runId} abandoned; requeued next run at ${requeued.nextRunAt}`,
+    });
+    return Object.freeze({
+      ...base,
+      status: 'requeued' as const,
+      reason: null,
+      nextRunAt: requeued.nextRunAt,
+    });
+  };
   const recoverAbandonedScheduleRuns = (
     tenant?: string,
-  ): readonly SnapshotScheduleRunRecord[] => {
+  ): {
+    readonly abandoned: readonly SnapshotScheduleRunRecord[];
+    readonly requeued: readonly SnapshotScheduleRunRequeue[];
+  } => {
     const nowMs = snapshotNow();
     const abandoned = scheduleRunLedger.recoverAbandoned(
       (record) => {
@@ -2323,6 +2376,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       nowMs,
       tenant,
     );
+    const requeued: SnapshotScheduleRunRequeue[] = [];
     for (const record of abandoned) {
       storageEvents.record({
         type: 'schedule.run_abandoned',
@@ -2330,8 +2384,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         subjectId: record.scheduleId,
         summary: `Schedule ${record.scheduleId} run ${record.runId} held by ${record.holderId} was abandoned: ${SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON}`,
       });
+      requeued.push(requeueAbandonedScheduleRun(record, nowMs));
     }
-    return abandoned;
+    return { abandoned, requeued };
   };
   recoverAbandonedScheduleRuns();
   let scheduleTickTail: Promise<void> = Promise.resolve();
@@ -3642,8 +3697,27 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     requireEmptyBody(ctx.body);
     void params;
-    const abandoned = recoverAbandonedScheduleRuns(ctx.tenant);
-    return { status: 200, results: { abandoned }, applied: engine.lsn };
+    const { abandoned, requeued } = recoverAbandonedScheduleRuns(ctx.tenant);
+    return { status: 200, results: { abandoned, requeued }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/snapshots/schedules/runs/compact', (params, ctx) => {
+    checkQueryKeys(ctx.url, SNAPSHOT_SCHEDULE_RUN_COMPACT_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    void params;
+    const retentionMs = parseSnapshotScheduleRunCompactQuery(ctx.url);
+    const compaction = scheduleRunLedger.compact({
+      tenant: ctx.tenant,
+      ...(retentionMs === null ? {} : { retentionMs }),
+    });
+    if (compaction.removed.length > 0) {
+      storageEvents.record({
+        type: 'schedule.runs_compacted',
+        tenant: ctx.tenant,
+        summary: `Compacted schedule run ledger: kept ${compaction.kept}, removed ${compaction.removed.length} run(s)`,
+      });
+    }
+    return { status: 200, results: { compaction }, applied: engine.lsn };
   });
 
   router.add('POST', '/snapshots/schedules/runs/:runId/cancel', async (params, ctx) => {

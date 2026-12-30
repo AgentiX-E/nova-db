@@ -2742,6 +2742,42 @@ export class SnapshotScheduleCatalog {
   }
 
   /**
+   * Re-arm an active schedule whose automatic run was recovered as abandoned.
+   * When `nextRunAt` is due at or before `requeueAtMs`, it moves to
+   * `requeueAtMs` (never at or before `lastRunAt`, so the persisted document
+   * stays valid) so the next tick treats the retry as a fresh on-time grid
+   * point instead of a misfire. Returns the updated schedule, or `null` when
+   * the schedule is not visible, is paused or is already scheduled after
+   * `requeueAtMs`; nothing is written in those cases.
+   */
+  requeueAbandonedRun(
+    tenant: string,
+    scheduleId: string,
+    requeueAtMs: number,
+  ): SnapshotSchedule | null {
+    if (!Number.isFinite(requeueAtMs)) {
+      invalid('schedule requeue clock must be a finite millisecond value');
+    }
+    const schedule = this.get(tenant, scheduleId);
+    if (schedule === null || schedule.paused) return null;
+    if (Date.parse(schedule.nextRunAt) > requeueAtMs) return null;
+    const floor =
+      schedule.lastRunAt === null ? requeueAtMs : Date.parse(schedule.lastRunAt) + 1;
+    const updated: SnapshotSchedule = Object.freeze({
+      ...schedule,
+      nextRunAt: new Date(Math.max(requeueAtMs, floor)).toISOString(),
+    });
+    this.#schedules.set(scheduleId, updated);
+    try {
+      this.#persist();
+    } catch (error) {
+      this.#schedules.set(scheduleId, schedule);
+      throw error;
+    }
+    return updated;
+  }
+
+  /**
    * Record a scheduled tick that missed its starting deadline. `missedRuns`
    * grid points are added to the cumulative counter, `lastMissedAt` becomes
    * `missedAtMs`, and when `reschedule` is true `nextRunAt` advances one full

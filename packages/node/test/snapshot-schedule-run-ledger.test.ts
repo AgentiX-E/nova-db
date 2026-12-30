@@ -26,10 +26,13 @@ import {
   DEFAULT_SNAPSHOT_SCHEDULE_RUN_LEDGER_LIMIT,
   MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY,
   MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_LIMIT,
+  MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS,
   MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY,
+  MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS,
   SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON,
   SNAPSHOT_SCHEDULE_RUN_CANCEL_DEFAULT_REASON,
   SNAPSHOT_SCHEDULE_RUN_CANCEL_QUERY_KEYS,
+  SNAPSHOT_SCHEDULE_RUN_COMPACT_QUERY_KEYS,
   SNAPSHOT_SCHEDULE_RUN_ID_PATTERN,
   SNAPSHOT_SCHEDULE_RUN_LEASE_LOST_REASON,
   SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE,
@@ -39,12 +42,20 @@ import {
   SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA,
   SNAPSHOT_SCHEDULE_RUN_LEDGER_SUMMARY_QUERY_KEYS,
   SNAPSHOT_SCHEDULE_RUN_REPLACED_REASON,
+  SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_ALREADY_SCHEDULED,
+  SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_CATCHUP,
+  SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_SCHEDULE_MISSING,
+  SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_SCHEDULE_PAUSED,
+  SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_TRIGGER,
+  SNAPSHOT_SCHEDULE_RUN_REQUEUE_STATUSES,
   SNAPSHOT_SCHEDULE_RUN_STATUSES,
   SnapshotScheduleRunLedger,
   parseSnapshotScheduleRunCancelQuery,
+  parseSnapshotScheduleRunCompactQuery,
   parseSnapshotScheduleRunLedgerOptions,
   parseSnapshotScheduleRunLedgerQuery,
   parseSnapshotScheduleRunLedgerSummaryQuery,
+  type SnapshotScheduleRunLedgerOptions,
   type SnapshotScheduleRunStartInput,
 } from '../src/http/snapshot-schedule-run-ledger.ts';
 import {
@@ -177,6 +188,7 @@ async function startServer(options: {
   root?: string;
   cleanupRoot?: boolean;
   stateFile?: string;
+  ledger?: SnapshotScheduleRunLedgerOptions;
 }): Promise<StartedServer> {
   const root =
     options.root ?? mkdtempSync(join(tmpdir(), 'novadb-schedule-run-ledger-'));
@@ -197,9 +209,11 @@ async function startServer(options: {
         holderId: options.holderId ?? 'node-a',
       },
     },
-    ...(options.stateFile === undefined
-      ? {}
-      : { snapshotScheduleRunLedger: { stateFile: options.stateFile } }),
+    ...(options.ledger !== undefined
+      ? { snapshotScheduleRunLedger: options.ledger }
+      : options.stateFile === undefined
+        ? {}
+        : { snapshotScheduleRunLedger: { stateFile: options.stateFile } }),
   });
   const { host, port } = await server.listen();
   return {
@@ -279,24 +293,59 @@ test('parses run ledger options with defaults, bounds and closed keys', () => {
   assert.deepEqual(parseSnapshotScheduleRunLedgerOptions(undefined), {
     stateFile: null,
     capacity: DEFAULT_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY,
+    retentionMs: null,
   });
   assert.deepEqual(parseSnapshotScheduleRunLedgerOptions({}), {
     stateFile: null,
     capacity: DEFAULT_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY,
+    retentionMs: null,
   });
   assert.deepEqual(
     parseSnapshotScheduleRunLedgerOptions({
       stateFile: '/tmp/runs.json',
       capacity: MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY,
     }),
-    { stateFile: '/tmp/runs.json', capacity: MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY },
+    {
+      stateFile: '/tmp/runs.json',
+      capacity: MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY,
+      retentionMs: null,
+    },
   );
   assert.deepEqual(
     parseSnapshotScheduleRunLedgerOptions({
       stateFile: null,
       capacity: MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY,
     }),
-    { stateFile: null, capacity: MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY },
+    {
+      stateFile: null,
+      capacity: MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY,
+      retentionMs: null,
+    },
+  );
+  assert.deepEqual(parseSnapshotScheduleRunLedgerOptions({ retentionMs: null }), {
+    stateFile: null,
+    capacity: DEFAULT_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY,
+    retentionMs: null,
+  });
+  assert.deepEqual(
+    parseSnapshotScheduleRunLedgerOptions({
+      retentionMs: MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS,
+    }),
+    {
+      stateFile: null,
+      capacity: DEFAULT_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY,
+      retentionMs: MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS,
+    },
+  );
+  assert.deepEqual(
+    parseSnapshotScheduleRunLedgerOptions({
+      retentionMs: MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS,
+    }),
+    {
+      stateFile: null,
+      capacity: DEFAULT_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY,
+      retentionMs: MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS,
+    },
   );
   const badConfigs: Array<[unknown, string]> = [
     [null, 'snapshotScheduleRunLedger'],
@@ -308,6 +357,16 @@ test('parses run ledger options with defaults, bounds and closed keys', () => {
     [{ capacity: MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY - 1 }, 'snapshotScheduleRunLedger.capacity'],
     [{ capacity: MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY + 1 }, 'snapshotScheduleRunLedger.capacity'],
     [{ capacity: 10.5 }, 'snapshotScheduleRunLedger.capacity'],
+    [{ retentionMs: '60000' }, 'snapshotScheduleRunLedger.retentionMs'],
+    [
+      { retentionMs: MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS - 1 },
+      'snapshotScheduleRunLedger.retentionMs',
+    ],
+    [
+      { retentionMs: MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS + 1 },
+      'snapshotScheduleRunLedger.retentionMs',
+    ],
+    [{ retentionMs: 60000.5 }, 'snapshotScheduleRunLedger.retentionMs'],
   ];
   for (const [value, path] of badConfigs) {
     assert.throws(
@@ -317,16 +376,28 @@ test('parses run ledger options with defaults, bounds and closed keys', () => {
   }
   assert.deepEqual(
     [...SNAPSHOT_SCHEDULE_RUN_LEDGER_OPTION_KEYS],
-    ['stateFile', 'capacity'],
+    ['stateFile', 'capacity', 'retentionMs'],
   );
   assert.equal(SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA, 3);
   assert.deepEqual([...SNAPSHOT_SCHEDULE_RUN_LEDGER_READABLE_SCHEMAS], [1, 2, 3]);
   assert.deepEqual([...SNAPSHOT_SCHEDULE_RUN_LEDGER_SUMMARY_QUERY_KEYS], ['scheduleId']);
   assert.deepEqual([...SNAPSHOT_SCHEDULE_RUN_CANCEL_QUERY_KEYS], ['reason']);
+  assert.deepEqual([...SNAPSHOT_SCHEDULE_RUN_COMPACT_QUERY_KEYS], ['retentionMs']);
   assert.equal(SNAPSHOT_SCHEDULE_RUN_CANCEL_DEFAULT_REASON, 'cancelled by operator');
   assert.equal(SNAPSHOT_SCHEDULE_RUN_REPLACED_REASON, 'replaced by newer run');
   assert.equal(SNAPSHOT_SCHEDULE_RUN_LEASE_LOST_REASON, 'run lease lost');
   assert.equal(SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON, 'owner inactive or run lease expired');
+  assert.deepEqual([...SNAPSHOT_SCHEDULE_RUN_REQUEUE_STATUSES], ['requeued', 'skipped']);
+  assert.equal(SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_TRIGGER, 'only scheduled runs are requeued');
+  assert.equal(SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_CATCHUP, 'catchup policy backfills the run');
+  assert.equal(SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_SCHEDULE_MISSING, 'schedule not found');
+  assert.equal(SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_SCHEDULE_PAUSED, 'schedule paused');
+  assert.equal(
+    SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_ALREADY_SCHEDULED,
+    'next run already scheduled',
+  );
+  assert.equal(MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS, 60_000);
+  assert.equal(MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS, 2_592_000_000);
 });
 
 test('parses run ledger query filters and rejects malformed input', () => {
@@ -416,6 +487,35 @@ test('parses run ledger query filters and rejects malformed input', () => {
   for (const query of ['?reason=', '?reason=' + 'x'.repeat(201), '?extra=1', '?reason=a&nope=1']) {
     assert.throws(
       () => parseSnapshotScheduleRunCancelQuery(new URL(`http://localhost/cancel${query}`)),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+  }
+  assert.equal(parseSnapshotScheduleRunCompactQuery(new URL('http://localhost/compact')), null);
+  assert.equal(
+    parseSnapshotScheduleRunCompactQuery(new URL('http://localhost/compact?retentionMs=60000')),
+    60_000,
+  );
+  assert.equal(
+    parseSnapshotScheduleRunCompactQuery(
+      new URL(
+        `http://localhost/compact?retentionMs=${MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS}`,
+      ),
+    ),
+    MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS,
+  );
+  for (const query of [
+    '?retentionMs=',
+    '?retentionMs=59999',
+    '?retentionMs=0',
+    '?retentionMs=-60000',
+    '?retentionMs=60000.5',
+    `?retentionMs=${MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS + 1}`,
+    '?retentionMs=abc',
+    '?extra=1',
+    '?retentionMs=60000&extra=1',
+  ]) {
+    assert.throws(
+      () => parseSnapshotScheduleRunCompactQuery(new URL(`http://localhost/compact${query}`)),
       (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
     );
   }
@@ -1689,6 +1789,737 @@ test('cancelled runs require a reason, stay immutable and load from schema 3 doc
     const document = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
     assert.equal(document['schema'], 3);
     assert.equal((document['runs'] as unknown[]).length, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('retention prunes settled runs older than its window and never drops running runs', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedule-run-ledger-retention-'));
+  try {
+    const file = join(root, 'ledger.json');
+    let clockMs = BASE_MS;
+    const ledger = new SnapshotScheduleRunLedger({
+      file,
+      capacity: 32,
+      retentionMs: 60_000,
+      now: () => clockMs,
+    });
+    ledger.startRun(startInput({ startedAtMs: BASE_MS }));
+    ledger.completeRun('r1', {
+      status: 'captured',
+      snapshotId: 's1',
+      finishedAtMs: BASE_MS + 1_000,
+    });
+    ledger.startRun(startInput({ startedAtMs: BASE_MS + 2_000 }));
+    ledger.startRun(startInput({ startedAtMs: BASE_MS + 3_000 }));
+    ledger.completeRun('r3', {
+      status: 'failed',
+      reason: 'E_X',
+      error: 'E_X: down',
+      finishedAtMs: BASE_MS + 4_000,
+    });
+
+    // At BASE+60_999 the cutoff is BASE+999, one millisecond before r1 settled.
+    clockMs = BASE_MS + 60_999;
+    ledger.startRun(startInput({ startedAtMs: BASE_MS + 60_999 }));
+    assert.deepEqual(
+      ledger.list('tenant-a', { limit: 10 }).runs.map((run) => run.runId),
+      ['r4', 'r3', 'r2', 'r1'],
+    );
+
+    // At BASE+61_000 r1 sits on the cutoff and is evicted; running r2 stays.
+    clockMs = BASE_MS + 61_000;
+    ledger.startRun(startInput({ startedAtMs: BASE_MS + 61_000 }));
+    assert.deepEqual(
+      ledger.list('tenant-a', { limit: 10 }).runs.map((run) => run.runId),
+      ['r5', 'r4', 'r3', 'r2'],
+    );
+
+    // Completing r4 at BASE+70_000 evicts r3 (cutoff BASE+10_000) and keeps
+    // both long-lived running records plus the freshly settled run.
+    ledger.completeRun('r4', {
+      status: 'captured',
+      snapshotId: 's4',
+      finishedAtMs: BASE_MS + 70_000,
+    });
+    assert.deepEqual(
+      ledger.list('tenant-a', { limit: 10 }).runs.map((run) => run.runId),
+      ['r5', 'r4', 'r2'],
+    );
+
+    // Recovery trims by the abandoned instant as well.
+    const abandoned = ledger.recoverAbandoned(() => false, BASE_MS + 140_000);
+    assert.deepEqual(
+      abandoned.map((run) => run.runId),
+      ['r2', 'r5'],
+    );
+    assert.deepEqual(
+      ledger.list('tenant-a', { limit: 10 }).runs.map((run) => run.runId),
+      ['r5', 'r2'],
+    );
+    const stored = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(
+      (stored['runs'] as Record<string, unknown>[]).map((run) => run['runId']),
+      ['r2', 'r5'],
+    );
+
+    // An abandoned record whose recovery instant falls out of the window is
+    // evicted by the next mutation just like any other settled record.
+    ledger.startRun(startInput({ startedAtMs: BASE_MS + 200_001 }));
+    assert.deepEqual(
+      ledger.list('tenant-a', { limit: 10 }).runs.map((run) => run.runId),
+      ['r6'],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('compaction enforces retention, capacity and canonical rewrites without touching other tenants', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedule-run-ledger-compact-'));
+  try {
+    const file = join(root, 'ledger.json');
+    const ledger = new SnapshotScheduleRunLedger({ file, capacity: 16, now: () => BASE_MS });
+    ledger.startRun(startInput({ startedAtMs: BASE_MS }));
+    ledger.completeRun('r1', {
+      status: 'captured',
+      snapshotId: 's1',
+      finishedAtMs: BASE_MS + 1_000,
+    });
+    ledger.startRun(startInput({ startedAtMs: BASE_MS + 2_000 }));
+    ledger.startRun(startInput({ startedAtMs: BASE_MS + 60_000 }));
+    ledger.completeRun('r3', {
+      status: 'failed',
+      reason: 'E_X',
+      error: 'E_X: down',
+      finishedAtMs: BASE_MS + 61_000,
+    });
+    ledger.startRun(startInput({ tenant: 'tenant-b', startedAtMs: BASE_MS }));
+    ledger.completeRun('r4', {
+      status: 'captured',
+      snapshotId: 's2',
+      finishedAtMs: BASE_MS + 500,
+    });
+
+    assert.throws(
+      () => ledger.compact({ retentionMs: MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS - 1 }),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+    assert.throws(
+      () => ledger.compact({ nowMs: Number.NaN }),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+
+    // Tenant-scoped compaction with a cutoff of BASE+2_000: tenant-a r1
+    // expires while running r2, younger r3 and tenant-b r4 stay.
+    const first = ledger.compact({
+      tenant: 'tenant-a',
+      retentionMs: 60_000,
+      nowMs: BASE_MS + 62_000,
+    });
+    assert.deepEqual(first, { kept: 3, removed: ['r1'], rewritten: true });
+    const stored = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(
+      (stored['runs'] as Record<string, unknown>[]).map((run) => run['runId']),
+      ['r2', 'r3', 'r4'],
+    );
+    const beforeRepeat = readFileSync(file, 'utf8');
+    assert.deepEqual(
+      ledger.compact({ tenant: 'tenant-a', retentionMs: 60_000, nowMs: BASE_MS + 62_000 }),
+      { kept: 3, removed: [], rewritten: false },
+    );
+    assert.equal(readFileSync(file, 'utf8'), beforeRepeat);
+
+    // Without a tenant scope the same window also evicts tenant-b r4.
+    assert.deepEqual(ledger.compact({ retentionMs: 60_000, nowMs: BASE_MS + 62_000 }), {
+      kept: 2,
+      removed: ['r4'],
+      rewritten: true,
+    });
+    // Without an explicit override the ledger default (disabled) prunes nothing.
+    assert.deepEqual(ledger.compact(), { kept: 2, removed: [], rewritten: false });
+
+    // A tampered document with a duplicate and a malformed entry is cleaned
+    // and rewritten canonically even though no valid record is pruned.
+    const tampered = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    const runs = tampered['runs'] as Record<string, unknown>[];
+    runs.push({ ...runs[0] }, { runId: 'bad' });
+    writeFileSync(file, JSON.stringify(tampered));
+    const cleaned = ledger.compact();
+    assert.deepEqual(cleaned, { kept: 2, removed: [], rewritten: true });
+    const rewritten = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(
+      (rewritten['runs'] as Record<string, unknown>[]).map((run) => run['runId']),
+      ['r2', 'r3'],
+    );
+
+    // Capacity trimming participates in compaction: a document grown under a
+    // larger capacity shrinks to this ledger's bound on the next pass.
+    const absorbed = join(root, 'absorbed.json');
+    const full = new SnapshotScheduleRunLedger({ file: absorbed, capacity: 16, now: () => BASE_MS });
+    for (let index = 0; index < 12; index += 1) {
+      const run = full.startRun(startInput({ startedAtMs: BASE_MS + index }));
+      full.completeRun(run.runId, {
+        status: 'captured',
+        snapshotId: `s${index}`,
+        finishedAtMs: BASE_MS + index + 1,
+      });
+    }
+    const shrunk = new SnapshotScheduleRunLedger({ file: absorbed, capacity: 10, now: () => BASE_MS });
+    assert.deepEqual(shrunk.compact(), {
+      kept: 10,
+      removed: ['r1', 'r2'],
+      rewritten: true,
+    });
+    assert.deepEqual(shrunk.compact(), { kept: 10, removed: [], rewritten: false });
+    assert.deepEqual(
+      shrunk.list('tenant-a', { limit: 20 }).runs.map((run) => run.runId),
+      ['r12', 'r11', 'r10', 'r9', 'r8', 'r7', 'r6', 'r5', 'r4', 'r3'],
+    );
+
+    // Retention applies to in-memory ledgers too.
+    const expiring = new SnapshotScheduleRunLedger({
+      capacity: 16,
+      retentionMs: 60_000,
+      now: () => BASE_MS + 62_000,
+    });
+    expiring.startRun(startInput({ startedAtMs: BASE_MS }));
+    expiring.completeRun('r1', {
+      status: 'captured',
+      snapshotId: 's1',
+      finishedAtMs: BASE_MS + 1_000,
+    });
+    expiring.startRun(startInput({ startedAtMs: BASE_MS + 50_000 }));
+    assert.deepEqual(expiring.compact(), { kept: 1, removed: ['r1'], rewritten: true });
+    assert.deepEqual(expiring.compact(), { kept: 1, removed: [], rewritten: false });
+    assert.deepEqual(expiring.list('tenant-a').runs.map((run) => run.runId), ['r2']);
+
+    // Compaction of a missing document reports an empty, unrewritten ledger.
+    const missingFile = join(root, 'absent.json');
+    const absent = new SnapshotScheduleRunLedger({ file: missingFile, now: () => BASE_MS });
+    assert.deepEqual(absent.compact(), { kept: 0, removed: [], rewritten: false });
+    assert.equal(existsSync(missingFile), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('recovery requeues abandoned scheduled runs and reports skip reasons over HTTP', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedule-requeue-http-'));
+  let clockMs = BASE_MS;
+  const started = await startServer({
+    clock: () => clockMs,
+    holderId: 'node-a',
+    backend: new InMemoryStorageBackend(),
+    root,
+    cleanupRoot: false,
+  });
+  try {
+    await seedOrders(started.base);
+    assertOk(
+      await call(started.base, 'POST', '/snapshots/schedules', {
+        table: 'orders',
+        intervalSeconds: 60,
+        retention: { keepLast: 2 },
+        misfirePolicy: 'skip',
+        startingDeadlineSeconds: 1,
+      }),
+    );
+    assertOk(
+      await call(started.base, 'POST', '/snapshots/schedules', {
+        table: 'orders',
+        intervalSeconds: 60,
+        retention: { keepLast: 2 },
+        misfirePolicy: 'catchup',
+        startingDeadlineSeconds: 1,
+      }),
+    );
+    assertOk(
+      await call(started.base, 'POST', '/snapshots/schedules', {
+        table: 'orders',
+        intervalSeconds: 60,
+        retention: { keepLast: 2 },
+        paused: true,
+      }),
+    );
+    assertOk(
+      await call(started.base, 'POST', '/snapshots/schedules', {
+        table: 'orders',
+        intervalSeconds: 3600,
+        retention: { keepLast: 2 },
+      }),
+    );
+
+    const ledgerFile = join(root, SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE);
+    const external = new SnapshotScheduleRunLedger({ file: ledgerFile, now: () => clockMs });
+    const orphan = (
+      scheduleId: string,
+      trigger: SnapshotScheduleRunStartInput['trigger'],
+      retryOf: string | null = null,
+    ): void => {
+      external.startRun({
+        tenant: 'default',
+        scheduleId,
+        table: 'orders',
+        trigger,
+        retryOf,
+        scheduledForMs: trigger === 'schedule' || trigger === 'catchup' ? BASE_MS + 60_000 : null,
+        holderId: 'peer-1',
+      });
+    };
+    orphan('c1', 'schedule');
+    orphan('c2', 'schedule');
+    orphan('c3', 'schedule');
+    orphan('c4', 'schedule');
+    orphan('c9', 'schedule');
+    orphan('c1', 'manual');
+    orphan('c1', 'catchup');
+    orphan('c1', 'auto', 'j1');
+
+    clockMs = BASE_MS + 90_000;
+    const recovered = await call(started.base, 'POST', '/snapshots/schedules/runs/recover', {});
+    assertOk(recovered);
+    assert.equal(resultsArray(recovered, 'abandoned').length, 8);
+    assert.deepEqual(resultsArray(recovered, 'requeued'), [
+      {
+        runId: 'r1',
+        tenant: 'default',
+        scheduleId: 'c1',
+        trigger: 'schedule',
+        status: 'requeued',
+        reason: null,
+        nextRunAt: new Date(BASE_MS + 90_000).toISOString(),
+      },
+      {
+        runId: 'r2',
+        tenant: 'default',
+        scheduleId: 'c2',
+        trigger: 'schedule',
+        status: 'skipped',
+        reason: SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_CATCHUP,
+        nextRunAt: null,
+      },
+      {
+        runId: 'r3',
+        tenant: 'default',
+        scheduleId: 'c3',
+        trigger: 'schedule',
+        status: 'skipped',
+        reason: SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_SCHEDULE_PAUSED,
+        nextRunAt: null,
+      },
+      {
+        runId: 'r4',
+        tenant: 'default',
+        scheduleId: 'c4',
+        trigger: 'schedule',
+        status: 'skipped',
+        reason: SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_ALREADY_SCHEDULED,
+        nextRunAt: null,
+      },
+      {
+        runId: 'r5',
+        tenant: 'default',
+        scheduleId: 'c9',
+        trigger: 'schedule',
+        status: 'skipped',
+        reason: SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_SCHEDULE_MISSING,
+        nextRunAt: null,
+      },
+      {
+        runId: 'r6',
+        tenant: 'default',
+        scheduleId: 'c1',
+        trigger: 'manual',
+        status: 'skipped',
+        reason: SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_TRIGGER,
+        nextRunAt: null,
+      },
+      {
+        runId: 'r7',
+        tenant: 'default',
+        scheduleId: 'c1',
+        trigger: 'catchup',
+        status: 'skipped',
+        reason: SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_CATCHUP,
+        nextRunAt: null,
+      },
+      {
+        runId: 'r8',
+        tenant: 'default',
+        scheduleId: 'c1',
+        trigger: 'auto',
+        status: 'skipped',
+        reason: SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_TRIGGER,
+        nextRunAt: null,
+      },
+    ]);
+
+    const c1 = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(c1);
+    const c1Body = resultsOf(c1);
+    assert.equal(c1Body['nextRunAt'], new Date(BASE_MS + 90_000).toISOString());
+    assert.equal(c1Body['missedRunCount'], 0);
+    assert.equal(c1Body['lastStatus'], 'pending');
+    const c2 = await call(started.base, 'GET', '/snapshots/schedules/c2');
+    assertOk(c2);
+    assert.equal(resultsOf(c2)['nextRunAt'], new Date(BASE_MS + 60_000).toISOString());
+    const c4 = await call(started.base, 'GET', '/snapshots/schedules/c4');
+    assertOk(c4);
+    assert.equal(resultsOf(c4)['nextRunAt'], new Date(BASE_MS + 3600 * 1000).toISOString());
+
+    const requeuedEvents = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.run_requeued&limit=10',
+    );
+    assertOk(requeuedEvents);
+    const requeuedActivity = resultsArray(requeuedEvents, 'events');
+    assert.equal(requeuedActivity.length, 1);
+    const requeuedSummary = String(requeuedActivity[0]!['summary']);
+    assert.match(requeuedSummary, /Schedule c1 run r1 abandoned; requeued next run at/);
+    assert.ok(requeuedSummary.includes(new Date(BASE_MS + 90_000).toISOString()));
+    const abandonedEvents = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.run_abandoned&limit=20',
+    );
+    assertOk(abandonedEvents);
+    assert.equal(resultsArray(abandonedEvents, 'events').length, 8);
+
+    const second = await call(started.base, 'POST', '/snapshots/schedules/runs/recover', {});
+    assertOk(second);
+    assert.deepEqual(resultsArray(second, 'abandoned'), []);
+    assert.deepEqual(resultsArray(second, 'requeued'), []);
+  } finally {
+    await started.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('tick recovery requeues an abandoned run and captures it in the same tick', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedule-requeue-tick-'));
+  let clockMs = BASE_MS;
+  const started = await startServer({
+    clock: () => clockMs,
+    holderId: 'node-a',
+    backend: new InMemoryStorageBackend(),
+    root,
+    cleanupRoot: false,
+  });
+  try {
+    await seedOrders(started.base);
+    assertOk(
+      await call(started.base, 'POST', '/snapshots/schedules', {
+        table: 'orders',
+        intervalSeconds: 60,
+        retention: { keepLast: 2 },
+        misfirePolicy: 'skip',
+        startingDeadlineSeconds: 1,
+      }),
+    );
+    const ledgerFile = join(root, SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE);
+    const external = new SnapshotScheduleRunLedger({ file: ledgerFile, now: () => clockMs });
+    const orphan = external.startRun({
+      tenant: 'default',
+      scheduleId: 'c1',
+      table: 'orders',
+      trigger: 'schedule',
+      retryOf: null,
+      scheduledForMs: BASE_MS + 60_000,
+      holderId: 'node-crashed',
+    });
+    assert.equal(orphan.runId, 'r1');
+
+    clockMs = BASE_MS + 90_000;
+    const ticked = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(ticked);
+    const runs = resultsArray(ticked, 'runs');
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0]!['status'], 'captured');
+    assert.equal(runs[0]!['trigger'], 'schedule');
+    assert.equal(runs[0]!['scheduledFor'], new Date(BASE_MS + 90_000).toISOString());
+
+    const schedule = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(schedule);
+    const body = resultsOf(schedule);
+    assert.equal(body['lastStatus'], 'captured');
+    assert.equal(body['missedRunCount'], 0);
+    assert.equal(body['nextRunAt'], new Date(BASE_MS + 150_000).toISOString());
+
+    const ledger = await call(started.base, 'GET', '/snapshots/schedules/runs?limit=10');
+    assertOk(ledger);
+    assert.deepEqual(
+      resultsArray(ledger, 'runs').map((run) => [
+        run['runId'],
+        run['status'],
+        run['trigger'],
+        run['scheduledFor'],
+      ]),
+      [
+        ['r2', 'captured', 'schedule', new Date(BASE_MS + 90_000).toISOString()],
+        ['r1', 'abandoned', 'schedule', new Date(BASE_MS + 60_000).toISOString()],
+      ],
+    );
+    const missed = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.run_missed&limit=10',
+    );
+    assertOk(missed);
+    assert.deepEqual(resultsArray(missed, 'events'), []);
+    const requeued = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.run_requeued&limit=10',
+    );
+    assertOk(requeued);
+    assert.equal(resultsArray(requeued, 'events').length, 1);
+  } finally {
+    await started.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('compacts the run ledger over HTTP with an optional retention override', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedule-compact-http-'));
+  const clockMs = BASE_MS + 100_000;
+  const started = await startServer({
+    clock: () => clockMs,
+    holderId: 'node-a',
+    backend: new InMemoryStorageBackend(),
+    root,
+    cleanupRoot: false,
+  });
+  try {
+    const ledgerFile = join(root, SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE);
+    const external = new SnapshotScheduleRunLedger({ file: ledgerFile, now: () => BASE_MS });
+    external.startRun({
+      tenant: 'default',
+      scheduleId: 'c1',
+      table: 'orders',
+      trigger: 'manual',
+      retryOf: null,
+      holderId: 'node-a',
+      startedAtMs: BASE_MS - 10_000,
+    });
+    external.completeRun('r1', {
+      status: 'captured',
+      snapshotId: 's1',
+      finishedAtMs: BASE_MS,
+    });
+    external.startRun({
+      tenant: 'default',
+      scheduleId: 'c1',
+      table: 'orders',
+      trigger: 'schedule',
+      retryOf: null,
+      holderId: 'node-a',
+      startedAtMs: BASE_MS + 1_000,
+    });
+    external.startRun({
+      tenant: 'default',
+      scheduleId: 'c1',
+      table: 'orders',
+      trigger: 'manual',
+      retryOf: null,
+      holderId: 'node-a',
+      startedAtMs: BASE_MS + 50_000,
+    });
+    external.completeRun('r3', {
+      status: 'captured',
+      snapshotId: 's3',
+      finishedAtMs: BASE_MS + 50_000,
+    });
+    external.startRun({
+      tenant: 'other',
+      scheduleId: 'c1',
+      table: 'orders',
+      trigger: 'manual',
+      retryOf: null,
+      holderId: 'node-a',
+      startedAtMs: BASE_MS - 10_000,
+    });
+    external.completeRun('r4', {
+      status: 'captured',
+      snapshotId: 's4',
+      finishedAtMs: BASE_MS,
+    });
+
+    for (const path of [
+      '/snapshots/schedules/runs/compact?retentionMs=1',
+      '/snapshots/schedules/runs/compact?nope=1',
+    ]) {
+      const bad = await call(started.base, 'POST', path, {});
+      assertProblem(bad, 400, 'E_VALIDATION_FAILED');
+    }
+    const withBody = await call(started.base, 'POST', '/snapshots/schedules/runs/compact', {
+      force: true,
+    });
+    assertProblem(withBody, 400, 'E_VALIDATION_FAILED');
+
+    // Cutoff BASE+40_000: default r1 expires, r3 and running r2 stay, other r4 is out of scope.
+    const compacted = await call(
+      started.base,
+      'POST',
+      '/snapshots/schedules/runs/compact?retentionMs=60000',
+      {},
+    );
+    assertOk(compacted);
+    assert.deepEqual(resultsOf(compacted)['compaction'], {
+      kept: 3,
+      removed: ['r1'],
+      rewritten: true,
+    });
+    const compactEvents = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.runs_compacted&limit=10',
+    );
+    assertOk(compactEvents);
+    const compactedActivity = resultsArray(compactEvents, 'events');
+    assert.equal(compactedActivity.length, 1);
+    assert.match(
+      String(compactedActivity[0]!['summary']),
+      /Compacted schedule run ledger: kept 3, removed 1 run\(s\)/,
+    );
+
+    const repeated = await call(
+      started.base,
+      'POST',
+      '/snapshots/schedules/runs/compact?retentionMs=60000',
+      {},
+    );
+    assertOk(repeated);
+    assert.deepEqual(resultsOf(repeated)['compaction'], {
+      kept: 3,
+      removed: [],
+      rewritten: false,
+    });
+    const stillOne = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.runs_compacted&limit=10',
+    );
+    assertOk(stillOne);
+    assert.equal(resultsArray(stillOne, 'events').length, 1);
+
+    const plain = await call(started.base, 'POST', '/snapshots/schedules/runs/compact', {});
+    assertOk(plain);
+    assert.deepEqual(resultsOf(plain)['compaction'], {
+      kept: 3,
+      removed: [],
+      rewritten: false,
+    });
+    const listed = await call(started.base, 'GET', '/snapshots/schedules/runs?status=captured');
+    assertOk(listed);
+    assert.deepEqual(
+      resultsArray(listed, 'runs').map((run) => run['runId']),
+      ['r3'],
+    );
+  } finally {
+    await started.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('configured ledger retention prunes settled runs on the next run mutation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedule-ledger-retention-http-'));
+  const clockMs = BASE_MS + 100_000;
+  const started = await startServer({
+    clock: () => clockMs,
+    holderId: 'node-a',
+    backend: new InMemoryStorageBackend(),
+    root,
+    cleanupRoot: false,
+    ledger: { retentionMs: 60_000 },
+  });
+  try {
+    await seedOrders(started.base);
+    assertOk(
+      await call(started.base, 'POST', '/snapshots/schedules', {
+        table: 'orders',
+        intervalSeconds: 60,
+        retention: { keepLast: 2 },
+      }),
+    );
+    const ledgerFile = join(root, SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE);
+    const external = new SnapshotScheduleRunLedger({ file: ledgerFile, now: () => BASE_MS });
+    external.startRun({
+      tenant: 'default',
+      scheduleId: 'c1',
+      table: 'orders',
+      trigger: 'manual',
+      retryOf: null,
+      holderId: 'node-a',
+      startedAtMs: BASE_MS - 10_000,
+    });
+    external.completeRun('r1', {
+      status: 'captured',
+      snapshotId: 's1',
+      finishedAtMs: BASE_MS,
+    });
+
+    // The manual run records r2 at BASE+100_000 and evicts r1 (cutoff BASE+40_000).
+    const ran = await call(started.base, 'POST', '/snapshots/schedules/c1/run', {});
+    assertOk(ran);
+    const listed = await call(started.base, 'GET', '/snapshots/schedules/runs?limit=10');
+    assertOk(listed);
+    assert.deepEqual(
+      resultsArray(listed, 'runs').map((run) => run['runId']),
+      ['r2'],
+    );
+  } finally {
+    await started.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('retention keeps settled records that carry no settlement instant', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedule-run-ledger-undated-'));
+  try {
+    const file = join(root, 'ledger.json');
+    const record = (runId: string, overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+      runId,
+      tenant: 'tenant-a',
+      scheduleId: 'c1',
+      table: 'orders',
+      trigger: 'schedule',
+      retryOf: null,
+      scheduledFor: null,
+      holderId: 'node-a',
+      startedAt: BASE_ISO,
+      finishedAt: null,
+      abandonedAt: null,
+      status: 'abandoned',
+      reason: null,
+      snapshotId: null,
+      error: null,
+      jobId: null,
+      ...overrides,
+    });
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: 3,
+        nextSequence: 4,
+        runs: [
+          record('r1'),
+          record('r2', { status: 'captured', finishedAt: BASE_ISO, snapshotId: 's2' }),
+        ],
+      }),
+    );
+    const ledger = new SnapshotScheduleRunLedger({
+      file,
+      retentionMs: 60_000,
+      now: () => BASE_MS + 120_000,
+    });
+    ledger.startRun(startInput({ startedAtMs: BASE_MS + 120_000 }));
+    assert.deepEqual(
+      ledger.list('tenant-a', { limit: 10 }).runs.map((run) => run.runId),
+      ['r4', 'r1'],
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

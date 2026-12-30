@@ -2890,6 +2890,65 @@ test('SnapshotScheduleCatalog reschedules a skipped run and rolls back on write 
   }
 });
 
+test('SnapshotScheduleCatalog requeues abandoned runs and rolls back on write failure', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-requeue-'));
+  try {
+    const file = join(root, SNAPSHOT_SCHEDULES_FILE);
+    const catalog = new SnapshotScheduleCatalog({ file });
+    catalog.nextScheduleId();
+    catalog.add(scheduleRecord());
+    catalog.nextScheduleId();
+    catalog.add(
+      scheduleRecord({
+        scheduleId: 'c2',
+        misfirePolicy: 'catchup',
+        lastRunAt: iso(100_000),
+        nextRunAt: iso(100_000),
+        lastStatus: 'captured',
+        lastSnapshotId: 's1',
+      }),
+    );
+    catalog.nextScheduleId();
+    catalog.add(scheduleRecord({ scheduleId: 'c3', paused: true, pauseReason: 'manual' }));
+
+    expectSyncError(
+      () => catalog.requeueAbandonedRun('acme', 'c1', Number.NaN),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+    assert.equal(catalog.requeueAbandonedRun('acme', 'c9', BASE_MS + 120_000), null);
+    assert.equal(catalog.requeueAbandonedRun('beta', 'c1', BASE_MS + 120_000), null);
+    assert.equal(catalog.requeueAbandonedRun('acme', 'x1', BASE_MS + 120_000), null);
+    assert.equal(catalog.requeueAbandonedRun('acme', 'c3', BASE_MS + 120_000), null);
+    // A schedule still ahead of the recovery instant is left untouched.
+    assert.equal(catalog.requeueAbandonedRun('acme', 'c1', BASE_MS), null);
+    assert.equal(catalog.get('acme', 'c1')?.nextRunAt, iso(60_000));
+
+    const requeued = catalog.requeueAbandonedRun('acme', 'c1', BASE_MS + 120_000);
+    assert.equal(requeued?.nextRunAt, iso(120_000));
+    assert.equal(requeued?.lastRunAt, null);
+    assert.equal(requeued?.lastStatus, 'pending');
+    assert.equal(requeued?.missedRunCount, 0);
+    assert.equal(new SnapshotScheduleCatalog({ file }).get('acme', 'c1')?.nextRunAt, iso(120_000));
+
+    // A requeue instant equal to lastRunAt is clamped forward so the persisted
+    // document stays valid for misfire accounting.
+    const clamped = catalog.requeueAbandonedRun('acme', 'c2', BASE_MS + 100_000);
+    assert.equal(clamped?.nextRunAt, iso(100_001));
+    assert.equal(new SnapshotScheduleCatalog({ file }).get('acme', 'c2')?.nextRunAt, iso(100_001));
+
+    rmSync(root, { recursive: true, force: true });
+    expectSyncError(
+      () => catalog.requeueAbandonedRun('acme', 'c1', BASE_MS + 180_000),
+      'E_SNAPSHOT_SCHEDULE_STATE_FAILED',
+      500,
+    );
+    assert.equal(catalog.get('acme', 'c1')?.nextRunAt, iso(120_000));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('SnapshotScheduleCatalog preserves concurrency policy across mutations and migrations', () => {
   const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-concurrency-schema-'));
   try {

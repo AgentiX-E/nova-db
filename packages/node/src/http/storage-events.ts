@@ -190,6 +190,8 @@ export const STORAGE_EVENT_TYPES = Object.freeze([
   'schedule.run_timed_out',
   'schedule.run_cancelled',
   'schedule.run_abandoned',
+  'schedule.run_requeued',
+  'schedule.runs_compacted',
   'approval.requested',
   'approval.voted',
   'approval.approved',
