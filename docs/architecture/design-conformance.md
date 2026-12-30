@@ -13085,6 +13085,50 @@ document faces over committed ontology records, with an `ontology` startup block
   benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
   publication remain open.
 
+## D-N8d corrections (snapshot schedule in-place editing)
+
+- **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` adds
+  `SNAPSHOT_SCHEDULE_PATCH_BODY_KEYS` with the closed editable field set
+  (`intervalSeconds`, `retention`, `retryPolicy`, `successfulJobsHistoryLimit`,
+  `failedJobsHistoryLimit`, `concurrencyPolicy`, `startingDeadlineSeconds`,
+  `activeDeadlineSeconds`), the `SnapshotSchedulePatchRequest` type,
+  `parseSnapshotSchedulePatchBody(body)` and `SnapshotScheduleCatalog.update(tenant, scheduleId,
+  patch, nowMs)`. `index.ts` re-exports the new constant, parser and type; `server.ts` wires
+  `PATCH /snapshots/schedules/{id}` and records `schedule.updated`; the storage event closed set
+  grows to 31 types and Workbench adds the `schedule.updated` activity filter. The persisted
+  schedule document remains schema 9 because no persisted field changed.
+- **Semantics and boundaries.** A patch body must be a JSON object carrying at least one editable
+  field; empty bodies, non-objects, unknown or immutable keys (`table`, `scheduleId`, `tenant`,
+  `paused`, run outcomes) and invalid field values are rejected with 400 `E_VALIDATION_FAILED`.
+  Explicit `null` clears `retryPolicy`, `startingDeadlineSeconds` and `activeDeadlineSeconds`.
+  `update` throws `E_NOT_FOUND` (404) for missing, malformed or other-tenant schedules and rejects
+  a non-finite clock with 400. Changing `intervalSeconds` recomputes `nextRunAt` as
+  `nowMs + intervalSeconds * 1000`; other edits and a re-applied interval keep the pending
+  `nextRunAt`. Pause state is untouched, so editing a paused schedule keeps it paused. Shrinking a
+  history quota runs the shared `trimScheduleJobs` pass immediately, which still protects pending
+  retries and preserves the global job cap; a failed write restores both the previous schedule and
+  the previous job timeline. Existing jobs and their retry metadata are not rewritten by policy
+  edits.
+- **Tests.** `storage-snapshot-schedules.test.ts` reports 31 tests, adding the patch body parser
+  matrix and the catalog in-place edit flow. `storage-snapshot-schedules-http.test.ts` reports 15
+  tests with a real HTTP flow for validation refusals, tenant isolation, quota trimming, a full
+  edit, a same-interval edit, the next tick under the edited interval, event summaries and restart
+  persistence. `workbench-storage-browser.test.ts` reports 7 real Chromium/axe tests with the
+  `schedule.updated` filter option and zero axe violations, and `storage-events.test.ts` asserts
+  the 31-type closed set. `npm run verify` exits 0 with **2002** tests (2001 pass, 1 `psql` skip,
+  0 fail), 191/191 files at or above 95 percent on all four dimensions (150 at 100 percent;
+  `storage-snapshot-schedules.ts` 100/100/100/100, `server.ts` 99.27/99.27/100/98.23), total lines
+  99.83 / statements 99.83 / functions 99.95 / branches 99.38 percent, lint 460 modules clean,
+  layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** Schedules still lack misfire/catchup policies and missed-run counters,
+  retry jitter and non-retryable error classification, and aborting in-flight backend uploads at
+  the transport layer. Concurrency admission and running state remain process-local with no
+  cross-node or cross-process run lock and no recovery ledger for captures interrupted by a crash.
+  Cross-node activity and job ledger replication, KMS/HSM key custody, OIDC/SAML/SCIM directories,
+  multi-stage approvals, ticket/IM adapters, WAL archiving and point-in-time restore, protocol
+  object-store multipart/conditional PUT, zstd/CDC benchmarks, real-endpoint ablations, protocol
+  E2E CI gates, RIF entailment, G8 leaderboards and npm publication remain open.
+
 ## D-N8c corrections (snapshot schedule active deadlines)
 
 - **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
