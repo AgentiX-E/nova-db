@@ -13085,6 +13085,56 @@ document faces over committed ontology records, with an `ontology` startup block
   benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
   publication remain open.
 
+## D-N8f corrections (snapshot schedule retry policy edits)
+
+- **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` now re-evaluates a
+  schedule's job timeline in the same persisted `SnapshotScheduleCatalog.update` mutation when
+  `retryPolicy` changes, through two private helpers (`sameRetryPolicy`,
+  `retimeScheduleJobsOnPolicyEdit`). Pending retries are rescheduled from each job `finishedAt`
+  with `snapshotScheduleRetryDelayMs(newPolicy, attempt)`; pending retries the new policy forbids
+  (`retryPolicy: null` or `attempt > maxRetries`) are cleared and stamped with
+  `retryCancelledAt = max(nowMs, finishedAt)`; failed jobs that were never pending, never
+  cancelled and are not retried parents are stamped the same way so a later policy edit never
+  revives them. Cancelled jobs, retried parents and captured jobs are untouched, identical policy
+  values and unrelated field edits leave the timeline untouched, and a failed write rolls back
+  both the schedule and the timeline. No schema change (the state stays schema 10), no new
+  exports, and the storage event closed set stays at 31 types.
+- **Semantics and boundaries.** Loading (`parsePersistedJob`) now accepts `retryCancelledAt`
+  under any policy instead of requiring the policy to still allow that attempt; it still requires
+  a failed job, no pending retry and a cancellation at or after `finishedAt`. This fixes a real
+  reload failure: before D-N8f a policy edit left `nextRetryAt` inconsistent with the new policy
+  (or a failed job without a pending retry under a newly enabled policy), and the next load
+  failed with `E_SNAPSHOT_SCHEDULE_STATE_CORRUPT`. Cancellation stamps are clamped to the job
+  finish time so an edit clock earlier than the job finish still loads cleanly. Conditional
+  `retryCancelledAt` now means the automatic retry was cancelled either by `DELETE .../retry` or
+  by a policy edit; cancelled jobs never become pending again, including when a policy is
+  restored. Pending retries rescheduled to an instant already in the past become due on the next
+  tick, consistent with the `finishedAt`-anchored backoff.
+- **Tests.** `storage-snapshot-schedules.test.ts` reports 35 tests, adding the retiming matrix
+  (slower, faster with `maxDelaySeconds` cap, narrowed, cleared, identical values, unrelated
+  edits, retried parents, captured jobs, enabling a policy without reviving old failures, the
+  finish-time clamp, reload acceptance and write-failure rollback) and updating the two old
+  cancellation-loading expectations now that policy-forbidden cancellations load cleanly.
+  `storage-snapshot-schedules-http.test.ts` reports 17 tests with a real HTTP flow for the
+  `schedule.updated` summary, no retry at the old due instant, a restart that reloads the
+  retimed job and fires the retry at the new instant, and a cleared-then-restored policy that
+  cancels durably and reloads cleanly. `workbench-storage-browser.test.ts` keeps 7 real
+  Chromium/axe tests and `storage-events.test.ts` asserts the 31-type closed set. `npm run verify`
+  exits 0 with **2008** tests (2007 pass, 1 `psql` skip, 0 fail), 191/191 files at or above
+  95 percent on all four dimensions (150 at 100 percent; `storage-snapshot-schedules.ts`
+  100/100/100/100, `server.ts` 99.27/99.27/100/98.23), total lines 99.83 / statements 99.83 /
+  functions 99.95 / branches 99.38 percent, lint 460 modules clean, layout gate 11 packages with
+  zero deviations and docs gate OK.
+- **Honest remaining.** Retries still lack jitter and non-retryable error classification, no
+  full catch-up backfill runs missed grid points one by one (Airflow `catchup` semantics), no
+  missed-run threshold alarm stops a schedule, transport-level upload cancellation awaits an
+  `AbortSignal` path, and concurrency admission and running state remain process-local with no
+  cross-node or cross-process run lock and no crash-recovery ledger. Cross-node activity and job
+  ledger replication, KMS/HSM key custody, OIDC/SAML/SCIM directories, multi-stage approvals,
+  ticket/IM adapters, WAL archiving and point-in-time restore, protocol object-store
+  multipart/conditional PUT, zstd/CDC benchmarks, real-endpoint ablations, protocol E2E CI
+  gates, RIF entailment, G8 leaderboards and npm publication remain open.
+
 ## D-N8e corrections (snapshot schedule misfire policies)
 
 - **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
