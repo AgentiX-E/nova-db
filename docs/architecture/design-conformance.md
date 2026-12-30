@@ -13198,6 +13198,40 @@ document faces over committed ontology records, with an `ontology` startup block
   lines 99.83 / statements 99.83 / functions 99.96 / branches 99.33 percent, lint 475 modules clean,
   layout gate 11 packages with zero deviations and docs gate OK.
 
+## D-N12p corrections (run progress list route and Workbench runs console)
+
+- **Surface.** `RunProgressJournal` in `packages/node/src/http/run-progress.ts` gains
+  `list(): readonly RunProgressRun[]`, returning every retained run newest first by `startedAt`
+  then `runId`, without per-run events, as a frozen array of frozen views. `server.ts` adds
+  `GET /snapshots/runs/progress` (no query parameters) returning `{ "runs": [...], "total": <count> }`,
+  or 404 `E_NOT_FOUND` (`run progress is not configured`) when `runProgress` is absent. The
+  Workbench reference page (`packages/extensions/workbench/ui/index.html` and `ui/app.mjs`) adds a
+  **Runs and object writes** section with tables for tracked runs and object ledger entries, a run
+  metrics line, run event replay, forms for run begin, step update, run completion, object head
+  lookup and object commit, and a refresh button; the section calls
+  `GET /snapshots/runs/progress`, `GET /snapshots/runs/progress/metrics`,
+  `GET /snapshots/runs/progress/:runId?afterSeq=`, `POST /snapshots/runs/progress`,
+  `POST /snapshots/runs/progress/:runId/steps`,
+  `POST /snapshots/runs/progress/:runId/complete`, `GET /storage/object-ledger`,
+  `GET /storage/object-ledger/head` and `POST /storage/object-ledger/commit`.
+- **Semantics and boundaries.** The list view is read-only, derived from the same reload-and-lock
+  state as every other read, and contains no events; it is not paginated and is bounded by the
+  journal capacity (1024 runs at most). The console is a client of the existing HTTP contracts:
+  it validates run ids, comma-separated step lists, non-negative integer size and expected
+  generation, and rejects combining create-only with an expected generation before sending; the
+  server remains the authority for every closed set and precondition. A disabled feature renders
+  an informational not-configured state rather than an error, and server failures appear in the
+  shared section alert with `code: detail`. The panel is single-node, has no SSE stream and reuses
+  the existing tenant header. No new server routes beyond the list route are introduced.
+- **Tests.** `run-progress.test.ts` now asserts list ordering (newest first by `startedAt`, then
+  `runId` with a same-instant tie), frozen results, the HTTP list route with its total and the
+  unconfigured 404. `workbench-runs-browser.test.ts` adds one real Chromium test covering the
+  panel: empty states, starting a run, recording a step with detail, replaying events from two
+  cursors, completing the run with open steps closed as skipped, client-side validation errors,
+  object commit, create-only precondition conflict reported with `E_PRECONDITION_FAILED` and
+  detail, expected-generation compare-and-swap, head lookup and a missing object, reload
+  persistence from disk, the 420 px viewport and zero axe-core violations.
+
 ## D-N12o corrections (step-level run progress journal with event replay and Prometheus metrics)
 
 - **Surface.** `packages/node/src/http/run-progress.ts` exports `RUN_PROGRESS_FILE`
