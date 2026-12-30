@@ -1454,6 +1454,10 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
       await page.locator('#storage-schedule-jobs-status').textContent(),
       'Schedule jobs: 1 shown, 1 failed.',
     );
+    assert.equal(
+      await page.locator('#storage-schedule-runs-status').textContent(),
+      'Schedule runs: 1 total | 0 captured | 0 running | 1 failed | 0 replaced | 0 lease lost | 0 abandoned | 1 unsuccessful.',
+    );
     const failedTimeline = (await page.locator('#storage-schedule-jobs').textContent()) ?? '';
     assert.match(
       failedTimeline,
@@ -1610,6 +1614,15 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
       await page.locator('#storage-schedule-jobs-status').textContent(),
       'Schedule jobs: 2 shown, 1 failed.',
     );
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-schedule-runs-status')?.textContent ===
+        'Schedule runs: 2 total | 1 captured | 0 running | 1 failed | 0 replaced | 0 lease lost | 0 abandoned | 1 unsuccessful.'
+      );
+    });
     assert.deepEqual(await runAxe(), []);
 
     await page.locator('button[data-schedule-job-id="j1"]').click();

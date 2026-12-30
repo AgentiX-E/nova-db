@@ -91,6 +91,7 @@ function remoteJob(
     scheduledFor: null,
     nextRetryAt: null,
     retryCancelledAt: null,
+    retryCancelledReason: null,
     retrySuppressed: false,
     ...overrides,
   };

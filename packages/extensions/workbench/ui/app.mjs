@@ -11,6 +11,7 @@ const storageErrorEl = document.querySelector('#storage-error');
 const storageSummaryEl = document.querySelector('#storage-summary');
 const storageSnapshotsBodyEl = document.querySelector('#storage-snapshots-body');
 const storageSchedulesBodyEl = document.querySelector('#storage-schedules-body');
+const storageScheduleRunsStatusEl = document.querySelector('#storage-schedule-runs-status');
 const storageScheduleJobsStatusEl = document.querySelector('#storage-schedule-jobs-status');
 const storageScheduleJobsEl = document.querySelector('#storage-schedule-jobs');
 const storageBackendsBodyEl = document.querySelector('#storage-backends-body');
@@ -2219,10 +2220,19 @@ function scheduleJobLabel(job) {
   const retryOf = job.retryOf === null ? '' : ` retryOf ${job.retryOf}`;
   const nextRetry = job.nextRetryAt === null ? '' : ` | next retry ${job.nextRetryAt}`;
   const cancelled =
-    job.retryCancelledAt === null ? '' : ` | retry cancelled ${job.retryCancelledAt}`;
+    job.retryCancelledAt === null
+      ? ''
+      : ` | retry cancelled ${job.retryCancelledAt}${job.retryCancelledReason ? `: ${job.retryCancelledReason}` : ''}`;
   const suppressed = job.retrySuppressed ? ' | non-retryable' : '';
   const scheduledFor = job.scheduledFor === null ? '' : ` | for ${job.scheduledFor}`;
   return `${job.jobId} | ${job.scheduleId} | ${job.trigger} attempt ${job.attempt}${retryOf} | ${job.status} | ${outcome} | finished ${job.finishedAt}${nextRetry}${cancelled}${suppressed}${scheduledFor}`;
+}
+
+function scheduleRunsSummaryLabel(summary) {
+  if (summary === null || typeof summary !== 'object') {
+    return 'Schedule runs: unavailable.';
+  }
+  return `Schedule runs: ${summary.total} total | ${summary.captured} captured | ${summary.running} running | ${summary.failed} failed | ${summary.replaced} replaced | ${summary.lease_lost} lease lost | ${summary.abandoned} abandoned | ${summary.unsuccessful} unsuccessful.`;
 }
 
 function renderStorageScheduleJobs(jobs) {
@@ -2367,6 +2377,7 @@ function renderStorage(results) {
     9,
   );
   renderStorageSchedules(schedules);
+  storageScheduleRunsStatusEl.textContent = scheduleRunsSummaryLabel(results.runSummary ?? null);
   renderStorageScheduleJobs(results.scheduleJobs ?? []);
   renderExtensionTable(
     storageBackendsBodyEl,
@@ -2415,6 +2426,7 @@ async function readStorageResults(tenant) {
     fetch('/snapshots/approvals/outbox/metrics', { headers }),
     fetch('/snapshots/approvals/callback', { headers }),
     fetch('/snapshots/approvals/outbox/policy', { headers }),
+    fetch('/snapshots/schedules/runs/summary', { headers }),
   ]);
   const payloads = await Promise.all(
     responses.map(async (response) => {
@@ -2454,6 +2466,7 @@ async function readStorageResults(tenant) {
     outboxMetrics: payloads[6] ?? null,
     approvalCallback: payloads[7] ?? null,
     outboxPolicy: payloads[8] ?? null,
+    runSummary: payloads[9]?.summary ?? null,
   };
 }
 

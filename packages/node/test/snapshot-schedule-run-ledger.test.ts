@@ -27,15 +27,21 @@ import {
   MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY,
   MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_LIMIT,
   MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY,
+  SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON,
   SNAPSHOT_SCHEDULE_RUN_ID_PATTERN,
+  SNAPSHOT_SCHEDULE_RUN_LEASE_LOST_REASON,
   SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE,
   SNAPSHOT_SCHEDULE_RUN_LEDGER_OPTION_KEYS,
   SNAPSHOT_SCHEDULE_RUN_LEDGER_QUERY_KEYS,
+  SNAPSHOT_SCHEDULE_RUN_LEDGER_READABLE_SCHEMAS,
   SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA,
+  SNAPSHOT_SCHEDULE_RUN_LEDGER_SUMMARY_QUERY_KEYS,
+  SNAPSHOT_SCHEDULE_RUN_REPLACED_REASON,
   SNAPSHOT_SCHEDULE_RUN_STATUSES,
   SnapshotScheduleRunLedger,
   parseSnapshotScheduleRunLedgerOptions,
   parseSnapshotScheduleRunLedgerQuery,
+  parseSnapshotScheduleRunLedgerSummaryQuery,
   type SnapshotScheduleRunStartInput,
 } from '../src/http/snapshot-schedule-run-ledger.ts';
 import {
@@ -310,7 +316,12 @@ test('parses run ledger options with defaults, bounds and closed keys', () => {
     [...SNAPSHOT_SCHEDULE_RUN_LEDGER_OPTION_KEYS],
     ['stateFile', 'capacity'],
   );
-  assert.equal(SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA, 1);
+  assert.equal(SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA, 2);
+  assert.deepEqual([...SNAPSHOT_SCHEDULE_RUN_LEDGER_READABLE_SCHEMAS], [1, 2]);
+  assert.deepEqual([...SNAPSHOT_SCHEDULE_RUN_LEDGER_SUMMARY_QUERY_KEYS], ['scheduleId']);
+  assert.equal(SNAPSHOT_SCHEDULE_RUN_REPLACED_REASON, 'replaced by newer run');
+  assert.equal(SNAPSHOT_SCHEDULE_RUN_LEASE_LOST_REASON, 'run lease lost');
+  assert.equal(SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON, 'owner inactive or run lease expired');
 });
 
 test('parses run ledger query filters and rejects malformed input', () => {
@@ -360,6 +371,25 @@ test('parses run ledger query filters and rejects malformed input', () => {
   for (const query of badQueries) {
     assert.throws(
       () => parseSnapshotScheduleRunLedgerQuery(new URL(`http://localhost/runs${query}`)),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+  }
+  assert.equal(
+    parseSnapshotScheduleRunLedgerSummaryQuery(
+      new URL('http://localhost/snapshots/schedules/runs/summary'),
+    ),
+    null,
+  );
+  assert.equal(
+    parseSnapshotScheduleRunLedgerSummaryQuery(
+      new URL('http://localhost/snapshots/schedules/runs/summary?scheduleId=c2'),
+    ),
+    'c2',
+  );
+  for (const query of ['?scheduleId=d1', '?limit=5', '?nope=1']) {
+    assert.throws(
+      () =>
+        parseSnapshotScheduleRunLedgerSummaryQuery(new URL(`http://localhost/summary${query}`)),
       (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
     );
   }
@@ -414,6 +444,7 @@ test('records running runs, settles them idempotently and keeps durable identity
     assert.equal(captured.error, null);
     assert.equal(captured.finishedAt, new Date(BASE_MS + 5_000).toISOString());
     assert.equal(captured.abandonedAt, null);
+    assert.equal(captured.reason, null);
 
     const duplicate = ledger.completeRun('r1', {
       status: 'failed',
@@ -429,16 +460,19 @@ test('records running runs, settles them idempotently and keeps durable identity
     const failed = ledger.completeRun('r2', {
       status: 'failed',
       error: 'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT: slow capture',
+      reason: 'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT',
       jobId: 'j2',
     });
     assert.ok(failed !== null);
     assert.equal(failed.status, 'failed');
     assert.equal(failed.snapshotId, null);
     assert.equal(failed.error, 'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT: slow capture');
+    assert.equal(failed.reason, 'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT');
     assert.equal(failed.finishedAt, new Date(BASE_MS + 6_000).toISOString());
 
     const leaseLost = ledger.completeRun('r3', {
       status: 'lease_lost',
+      reason: SNAPSHOT_SCHEDULE_RUN_LEASE_LOST_REASON,
       snapshotId: 's3',
       finishedAtMs: BASE_MS + 7_000,
     });
@@ -446,11 +480,12 @@ test('records running runs, settles them idempotently and keeps durable identity
     assert.equal(leaseLost.status, 'lease_lost');
     assert.equal(leaseLost.snapshotId, 's3');
     assert.equal(leaseLost.error, null);
+    assert.equal(leaseLost.reason, SNAPSHOT_SCHEDULE_RUN_LEASE_LOST_REASON);
 
     assert.equal(ledger.completeRun('r99', { status: 'failed' }), null);
 
     const document = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-    assert.equal(document['schema'], 1);
+    assert.equal(document['schema'], 2);
     assert.equal(document['nextSequence'], 4);
     const storedRuns = document['runs'] as Record<string, unknown>[];
     assert.deepEqual(
@@ -889,6 +924,7 @@ test('serves the schedule run ledger over HTTP with filters, paging and validati
     assert.equal(manualRuns[0]!['scheduledFor'], null);
     assert.equal(manualRuns[0]!['abandonedAt'], null);
     assert.equal(manualRuns[0]!['error'], null);
+    assert.equal(manualRuns[0]!['reason'], null);
     assert.equal(manualRuns[0]!['startedAt'], BASE_ISO);
     assert.equal(manualRuns[0]!['finishedAt'], BASE_ISO);
 
@@ -906,8 +942,56 @@ test('serves the schedule run ledger over HTTP with filters, paging and validati
     assert.equal(tickRuns[0]!['trigger'], 'schedule');
     assert.equal(tickRuns[0]!['scheduledFor'], new Date(BASE_MS + 60_000).toISOString());
     assert.equal(tickRuns[0]!['status'], 'captured');
+    assert.equal(tickRuns[0]!['reason'], null);
     assert.equal(tickRuns[0]!['snapshotId'], 's2');
     assert.equal(tickRuns[0]!['jobId'], 'j2');
+
+    const summary = await call(started.base, 'GET', '/snapshots/schedules/runs/summary');
+    assertOk(summary);
+    const summaryBody = resultsOf(summary)['summary'] as Record<string, unknown>;
+    assert.equal(summaryBody['total'], 2);
+    assert.equal(summaryBody['captured'], 2);
+    assert.equal(summaryBody['unsuccessful'], 0);
+    assert.equal(summaryBody['running'], 0);
+    assert.deepEqual(summaryBody['reasons'], []);
+    assert.deepEqual(
+      (summaryBody['schedules'] as Record<string, unknown>[]).map((entry) => [
+        entry['scheduleId'],
+        entry['total'],
+        entry['captured'],
+      ]),
+      [['c1', 2, 2]],
+    );
+    const filteredSummary = await call(
+      started.base,
+      'GET',
+      '/snapshots/schedules/runs/summary?scheduleId=c1',
+    );
+    assertOk(filteredSummary);
+    assert.equal(
+      (resultsOf(filteredSummary)['summary'] as Record<string, unknown>)['total'],
+      2,
+    );
+    const emptySummary = await call(
+      started.base,
+      'GET',
+      '/snapshots/schedules/runs/summary?scheduleId=c9',
+    );
+    assertOk(emptySummary);
+    assert.equal(
+      (resultsOf(emptySummary)['summary'] as Record<string, unknown>)['total'],
+      0,
+    );
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/schedules/runs/summary?limit=1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'GET', '/snapshots/schedules/runs/summary?scheduleId=d1'),
+      400,
+      'E_VALIDATION_FAILED',
+    );
 
     const paged = await call(started.base, 'GET', '/snapshots/schedules/runs?limit=1');
     assertOk(paged);
@@ -1023,6 +1107,14 @@ test('records running jobs, recovers abandoned runs and protects live leases ove
     const settled = await call(started.base, 'GET', '/snapshots/schedules/runs?status=captured');
     assertOk(settled);
     assert.equal(resultsArray(settled, 'runs').length, 1);
+    assert.equal(resultsArray(settled, 'runs')[0]!['reason'], null);
+    const liveSummary = await call(started.base, 'GET', '/snapshots/schedules/runs/summary');
+    assertOk(liveSummary);
+    const liveBody = resultsOf(liveSummary)['summary'] as Record<string, unknown>;
+    assert.equal(liveBody['total'], 1);
+    assert.equal(liveBody['captured'], 1);
+    assert.equal(liveBody['unsuccessful'], 0);
+    assert.deepEqual(liveBody['capturedDurationMs'], { average: 0, max: 0 });
 
     const ledgerFile = join(started.root, SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE);
     const external = new SnapshotScheduleRunLedger({ file: ledgerFile, now: () => clockMs });
@@ -1063,6 +1155,7 @@ test('records running jobs, recovers abandoned runs and protects live leases ove
     );
     assert.equal(firstAbandoned[0]!['status'], 'abandoned');
     assert.equal(firstAbandoned[0]!['abandonedAt'], BASE_ISO);
+    assert.equal(firstAbandoned[0]!['reason'], SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON);
     const stillRunning = await call(started.base, 'GET', '/snapshots/schedules/runs?status=running');
     assertOk(stillRunning);
     assert.deepEqual(
@@ -1107,6 +1200,24 @@ test('records running jobs, recovers abandoned runs and protects live leases ove
       abandonedEvents.some((event) =>
         String(event['summary']).includes('run r3 held by peer-2 was abandoned'),
       ),
+    );
+    const abandonedSummary = await call(started.base, 'GET', '/snapshots/schedules/runs/summary');
+    assertOk(abandonedSummary);
+    const abandonedBody = resultsOf(abandonedSummary)['summary'] as Record<string, unknown>;
+    assert.equal(abandonedBody['total'], 3);
+    assert.equal(abandonedBody['captured'], 1);
+    assert.equal(abandonedBody['abandoned'], 2);
+    assert.equal(abandonedBody['unsuccessful'], 2);
+    assert.deepEqual(abandonedBody['reasons'], [
+      { reason: SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON, count: 2 },
+    ]);
+    assert.deepEqual(
+      (abandonedBody['schedules'] as Record<string, unknown>[]).map((entry) => [
+        entry['scheduleId'],
+        entry['total'],
+        entry['abandoned'],
+      ]),
+      [['c1', 3, 2]],
     );
   } finally {
     await started.close();
@@ -1167,6 +1278,7 @@ test('recovers runs left running by a crashed process on the next startup', asyn
       assert.equal(abandoned[0]!['runId'], 'r2');
       assert.equal(abandoned[0]!['holderId'], 'node-crashed');
       assert.equal(abandoned[0]!['abandonedAt'], new Date(BASE_MS + 120_000).toISOString());
+      assert.equal(abandoned[0]!['reason'], SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON);
       const captured = await call(second.base, 'GET', '/snapshots/schedules/runs?status=captured');
       assertOk(captured);
       assert.deepEqual(
@@ -1192,6 +1304,253 @@ test('recovers runs left running by a crashed process on the next startup', asyn
     } finally {
       await second.close();
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('summarizes statuses, cancellation reasons and captured durations', () => {
+  const ledger = new SnapshotScheduleRunLedger({ capacity: 32, now: () => BASE_MS });
+  ledger.startRun(startInput({ startedAtMs: BASE_MS }));
+  ledger.startRun(startInput({ startedAtMs: BASE_MS + 10_000 }));
+  ledger.startRun(startInput({ startedAtMs: BASE_MS }));
+  ledger.startRun(startInput({ scheduleId: 'c1', startedAtMs: BASE_MS }));
+  ledger.startRun(startInput({ scheduleId: 'c1', startedAtMs: BASE_MS }));
+  ledger.startRun(startInput({ scheduleId: 'c2', startedAtMs: BASE_MS }));
+  ledger.startRun(startInput({ scheduleId: 'c2', startedAtMs: BASE_MS }));
+  ledger.startRun(startInput({ tenant: 'tenant-b', startedAtMs: BASE_MS }));
+  ledger.completeRun('r1', {
+    status: 'captured',
+    snapshotId: 's1',
+    finishedAtMs: BASE_MS + 5_000,
+  });
+  ledger.completeRun('r2', {
+    status: 'captured',
+    snapshotId: 's2',
+    finishedAtMs: BASE_MS + 13_000,
+  });
+  ledger.completeRun('r3', {
+    status: 'failed',
+    error: 'E_ALPHA: down',
+    reason: 'alpha',
+    finishedAtMs: BASE_MS + 1_000,
+  });
+  ledger.completeRun('r4', {
+    status: 'replaced',
+    reason: 'beta',
+    finishedAtMs: BASE_MS + 1_000,
+  });
+  ledger.completeRun('r5', {
+    status: 'replaced',
+    reason: 'beta',
+    finishedAtMs: BASE_MS + 1_000,
+  });
+  ledger.completeRun('r6', {
+    status: 'lease_lost',
+    reason: 'gamma',
+    finishedAtMs: BASE_MS + 1_000,
+  });
+  ledger.completeRun('r8', {
+    status: 'captured',
+    snapshotId: 's8',
+    finishedAtMs: BASE_MS + 3_000,
+  });
+  assert.deepEqual(
+    ledger.recoverAbandoned(() => false, BASE_MS + 2_000).map((run) => run.runId),
+    ['r7'],
+  );
+  ledger.startRun(startInput({ scheduleId: 'c2', startedAtMs: BASE_MS + 2_000 }));
+
+  const summary = ledger.summary('tenant-a');
+  assert.deepEqual(
+    {
+      total: summary.total,
+      running: summary.running,
+      captured: summary.captured,
+      failed: summary.failed,
+      replaced: summary.replaced,
+      lease_lost: summary.lease_lost,
+      abandoned: summary.abandoned,
+      unsuccessful: summary.unsuccessful,
+    },
+    {
+      total: 8,
+      running: 1,
+      captured: 2,
+      failed: 1,
+      replaced: 2,
+      lease_lost: 1,
+      abandoned: 1,
+      unsuccessful: 5,
+    },
+  );
+  assert.deepEqual(
+    summary.schedules.map((schedule) => ({
+      scheduleId: schedule.scheduleId,
+      total: schedule.total,
+      captured: schedule.captured,
+      failed: schedule.failed,
+      replaced: schedule.replaced,
+      lease_lost: schedule.lease_lost,
+      abandoned: schedule.abandoned,
+      running: schedule.running,
+      unsuccessful: schedule.unsuccessful,
+    })),
+    [
+      {
+        scheduleId: 'c1',
+        total: 5,
+        captured: 2,
+        failed: 1,
+        replaced: 2,
+        lease_lost: 0,
+        abandoned: 0,
+        running: 0,
+        unsuccessful: 3,
+      },
+      {
+        scheduleId: 'c2',
+        total: 3,
+        captured: 0,
+        failed: 0,
+        replaced: 0,
+        lease_lost: 1,
+        abandoned: 1,
+        running: 1,
+        unsuccessful: 2,
+      },
+    ],
+  );
+  assert.deepEqual(summary.reasons, [
+    { reason: 'beta', count: 2 },
+    { reason: 'alpha', count: 1 },
+    { reason: 'gamma', count: 1 },
+    { reason: SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON, count: 1 },
+  ]);
+  assert.deepEqual(summary.capturedDurationMs, { average: 4_000, max: 5_000 });
+
+  const onlyC2 = ledger.summary('tenant-a', { scheduleId: 'c2' });
+  assert.equal(onlyC2.total, 3);
+  assert.deepEqual(
+    onlyC2.schedules.map((schedule) => schedule.scheduleId),
+    ['c2'],
+  );
+  assert.equal(onlyC2.capturedDurationMs, null);
+  const unknown = ledger.summary('tenant-a', { scheduleId: 'c9' });
+  assert.equal(unknown.total, 0);
+  assert.deepEqual(unknown.schedules, []);
+  assert.deepEqual(unknown.reasons, []);
+  assert.equal(unknown.capturedDurationMs, null);
+
+  const other = ledger.summary('tenant-b');
+  assert.equal(other.total, 1);
+  assert.equal(other.captured, 1);
+  assert.deepEqual(other.capturedDurationMs, { average: 3_000, max: 3_000 });
+  const empty = ledger.summary('tenant-z');
+  assert.equal(empty.total, 0);
+  assert.equal(empty.unsuccessful, 0);
+  assert.equal(empty.capturedDurationMs, null);
+});
+
+test('validates completion reasons and migrates schema 1 ledgers with null reasons', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedule-run-ledger-reason-'));
+  try {
+    const file = join(root, 'ledger.json');
+    const legacyRun = (
+      runId: string,
+      overrides: Record<string, unknown> = {},
+    ): Record<string, unknown> => ({
+      runId,
+      tenant: 'tenant-a',
+      scheduleId: 'c1',
+      table: 'orders',
+      trigger: 'manual',
+      retryOf: null,
+      scheduledFor: null,
+      holderId: 'node-a',
+      startedAt: BASE_ISO,
+      finishedAt: BASE_ISO,
+      abandonedAt: null,
+      status: 'captured',
+      snapshotId: 's1',
+      error: null,
+      jobId: 'j1',
+      ...overrides,
+    });
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: 1,
+        nextSequence: 3,
+        runs: [
+          legacyRun('r1'),
+          legacyRun('r2', {
+            trigger: 'schedule',
+            scheduledFor: BASE_ISO,
+            status: 'failed',
+            snapshotId: null,
+            error: 'E_X: down',
+            jobId: null,
+          }),
+        ],
+      }),
+    );
+    const ledger = new SnapshotScheduleRunLedger({ file, now: () => BASE_MS });
+    assert.deepEqual(
+      ledger.list('tenant-a').runs.map((run) => [run.runId, run.reason]),
+      [
+        ['r2', null],
+        ['r1', null],
+      ],
+    );
+    const started = ledger.startRun(startInput({ startedAtMs: BASE_MS }));
+    assert.equal(started.runId, 'r3');
+    const migrated = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(migrated['schema'], 2);
+    const stored = migrated['runs'] as Record<string, unknown>[];
+    assert.deepEqual(
+      stored.map((run) => run['reason']),
+      [null, null, null],
+    );
+
+    const invalid = (completion: Parameters<SnapshotScheduleRunLedger['completeRun']>[1]): void => {
+      assert.throws(
+        () => ledger.completeRun('r3', completion),
+        (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+      );
+    };
+    invalid({ status: 'captured', reason: 'not allowed' });
+    invalid({ status: 'failed', reason: '' });
+    invalid({ status: 'failed', reason: 'x'.repeat(201) });
+    const settled = ledger.completeRun('r3', {
+      status: 'failed',
+      reason: 'x'.repeat(200),
+      error: 'E_X: down',
+      finishedAtMs: BASE_MS + 1_000,
+    });
+    assert.equal(settled?.reason?.length, 200);
+
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: 2,
+        nextSequence: 8,
+        runs: [
+          legacyRun('r4'),
+          legacyRun('r5', { status: 'running', finishedAt: null, snapshotId: null, reason: 'alpha' }),
+          legacyRun('r6', { reason: 7 }),
+          legacyRun('r7', { finishedAt: null, reason: null }),
+        ],
+      }),
+    );
+    const strict = new SnapshotScheduleRunLedger({ file, now: () => BASE_MS });
+    assert.deepEqual(
+      strict.list('tenant-a').runs.map((run) => run.runId),
+      ['r7'],
+    );
+    const strictSummary = strict.summary('tenant-a');
+    assert.equal(strictSummary.captured, 1);
+    assert.equal(strictSummary.capturedDurationMs, null);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -3477,3 +3477,98 @@ test('active deadlines cancel chunk uploads and reap late completions', async ()
     await started.close();
   }
 });
+
+test('snapshot schedule retry cancellations accept and persist a bounded reason', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new HookBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(backend)]);
+  let clockMs = BASE_MS;
+  const started = await startServer({ registry, clock: () => clockMs, autoTickMs: null });
+  try {
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      retryPolicy: {
+        maxRetries: 2,
+        baseDelaySeconds: 10,
+        maxDelaySeconds: 20,
+        jitterPercent: 0,
+        nonRetryableErrorCodes: [],
+      },
+    });
+    assertOk(created);
+    backend.failUpload = true;
+    clockMs = BASE_MS + 60_000;
+    const tick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(tick);
+    const ticked = resultsOf(tick)['runs'] as Record<string, unknown>[];
+    assert.equal(ticked.length, 1);
+    assert.equal(ticked[0]!['jobId'], 'j1');
+    assert.equal(ticked[0]!['status'], 'failed');
+
+    for (const query of [
+      '?reason=',
+      `?reason=${'x'.repeat(201)}`,
+      '?reason=a&reason=b&nope=1',
+      '?extra=true',
+    ]) {
+      assertProblem(
+        await call(started.base, 'DELETE', `/snapshots/schedules/c1/jobs/j1/retry${query}`),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+    }
+    const stillPending = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs');
+    assertOk(stillPending);
+    const pendingJob = asRecord(
+      (resultsOf(stillPending)['jobs'] as Record<string, unknown>[])[0]!,
+    );
+    assert.equal(pendingJob['nextRetryAt'], new Date(BASE_MS + 70_000).toISOString());
+    assert.equal(pendingJob['retryCancelledAt'], null);
+    assert.equal(pendingJob['retryCancelledReason'], null);
+
+    clockMs = BASE_MS + 65_000;
+    const cancelled = await call(
+      started.base,
+      'DELETE',
+      '/snapshots/schedules/c1/jobs/j1/retry?reason=operator%20paused%20migration',
+    );
+    assertOk(cancelled);
+    const cancelledJob = asRecord(resultsOf(cancelled)['job']);
+    assert.equal(cancelledJob['nextRetryAt'], null);
+    assert.equal(cancelledJob['retryCancelledAt'], new Date(BASE_MS + 65_000).toISOString());
+    assert.equal(cancelledJob['retryCancelledReason'], 'operator paused migration');
+
+    const listed = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs');
+    assertOk(listed);
+    const listedJob = asRecord(
+      (resultsOf(listed)['jobs'] as Record<string, unknown>[])[0]!,
+    );
+    assert.equal(listedJob['retryCancelledReason'], 'operator paused migration');
+
+    const history = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.retry_cancelled&limit=5',
+    );
+    assertOk(history);
+    const events = resultsOf(history)['events'] as Record<string, unknown>[];
+    assert.equal(events.length, 1);
+    assert.match(
+      String(events[0]!['summary']),
+      /c1 job j1 cancelled its pending retry: operator paused migration/,
+    );
+
+    const persisted = JSON.parse(
+      readFileSync(join(started.root, SNAPSHOT_SCHEDULES_FILE), 'utf8'),
+    ) as Record<string, unknown>;
+    assert.equal(persisted['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
+    const persistedJobs = persisted['jobs'] as Record<string, unknown>[];
+    assert.equal(persistedJobs[0]!['retryCancelledReason'], 'operator paused migration');
+  } finally {
+    await started.close();
+  }
+});

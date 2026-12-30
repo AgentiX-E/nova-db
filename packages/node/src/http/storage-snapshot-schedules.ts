@@ -34,11 +34,11 @@ import {
 export const SNAPSHOT_SCHEDULES_FILE = 'snapshot-schedules.json';
 
 /** Schema version written to the schedule metadata document. */
-export const SNAPSHOT_SCHEDULES_SCHEMA = 12;
+export const SNAPSHOT_SCHEDULES_SCHEMA = 13;
 
 /** Schema versions accepted when loading an existing schedule document. */
 export const SNAPSHOT_SCHEDULES_READABLE_SCHEMAS = Object.freeze([
-  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
 ] as const);
 
 /** Schedule job identifiers are sequential `j<number>` values. */
@@ -169,6 +169,15 @@ export const SNAPSHOT_SCHEDULE_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{2,63}$/;
 
 /** Closed key set of a `GET /snapshots/schedules/:id/jobs` query string. */
 export const SNAPSHOT_SCHEDULE_JOBS_QUERY_KEYS = Object.freeze(['limit', 'before'] as const);
+
+/** Longest cancellation reason accepted on a job or run record, in characters. */
+export const SNAPSHOT_SCHEDULE_CANCEL_REASON_MAX_LENGTH = 200;
+
+/** Query parameters accepted by `DELETE /snapshots/schedules/:id/jobs/:jobId/retry`. */
+export const SNAPSHOT_SCHEDULE_RETRY_CANCEL_QUERY_KEYS: ReadonlySet<string> = new Set(['reason']);
+
+/** Reason stamped when a retry-policy edit retires a pending or legacy retry. */
+export const SNAPSHOT_SCHEDULE_POLICY_CANCEL_REASON = 'retry policy changed';
 
 /** Upper bound on capture schedules kept in one catalog. */
 export const MAX_SNAPSHOT_SCHEDULES = 64;
@@ -316,6 +325,10 @@ const JOB_KEYS_V11: readonly string[] = Object.freeze([
 const JOB_KEYS_V12: readonly string[] = Object.freeze([
   ...JOB_KEYS_V11,
   'scheduledFor',
+]);
+const JOB_KEYS_V13: readonly string[] = Object.freeze([
+  ...JOB_KEYS_V12,
+  'retryCancelledReason',
 ]);
 const JOB_STATUSES: readonly string[] = Object.freeze(['captured', 'failed']);
 const SCHEDULE_KEYS_V2: readonly string[] = Object.freeze([
@@ -524,6 +537,8 @@ export interface SnapshotScheduleJob {
    * cancelled.
    */
   readonly retryCancelledAt: string | null;
+  /** Why the pending retry was cancelled, or `null` without a cancellation. */
+  readonly retryCancelledReason: string | null;
   /**
    * True when the failure was classified as non-retryable at recording time
    * (by the product error catalog or the schedule's `nonRetryableErrorCodes`),
@@ -1019,6 +1034,7 @@ function retimeScheduleJobsOnPolicyEdit(
           ...job,
           nextRetryAt: null,
           retryCancelledAt: new Date(Math.max(nowMs, Date.parse(job.finishedAt))).toISOString(),
+          retryCancelledReason: SNAPSHOT_SCHEDULE_POLICY_CANCEL_REASON,
         });
       }
       if (!isSnapshotScheduleRetryableFailure(job.error!, policy)) {
@@ -1045,6 +1061,7 @@ function retimeScheduleJobsOnPolicyEdit(
     return Object.freeze({
       ...job,
       retryCancelledAt: new Date(Math.max(nowMs, Date.parse(job.finishedAt))).toISOString(),
+      retryCancelledReason: SNAPSHOT_SCHEDULE_POLICY_CANCEL_REASON,
     });
   });
 }
@@ -1767,15 +1784,17 @@ function parsePersistedJob(
   if (!isPlainObject(raw)) stateCorrupt(`${path} must be an object`);
   rejectUnknownFields(
     raw,
-    schema >= 12
-      ? JOB_KEYS_V12
-      : schema >= 11
-        ? JOB_KEYS_V11
-        : schema >= 4
-          ? JOB_KEYS
-          : schema >= 3
-            ? JOB_KEYS_V3
-            : JOB_KEYS_V2,
+    schema >= 13
+      ? JOB_KEYS_V13
+      : schema >= 12
+        ? JOB_KEYS_V12
+        : schema >= 11
+          ? JOB_KEYS_V11
+          : schema >= 4
+            ? JOB_KEYS
+            : schema >= 3
+              ? JOB_KEYS_V3
+              : JOB_KEYS_V2,
     path,
     stateCorrupt,
   );
@@ -1952,8 +1971,24 @@ function parsePersistedJob(
     }
   } else if (scheduledTrigger) {
     // Older ledgers recorded no grid instant; the run start is the closest
-    // equivalent and keeps migrated jobs valid for schema 12 reloads.
+    // equivalent and keeps migrated jobs valid for schema 13 reloads.
     scheduledFor = startedAt;
+  }
+  let retryCancelledReason: string | null = null;
+  if (schema >= 13) {
+    if (!('retryCancelledReason' in raw)) {
+      stateCorrupt(`${path}.retryCancelledReason is required by schema ${schema}`);
+    }
+    const rawReason = raw['retryCancelledReason'];
+    if (rawReason !== null) {
+      if (!isBoundedString(rawReason, SNAPSHOT_SCHEDULE_CANCEL_REASON_MAX_LENGTH)) {
+        stateCorrupt(`${path}.retryCancelledReason must be a non-empty bounded string or null`);
+      }
+      retryCancelledReason = rawReason;
+    }
+  }
+  if (retryCancelledReason !== null && retryCancelledAt === null) {
+    stateCorrupt(`${path} job with a cancellation reason must have a cancelled retry`);
   }
   return Object.freeze({
     jobId,
@@ -1971,6 +2006,7 @@ function parsePersistedJob(
     scheduledFor,
     nextRetryAt,
     retryCancelledAt,
+    retryCancelledReason,
     retrySuppressed,
   });
 }
@@ -2249,6 +2285,24 @@ export function parseSnapshotScheduleJobsQuery(url: URL): SnapshotScheduleJobsQu
     throw new NovaError('E_VALIDATION_FAILED', 'query before must be a schedule job identifier');
   }
   return Object.freeze({ limit, before: rawBefore });
+}
+
+/** Parse the query of `DELETE /snapshots/schedules/:id/jobs/:jobId/retry`. */
+export function parseSnapshotScheduleRetryCancelQuery(url: URL): string | null {
+  for (const key of url.searchParams.keys()) {
+    if (!(SNAPSHOT_SCHEDULE_RETRY_CANCEL_QUERY_KEYS as ReadonlySet<string>).has(key)) {
+      throw new NovaError('E_VALIDATION_FAILED', `query parameter ${key} is not supported here`);
+    }
+  }
+  const reason = url.searchParams.get('reason');
+  if (reason === null) return null;
+  if (!isBoundedString(reason, SNAPSHOT_SCHEDULE_CANCEL_REASON_MAX_LENGTH)) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `query reason must be a non-empty string of at most ${SNAPSHOT_SCHEDULE_CANCEL_REASON_MAX_LENGTH} characters`,
+    );
+  }
+  return reason;
 }
 
 /**
@@ -2752,6 +2806,7 @@ export class SnapshotScheduleCatalog {
     scheduleId: string,
     jobId: string,
     cancelledAtMs: number,
+    reason: string | null = null,
   ): SnapshotScheduleJob {
     if (this.get(tenant, scheduleId) === null) {
       throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
@@ -2769,10 +2824,14 @@ export class SnapshotScheduleCatalog {
     if (!Number.isFinite(cancelledAtMs) || cancelledAtMs < Date.parse(job.finishedAt)) {
       invalid('schedule retry cancellation must be at or after the job finished');
     }
+    if (reason !== null && !isBoundedString(reason, SNAPSHOT_SCHEDULE_CANCEL_REASON_MAX_LENGTH)) {
+      invalid('schedule retry cancellation reason must be a non-empty bounded string or null');
+    }
     const cancelled: SnapshotScheduleJob = Object.freeze({
       ...job,
       nextRetryAt: null,
       retryCancelledAt: new Date(cancelledAtMs).toISOString(),
+      retryCancelledReason: reason,
     });
     const previousJobs = this.#jobs;
     const updatedJobs = previousJobs.map((existing) =>
@@ -2905,6 +2964,7 @@ export class SnapshotScheduleCatalog {
       scheduledFor: scheduled ? new Date(scheduledForMs).toISOString() : null,
       nextRetryAt,
       retryCancelledAt: null,
+      retryCancelledReason: null,
       retrySuppressed,
     });
     let updated: SnapshotSchedule = previous;

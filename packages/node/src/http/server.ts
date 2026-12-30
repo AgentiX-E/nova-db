@@ -97,6 +97,7 @@ import {
   parseSnapshotScheduleCreateBody,
   parseSnapshotSchedulePatchBody,
   parseSnapshotScheduleJobsQuery,
+  parseSnapshotScheduleRetryCancelQuery,
   parseSnapshotSchedulesOptions,
   type SnapshotSchedule,
   type SnapshotScheduleJobTrigger,
@@ -113,10 +114,15 @@ import {
 } from './snapshot-schedule-runs.ts';
 import { readExtensionLedgerLease } from './extension-ledger-lease.ts';
 import {
+  SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON,
+  SNAPSHOT_SCHEDULE_RUN_LEASE_LOST_REASON,
   SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE,
+  SNAPSHOT_SCHEDULE_RUN_REPLACED_REASON,
+  SNAPSHOT_SCHEDULE_RUN_SCHEDULE_REMOVED_REASON,
   SnapshotScheduleRunLedger,
   parseSnapshotScheduleRunLedgerOptions,
   parseSnapshotScheduleRunLedgerQuery,
+  parseSnapshotScheduleRunLedgerSummaryQuery,
   type SnapshotScheduleRunCompletion,
   type SnapshotScheduleRunLedgerOptions,
   type SnapshotScheduleRunRecord,
@@ -1871,6 +1877,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         old.replaced = true;
         scheduleRunLedger.completeRun(old.runId, {
           status: 'replaced',
+          reason: SNAPSHOT_SCHEDULE_RUN_REPLACED_REASON,
           finishedAtMs: snapshotNow(),
         });
         storageEvents.record({
@@ -1951,6 +1958,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       if (replaced) {
         scheduleRunLedger.completeRun(token.runId, {
           status: 'replaced',
+          reason: SNAPSHOT_SCHEDULE_RUN_REPLACED_REASON,
           finishedAtMs: snapshotNow(),
         });
         if (trigger === 'manual' || trigger === 'retry') {
@@ -1964,6 +1972,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       if (leaseLost) {
         scheduleRunLedger.completeRun(token.runId, {
           status: 'lease_lost',
+          reason: SNAPSHOT_SCHEDULE_RUN_LEASE_LOST_REASON,
           snapshotId: discardedSnapshotId,
           finishedAtMs: snapshotNow(),
         });
@@ -2004,6 +2013,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       if (recorded.schedule === null || recorded.job === null) {
         scheduleRunLedger.completeRun(token.runId, {
           status: 'failed',
+          reason: SNAPSHOT_SCHEDULE_RUN_SCHEDULE_REMOVED_REASON,
           error: 'snapshot schedule was removed before the run completed',
           finishedAtMs: finishedMs,
         });
@@ -2014,6 +2024,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       const status: 'captured' | 'failed' = failure === null ? 'captured' : 'failed';
       scheduleRunLedger.completeRun(token.runId, {
         status,
+        reason: failure === null ? null : failure.code,
         snapshotId,
         error: failure === null ? null : `${failure.code}: ${failure.message}`,
         jobId: job.jobId,
@@ -2215,7 +2226,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         type: 'schedule.run_abandoned',
         tenant: record.tenant,
         subjectId: record.scheduleId,
-        summary: `Schedule ${record.scheduleId} run ${record.runId} held by ${record.holderId} was abandoned; its run lease is no longer active`,
+        summary: `Schedule ${record.scheduleId} run ${record.runId} held by ${record.holderId} was abandoned: ${SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON}`,
       });
     }
     return abandoned;
@@ -3518,6 +3529,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     };
   });
 
+  router.add('GET', '/snapshots/schedules/runs/summary', (params, ctx) => {
+    void params;
+    const scheduleId = parseSnapshotScheduleRunLedgerSummaryQuery(ctx.url);
+    const summary = scheduleRunLedger.summary(ctx.tenant, { scheduleId });
+    return { status: 200, results: { summary }, applied: engine.lsn };
+  });
+
   router.add('POST', '/snapshots/schedules/runs/recover', (params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     requireEmptyBody(ctx.body);
@@ -3663,8 +3681,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   });
 
   router.add('DELETE', '/snapshots/schedules/:id/jobs/:jobId/retry', (params, ctx) => {
-    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     requireEmptyBody(ctx.body);
+    const reason = parseSnapshotScheduleRetryCancelQuery(ctx.url);
     const scheduleId = params.id!;
     const jobId = params.jobId!;
     const schedule = scheduleCatalog.get(ctx.tenant, scheduleId);
@@ -3676,12 +3694,16 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       scheduleId,
       jobId,
       snapshotNow(),
+      reason,
     );
     storageEvents.record({
       type: 'schedule.retry_cancelled',
       tenant: ctx.tenant,
       subjectId: scheduleId,
-      summary: `Schedule ${scheduleId} job ${jobId} cancelled its pending retry`,
+      summary:
+        reason === null
+          ? `Schedule ${scheduleId} job ${jobId} cancelled its pending retry`
+          : `Schedule ${scheduleId} job ${jobId} cancelled its pending retry: ${reason}`,
     });
     return {
       status: 200,

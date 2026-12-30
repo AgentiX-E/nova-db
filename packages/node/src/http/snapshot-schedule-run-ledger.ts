@@ -16,12 +16,18 @@
  * evicts the oldest terminal records first and never drops a running record
  * while a terminal one can be evicted instead.
  *
+ * Every terminal record also carries the reason it ended without a snapshot:
+ * a superseded run, a lost lease, a failed capture or an abandoned attempt.
+ * `summary` aggregates those outcomes per tenant and schedule so operators
+ * read cancellation and failure metrics straight from the ledger.
+ *
  * Identity is durable: run identifiers come from a persisted monotonic
  * sequence, so identifiers stay unique across restarts and across nodes that
  * share the document. Every mutation reloads the document under a cross-
  * process lock, applies the change and writes it back atomically through a
  * temporary sibling file and rename. Missing, damaged or foreign documents
- * load as an empty ledger instead of blocking the node.
+ * load as an empty ledger instead of blocking the node. Documents written by
+ * schema 1 load with a `null` reason and are rewritten as schema 2.
  */
 import {
   chmodSync,
@@ -39,6 +45,7 @@ import {
   withExtensionLedgerLock,
 } from './extension-ledger-lock.ts';
 import {
+  SNAPSHOT_SCHEDULE_CANCEL_REASON_MAX_LENGTH,
   SNAPSHOT_SCHEDULE_ID_PATTERN,
   SNAPSHOT_SCHEDULE_JOB_ID_PATTERN,
   SNAPSHOT_SCHEDULE_JOB_TRIGGERS,
@@ -49,7 +56,27 @@ import type { SnapshotScheduleJobTrigger } from './storage-snapshot-schedules.ts
 export const SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE = 'snapshot-schedule-run-ledger.json';
 
 /** Schema version written to the run ledger document. */
-export const SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA = 1;
+export const SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA = 2;
+
+/** Schema versions accepted when loading an existing run ledger document. */
+export const SNAPSHOT_SCHEDULE_RUN_LEDGER_READABLE_SCHEMAS = Object.freeze([1, 2] as const);
+
+/** Query parameters accepted by `GET /snapshots/schedules/runs/summary`. */
+export const SNAPSHOT_SCHEDULE_RUN_LEDGER_SUMMARY_QUERY_KEYS: ReadonlySet<string> = new Set([
+  'scheduleId',
+]);
+
+/** Reason recorded when a newer trigger replaces an active run. */
+export const SNAPSHOT_SCHEDULE_RUN_REPLACED_REASON = 'replaced by newer run';
+
+/** Reason recorded when a run loses its lease before recording its result. */
+export const SNAPSHOT_SCHEDULE_RUN_LEASE_LOST_REASON = 'run lease lost';
+
+/** Reason recorded when the schedule vanished while its run was in flight. */
+export const SNAPSHOT_SCHEDULE_RUN_SCHEDULE_REMOVED_REASON = 'schedule removed before completion';
+
+/** Reason recorded when crash recovery marks a leftover run abandoned. */
+export const SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON = 'owner inactive or run lease expired';
 
 /** Smallest retained run capacity accepted, in records. */
 export const MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY = 10;
@@ -134,6 +161,8 @@ export interface SnapshotScheduleRunRecord {
   /** When an abandoned run was recovered, else `null`. */
   readonly abandonedAt: string | null;
   readonly status: SnapshotScheduleRunStatus;
+  /** Why the run ended without completing, or `null` for `running` and `captured`. */
+  readonly reason: string | null;
   readonly snapshotId: string | null;
   readonly error: string | null;
   readonly jobId: string | null;
@@ -166,6 +195,8 @@ export interface SnapshotScheduleRunCompletion {
   readonly snapshotId?: string | null;
   readonly error?: string | null;
   readonly jobId?: string | null;
+  /** Cancellation or failure reason; rejected for `captured` completions. */
+  readonly reason?: string | null;
   /** Completion instant in epoch milliseconds; defaults to the ledger clock. */
   readonly finishedAtMs?: number;
 }
@@ -182,6 +213,50 @@ export interface SnapshotScheduleRunLedgerListOptions {
 export interface SnapshotScheduleRunLedgerPage {
   readonly runs: readonly SnapshotScheduleRunRecord[];
   readonly nextBefore: string | null;
+}
+
+/** Options accepted by `SnapshotScheduleRunLedger.summary`. */
+export interface SnapshotScheduleRunLedgerSummaryOptions {
+  readonly scheduleId?: string | null;
+}
+
+/** Run counts per lifecycle state with derived totals. */
+export interface SnapshotScheduleRunStatusCounts {
+  readonly total: number;
+  readonly running: number;
+  readonly captured: number;
+  readonly failed: number;
+  readonly replaced: number;
+  readonly lease_lost: number;
+  readonly abandoned: number;
+  /** Runs that ended without a snapshot: `failed`, `replaced`, `lease_lost` and `abandoned`. */
+  readonly unsuccessful: number;
+}
+
+/** Run counts of one schedule. */
+export interface SnapshotScheduleRunScheduleSummary extends SnapshotScheduleRunStatusCounts {
+  readonly scheduleId: string;
+}
+
+/** One reason and how many runs carried it. */
+export interface SnapshotScheduleRunReasonCount {
+  readonly reason: string;
+  readonly count: number;
+}
+
+/** Wall time in ms of captured runs. */
+export interface SnapshotScheduleRunDurationSummary {
+  readonly average: number;
+  readonly max: number;
+}
+
+/** Aggregate run metrics of one tenant, optionally narrowed to a schedule. */
+export interface SnapshotScheduleRunLedgerSummary extends SnapshotScheduleRunStatusCounts {
+  readonly schedules: readonly SnapshotScheduleRunScheduleSummary[];
+  /** Reasons ordered by count descending, then reason ascending. */
+  readonly reasons: readonly SnapshotScheduleRunReasonCount[];
+  /** Mean and maximum wall time of captured runs, or `null` when none captured. */
+  readonly capturedDurationMs: SnapshotScheduleRunDurationSummary | null;
 }
 
 /** Parsed query string of `GET /snapshots/schedules/runs`. */
@@ -241,7 +316,7 @@ function isoTimestamp(ms: number, label: string): string {
   return new Date(ms).toISOString();
 }
 
-function parseStoredRun(value: unknown): SnapshotScheduleRunRecord | null {
+function parseStoredRun(value: unknown, schema: number): SnapshotScheduleRunRecord | null {
   if (!isPlainObject(value)) return null;
   const runId = value['runId'];
   const tenant = value['tenant'];
@@ -258,6 +333,7 @@ function parseStoredRun(value: unknown): SnapshotScheduleRunRecord | null {
   const snapshotId = value['snapshotId'];
   const error = value['error'];
   const jobId = value['jobId'];
+  const reason = value['reason'];
   if (typeof runId !== 'string' || !SNAPSHOT_SCHEDULE_RUN_ID_PATTERN.test(runId)) return null;
   if (typeof tenant !== 'string' || tenant.length === 0) return null;
   if (typeof scheduleId !== 'string' || !SNAPSHOT_SCHEDULE_ID_PATTERN.test(scheduleId)) return null;
@@ -282,6 +358,21 @@ function parseStoredRun(value: unknown): SnapshotScheduleRunRecord | null {
   if (jobId !== null && (typeof jobId !== 'string' || !SNAPSHOT_SCHEDULE_JOB_ID_PATTERN.test(jobId))) {
     return null;
   }
+  let normalizedReason: string | null = null;
+  if (schema >= 2) {
+    if (reason === undefined) return null;
+    if (reason !== null) {
+      if (
+        typeof reason !== 'string' ||
+        reason.length === 0 ||
+        reason.length > SNAPSHOT_SCHEDULE_CANCEL_REASON_MAX_LENGTH
+      ) {
+        return null;
+      }
+      normalizedReason = reason;
+    }
+  }
+  if (status === 'running' && normalizedReason !== null) return null;
   return Object.freeze({
     runId,
     tenant,
@@ -295,6 +386,7 @@ function parseStoredRun(value: unknown): SnapshotScheduleRunRecord | null {
     finishedAt: finishedAt as string | null,
     abandonedAt: abandonedAt as string | null,
     status: status as SnapshotScheduleRunStatus,
+    reason: normalizedReason,
     snapshotId: snapshotId as string | null,
     error: error as string | null,
     jobId: jobId as string | null,
@@ -303,13 +395,19 @@ function parseStoredRun(value: unknown): SnapshotScheduleRunRecord | null {
 
 function parseLedgerDocument(raw: unknown): LedgerState | null {
   if (!isPlainObject(raw)) return null;
-  if (raw['schema'] !== SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA) return null;
+  const schema = raw['schema'];
+  if (
+    typeof schema !== 'number' ||
+    !(SNAPSHOT_SCHEDULE_RUN_LEDGER_READABLE_SCHEMAS as readonly number[]).includes(schema)
+  ) {
+    return null;
+  }
   const rawRuns = raw['runs'];
   if (!Array.isArray(rawRuns)) return null;
   const runs: SnapshotScheduleRunRecord[] = [];
   const seen = new Set<string>();
   for (const entry of rawRuns) {
-    const record = parseStoredRun(entry);
+    const record = parseStoredRun(entry, schema);
     if (record === null || seen.has(record.runId)) continue;
     seen.add(record.runId);
     runs.push(record);
@@ -444,6 +542,68 @@ export function parseSnapshotScheduleRunLedgerQuery(
   return Object.freeze({ limit, before: rawBefore, scheduleId: rawScheduleId, status });
 }
 
+/** Parse the query of `GET /snapshots/schedules/runs/summary`. */
+export function parseSnapshotScheduleRunLedgerSummaryQuery(url: URL): string | null {
+  for (const key of url.searchParams.keys()) {
+    if (!(SNAPSHOT_SCHEDULE_RUN_LEDGER_SUMMARY_QUERY_KEYS as ReadonlySet<string>).has(key)) {
+      throw new NovaError('E_VALIDATION_FAILED', `query parameter ${key} is not supported here`);
+    }
+  }
+  const rawScheduleId = url.searchParams.get('scheduleId');
+  if (rawScheduleId !== null && !SNAPSHOT_SCHEDULE_ID_PATTERN.test(rawScheduleId)) {
+    throw new NovaError('E_VALIDATION_FAILED', 'query scheduleId must be a schedule id');
+  }
+  return rawScheduleId;
+}
+
+function normalizeRunReason(value: string | null | undefined): string | null {
+  if (value === undefined || value === null) return null;
+  if (value.length === 0 || value.length > SNAPSHOT_SCHEDULE_CANCEL_REASON_MAX_LENGTH) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      'schedule run reason must be a non-empty bounded string or null',
+    );
+  }
+  return value;
+}
+
+interface MutableStatusCounts {
+  running: number;
+  captured: number;
+  failed: number;
+  replaced: number;
+  lease_lost: number;
+  abandoned: number;
+}
+
+function emptyStatusCounts(): MutableStatusCounts {
+  return { running: 0, captured: 0, failed: 0, replaced: 0, lease_lost: 0, abandoned: 0 };
+}
+
+function countRun(counts: MutableStatusCounts, status: SnapshotScheduleRunStatus): void {
+  counts[status] += 1;
+}
+
+function finalizeStatusCounts(counts: MutableStatusCounts): SnapshotScheduleRunStatusCounts {
+  const total =
+    counts.running +
+    counts.captured +
+    counts.failed +
+    counts.replaced +
+    counts.lease_lost +
+    counts.abandoned;
+  return Object.freeze({
+    total,
+    running: counts.running,
+    captured: counts.captured,
+    failed: counts.failed,
+    replaced: counts.replaced,
+    lease_lost: counts.lease_lost,
+    abandoned: counts.abandoned,
+    unsuccessful: counts.failed + counts.replaced + counts.lease_lost + counts.abandoned,
+  });
+}
+
 /**
  * Durable ledger of in-flight and finished snapshot schedule runs.
  *
@@ -488,6 +648,7 @@ export class SnapshotScheduleRunLedger {
         finishedAt: null,
         abandonedAt: null,
         status: 'running' as const,
+        reason: null,
         snapshotId: null,
         error: null,
         jobId: null,
@@ -516,9 +677,14 @@ export class SnapshotScheduleRunLedger {
       if (index < 0) return { next: null, result: null };
       const existing = state.runs[index]!;
       if (existing.status !== 'running') return { next: null, result: existing };
+      const reason = normalizeRunReason(completion.reason);
+      if (completion.status === 'captured' && reason !== null) {
+        throw new NovaError('E_VALIDATION_FAILED', 'captured schedule runs carry no reason');
+      }
       const updated: SnapshotScheduleRunRecord = Object.freeze({
         ...existing,
         status: completion.status,
+        reason,
         finishedAt: isoTimestamp(
           completion.finishedAtMs ?? this.#now(),
           'schedule run finish',
@@ -564,6 +730,7 @@ export class SnapshotScheduleRunLedger {
         const updated: SnapshotScheduleRunRecord = Object.freeze({
           ...runs[index]!,
           status: 'abandoned' as const,
+          reason: SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON,
           abandonedAt,
         });
         runs[index] = updated;
@@ -600,6 +767,65 @@ export class SnapshotScheduleRunLedger {
     const runs = Object.freeze(matched.slice(0, limit));
     const nextBefore = matched.length > limit ? runs[runs.length - 1]!.runId : null;
     return Object.freeze({ runs, nextBefore });
+  }
+
+  /**
+   * Aggregate run metrics of `tenant`, optionally narrowed to one schedule:
+   * counts per lifecycle state, unsuccessful and reason breakdowns, per
+   * schedule rows sorted by identifier and the wall time of captured runs.
+   */
+  summary(
+    tenant: string,
+    options: SnapshotScheduleRunLedgerSummaryOptions = {},
+  ): SnapshotScheduleRunLedgerSummary {
+    const state = this.#currentState();
+    const scheduleId = options.scheduleId ?? null;
+    const counts = emptyStatusCounts();
+    const perSchedule = new Map<string, MutableStatusCounts>();
+    const reasons = new Map<string, number>();
+    let capturedSamples = 0;
+    let capturedTotal = 0;
+    let capturedMax = 0;
+    for (const record of state.runs) {
+      if (record.tenant !== tenant) continue;
+      if (scheduleId !== null && record.scheduleId !== scheduleId) continue;
+      countRun(counts, record.status);
+      let scheduleCounts = perSchedule.get(record.scheduleId);
+      if (scheduleCounts === undefined) {
+        scheduleCounts = emptyStatusCounts();
+        perSchedule.set(record.scheduleId, scheduleCounts);
+      }
+      countRun(scheduleCounts, record.status);
+      if (record.reason !== null) {
+        reasons.set(record.reason, (reasons.get(record.reason) ?? 0) + 1);
+      }
+      if (record.status === 'captured' && record.finishedAt !== null) {
+        const duration = Date.parse(record.finishedAt) - Date.parse(record.startedAt);
+        capturedSamples += 1;
+        capturedTotal += duration;
+        if (duration > capturedMax) capturedMax = duration;
+      }
+    }
+    const schedules = [...perSchedule.entries()]
+      .sort((left, right) => left[0].localeCompare(right[0], 'en'))
+      .map(([entryId, entryCounts]) =>
+        Object.freeze({ scheduleId: entryId, ...finalizeStatusCounts(entryCounts) }),
+      );
+    const reasonCounts = [...reasons.entries()]
+      .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0], 'en'))
+      .map(([reason, count]) => Object.freeze({ reason, count }));
+    return Object.freeze({
+      ...finalizeStatusCounts(counts),
+      schedules: Object.freeze(schedules),
+      reasons: Object.freeze(reasonCounts),
+      capturedDurationMs:
+        capturedSamples === 0
+          ? null
+          : Object.freeze({
+              average: Math.round(capturedTotal / capturedSamples),
+              max: capturedMax,
+            }),
+    });
   }
 
   #currentState(): LedgerState {
