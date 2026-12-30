@@ -13143,6 +13143,56 @@ document faces over committed ontology records, with an `ontology` startup block
   not replicated, there is no cross-process or cross-node run lock with lease heartbeats, and
   running-state recovery after a crash is not persisted.
 
+## D-N12e corrections (storage transport AbortSignal cancellation)
+
+- **Surface.** New `packages/node/src/http/storage-abort.ts` exports
+  `STORAGE_ABORT_ERROR_CODE = 'ABORT_ERR'`, `StorageAbortError`,
+  `SignalAwareStorageBackend`, `createStorageAbortError`, `isStorageAbortError`,
+  `throwIfStorageAborted`, `linkStorageAbort`, `sleepWithStorageAbort` and
+  `uploadStorageObject`; `packages/node/src/index.ts` re-exports all of them.
+  `FileObjectStoreBackend.upload` accepts an optional `signal`; `S3ObjectStoreBackend`,
+  `GcsObjectStoreBackend` and `AzureObjectStoreBackend` accept an optional `signal` on
+  `upload` only (other operations remain signal-free). `storeUploadPart` accepts an optional
+  trailing `signal` after `limits`, and `completeUploadSession` accepts an optional trailing
+  `signal`. `RequestContext` gains optional `signal?: AbortSignal`, derived per request and
+  passed to both upload routes. No new HTTP route, event type or schema field is introduced;
+  the storage event closed set stays at 31 types.
+- **Semantics and boundaries.** External cancellation is the standard `AbortError` with
+  `code: 'ABORT_ERR'` and is never classified as `ETIMEDOUT` (which stays retryable as before);
+  cancelled cloud uploads are never retried, and an abort during retry backoff rejects without
+  waiting out the delay. An already-aborted signal fails before any network request opens for
+  S3/GCS/Azure and before disk IO for the file backend; aborting while credentials resolve fails
+  at attempt entry. Two-argument `IStorageBackend` implementations remain compatible: the extra
+  argument is ignored and the upload completes normally. For HTTP uploads, the request signal
+  aborts only when the response closes before `writableEnded`; a cancelled part or completion
+  raises `E_UPLOAD_WRITE_FAILED` (`upload part <n> cancelled`, `upload <id> cancelled before
+  completion`, `upload <id> cancelled during final write`), records no part and leaves the
+  session and staged parts intact for retry. Snapshot captures under an active deadline start
+  each chunk upload with its own `AbortController`; the deadline timer aborts it and the run
+  records `E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT`. If an upload settles after the timeout, the capture
+  best-effort deletes that chunk key (cleanup failures swallowed) so no orphan chunk remains,
+  and an upload failing before the deadline still records `E_SNAPSHOT_WRITE_FAILED`.
+- **Tests.** `storage-abort.test.ts` reports 4 tests, `storage-backends.test.ts` 4,
+  `storage-uploads.test.ts` 13, `storage-uploads-http.test.ts` 4, `storage-s3.test.ts` 10,
+  `storage-gcs.test.ts` 10, `storage-azure.test.ts` 10 and
+  `storage-snapshot-schedules-http.test.ts` 22 (real file IO, real HTTP keep-alive/destroy
+  flows, real local S3/GCS/Azure protocol servers, real server restart/deadline timers).
+  `npm run verify` exits 0 with **2029** tests (2028 pass, 1 `psql` skip, 0 fail), 192/192 files
+  at or above 95 percent on all four dimensions (151 at 100 percent; `storage-abort.ts`,
+  `storage-backends.ts` and `storage-uploads.ts` 100/100/100/100, `server.ts`
+  99.28/99.28/100/98.1, `storage-s3.ts` 99.79/99.79/100/97.48, `storage-gcs.ts`
+  99.77/99.77/100/97.39, `storage-azure.ts` 99.8/99.8/100/96.3), total lines 99.83 / statements
+  99.83 / functions 99.95 / branches 99.38 percent, lint 462 modules clean, layout gate 11
+  packages with zero deviations and docs gate OK.
+- **Honest remaining.** AbortSignal cancellation closes the transport cancellation gap. Still
+  open: cross-node activity log and schedule job ledger replication, cross-process/cross-node run
+  locks and lease heartbeats, persistent in-flight run state and crash-recovery ledger, KMS/HSM
+  managed keys and rotation, OIDC/SAML/SCIM approver directories and MFA, multi-stage approval
+  chains and ticket weights, ticket/IM adapters, WAL segment archiving and point-in-time restore,
+  protocol object-store multipart/conditional PUT, zstd/CDC benchmarks, remote archive segment
+  indexing and tiering, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8
+  leaderboards and npm publication.
+
 ## D-N12d corrections (snapshot schedule catch-up backfill and missed-run threshold auto-pause)
 
 - **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
