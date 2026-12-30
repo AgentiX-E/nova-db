@@ -13198,6 +13198,43 @@ document faces over committed ontology records, with an `ontology` startup block
   lines 99.83 / statements 99.83 / functions 99.96 / branches 99.33 percent, lint 475 modules clean,
   layout gate 11 packages with zero deviations and docs gate OK.
 
+## D-N12q corrections (run progress SSE stream and Workbench live follow)
+
+- **Surface.** `RunProgressJournal` in `packages/node/src/http/run-progress.ts` gains
+  `events(afterSeq, runId)`, returning frozen events with `seq > afterSeq`, optionally narrowed
+  to one run, ordered by the journal sequence number, and `subscribe(listener)`, returning an
+  unsubscribe callback and invoking each listener with the events appended by one successful
+  mutation (no-op replays notify nothing; a throwing listener is isolated and never fails or
+  rolls back the mutation). A new `packages/node/src/http/run-progress-stream.ts` exports
+  `RUN_PROGRESS_STREAM_QUERY_KEYS` (`afterSeq`, `runId`, `follow`, `maxEvents`, `heartbeatMs`,
+  `timeoutMs`), `formatRunProgressStreamId`, `parseRunProgressStreamId`,
+  `formatRunProgressEventFrame`, `parseRunProgressStreamRequest`,
+  `RUN_PROGRESS_STREAM_QUEUE_LIMIT` (64) and `pipeRunProgressStream`; `server.ts` registers
+  `GET /snapshots/runs/progress/stream` before the `:runId` route and requires `runProgress`.
+  The Workbench **Runs and object writes** section adds **Follow live events**
+  (`#runs-follow`, `#runs-follow-status`) and serializes overlapping `loadRuns` responses so the
+  newest observation wins.
+- **Semantics and boundaries.** The cursor is exclusive; a valid `Last-Event-ID: run-<seq>`
+  overrides `afterSeq`, and malformed resume tokens answer 400 `E_VALIDATION_FAILED`. Frames are
+  `id: run-<seq>`, `event: <type>` and JSON `data:`; comments `: keep-alive` are emitted at
+  `heartbeatMs`. `follow=true` (default) subscribes after replay for in-process live delivery;
+  cross-process changes are observed by reconnecting, because the subscription is process-local
+  while replay reads the durable document. `follow=false` closes after replay. The stream ends
+  at `maxEvents`, at `timeoutMs` when non-zero, on disconnect (without `end()`), or when a slow
+  consumer exceeds 64 queued frames; frames are queued while the socket reports backpressure and
+  drained on `drain`. Empty or filtered replay writes headers and closes cleanly. The Workbench
+  consumer only renders events and refreshes tables/metrics; it never mutates server state, is
+  single-node, and keeps the existing tenant header.
+- **Tests.** `run-progress-stream.test.ts` adds 6 tests: parser bounds and resume tokens,
+  replay plus live follow with keep-alive and timeout, follow/filter/budget/disconnect and
+  duplicate filtering, backpressure queue drain and overflow close, frame formatting, and a
+  real HTTP fetch stream that reads frames live, aborts, reconnects with `Last-Event-ID` and
+  filters by `runId`. `run-progress.test.ts` adds one test for `events()` ordering/filtering and
+  `subscribe()` isolation, persistence notification and unsubscribe. `workbench-runs-browser.test.ts`
+  extends its real Chromium test to replay existing events, follow a new run through step update
+  and failed completion without manual refresh, stop follow, and still asserts 420 px layout,
+  zero axe-core violations and no page errors.
+
 ## D-N12p corrections (run progress list route and Workbench runs console)
 
 - **Surface.** `RunProgressJournal` in `packages/node/src/http/run-progress.ts` gains
