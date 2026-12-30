@@ -1027,6 +1027,14 @@ test('workbench extension panel renders observed slots and pending approvals acc
       resumedEventId !== undefined && /^[0-9a-f]{64}$/.test(resumedEventId),
       `unexpected resume marker ${String(resumedEventId)}`,
     );
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#extensions-status')?.textContent?.startsWith('Live:') === true
+      );
+    });
     assert.equal(
       (await page.locator('#extensions-status').textContent())?.startsWith('Live:'),
       true,
