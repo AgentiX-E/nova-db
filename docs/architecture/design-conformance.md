@@ -13085,6 +13085,58 @@ document faces over committed ontology records, with an `ontology` startup block
   benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
   publication remain open.
 
+## D-N8c corrections (snapshot schedule active deadlines)
+
+- **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
+  document to schema 9 with readable schemas `[1, 2, 3, 4, 5, 6, 7, 8, 9]`; schema 1 through 8
+  documents load with `activeDeadlineSeconds: null` and are rewritten as schema 9 on the next
+  mutation. It adds `activeDeadlineSeconds` to `SnapshotSchedule` and `SnapshotScheduleCreateRequest`,
+  accepts the same optional field in `POST /snapshots/schedules`, and exports
+  `MIN_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS` (1),
+  `MAX_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS` (86400),
+  `DEFAULT_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS` (`null`) and
+  `evaluateSnapshotScheduleActiveDeadline(deadlineSeconds, startedAtMs, nowMs)`. `index.ts`
+  re-exports the new names, `errors.ts` adds `E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT` (504, retryable),
+  and the storage event closed set grows to 30 types with `schedule.run_timed_out`. Workbench adds
+  a `Timeout` column plus the `schedule.run_timed_out` filter option.
+- **Semantics and boundaries.** The active deadline bounds how long a capture run may stay active.
+  `captureSnapshot` receives the deadline for schedule runs: before each chunk upload the run is
+  checked against `startedAtMs + activeDeadlineSeconds * 1000`, each upload is raced against the
+  remaining wall time, and the finished capture is checked once more before the descriptor is
+  committed. When any check expires, uploaded chunks are deleted, no snapshot descriptor is added,
+  and the run records a failed job with `E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT` so the retry policy
+  applies to the failure, plus a `schedule.run_timed_out` event next to `schedule.ran`. A run
+  finishing exactly on the deadline still succeeds, and `null` waits indefinitely. Only scheduled
+  captures carry the deadline; ad-hoc snapshot creation is unaffected. Loading schema 9 requires
+  `activeDeadlineSeconds` to be `null` or an integer in `[1, 86400]` and rejects missing,
+  non-integer, out-of-range or cross-version active deadlines as `E_SNAPSHOT_SCHEDULE_STATE_CORRUPT`;
+  `pause`, `resume`, `rescheduleSkippedRun` and `recordJobRun` preserve the field. The pure helper
+  rejects non-finite clocks and an invalid deadline with `E_VALIDATION_FAILED`.
+- **Tests.** `storage-snapshot-schedules.test.ts` reports 29 tests, adding the active deadline
+  decision matrix (boundary equality, `null`, invalid deadlines and clocks) and the catalog schema
+  8 migration, round-trip bounds, mutation preservation and corrupt or cross-version matrix.
+  `storage-snapshot-schedules-http.test.ts` reports 14 tests with a real HTTP flow driven by an
+  injected clock and upload hooks: invalid deadline rejection, a late-finishing capture discarded
+  and rolled back with a failed job and scheduled retry, `schedule.run_timed_out` history, a stalled
+  upload cut off by a real 1 s timer, a multi-chunk capture stopped at the next chunk after a
+  clock jump, a clean capture afterwards with no leaked snapshots, and restart persistence.
+  `workbench-storage-browser.test.ts` reports 7 real Chromium/axe tests with the `Timeout` column
+  rendering `30 s`, the `schedule.run_timed_out` filter option and zero axe violations, and
+  `storage-events.test.ts` asserts the 30-type closed set. `npm run verify` exits 0 with **1999**
+  tests (1998 pass, 1 `psql` skip, 0 fail), 191/191 files at or above 95 percent on all four
+  dimensions (150 at 100 percent; `storage-snapshot-schedules.ts` 100/100/100/100, `server.ts`
+  99.27/99.27/100/98.23), total lines 99.83 / statements 99.83 / functions 99.95 / branches 99.38
+  percent, lint 460 modules clean, layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** Schedules still lack misfire/catchup policies and missed-run counters,
+  retry jitter/non-retryable error classification and in-place schedule editing, and a 504 timeout
+  abandons the in-flight backend upload promise without cancelling it at the transport layer.
+  Concurrency admission and running state remain process-local with no cross-node or cross-process
+  run lock and no recovery ledger for captures interrupted by a crash. Cross-node activity and job
+  ledger replication, KMS/HSM key custody, OIDC/SAML/SCIM directories, multi-stage approvals,
+  ticket/IM adapters, WAL archiving and point-in-time restore, protocol object-store
+  multipart/conditional PUT, zstd/CDC benchmarks, real-endpoint ablations, protocol E2E CI gates,
+  RIF entailment, G8 leaderboards and npm publication remain open.
+
 ## D-N8b corrections (snapshot schedule starting deadlines)
 
 - **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
