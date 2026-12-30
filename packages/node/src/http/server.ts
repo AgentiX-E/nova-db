@@ -246,6 +246,17 @@ import {
   type ClusterClockOptions,
 } from './cluster-clock.ts';
 import {
+  CLUSTER_SESSIONS_FILE,
+  CLUSTER_SESSION_ID_PATTERN,
+  ClusterSessionLedger,
+  parseClusterSessionAdvanceBody,
+  parseClusterSessionAwaitBody,
+  parseClusterSessionCreateBody,
+  parseClusterSessionOptions,
+  parseClusterSessionTokenAwaitBody,
+  type ClusterSessionOptions,
+} from './cluster-session.ts';
+import {
   STORAGE_WRITE_LEDGER_FILE,
   STORAGE_WRITE_LEDGER_LIST_QUERY_KEYS,
   STORAGE_WRITE_LEDGER_HEAD_QUERY_KEYS,
@@ -1186,6 +1197,19 @@ export interface NovaServerOptions {
    */
   readonly clusterClock?: ClusterClockOptions;
   /**
+   * Causally consistent session tokens served by `POST /cluster/sessions`,
+   * `GET /cluster/sessions`, `GET` and `DELETE /cluster/sessions/:id`,
+   * `POST /cluster/sessions/:id/advance`, `POST /cluster/sessions/:id/await`
+   * and `POST /cluster/sessions/token/await`. A session records a causal
+   * floor stamped by the cluster clock; awaiting it (or awaiting a presented
+   * token) resolves when the unified watermark covers that floor. Optional
+   * `stateFile` overrides `cluster-sessions.json` under `dataDir`, `capacity`
+   * and `ttlMs` bound retention and lifetime, and `now` injects the physical
+   * clock. Requires `clusterClock`; omit this option to disable the routes
+   * (they answer `404`).
+   */
+  readonly clusterSessions?: ClusterSessionOptions;
+  /**
    * Cross-process conditional-write ledger for stored objects served by
    * `GET /storage/object-ledger`, `GET /storage/object-ledger/head` and
    * `POST /storage/object-ledger/commit`. Each committed write owns a
@@ -1490,6 +1514,25 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           stateFile:
             clusterClockOptions.watermarkStateFile ??
             join(config.dataDir, CLUSTER_WATERMARK_FILE),
+        });
+  const clusterSessionsOptions = parseClusterSessionOptions(options.clusterSessions);
+  if (
+    clusterSessionsOptions !== null &&
+    (clusterClock === null || causalWatermark === null)
+  ) {
+    throw new ConfigError('clusterSessions', 'requires clusterClock');
+  }
+  const clusterSessions =
+    clusterSessionsOptions === null || clusterClock === null || causalWatermark === null
+      ? null
+      : new ClusterSessionLedger({
+          clock: clusterClock,
+          watermark: causalWatermark,
+          stateFile:
+            clusterSessionsOptions.stateFile ?? join(config.dataDir, CLUSTER_SESSIONS_FILE),
+          capacity: clusterSessionsOptions.capacity,
+          ttlMs: clusterSessionsOptions.ttlMs,
+          ...(clusterSessionsOptions.now === null ? {} : { now: clusterSessionsOptions.now }),
         });
   const fleetReplicator =
     storageFleetReplication === null
@@ -4575,6 +4618,81 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const request = parseClusterWatermarkWaitBody(ctx.body);
     const wait = await watermark.waitFor(request.minStamp, request.timeoutMs);
     return { status: 200, results: { wait }, applied: engine.lsn };
+  });
+
+  const requireClusterSessions = (): ClusterSessionLedger => {
+    if (clusterSessions === null) {
+      throw new NovaError('E_NOT_FOUND', 'cluster sessions is not configured');
+    }
+    return clusterSessions;
+  };
+
+  const requireClusterSessionId = (value: string | undefined): string => {
+    if (value === undefined || !CLUSTER_SESSION_ID_PATTERN.test(value)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'session id must match s[1-9][0-9]{0,15}');
+    }
+    return value;
+  };
+
+  router.add('POST', '/cluster/sessions', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const ledger = requireClusterSessions();
+    const request = parseClusterSessionCreateBody(ctx.body);
+    return { status: 201, results: ledger.create(request.ttlMs ?? undefined), applied: engine.lsn };
+  });
+
+  router.add('GET', '/cluster/sessions', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const ledger = requireClusterSessions();
+    const sessions = ledger.list();
+    return {
+      status: 200,
+      results: { sessions, total: sessions.length },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/cluster/sessions/token/await', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const ledger = requireClusterSessions();
+    const request = parseClusterSessionTokenAwaitBody(ctx.body);
+    const result = await ledger.awaitToken(request.token, request.timeoutMs);
+    return { status: 200, results: result, applied: engine.lsn };
+  });
+
+  router.add('GET', '/cluster/sessions/:id', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const ledger = requireClusterSessions();
+    const sessionId = requireClusterSessionId(params.id);
+    const session = ledger.get(sessionId);
+    if (session === null) {
+      throw new NovaError('E_NOT_FOUND', `cluster session ${sessionId} not found`);
+    }
+    return { status: 200, results: session, applied: engine.lsn };
+  });
+
+  router.add('DELETE', '/cluster/sessions/:id', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const ledger = requireClusterSessions();
+    const sessionId = requireClusterSessionId(params.id);
+    return { status: 200, results: ledger.close(sessionId), applied: engine.lsn };
+  });
+
+  router.add('POST', '/cluster/sessions/:id/advance', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const ledger = requireClusterSessions();
+    const sessionId = requireClusterSessionId(params.id);
+    const request = parseClusterSessionAdvanceBody(ctx.body);
+    return { status: 200, results: ledger.advance(sessionId, request), applied: engine.lsn };
+  });
+
+  router.add('POST', '/cluster/sessions/:id/await', async (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const ledger = requireClusterSessions();
+    const sessionId = requireClusterSessionId(params.id);
+    const request = parseClusterSessionAwaitBody(ctx.body);
+    const result = await ledger.await(sessionId, request.timeoutMs);
+    return { status: 200, results: result, applied: engine.lsn };
   });
 
   const requireObjectWriteLedger = (): ObjectWriteLedger => {
