@@ -2530,3 +2530,161 @@ test('misfire policies count missed runs and fire once late across restarts', as
     await started.close();
   }
 });
+
+test('schedule edits retime pending retries and survive restarts', async () => {
+  const inner = new InMemoryStorageBackend();
+  let hook = new HookBackend(inner);
+  let clockMs = BASE_MS;
+  const started = await startServer({
+    registry: new ObjectStoreRegistry([registration(hook)]),
+    clock: () => clockMs,
+    autoTickMs: null,
+  });
+  try {
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 600,
+      retention: { keepLast: 1 },
+      retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 60 },
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['scheduleId'], 'c1');
+
+    hook.failUpload = true;
+    clockMs = BASE_MS + 1_000;
+    const failed = await call(started.base, 'POST', '/snapshots/schedules/c1/run', {});
+    assertOk(failed);
+    assert.equal(resultsOf(failed)['jobId'], 'j1');
+    assert.equal(resultsOf(failed)['nextRetryAt'], new Date(BASE_MS + 11_000).toISOString());
+
+    // Editing the policy reschedules the pending retry from the job finish instant.
+    clockMs = BASE_MS + 5_000;
+    const retimed = await call(started.base, 'PATCH', '/snapshots/schedules/c1', {
+      retryPolicy: { maxRetries: 2, baseDelaySeconds: 30, maxDelaySeconds: 120 },
+    });
+    assertOk(retimed);
+    assert.deepEqual(resultsOf(retimed)['retryPolicy'], {
+      maxRetries: 2,
+      baseDelaySeconds: 30,
+      maxDelaySeconds: 120,
+    });
+    const jobsAfterEdit = resultsOf(
+      await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10'),
+    )['jobs'] as Record<string, unknown>[];
+    assert.equal(jobsAfterEdit[0]!['jobId'], 'j1');
+    assert.equal(jobsAfterEdit[0]!['nextRetryAt'], new Date(BASE_MS + 31_000).toISOString());
+    const updates = resultsOf(
+      await call(started.base, 'GET', '/snapshots/events/history?type=schedule.updated&limit=10'),
+    )['events'] as Record<string, unknown>[];
+    assert.equal(updates.length, 1);
+    assert.match(String(updates[0]!['summary']), /retryPolicy/);
+
+    // The previous due instant no longer retries.
+    clockMs = BASE_MS + 11_000;
+    const earlyTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(earlyTick);
+    assert.deepEqual(resultsOf(earlyTick)['runs'], []);
+
+    await started.closeKeep();
+    hook = new HookBackend(inner);
+    const restarted = await startServer({
+      registry: new ObjectStoreRegistry([registration(hook)]),
+      root: started.root,
+      clock: () => clockMs,
+      autoTickMs: null,
+    });
+    try {
+      const reloadedJobs = resultsOf(
+        await call(restarted.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10'),
+      )['jobs'] as Record<string, unknown>[];
+      assert.equal(reloadedJobs[0]!['nextRetryAt'], new Date(BASE_MS + 31_000).toISOString());
+      hook.failUpload = false;
+      clockMs = BASE_MS + 31_000;
+      const dueTick = await call(restarted.base, 'POST', '/snapshots/schedules/tick', {});
+      assertOk(dueTick);
+      const dueRuns = resultsOf(dueTick)['runs'] as Record<string, unknown>[];
+      assert.equal(dueRuns.length, 1);
+      assert.equal(dueRuns[0]!['jobId'], 'j2');
+      assert.equal(dueRuns[0]!['attempt'], 2);
+      assert.equal(dueRuns[0]!['trigger'], 'auto');
+      assert.equal(dueRuns[0]!['retryOf'], 'j1');
+      assert.equal(dueRuns[0]!['status'], 'captured');
+      assert.equal(dueRuns[0]!['nextRetryAt'], null);
+
+      // Clearing the policy cancels a pending retry durably; restoring it never revives.
+      await seedRows(restarted.base, 'orders', [{ pk: 'b', value: { n: 2 } }]);
+      hook.failUpload = true;
+      clockMs = BASE_MS + 40_000;
+      const failedAgain = await call(restarted.base, 'POST', '/snapshots/schedules/c1/run', {});
+      assertOk(failedAgain);
+      assert.equal(resultsOf(failedAgain)['jobId'], 'j3');
+      assert.equal(
+        resultsOf(failedAgain)['nextRetryAt'],
+        new Date(BASE_MS + 70_000).toISOString(),
+      );
+      clockMs = BASE_MS + 45_000;
+      const cleared = await call(restarted.base, 'PATCH', '/snapshots/schedules/c1', {
+        retryPolicy: null,
+      });
+      assertOk(cleared);
+      assert.equal(resultsOf(cleared)['retryPolicy'], null);
+      const cancelledJobs = resultsOf(
+        await call(restarted.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10'),
+      )['jobs'] as Record<string, unknown>[];
+      assert.equal(cancelledJobs[0]!['jobId'], 'j3');
+      assert.equal(cancelledJobs[0]!['nextRetryAt'], null);
+      assert.equal(
+        cancelledJobs[0]!['retryCancelledAt'],
+        new Date(BASE_MS + 45_000).toISOString(),
+      );
+      clockMs = BASE_MS + 50_000;
+      const restoredPolicy = await call(restarted.base, 'PATCH', '/snapshots/schedules/c1', {
+        retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 60 },
+      });
+      assertOk(restoredPolicy);
+      const revivedCheck = resultsOf(
+        await call(restarted.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10'),
+      )['jobs'] as Record<string, unknown>[];
+      assert.equal(revivedCheck[0]!['nextRetryAt'], null);
+      assert.equal(
+        revivedCheck[0]!['retryCancelledAt'],
+        new Date(BASE_MS + 45_000).toISOString(),
+      );
+      clockMs = BASE_MS + 200_000;
+      const quietTick = await call(restarted.base, 'POST', '/snapshots/schedules/tick', {});
+      assertOk(quietTick);
+      assert.deepEqual(resultsOf(quietTick)['runs'], []);
+
+      await restarted.closeKeep();
+      const finalServer = await startServer({
+        registry: new ObjectStoreRegistry([registration(new HookBackend(inner))]),
+        root: restarted.root,
+        clock: () => clockMs,
+        autoTickMs: null,
+      });
+      try {
+        const finalJobsResult = await call(
+          finalServer.base,
+          'GET',
+          '/snapshots/schedules/c1/jobs?limit=10',
+        );
+        assertOk(finalJobsResult);
+        const finalJobs = resultsOf(finalJobsResult)['jobs'] as Record<string, unknown>[];
+        assert.equal(finalJobs[0]!['jobId'], 'j3');
+        assert.equal(finalJobs[0]!['nextRetryAt'], null);
+        assert.equal(
+          finalJobs[0]!['retryCancelledAt'],
+          new Date(BASE_MS + 45_000).toISOString(),
+        );
+      } finally {
+        await finalServer.close();
+      }
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await started.close();
+  }
+});

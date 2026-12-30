@@ -441,7 +441,11 @@ export interface SnapshotScheduleJob {
   readonly finishedAt: string;
   /** When the next automatic retry is due, or `null` when none is pending. */
   readonly nextRetryAt: string | null;
-  /** When a pending automatic retry was cancelled, or `null` when never cancelled. */
+  /**
+   * When the automatic retry was cancelled, either by `DELETE .../retry` or by
+   * a retry-policy edit that forbids or retires it, or `null` while never
+   * cancelled.
+   */
   readonly retryCancelledAt: string | null;
 }
 
@@ -774,6 +778,63 @@ export function snapshotScheduleRetryDelayMs(
   }
   const cap = policy.maxDelaySeconds * 1000;
   return Math.min(cap, policy.baseDelaySeconds * 1000 * 2 ** (attempt - 1));
+}
+
+function sameRetryPolicy(
+  left: SnapshotScheduleRetryPolicy | null,
+  right: SnapshotScheduleRetryPolicy | null,
+): boolean {
+  if (left === right) return true;
+  if (left === null || right === null) return false;
+  return (
+    left.maxRetries === right.maxRetries &&
+    left.baseDelaySeconds === right.baseDelaySeconds &&
+    left.maxDelaySeconds === right.maxDelaySeconds
+  );
+}
+
+/**
+ * Re-evaluate the job timeline of one schedule after its retry policy changed.
+ * Pending retries are rescheduled from the job `finishedAt` under the new
+ * policy; pending retries the new policy does not allow, as well as failed
+ * jobs that were never pending and never cancelled, are stamped with
+ * `retryCancelledAt` at `max(nowMs, finishedAt)` so they stay terminal under
+ * any later policy. Already cancelled jobs, retried parents and captured jobs
+ * are never revived.
+ */
+function retimeScheduleJobsOnPolicyEdit(
+  jobs: readonly SnapshotScheduleJob[],
+  scheduleId: string,
+  policy: SnapshotScheduleRetryPolicy | null,
+  nowMs: number,
+): readonly SnapshotScheduleJob[] {
+  const retriedParents = new Set<string>();
+  for (const job of jobs) {
+    if (job.retryOf !== null) retriedParents.add(job.retryOf);
+  }
+  return jobs.map((job) => {
+    if (job.scheduleId !== scheduleId || job.status !== 'failed') return job;
+    if (job.nextRetryAt !== null) {
+      if (policy === null || job.attempt > policy.maxRetries) {
+        return Object.freeze({
+          ...job,
+          nextRetryAt: null,
+          retryCancelledAt: new Date(Math.max(nowMs, Date.parse(job.finishedAt))).toISOString(),
+        });
+      }
+      return Object.freeze({
+        ...job,
+        nextRetryAt: new Date(
+          Date.parse(job.finishedAt) + snapshotScheduleRetryDelayMs(policy, job.attempt),
+        ).toISOString(),
+      });
+    }
+    if (job.retryCancelledAt !== null || retriedParents.has(job.jobId)) return job;
+    return Object.freeze({
+      ...job,
+      retryCancelledAt: new Date(Math.max(nowMs, Date.parse(job.finishedAt))).toISOString(),
+    });
+  });
 }
 
 function parseHistoryLimit(
@@ -1529,9 +1590,6 @@ function parsePersistedJob(
     if (nextRetryAt !== null) {
       stateCorrupt(`${path} job with a cancelled retry must not keep a pending retry`);
     }
-    if (schedule.retryPolicy === null || attempt > schedule.retryPolicy.maxRetries) {
-      stateCorrupt(`${path} job cannot cancel a retry under its policy`);
-    }
     if (Date.parse(retryCancelledAt) < Date.parse(finishedAt)) {
       stateCorrupt(`${path}.retryCancelledAt must not precede finishedAt`);
     }
@@ -2134,6 +2192,13 @@ export class SnapshotScheduleCatalog {
    * recomputes `nextRunAt` as one full new interval after `nowMs`; every other
    * edit keeps the existing `nextRunAt`. Shrinking a history limit trims that
    * schedule's existing jobs immediately while pending retries stay protected.
+   * Changing `retryPolicy` re-evaluates that schedule's job timeline in the
+   * same persisted mutation: pending retries are rescheduled from each job
+   * `finishedAt` under the new policy, pending retries the new policy forbids
+   * are cancelled at `max(nowMs, finishedAt)`, and failed jobs that were never
+   * pending are stamped as cancelled so later policy changes cannot revive
+   * them. Cancelled jobs, already retried parents and captured jobs stay
+   * terminal; a failed write rolls back both the schedule and the timeline.
    */
   update(
     tenant: string,
@@ -2149,6 +2214,8 @@ export class SnapshotScheduleCatalog {
       throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
     }
     const intervalSeconds = patch.intervalSeconds ?? schedule.intervalSeconds;
+    const retryPolicy =
+      patch.retryPolicy === undefined ? schedule.retryPolicy : patch.retryPolicy;
     const nextRunAt =
       intervalSeconds !== schedule.intervalSeconds
         ? new Date(nowMs + intervalSeconds * 1000).toISOString()
@@ -2157,7 +2224,7 @@ export class SnapshotScheduleCatalog {
       ...schedule,
       intervalSeconds,
       retention: patch.retention ?? schedule.retention,
-      retryPolicy: patch.retryPolicy === undefined ? schedule.retryPolicy : patch.retryPolicy,
+      retryPolicy,
       successfulJobsHistoryLimit:
         patch.successfulJobsHistoryLimit ?? schedule.successfulJobsHistoryLimit,
       failedJobsHistoryLimit: patch.failedJobsHistoryLimit ?? schedule.failedJobsHistoryLimit,
@@ -2174,8 +2241,11 @@ export class SnapshotScheduleCatalog {
       nextRunAt,
     });
     const previousJobs = this.#jobs;
+    const nextJobs = sameRetryPolicy(schedule.retryPolicy, retryPolicy)
+      ? this.#jobs
+      : retimeScheduleJobsOnPolicyEdit(this.#jobs, scheduleId, retryPolicy, nowMs);
     this.#schedules.set(scheduleId, updated);
-    this.#jobs = trimScheduleJobs(this.#jobs, this.#schedules);
+    this.#jobs = trimScheduleJobs(nextJobs, this.#schedules);
     try {
       this.#persist();
     } catch (error) {

@@ -2298,21 +2298,39 @@ test('SnapshotScheduleCatalog migrates schema 3 job ledgers and rejects corrupt 
         cancelledJob({ status: 'captured', snapshotId: 's1', error: null }),
       ]),
     );
-    expectCorrupt(stateWith([cancelledJob()], retrySchedule(null)));
-    expectCorrupt(
-      stateWith(
-        [
-          rawJob({ ...baseJob, status: 'captured', snapshotId: 's1', error: null, nextRetryAt: null }),
-          cancelledJob({
-            jobId: 'j2',
-            trigger: 'auto',
-            attempt: 2,
-            retryOf: 'j1',
-          }),
-        ],
-        retrySchedule({ maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 20 }),
+    writeFileSync(
+      file,
+      JSON.stringify(stateWith([cancelledJob()], retrySchedule(null))),
+    );
+    const cancelledWithoutPolicy = new SnapshotScheduleCatalog({ file });
+    assert.equal(cancelledWithoutPolicy.getJob('acme', 'j1')?.retryCancelledAt, iso(305_000));
+    assert.deepEqual(cancelledWithoutPolicy.dueRetries(BASE_MS + 1_000_000), []);
+    writeFileSync(
+      file,
+      JSON.stringify(
+        stateWith(
+          [
+            rawJob({
+              ...baseJob,
+              status: 'captured',
+              snapshotId: 's1',
+              error: null,
+              nextRetryAt: null,
+            }),
+            cancelledJob({
+              jobId: 'j2',
+              trigger: 'auto',
+              attempt: 2,
+              retryOf: 'j1',
+            }),
+          ],
+          retrySchedule({ maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 20 }),
+        ),
       ),
     );
+    const cancelledAbovePolicy = new SnapshotScheduleCatalog({ file });
+    assert.equal(cancelledAbovePolicy.getJob('acme', 'j2')?.retryCancelledAt, iso(305_000));
+    assert.deepEqual(cancelledAbovePolicy.dueRetries(BASE_MS + 1_000_000), []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -3305,6 +3323,216 @@ test('SnapshotScheduleCatalog updates schedules in place and trims history quota
     assert.equal(catalog.get('acme', 'c1')?.intervalSeconds, 600);
     assert.equal(catalog.get('acme', 'c1')?.nextRunAt, iso(600_003));
     assert.equal(catalog.listJobs('acme', 'c1', { limit: 10 }).length, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SnapshotScheduleCatalog retimes pending retries when the retry policy changes', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-retime-'));
+  try {
+    const file = join(root, SNAPSHOT_SCHEDULES_FILE);
+    const catalog = new SnapshotScheduleCatalog({ file });
+    assert.equal(catalog.nextScheduleId().scheduleId, 'c1');
+    assert.equal(catalog.nextScheduleId().scheduleId, 'c2');
+    const policy = { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 60 };
+    catalog.add(scheduleRecord({ retryPolicy: policy }));
+    catalog.add(scheduleRecord({ scheduleId: 'c2', nextRunAt: iso(60_000), retryPolicy: policy }));
+    const at = BASE_MS + 60_000;
+    const c1Fail = catalog.recordJobRun(
+      'acme',
+      'c1',
+      at,
+      { error: 'down' },
+      { trigger: 'manual', finishedAtMs: at + 1_000 },
+    );
+    assert.equal(c1Fail.job?.jobId, 'j1');
+    assert.equal(c1Fail.job?.nextRetryAt, iso(71_000));
+    const c2Fail = catalog.recordJobRun(
+      'acme',
+      'c2',
+      at,
+      { error: 'down' },
+      { trigger: 'manual', finishedAtMs: at + 1_000 },
+    );
+    assert.equal(c2Fail.job?.jobId, 'j2');
+    assert.equal(c2Fail.job?.nextRetryAt, iso(71_000));
+
+    // Re-applying identical policy values and editing unrelated fields keep pending retries.
+    catalog.update(
+      'acme',
+      'c1',
+      { retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 60 } },
+      BASE_MS + 65_000,
+    );
+    assert.equal(catalog.getJob('acme', 'j1')?.nextRetryAt, iso(71_000));
+    catalog.update('acme', 'c1', { intervalSeconds: 120 }, BASE_MS + 66_000);
+    assert.equal(catalog.getJob('acme', 'j1')?.nextRetryAt, iso(71_000));
+
+    // A slower policy moves only the edited schedule's pending retry and reloads cleanly.
+    catalog.update(
+      'acme',
+      'c1',
+      { retryPolicy: { maxRetries: 3, baseDelaySeconds: 20, maxDelaySeconds: 90 } },
+      BASE_MS + 70_000,
+    );
+    assert.equal(catalog.getJob('acme', 'j1')?.nextRetryAt, iso(81_000));
+    assert.equal(catalog.getJob('acme', 'j2')?.nextRetryAt, iso(71_000));
+    const reopened = new SnapshotScheduleCatalog({ file });
+    assert.equal(reopened.getJob('acme', 'j1')?.nextRetryAt, iso(81_000));
+    assert.equal(reopened.getJob('acme', 'j2')?.nextRetryAt, iso(71_000));
+
+    // A faster policy pulls the pending retry forward and honors maxDelaySeconds.
+    reopened.update(
+      'acme',
+      'c1',
+      { retryPolicy: { maxRetries: 3, baseDelaySeconds: 5, maxDelaySeconds: 7 } },
+      BASE_MS + 80_000,
+    );
+    assert.equal(reopened.getJob('acme', 'j1')?.nextRetryAt, iso(66_000));
+    assert.equal(reopened.dueRetries(BASE_MS + 66_000)[0]?.job.jobId, 'j1');
+
+    // A policy that no longer allows the first attempt cancels the pending retry.
+    const narrowed = reopened.update(
+      'acme',
+      'c1',
+      { retryPolicy: { maxRetries: 1, baseDelaySeconds: 30, maxDelaySeconds: 30 } },
+      BASE_MS + 82_000,
+    );
+    assert.equal(narrowed.retryPolicy?.maxRetries, 1);
+    assert.equal(reopened.getJob('acme', 'j1')?.nextRetryAt, iso(91_000));
+    assert.equal(reopened.getJob('acme', 'j1')?.retryCancelledAt, null);
+    const afterNarrow = new SnapshotScheduleCatalog({ file });
+    assert.equal(afterNarrow.getJob('acme', 'j1')?.nextRetryAt, iso(91_000));
+    assert.deepEqual(
+      afterNarrow.dueRetries(BASE_MS + 90_999).filter((entry) => entry.schedule.scheduleId === 'c1'),
+      [],
+    );
+    assert.equal(
+      afterNarrow
+        .dueRetries(BASE_MS + 91_000)
+        .find((entry) => entry.schedule.scheduleId === 'c1')?.job.jobId,
+      'j1',
+    );
+
+    // A second attempt pending above a lowered maxRetries is cancelled as well.
+    const secondAttempt = afterNarrow.recordJobRun(
+      'acme',
+      'c2',
+      BASE_MS + 71_000,
+      { error: 'still down' },
+      { trigger: 'auto', retryOf: 'j2', finishedAtMs: BASE_MS + 72_000 },
+    );
+    assert.equal(secondAttempt.job?.jobId, 'j3');
+    assert.equal(secondAttempt.job?.attempt, 2);
+    assert.equal(secondAttempt.job?.nextRetryAt, iso(92_000));
+    assert.equal(afterNarrow.getJob('acme', 'j2')?.nextRetryAt, null);
+    afterNarrow.update(
+      'acme',
+      'c2',
+      { retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 60 } },
+      BASE_MS + 83_000,
+    );
+    assert.equal(afterNarrow.getJob('acme', 'j3')?.nextRetryAt, null);
+    assert.equal(afterNarrow.getJob('acme', 'j3')?.retryCancelledAt, iso(83_000));
+    const afterSecondAttempt = new SnapshotScheduleCatalog({ file });
+    assert.equal(afterSecondAttempt.getJob('acme', 'j3')?.retryCancelledAt, iso(83_000));
+
+    // Clearing the policy cancels remaining pending retries without resurrecting them later.
+    assert.equal(afterSecondAttempt.nextScheduleId().scheduleId, 'c3');
+    afterSecondAttempt.add(scheduleRecord({ scheduleId: 'c3', nextRunAt: iso(60_000), retryPolicy: policy }));
+    afterSecondAttempt.recordJobRun(
+      'acme',
+      'c3',
+      at,
+      { error: 'down' },
+      { trigger: 'manual', finishedAtMs: at + 1_000 },
+    );
+    afterSecondAttempt.update('acme', 'c3', { retryPolicy: null }, BASE_MS + 84_000);
+    assert.equal(afterSecondAttempt.getJob('acme', 'j4')?.nextRetryAt, null);
+    assert.equal(afterSecondAttempt.getJob('acme', 'j4')?.retryCancelledAt, iso(84_000));
+    afterSecondAttempt.update('acme', 'c3', { retryPolicy: policy }, BASE_MS + 85_000);
+    assert.equal(afterSecondAttempt.getJob('acme', 'j4')?.nextRetryAt, null);
+    assert.equal(afterSecondAttempt.getJob('acme', 'j4')?.retryCancelledAt, iso(84_000));
+    const restored = new SnapshotScheduleCatalog({ file });
+    assert.equal(restored.getJob('acme', 'j4')?.nextRetryAt, null);
+
+    // A cancellation stamp is never earlier than the job finished even for an earlier edit clock.
+    assert.equal(restored.nextScheduleId().scheduleId, 'c4');
+    restored.add(scheduleRecord({ scheduleId: 'c4', nextRunAt: iso(60_000), retryPolicy: policy }));
+    restored.recordJobRun(
+      'acme',
+      'c4',
+      at,
+      { error: 'down' },
+      { trigger: 'manual', finishedAtMs: at + 1_000 },
+    );
+    restored.update('acme', 'c4', { retryPolicy: null }, BASE_MS + 60_500);
+    assert.equal(restored.getJob('acme', 'j5')?.retryCancelledAt, iso(61_000));
+    const afterClamp = new SnapshotScheduleCatalog({ file });
+    assert.equal(afterClamp.getJob('acme', 'j5')?.retryCancelledAt, iso(61_000));
+
+    // Enabling a policy never revives failed jobs recorded while retries were disabled.
+    const enabling = new SnapshotScheduleCatalog();
+    enabling.add(scheduleRecord({ scheduleId: 'c1', retryPolicy: null }));
+    const parked = enabling.recordJobRun(
+      'acme',
+      'c1',
+      BASE_MS + 1_000,
+      { error: 'old failure' },
+      { trigger: 'manual', finishedAtMs: BASE_MS + 2_000 },
+    );
+    assert.equal(parked.job?.nextRetryAt, null);
+    assert.equal(parked.job?.retryCancelledAt, null);
+    enabling.update(
+      'acme',
+      'c1',
+      { retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 20 } },
+      BASE_MS + 5_000,
+    );
+    assert.equal(enabling.getJob('acme', 'j1')?.nextRetryAt, null);
+    assert.equal(enabling.getJob('acme', 'j1')?.retryCancelledAt, iso(5_000));
+    assert.deepEqual(enabling.dueRetries(BASE_MS + 1_000_000), []);
+
+    // Captured jobs are never touched by a policy edit.
+    const capturedSafe = new SnapshotScheduleCatalog();
+    capturedSafe.add(
+      scheduleRecord({
+        retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 20 },
+      }),
+    );
+    const done = capturedSafe.recordJobRun(
+      'acme',
+      'c1',
+      BASE_MS + 1_000,
+      { snapshotId: 's1' },
+      { trigger: 'manual' },
+    );
+    capturedSafe.update(
+      'acme',
+      'c1',
+      { retryPolicy: { maxRetries: 2, baseDelaySeconds: 20, maxDelaySeconds: 20 } },
+      BASE_MS + 5_000,
+    );
+    assert.equal(capturedSafe.getJob('acme', done.job!.jobId)?.status, 'captured');
+    assert.equal(capturedSafe.getJob('acme', done.job!.jobId)?.nextRetryAt, null);
+    assert.equal(capturedSafe.getJob('acme', done.job!.jobId)?.retryCancelledAt, null);
+
+    // A failed write rolls back both the policy and the retimed job timeline.
+    rmSync(root, { recursive: true, force: true });
+    expectSyncError(
+      () =>
+        afterClamp.update(
+          'acme',
+          'c2',
+          { retryPolicy: { maxRetries: 2, baseDelaySeconds: 1, maxDelaySeconds: 2 } },
+          BASE_MS + 90_000,
+        ),
+      'E_SNAPSHOT_SCHEDULE_STATE_FAILED',
+      500,
+    );
+    assert.equal(afterClamp.get('acme', 'c2')?.retryPolicy?.maxRetries, 1);
+    assert.equal(afterClamp.getJob('acme', 'j3')?.retryCancelledAt, iso(83_000));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
