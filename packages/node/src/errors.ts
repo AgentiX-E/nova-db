@@ -121,6 +121,7 @@ export type NovaErrorCode =
   | 'E_CLUSTER_CLOCK_STATE_FAILED'
   | 'E_CLUSTER_WATERMARK_STATE_FAILED'
   | 'E_CLUSTER_SESSION_STATE_FAILED'
+  | 'E_CLUSTER_REPLICATION_STATE_FAILED'
   | 'E_STORAGE_WRITE_LEDGER_STATE_FAILED'
   | 'E_RUN_PROGRESS_STATE_FAILED'
   | 'E_RUN_PROGRESS_TRANSITION'
@@ -712,6 +713,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_CLUSTER_SESSION_STATE_FAILED: {
     status: 500,
     title: 'Cluster session state could not be persisted',
+    retryable: true,
+  },
+  E_CLUSTER_REPLICATION_STATE_FAILED: {
+    status: 500,
+    title: 'Cluster replication state could not be persisted',
     retryable: true,
   },
   E_STORAGE_WRITE_LEDGER_STATE_FAILED: {

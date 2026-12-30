@@ -257,6 +257,18 @@ import {
   type ClusterSessionOptions,
 } from './cluster-session.ts';
 import {
+  CLUSTER_REPLICATION_CONFLICT_QUERY_KEYS,
+  CLUSTER_REPLICATION_FILE,
+  CLUSTER_REPLICATION_LIST_QUERY_KEYS,
+  ClusterReplicationLedger,
+  parseClusterReplicationConflictQuery,
+  parseClusterReplicationListQuery,
+  parseClusterReplicationMergeBody,
+  parseClusterReplicationOptions,
+  parseClusterReplicationWriteBody,
+  type ClusterReplicationOptions,
+} from './cluster-replication.ts';
+import {
   STORAGE_WRITE_LEDGER_FILE,
   STORAGE_WRITE_LEDGER_LIST_QUERY_KEYS,
   STORAGE_WRITE_LEDGER_HEAD_QUERY_KEYS,
@@ -1210,6 +1222,21 @@ export interface NovaServerOptions {
    */
   readonly clusterSessions?: ClusterSessionOptions;
   /**
+   * Bidirectional object-manifest replication register served by
+   * `POST /cluster/replication/records`, `GET /cluster/replication/records`,
+   * `GET /cluster/replication/export`, `POST /cluster/replication/merge` and
+   * `GET /cluster/replication/conflicts`. Local writes are stamped by the
+   * cluster clock and merge folds peer exports into one register with
+   * deterministic conflict resolution: causal overwrites resolve silently,
+   * concurrent differing payloads are recorded and resolved by stamp (or by
+   * payload digest when a corrupted pair reuses one stamp). Optional
+   * `stateFile` overrides `cluster-replication.json` under `dataDir`,
+   * `capacity` and `conflictCapacity` bound retention and `now` injects the
+   * clock used for conflict timestamps. Requires `clusterClock`; omit this
+   * option to disable the routes (they answer `404`).
+   */
+  readonly clusterReplication?: ClusterReplicationOptions;
+  /**
    * Cross-process conditional-write ledger for stored objects served by
    * `GET /storage/object-ledger`, `GET /storage/object-ledger/head` and
    * `POST /storage/object-ledger/commit`. Each committed write owns a
@@ -1533,6 +1560,22 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           capacity: clusterSessionsOptions.capacity,
           ttlMs: clusterSessionsOptions.ttlMs,
           ...(clusterSessionsOptions.now === null ? {} : { now: clusterSessionsOptions.now }),
+        });
+  const clusterReplicationOptions = parseClusterReplicationOptions(options.clusterReplication);
+  if (clusterReplicationOptions !== null && clusterClock === null) {
+    throw new ConfigError('clusterReplication', 'requires clusterClock');
+  }
+  const clusterReplication =
+    clusterReplicationOptions === null || clusterClock === null
+      ? null
+      : new ClusterReplicationLedger({
+          clock: clusterClock,
+          stateFile:
+            clusterReplicationOptions.stateFile ??
+            join(config.dataDir, CLUSTER_REPLICATION_FILE),
+          capacity: clusterReplicationOptions.capacity,
+          conflictCapacity: clusterReplicationOptions.conflictCapacity,
+          ...(clusterReplicationOptions.now === null ? {} : { now: clusterReplicationOptions.now }),
         });
   const fleetReplicator =
     storageFleetReplication === null
@@ -4693,6 +4736,47 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const request = parseClusterSessionAwaitBody(ctx.body);
     const result = await ledger.await(sessionId, request.timeoutMs);
     return { status: 200, results: result, applied: engine.lsn };
+  });
+
+  const requireClusterReplication = (): ClusterReplicationLedger => {
+    if (clusterReplication === null) {
+      throw new NovaError('E_NOT_FOUND', 'cluster replication is not configured');
+    }
+    return clusterReplication;
+  };
+
+  router.add('POST', '/cluster/replication/records', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const ledger = requireClusterReplication();
+    const request = parseClusterReplicationWriteBody(ctx.body);
+    return { status: 201, results: ledger.write(request), applied: engine.lsn };
+  });
+
+  router.add('GET', '/cluster/replication/records', (_params, ctx) => {
+    checkQueryKeys(ctx.url, CLUSTER_REPLICATION_LIST_QUERY_KEYS);
+    const ledger = requireClusterReplication();
+    const query = parseClusterReplicationListQuery(ctx.url);
+    return { status: 200, results: ledger.list(query), applied: engine.lsn };
+  });
+
+  router.add('GET', '/cluster/replication/export', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const ledger = requireClusterReplication();
+    return { status: 200, results: ledger.export(), applied: engine.lsn };
+  });
+
+  router.add('POST', '/cluster/replication/merge', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const ledger = requireClusterReplication();
+    const request = parseClusterReplicationMergeBody(ctx.body);
+    return { status: 200, results: ledger.merge(request), applied: engine.lsn };
+  });
+
+  router.add('GET', '/cluster/replication/conflicts', (_params, ctx) => {
+    checkQueryKeys(ctx.url, CLUSTER_REPLICATION_CONFLICT_QUERY_KEYS);
+    const ledger = requireClusterReplication();
+    const query = parseClusterReplicationConflictQuery(ctx.url);
+    return { status: 200, results: ledger.conflicts(query), applied: engine.lsn };
   });
 
   const requireObjectWriteLedger = (): ObjectWriteLedger => {
