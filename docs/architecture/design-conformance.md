@@ -13198,6 +13198,35 @@ document faces over committed ontology records, with an `ontology` startup block
   lines 99.83 / statements 99.83 / functions 99.96 / branches 99.33 percent, lint 475 modules clean,
   layout gate 11 packages with zero deviations and docs gate OK.
 
+## D-N12t corrections (audited conflict resolution and Workbench replication console)
+
+- **Surface.** `cluster-replication.ts` exports the resolve body keys (`decision`), the closed
+  decisions (`winner`, `loser`), `parseClusterReplicationResolveBody`,
+  `parseClusterReplicationConflictId`, `ClusterReplicationResolution`, the resolve result shapes,
+  `ClusterReplicationLedger.resolve` and `.resolutions`. `server.ts` adds
+  `POST /cluster/replication/conflicts/:id/resolve` and
+  `GET /cluster/replication/resolutions`, both gated by the same `clusterReplication` option.
+  The Workbench page (`packages/extensions/workbench/ui/index.html` and `ui/app.mjs`) adds a
+  replication console that reads the register, conflict and resolution routes and posts audited
+  decisions.
+- **Semantics and boundaries.** `winner` keeps the deterministic winner; `loser` advances the
+  cluster clock past the stored winner when necessary and stamps the loser payload as a fresh
+  local version so it causally overwrites the key on later merges. Both remove the conflict from
+  the active log and append the decision to the resolution log in the same atomic write; the
+  resolution log shares the conflict capacity, and `resolvedBy` is the request principal
+  (`root@platform` when no principal header is sent). Unknown ids answer 404 `E_NOT_FOUND`,
+  malformed ids or bodies answer 400 `E_VALIDATION_FAILED`, and a failed write leaves active
+  conflicts and resolutions unchanged. Documents without `resolutions` load; any malformed
+  resolution or one whose id overlaps an active conflict invalidates the document. There is no
+  automatic conflict-resolution policy, no signed attestation and no background sync scheduler.
+- **Tests.** `cluster-replication.test.ts` adds 3 tests (resolve parsers, direct ledger and
+  document matrices, two-node HTTP resolution) and `workbench-browser.test.ts` adds 1 Chromium
+  test. `npm run verify` exits 0 with **2126** tests (2125 pass, 1 `psql` skip, 0 fail), 201/201
+  files at or above 95 percent on all four dimensions (154 at 100 percent;
+  `cluster-replication.ts` 100/100/100/100, `server.ts` 99.27/99.27/100/98.04), total lines
+  99.84 / statements 99.84 / functions 99.96 / branches 99.35 percent, lint 482 modules clean
+  and layout gate 11 packages with zero deviations.
+
 ## D-N12s corrections (bidirectional replication with deterministic conflict resolution)
 
 - **Surface.** `packages/node/src/http/cluster-replication.ts` exports the replication state file
