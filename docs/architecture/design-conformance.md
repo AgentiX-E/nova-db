@@ -13198,6 +13198,46 @@ document faces over committed ontology records, with an `ontology` startup block
   lines 99.83 / statements 99.83 / functions 99.96 / branches 99.33 percent, lint 475 modules clean,
   layout gate 11 packages with zero deviations and docs gate OK.
 
+## D-N12v corrections (replication observation stream and Workbench live replication console)
+
+- **Surface.** `packages/node/src/http/cluster-replication-stream.ts` exports the stream query keys
+  (`limit`, `intervalMs`, `timeoutMs`, `maxEvents`, `heartbeatMs`), the digest pattern, the closed
+  reasons (`max_events`, `timeout`, `source_error`), the bounded stream defaults and limits,
+  `canonicalClusterReplicationJson`, `clusterReplicationStreamDigest`,
+  `readClusterReplicationStreamSnapshot`, `formatClusterReplicationSnapshotFrame`,
+  `formatClusterReplicationClosedFrame`, `parseClusterReplicationStreamRequest` and
+  `pipeClusterReplicationStream`. `ClusterReplicationLedger` adds a read-only `nodeId` getter.
+  `server.ts` adds `GET /cluster/replication/stream`, gated by `clusterReplication` (404
+  `E_NOT_FOUND` `cluster replication is not configured`), with `limit` 1 to 500 (default 100),
+  `intervalMs` 100 to 60000 (default 1000), `timeoutMs` 1 to 120000 (default 30000), `maxEvents`
+  1 to 100 (default 10) and `heartbeatMs` 100 to 600000 (default 15000); `Last-Event-ID` must be a
+  lowercase SHA-256 digest and malformed queries or markers answer 400 `E_VALIDATION_FAILED`. The
+  Workbench replication panel adds a `Live updates` toggle (`aria-pressed`).
+- **Semantics and boundaries.** Each observation covers `nodeId`, the bounded register page
+  (`records`), active `conflicts`, the resolution audit and the optional `sync` status; its digest
+  is the SHA-256 of canonical key-sorted JSON. A `snapshot` frame carries `id: <digest>` and
+  `{ digest, overview }`; the stream emits the current snapshot unless `Last-Event-ID` equals its
+  digest, polls at `intervalMs` and pushes only on digest change, writes `: heartbeat` comments and
+  ends with `event: closed` and `{ reason }` in `max_events`, `timeout` or `source_error`
+  (disconnect ends silently). There are no delta patches, event cursors, filters or cross-node
+  relays: clients always read a bounded snapshot.
+- **Live status precedence.** While the stream is attached the replication status reads
+  `Replication live: n record(s), m active conflict(s).`; manual refreshes and conflict decisions
+  triggered during live mode keep that form so a quiet register cannot leave a stale non-live
+  label.
+- **Tests.** `packages/node/test/cluster-replication-stream.test.ts` adds 6 tests (parser contracts
+  and invalid matrix; canonical JSON and digest stability; pipe snapshot, heartbeat, timeout and
+  disconnect; digest changes, `Last-Event-ID` resume and max-events budget; `source_error` at open
+  and on poll; real HTTP flow across writes, conflicts, resolutions, resume, heartbeat, timeout,
+  max-events, client abort and sync-configured observations). `workbench-browser.test.ts` adds 1
+  Chromium/axe test where the replication panel toggles `Live updates` and observes a register
+  write and a merged conflict without a refresh. `npm run verify` exits 0 with **2141** tests
+  (2140 pass, 1 `psql` skip, 0 fail), 203/203 files at or above 95 percent on all four dimensions
+  (156 at 100 percent; `cluster-replication-stream.ts` 100/100/100/100, `cluster-replication.ts`
+  100/100/100/100, `server.ts` 99.28/99.28/100/98.06), total lines 99.84 / statements 99.84 /
+  functions 99.96 / branches 99.35 percent, lint 486 modules clean and layout gate 11 packages
+  with zero deviations.
+
 ## D-N12u corrections (background replication sync with peer health backoff and Workbench sync console)
 
 - **Surface.** `packages/node/src/http/cluster-replication-sync.ts` exports the sync state file
