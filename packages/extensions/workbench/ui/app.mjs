@@ -2267,7 +2267,7 @@ function renderStorageScheduleJobs(jobs) {
 
 function renderStorageSchedules(schedules) {
   if (schedules.length === 0) {
-    renderExtensionTable(storageSchedulesBodyEl, [], 'No retention schedules.', 13);
+    renderExtensionTable(storageSchedulesBodyEl, [], 'No retention schedules.', 14);
     return;
   }
   storageSchedulesBodyEl.replaceChildren(
@@ -2288,6 +2288,9 @@ function renderStorageSchedules(schedules) {
         schedule.startingDeadlineSeconds === null
           ? '-'
           : `${schedule.startingDeadlineSeconds} s`,
+        schedule.activeDeadlineSeconds === null
+          ? '-'
+          : `${schedule.activeDeadlineSeconds} s`,
         `${schedule.successfulJobsHistoryLimit} ok / ${schedule.failedJobsHistoryLimit} failed`,
         schedule.nextRunAt,
         schedule.lastStatus,

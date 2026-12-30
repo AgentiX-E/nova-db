@@ -89,6 +89,7 @@ import {
   applySnapshotRetention,
   describeSnapshotScheduleFailure,
   evaluateSnapshotScheduleConcurrency,
+  evaluateSnapshotScheduleActiveDeadline,
   evaluateSnapshotScheduleStartingDeadline,
   parseSnapshotRetentionBody,
   parseSnapshotScheduleCreateBody,
@@ -1472,7 +1473,42 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     }
     return { document, definition };
   };
-  const captureSnapshot = async (tenant: string, request: SnapshotCreateRequest) => {
+  type SnapshotCaptureDeadline = {
+    readonly deadlineSeconds: number;
+    readonly startedAtMs: number;
+    readonly now: () => number;
+  };
+  type UploadDeadlineOutcome =
+    | { readonly status: 'done' }
+    | { readonly status: 'failed'; readonly error: unknown }
+    | { readonly status: 'timeout' };
+  const awaitUploadWithDeadline = (
+    upload: Promise<void>,
+    remainingMs: number,
+  ): Promise<UploadDeadlineOutcome> => {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (outcome: UploadDeadlineOutcome): void => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        resolve(outcome);
+      };
+      timer = setTimeout(() => {
+        finish({ status: 'timeout' });
+      }, Math.max(0, remainingMs));
+      upload.then(
+        () => finish({ status: 'done' }),
+        (error) => finish({ status: 'failed', error }),
+      );
+    });
+  };
+  const captureSnapshot = async (
+    tenant: string,
+    request: SnapshotCreateRequest,
+    deadline: SnapshotCaptureDeadline | null = null,
+  ) => {
     const currentLsn = engine.lsn;
     if (request.lsn !== currentLsn) {
       throw new NovaError(
@@ -1514,8 +1550,33 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const records: SnapshotChunkRecord[] = [];
     const uploadedKeys = new Set<string>();
     let reusedChunks = 0;
+    const runExpired = (): boolean =>
+      deadline !== null &&
+      evaluateSnapshotScheduleActiveDeadline(
+        deadline.deadlineSeconds,
+        deadline.startedAtMs,
+        deadline.now(),
+      );
+    const timeoutError = (): NovaError =>
+      new NovaError(
+        'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT',
+        `snapshot capture exceeded its active deadline of ${deadline!.deadlineSeconds} s before snapshot ${snapshotId} was committed`,
+      );
+    const rollbackUploaded = async (): Promise<void> => {
+      for (const uploaded of uploadedKeys) {
+        try {
+          await target.backend.delete(uploaded);
+        } catch {
+          // Best-effort rollback of chunks uploaded by this request only.
+        }
+      }
+    };
     try {
       for (let index = 0; index < chunks.length; index += 1) {
+        if (runExpired()) {
+          await rollbackUploaded();
+          throw timeoutError();
+        }
         const encoded = encodeSnapshotChunk(chunks[index]!, snapshotCodec, snapshotId, index);
         const sha256 = createHash('sha256').update(encoded.data).digest('hex');
         const key = snapshotContentKey(target.parsed, sha256);
@@ -1527,14 +1588,22 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           const sourcePath = join(tempDir, `chunk-${index}.json`);
           writeFileSync(sourcePath, encoded.data);
           try {
-            await target.backend.upload(sourcePath, key);
+            if (deadline === null) {
+              await target.backend.upload(sourcePath, key);
+            } else {
+              const remainingMs =
+                deadline.startedAtMs + deadline.deadlineSeconds * 1000 - deadline.now();
+              const outcome = await awaitUploadWithDeadline(
+                target.backend.upload(sourcePath, key),
+                remainingMs,
+              );
+              if (outcome.status === 'timeout') throw timeoutError();
+              if (outcome.status === 'failed') throw outcome.error;
+            }
           } catch (error) {
-            for (const uploaded of uploadedKeys) {
-              try {
-                await target.backend.delete(uploaded);
-              } catch {
-                // Best-effort rollback of chunks uploaded by this request only.
-              }
+            await rollbackUploaded();
+            if (error instanceof NovaError && error.code === 'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT') {
+              throw error;
             }
             const detail = error instanceof Error ? error.message : String(error);
             throw new NovaError(
@@ -1555,6 +1624,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             ...(encoded.tag === null ? {} : { tag: encoded.tag }),
           }),
         );
+      }
+      if (runExpired()) {
+        await rollbackUploaded();
+        throw timeoutError();
       }
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
@@ -1703,13 +1776,20 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       let failure: SnapshotScheduleRunError | null = null;
       let replaced = false;
       try {
-        const captured = await captureSnapshot(current.tenant, {
-          table: current.table,
-          lsn: engine.lsn,
-          chunks: null,
-          chunking: DEFAULT_SNAPSHOT_CHUNKING,
-          parentSnapshotId: undefined,
-        });
+        const activeDeadlineSeconds = current.activeDeadlineSeconds;
+        const captured = await captureSnapshot(
+          current.tenant,
+          {
+            table: current.table,
+            lsn: engine.lsn,
+            chunks: null,
+            chunking: DEFAULT_SNAPSHOT_CHUNKING,
+            parentSnapshotId: undefined,
+          },
+          activeDeadlineSeconds === null
+            ? null
+            : { deadlineSeconds: activeDeadlineSeconds, startedAtMs: nowMs, now: snapshotNow },
+        );
         if (token.replaced) {
           replaced = true;
         } else {
@@ -1764,6 +1844,14 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             ? `${label} captured snapshot ${snapshotId} for table ${current.table}`
             : `${label} failed for table ${current.table}: ${failure.code}: ${failure.message}`,
       });
+      if (failure !== null && failure.code === 'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT') {
+        storageEvents.record({
+          type: 'schedule.run_timed_out',
+          tenant: current.tenant,
+          subjectId: current.scheduleId,
+          summary: `Schedule ${current.scheduleId} job ${job.jobId} exceeded its active deadline of ${current.activeDeadlineSeconds} s`,
+        });
+      }
       return Object.freeze({
         scheduleId: current.scheduleId,
         table: current.table,
@@ -3034,6 +3122,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       failedJobsHistoryLimit: request.failedJobsHistoryLimit,
       concurrencyPolicy: request.concurrencyPolicy,
       startingDeadlineSeconds: request.startingDeadlineSeconds,
+      activeDeadlineSeconds: request.activeDeadlineSeconds,
     });
     scheduleCatalog.add(schedule);
     storageEvents.record({

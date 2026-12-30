@@ -24,10 +24,10 @@ import { SNAPSHOT_ID_PATTERN, type SnapshotCatalog } from './storage-snapshots.t
 export const SNAPSHOT_SCHEDULES_FILE = 'snapshot-schedules.json';
 
 /** Schema version written to the schedule metadata document. */
-export const SNAPSHOT_SCHEDULES_SCHEMA = 8;
+export const SNAPSHOT_SCHEDULES_SCHEMA = 9;
 
 /** Schema versions accepted when loading an existing schedule document. */
-export const SNAPSHOT_SCHEDULES_READABLE_SCHEMAS = Object.freeze([1, 2, 3, 4, 5, 6, 7, 8] as const);
+export const SNAPSHOT_SCHEDULES_READABLE_SCHEMAS = Object.freeze([1, 2, 3, 4, 5, 6, 7, 8, 9] as const);
 
 /** Schedule job identifiers are sequential `j<number>` values. */
 export const SNAPSHOT_SCHEDULE_JOB_ID_PATTERN = /^j[1-9][0-9]{0,11}$/;
@@ -68,6 +68,15 @@ export const MAX_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS = 86_400;
 
 /** Default starting deadline when a schedule does not declare one (`null` waits indefinitely). */
 export const DEFAULT_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS: number | null = null;
+
+/** Smallest accepted active deadline of a schedule run, in seconds. */
+export const MIN_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS = 1;
+
+/** Largest accepted active deadline of a schedule run, in seconds (one day). */
+export const MAX_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS = 86_400;
+
+/** Default active deadline when a schedule does not declare one (`null` waits indefinitely). */
+export const DEFAULT_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS: number | null = null;
 
 /** Largest retry attempt accepted for a schedule job chain. */
 export const MAX_SNAPSHOT_SCHEDULE_JOB_ATTEMPTS = 10;
@@ -151,6 +160,7 @@ export const SNAPSHOT_SCHEDULE_CREATE_BODY_KEYS = Object.freeze([
   'failedJobsHistoryLimit',
   'concurrencyPolicy',
   'startingDeadlineSeconds',
+  'activeDeadlineSeconds',
 ] as const);
 
 /** Closed key set of a `POST /snapshots/retention` request body. */
@@ -300,6 +310,25 @@ const SCHEDULE_KEYS_V7: readonly string[] = Object.freeze([
   'failedJobsHistoryLimit',
   'concurrencyPolicy',
 ]);
+const SCHEDULE_KEYS_V8: readonly string[] = Object.freeze([
+  'scheduleId',
+  'tenant',
+  'table',
+  'intervalSeconds',
+  'retention',
+  'retryPolicy',
+  'createdAt',
+  'nextRunAt',
+  'lastRunAt',
+  'lastSnapshotId',
+  'lastStatus',
+  'lastError',
+  'paused',
+  'successfulJobsHistoryLimit',
+  'failedJobsHistoryLimit',
+  'concurrencyPolicy',
+  'startingDeadlineSeconds',
+]);
 const SCHEDULE_KEYS: readonly string[] = Object.freeze([
   'scheduleId',
   'tenant',
@@ -318,6 +347,7 @@ const SCHEDULE_KEYS: readonly string[] = Object.freeze([
   'failedJobsHistoryLimit',
   'concurrencyPolicy',
   'startingDeadlineSeconds',
+  'activeDeadlineSeconds',
 ]);
 const SCHEDULE_STATUSES: readonly string[] = Object.freeze(['pending', 'captured', 'failed']);
 const MAX_NAME_LENGTH = 256;
@@ -446,6 +476,11 @@ export interface SnapshotSchedule {
    * recorded as missed and rescheduled. `null` waits indefinitely.
    */
   readonly startingDeadlineSeconds: number | null;
+  /**
+   * Seconds a capture run may stay active before it is aborted and recorded
+   * as failed; `null` lets a run finish regardless of duration.
+   */
+  readonly activeDeadlineSeconds: number | null;
 }
 
 /** Validated `POST /snapshots/schedules` request body. */
@@ -459,6 +494,7 @@ export interface SnapshotScheduleCreateRequest {
   readonly failedJobsHistoryLimit: number;
   readonly concurrencyPolicy: SnapshotScheduleConcurrencyPolicy;
   readonly startingDeadlineSeconds: number | null;
+  readonly activeDeadlineSeconds: number | null;
 }
 
 /** Validated `POST /snapshots/retention` request body. */
@@ -727,6 +763,26 @@ function parseStartingDeadlineSeconds(
   return raw;
 }
 
+function parseActiveDeadlineSeconds(
+  raw: unknown,
+  path: string,
+  fail: (detail: string) => never,
+): number | null {
+  if (raw === null) return null;
+  if (
+    !isIntegerInRange(
+      raw,
+      MIN_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS,
+      MAX_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS,
+    )
+  ) {
+    fail(
+      `${path} must be null or an integer in [${MIN_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS}, ${MAX_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS}]`,
+    );
+  }
+  return raw;
+}
+
 /** Validate the closed `POST /snapshots/schedules` request body. */
 export function parseSnapshotScheduleCreateBody(body: unknown): SnapshotScheduleCreateRequest {
   if (!isPlainObject(body)) invalid('request body must be a JSON object');
@@ -784,6 +840,11 @@ export function parseSnapshotScheduleCreateBody(body: unknown): SnapshotSchedule
           'body.startingDeadlineSeconds',
           invalid,
         );
+  const rawActiveDeadline = body['activeDeadlineSeconds'];
+  const activeDeadlineSeconds =
+    rawActiveDeadline === undefined
+      ? DEFAULT_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS
+      : parseActiveDeadlineSeconds(rawActiveDeadline, 'body.activeDeadlineSeconds', invalid);
   return Object.freeze({
     table,
     intervalSeconds,
@@ -794,6 +855,7 @@ export function parseSnapshotScheduleCreateBody(body: unknown): SnapshotSchedule
     failedJobsHistoryLimit,
     concurrencyPolicy,
     startingDeadlineSeconds,
+    activeDeadlineSeconds,
   });
 }
 
@@ -915,17 +977,19 @@ function parsePersistedSchedule(
   if (!isPlainObject(raw)) stateCorrupt(`${path} must be an object`);
   rejectUnknownFields(
     raw,
-    schema >= 8
+    schema >= 9
       ? SCHEDULE_KEYS
-      : schema >= 7
-        ? SCHEDULE_KEYS_V7
-        : schema >= 6
-          ? SCHEDULE_KEYS_V6
-          : schema >= 5
-            ? SCHEDULE_KEYS_V5
-            : schema >= 3
-              ? SCHEDULE_KEYS_V4
-              : SCHEDULE_KEYS_V2,
+      : schema >= 8
+        ? SCHEDULE_KEYS_V8
+        : schema >= 7
+          ? SCHEDULE_KEYS_V7
+          : schema >= 6
+            ? SCHEDULE_KEYS_V6
+            : schema >= 5
+              ? SCHEDULE_KEYS_V5
+              : schema >= 3
+                ? SCHEDULE_KEYS_V4
+                : SCHEDULE_KEYS_V2,
     path,
     stateCorrupt,
   );
@@ -1049,6 +1113,18 @@ function parsePersistedSchedule(
       stateCorrupt,
     );
   }
+  let activeDeadlineSeconds: number | null =
+    DEFAULT_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS;
+  if (schema >= 9) {
+    if (!('activeDeadlineSeconds' in raw)) {
+      stateCorrupt(`${path}.activeDeadlineSeconds is required by schema ${schema}`);
+    }
+    activeDeadlineSeconds = parseActiveDeadlineSeconds(
+      raw['activeDeadlineSeconds'],
+      `${path}.activeDeadlineSeconds`,
+      stateCorrupt,
+    );
+  }
   if (lastStatus === 'pending') {
     if (lastRunAt !== null || lastSnapshotId !== null || lastError !== null) {
       stateCorrupt(`${path} pending schedule must not carry a run outcome`);
@@ -1092,6 +1168,7 @@ function parsePersistedSchedule(
     failedJobsHistoryLimit,
     concurrencyPolicy,
     startingDeadlineSeconds,
+    activeDeadlineSeconds,
   });
 }
 
@@ -1436,6 +1513,34 @@ export function evaluateSnapshotScheduleStartingDeadline(
     );
   }
   return nowMs > scheduledAtMs + deadlineSeconds * 1000;
+}
+
+/**
+ * Report whether an in-flight schedule run has exceeded its active deadline.
+ * A deadline exactly at the boundary still allows the run to finish; `null`
+ * lets a run stay active indefinitely.
+ */
+export function evaluateSnapshotScheduleActiveDeadline(
+  deadlineSeconds: number | null,
+  startedAtMs: number,
+  nowMs: number,
+): boolean {
+  if (!Number.isFinite(startedAtMs) || !Number.isFinite(nowMs)) {
+    invalid('schedule active deadline clock must be a finite millisecond value');
+  }
+  if (deadlineSeconds === null) return false;
+  if (
+    !isIntegerInRange(
+      deadlineSeconds,
+      MIN_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS,
+      MAX_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS,
+    )
+  ) {
+    invalid(
+      `schedule active deadline must be null or an integer in [${MIN_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS}, ${MAX_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS}]`,
+    );
+  }
+  return nowMs > startedAtMs + deadlineSeconds * 1000;
 }
 
 /** Validate the query string of `GET /snapshots/schedules/:id/jobs`. */
@@ -1960,6 +2065,7 @@ export class SnapshotScheduleCatalog {
         failedJobsHistoryLimit: previous.failedJobsHistoryLimit,
         concurrencyPolicy: previous.concurrencyPolicy,
         startingDeadlineSeconds: previous.startingDeadlineSeconds,
+        activeDeadlineSeconds: previous.activeDeadlineSeconds,
       });
     }
     const previousJobs = this.#jobs;

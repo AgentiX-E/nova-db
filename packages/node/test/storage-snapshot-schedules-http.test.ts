@@ -2040,3 +2040,156 @@ test('starting deadlines miss late ticks while timely, manual and automatic retr
     await started.close();
   }
 });
+
+test('active deadlines abort slow captures, roll back chunks and record timed-out jobs', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new HookBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(backend)]);
+  let clockMs = BASE_MS;
+  const started = await startServer({ registry, clock: () => clockMs, autoTickMs: null });
+  try {
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules', {
+        table: 'orders',
+        intervalSeconds: 60,
+        retention: { keepLast: 1 },
+        activeDeadlineSeconds: 0,
+      }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 60 },
+      activeDeadlineSeconds: 2,
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['activeDeadlineSeconds'], 2);
+    assert.equal(resultsOf(created)['nextRunAt'], new Date(BASE_MS + 60_000).toISOString());
+
+    // A capture that finishes after the deadline expires is discarded and rolled back.
+    backend.onUpload = () => {
+      clockMs = Date.parse(new Date(clockMs).toISOString()) + 5_000;
+    };
+    const late = await call(started.base, 'POST', '/snapshots/schedules/c1/run');
+    assertOk(late);
+    assert.equal(resultsOf(late)['status'], 'failed');
+    assert.equal(resultsOf(late)['snapshotId'], null);
+    const lateError = asRecord(resultsOf(late)['error']);
+    assert.equal(lateError['code'], 'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT');
+    assert.match(String(lateError['message']), /active deadline of 2 s/);
+    assert.equal(resultsOf(late)['nextRunAt'], new Date(BASE_MS + 60_000).toISOString());
+    assert.equal(
+      resultsOf(late)['nextRetryAt'],
+      new Date(BASE_MS + 5_000 + 10_000).toISOString(),
+    );
+    const afterLate = await call(started.base, 'GET', '/snapshots');
+    assertOk(afterLate);
+    assert.deepEqual(resultsOf(afterLate)['snapshots'], []);
+    const lateJobs = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10');
+    assertOk(lateJobs);
+    const lateJobList = resultsOf(lateJobs)['jobs'] as Record<string, unknown>[];
+    assert.equal(lateJobList.length, 1);
+    assert.equal(lateJobList[0]!['status'], 'failed');
+    assert.equal(lateJobList[0]!['snapshotId'], null);
+    assert.match(String(lateJobList[0]!['error']), /E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT/);
+    const lateHistory = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.run_timed_out&limit=10',
+    );
+    assertOk(lateHistory);
+    const lateEvents = resultsOf(lateHistory)['events'] as Record<string, unknown>[];
+    assert.equal(lateEvents.length, 1);
+    assert.match(String(lateEvents[0]!['summary']), /active deadline of 2 s/);
+
+    // A chunk upload that never resolves is cut off once the deadline elapses.
+    clockMs = BASE_MS + 5_000;
+    const slow = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      activeDeadlineSeconds: 1,
+    });
+    assertOk(slow);
+    assert.equal(resultsOf(slow)['scheduleId'], 'c2');
+    backend.onUpload = () => new Promise<void>(() => {});
+    const waitStartedAt = Date.now();
+    const stalled = await call(started.base, 'POST', '/snapshots/schedules/c2/run');
+    const elapsedMs = Date.now() - waitStartedAt;
+    assertOk(stalled);
+    assert.equal(resultsOf(stalled)['status'], 'failed');
+    assert.equal(asRecord(resultsOf(stalled)['error'])['code'], 'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT');
+    assert.ok(elapsedMs >= 900, `stalled capture returned after ${elapsedMs} ms`);
+    backend.onUpload = null;
+
+    // With multiple chunks, a clock jump past the deadline stops the next chunk upload.
+    await seedRows(
+      started.base,
+      'orders',
+      Array.from({ length: 120 }, (_, index) => ({
+        pk: `k${String(index).padStart(3, '0')}`,
+        value: { blob: 'x'.repeat(900) },
+      })),
+    );
+    let advanced = false;
+    backend.onUpload = () => {
+      if (advanced) return;
+      advanced = true;
+      clockMs += 5_000;
+    };
+    const chunked = await call(started.base, 'POST', '/snapshots/schedules/c1/run');
+    assertOk(chunked);
+    assert.equal(resultsOf(chunked)['status'], 'failed');
+    assert.equal(asRecord(resultsOf(chunked)['error'])['code'], 'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT');
+    assert.ok(advanced, 'at least one chunk upload ran before the deadline stopped the capture');
+    const afterChunked = await call(started.base, 'GET', '/snapshots');
+    assertOk(afterChunked);
+    assert.deepEqual(resultsOf(afterChunked)['snapshots'], []);
+    backend.onUpload = null;
+
+    // Without an expired deadline the same schedule captures normally again.
+    const captured = await call(started.base, 'POST', '/snapshots/schedules/c1/run');
+    assertOk(captured);
+    assert.equal(resultsOf(captured)['status'], 'captured');
+    assert.notEqual(resultsOf(captured)['snapshotId'], null);
+    assert.equal(resultsOf(captured)['nextRetryAt'], null);
+    const snapshots = await call(started.base, 'GET', '/snapshots');
+    assertOk(snapshots);
+    assert.equal((resultsOf(snapshots)['snapshots'] as unknown[]).length, 1);
+
+    await started.closeKeep();
+    const restarted = await startServer({
+      registry: new ObjectStoreRegistry([registration(inner)]),
+      root: started.root,
+      clock: () => clockMs,
+      autoTickMs: null,
+    });
+    try {
+      const reloadedC1 = await call(restarted.base, 'GET', '/snapshots/schedules/c1');
+      assertOk(reloadedC1);
+      assert.equal(resultsOf(reloadedC1)['activeDeadlineSeconds'], 2);
+      const reloadedC2 = await call(restarted.base, 'GET', '/snapshots/schedules/c2');
+      assertOk(reloadedC2);
+      assert.equal(resultsOf(reloadedC2)['activeDeadlineSeconds'], 1);
+      const jobs = await call(restarted.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10');
+      assertOk(jobs);
+      const jobList = resultsOf(jobs)['jobs'] as Record<string, unknown>[];
+      assert.deepEqual(
+        jobList.map((job) => job['jobId']),
+        ['j4', 'j3', 'j1'],
+      );
+      assert.equal(jobList[0]!['status'], 'captured');
+      assert.equal(jobList[1]!['status'], 'failed');
+      assert.equal(jobList[2]!['status'], 'failed');
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await started.close();
+  }
+});

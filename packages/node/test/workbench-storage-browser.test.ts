@@ -1427,9 +1427,11 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
       retryPolicy: { maxRetries: 1, baseDelaySeconds: 1, maxDelaySeconds: 1 },
       concurrencyPolicy: 'forbid',
       startingDeadlineSeconds: 45,
+      activeDeadlineSeconds: 30,
     });
     assert.equal(schedule.status, 200, JSON.stringify(schedule.json));
     assert.equal(resultsOf(schedule)['startingDeadlineSeconds'], 45);
+    assert.equal(resultsOf(schedule)['activeDeadlineSeconds'], 30);
     await new Promise((resolve) => setTimeout(resolve, 1100));
     const tick = await call(ts.base, 'POST', '/snapshots/schedules/tick', {});
     assert.equal(tick.status, 200, JSON.stringify(tick.json));
@@ -1473,8 +1475,16 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
       (await page.locator('#storage-schedules thead').textContent()) ?? '',
       /Deadline/,
     );
+    assert.match(
+      (await page.locator('#storage-schedules thead').textContent()) ?? '',
+      /Timeout/,
+    );
     assert.equal(
       await page.locator('#storage-activity-type option[value="schedule.run_missed"]').count(),
+      1,
+    );
+    assert.equal(
+      await page.locator('#storage-activity-type option[value="schedule.run_timed_out"]').count(),
       1,
     );
     assert.match((await page.locator('#storage-schedules-body tr').first().textContent()) ?? '', /active/);
@@ -1485,6 +1495,10 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
     assert.match(
       (await page.locator('#storage-schedules-body tr').first().textContent()) ?? '',
       /45 s/,
+    );
+    assert.match(
+      (await page.locator('#storage-schedules-body tr').first().textContent()) ?? '',
+      /30 s/,
     );
     assert.match(
       (await page.locator('#storage-schedules-body tr').first().textContent()) ?? '',
