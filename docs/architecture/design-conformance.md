@@ -13143,6 +13143,76 @@ document faces over committed ontology records, with an `ontology` startup block
   not replicated, there is no cross-process or cross-node run lock with lease heartbeats, and
   running-state recovery after a crash is not persisted.
 
+## D-N12d corrections (snapshot schedule catch-up backfill and missed-run threshold auto-pause)
+
+- **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
+  document to schema 12 (readable schemas `[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]`; schema 1
+  through 11 documents load with `missedRunThreshold: null`, `pauseReason: paused ? 'manual' :
+  null`, `scheduledFor = startedAt` for `schedule`/`catchup` jobs and `null` for
+  `manual`/`retry`/`auto` jobs, and are rewritten as schema 12 on the next mutation).
+  `SNAPSHOT_SCHEDULE_MISFIRE_POLICIES` stays `['skip', 'fire-once', 'catchup']` and now `catchup`
+  is live; `MAX_SNAPSHOT_SCHEDULE_CATCHUP_RUNS = 10` bounds one tick's backfill;
+  `SNAPSHOT_SCHEDULE_JOB_TRIGGERS` extends to `['schedule', 'manual', 'retry', 'auto', 'catchup']`;
+  `SNAPSHOT_SCHEDULE_PAUSE_REASONS = ['manual', 'missed-run-threshold']`; `SnapshotSchedule` gains
+  `missedRunThreshold: number | null` and `pauseReason: SnapshotSchedulePauseReason | null`;
+  `SnapshotScheduleJob` gains `scheduledFor: string | null` and `SnapshotScheduleJobMeta` gains
+  `scheduledForMs?: number`; `SnapshotScheduleCreateRequest`, `SnapshotSchedulePatchRequest` and
+  `SnapshotScheduleRunResult` carry the new fields. `index.ts` exports
+  `MAX_SNAPSHOT_SCHEDULE_CATCHUP_RUNS`, `SNAPSHOT_SCHEDULE_PAUSE_REASONS` and
+  `SnapshotSchedulePauseReason`. The storage event closed set stays at 31 types.
+- **Semantics and boundaries.** `misfirePolicy: 'catchup'` backfills overdue grid points from the
+  oldest unrun grid point, one `catchup` job per grid point, stopping at 10 runs per tick or when
+  `nextRunAt > nowMs`; remaining grid points stay due. A grid point still within
+  `startingDeadlineSeconds` starts as an on-time run and does not increment `missedRunCount`; only
+  grid points past the deadline increment it. A `catchup` job records `scheduledFor` (the grid
+  instant, satisfying `createdAt <= scheduledFor <= startedAt`) and advances `nextRunAt` to that
+  grid instant plus one interval so a lagging cursor converges over ticks. `schedule` jobs also
+  record `scheduledFor` (defaulting to `runAtMs`); `manual`, `retry` and `auto` jobs keep
+  `scheduledFor: null` and reject `meta.scheduledForMs`. `missedRunThreshold` is `null` or an
+  integer in `[1, MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS]` (default `null`); when cumulative misses reach
+  it, the same persistence write sets `paused: true` and `pauseReason: 'missed-run-threshold'`, and
+  a `schedule.paused` event is recorded with `Schedule <id> auto-paused after <n> missed runs
+  reached its threshold of <t>`. `fire-once` runs reaching the threshold auto-pause before starting
+  the late run; `catchup` backfills reaching it mid-loop stop immediately. `paused` is true if and
+  only if `pauseReason !== null`; `pause()` is idempotent and preserves an automatic reason, and
+  `resume()` clears the reason and resets `missedRunCount`/`lastMissedAt` while keeping the existing
+  next-run re-anchor rule. Schema 12 allows `nextRunAt <= lastRunAt` only for `catchup` schedules;
+  other policies must keep `nextRunAt > lastRunAt`. Editing a lagging `catchup` schedule to
+  `skip`/`fire-once` re-anchors `nextRunAt` to `now + interval`, while edits that leave the policy
+  as `catchup` do not re-anchor. Schema 12 parsing rejects missing, ill-typed or out-of-range
+  thresholds, invalid or inconsistent pause reasons, `scheduledFor` mismatches, non-ISO or
+  out-of-order `scheduledFor` values and non-catchup lagging cursors as
+  `E_SNAPSHOT_SCHEDULE_STATE_CORRUPT`. The server centralises the run path in
+  `performScheduleRun`, runs overdue catch-up loops capped per tick, records `schedule.run_missed`
+  with `misfirePolicy catchup backfills <n> missed grid point(s) from <nextRunAt>`, and reuses
+  `schedule.run_skipped` under `forbid`.
+- **Tests.** `storage-snapshot-schedules.test.ts` reports 39 tests (2 new: the closed threshold and
+  policy matrix, catch-up grid advancement with `scheduledFor`, threshold auto-pause, idempotent
+  pause and resume reset, persistence across reload, policy-exit re-anchoring and invalid
+  `scheduledForMs` rejection; plus schema 11 migration and the corrupt-state matrix for threshold,
+  reason and `scheduledFor` fields and lagging cursors); `storage-snapshot-schedules-http.test.ts`
+  reports 21 tests (2 new real HTTP flows: catchup backfill of three grid points, a 10-run-per-tick
+  cap drained across a real server restart, a `skip` threshold auto-pause, pause/resume/PATCH
+  threshold semantics and on-time recovery; and a `fire-once` threshold auto-pause plus a `catchup`
+  threshold suspending mid-loop after one backfill run, with persisted file and event assertions);
+  `workbench-storage-browser.test.ts` reports 9 real Chromium/axe tests (1 new: threshold
+  validation, creating a `catchup` schedule and observing backfilled job rows, creating a
+  thresholded `skip` schedule that auto-pauses, resuming it and zero axe violations);
+  `storage-events.test.ts` asserts the 31-type closed set. `npm run verify` exits 0 with **2018**
+  tests (2017 pass, 1 `psql` skip, 0 fail), 191/191 files at or above 95 percent on all four
+  dimensions (150 at 100 percent; `storage-snapshot-schedules.ts` 100/100/100/100, `server.ts`
+  99.28/99.28/100/98.03), total lines 99.83 / statements 99.83 / functions 99.95 / branches 99.37
+  percent, lint 460 modules clean, layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** Catch-up backfill and threshold auto-pause close the D-N12c schedule
+  reliability gaps. Still open: transport-level upload cancellation awaits an `AbortSignal`,
+  cross-node activity log and schedule job ledger replication, cross-process/cross-node run locks
+  and lease heartbeats, persistent in-flight run state and crash-recovery ledger, KMS/HSM managed
+  keys and rotation, OIDC/SAML/SCIM approver directories and MFA, multi-stage approval chains,
+  ticket/IM adapters, WAL segment archiving and point-in-time restore, protocol object-store
+  multipart/conditional PUT, zstd/CDC benchmarks, remote archive segment indexing and tiering,
+  real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
+  publication.
+
 ## D-N8f corrections (snapshot schedule retry policy edits)
 
 - **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` now re-evaluates a
