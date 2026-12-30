@@ -13085,6 +13085,61 @@ document faces over committed ontology records, with an `ontology` startup block
   benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
   publication remain open.
 
+## D-N8e corrections (snapshot schedule misfire policies)
+
+- **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
+  document to schema 10 with readable schemas `[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]`; schema 1 through 9
+  documents load with `misfirePolicy: "skip"`, `missedRunCount: 0` and `lastMissedAt: null` and are
+  rewritten as schema 10 on the next mutation. It adds `misfirePolicy`, `missedRunCount` and
+  `lastMissedAt` to `SnapshotSchedule`, `misfirePolicy` to `SnapshotScheduleCreateRequest`, the
+  ninth editable field `misfirePolicy` to `SnapshotSchedulePatchRequest`, and exports
+  `SNAPSHOT_SCHEDULE_MISFIRE_POLICIES` (`skip`, `fire-once`),
+  `DEFAULT_SNAPSHOT_SCHEDULE_MISFIRE_POLICY` (`skip`), `MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS`
+  (`Number.MAX_SAFE_INTEGER`), the `SnapshotScheduleMisfirePolicy` type,
+  `evaluateSnapshotScheduleMissedRuns(intervalSeconds, scheduledAtMs, nowMs)` and
+  `SnapshotScheduleCatalog.recordMisfire(tenant, scheduleId, missedRuns, missedAtMs, reschedule)`.
+  `index.ts` re-exports the new names, `server.ts` records misfires and applies the policy. The
+  storage event closed set stays at 31 types; `schedule.run_missed` remains the misfire event and
+  `schedule.ran` still records the late capture. Workbench adds `Misfire` and `Missed` columns to
+  the schedule table (16 columns).
+- **Semantics and boundaries.** `evaluateSnapshotScheduleMissedRuns` returns zero at or before
+  `scheduledAtMs` and `ceil((nowMs - scheduledAtMs) / (intervalSeconds * 1000))` otherwise, clamped
+  to the counter cap; non-finite clocks and out-of-range intervals are 400 `E_VALIDATION_FAILED`.
+  `recordMisfire` requires an integer `missedRuns` in `[1, MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS]` and a
+  finite clock, returns `null` for missing, malformed or other-tenant schedules, adds the runs with
+  saturation, stamps `lastMissedAt`, advances `nextRunAt` one interval past `missedAtMs` only when
+  `reschedule` is true, and rolls the whole mutation back on write failure. `misfirePolicy` defaults
+  to `skip`; `fire-once` keeps the due time in place at the misfire decision so the same tick runs
+  one late capture, after which the normal job record advances `nextRunAt` from the run instant.
+  `skip` retains the D-N8b behaviour and summary text; `fire-once` logs the miss with
+  `misfirePolicy fire-once fires one late run` and then the usual `schedule.ran`. Loading rejects
+  missing, malformed, out-of-range, disagreeing (`missedRunCount` versus `lastMissedAt`) or
+  pre-creation misfire state and rejects cross-version misfire fields as
+  `E_SNAPSHOT_SCHEDULE_STATE_CORRUPT`. Manual runs, manual retries and automatic retries still
+  ignore starting deadlines and never count as missed.
+- **Tests.** `storage-snapshot-schedules.test.ts` reports 34 tests, adding the missed-run grid
+  matrix, the catalog misfire flow with clamping, persistence, update carry-over, rollback and
+  refusal matrix, and the schema 9 migration and corrupt matrix.
+  `storage-snapshot-schedules-http.test.ts` reports 16 tests with a real HTTP flow for invalid
+  create and patch policies, two late `fire-once` ticks accumulating missed grid points, a patch
+  to `skip` keeping the counter, a skipped tick accumulating two more missed runs, and restart
+  persistence. `workbench-storage-browser.test.ts` reports 7 real Chromium/axe tests with the
+  `Misfire` and `Missed` columns and zero axe violations, and `storage-events.test.ts` asserts the
+  31-type closed set. `npm run verify` exits 0 with **2006** tests (2005 pass, 1 `psql` skip,
+  0 fail), 191/191 files at or above 95 percent on all four dimensions (150 at 100 percent;
+  `storage-snapshot-schedules.ts` 100/100/100/100, `server.ts` 99.27/99.27/100/98.23), total lines
+  99.83 / statements 99.83 / functions 99.95 / branches 99.38 percent, lint 460 modules clean,
+  layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** No full catch-up backfill runs missed grid points one by one (Airflow
+  `catchup` semantics), retries lack jitter and non-retryable error classification, schedule edits
+  do not reschedule pending retries under a new policy, and transport-level upload cancellation
+  awaits an `AbortSignal` path. Concurrency admission and running state remain process-local with
+  no cross-node or cross-process run lock and no crash-recovery ledger. Cross-node activity and job
+  ledger replication, KMS/HSM key custody, OIDC/SAML/SCIM directories, multi-stage approvals,
+  ticket/IM adapters, WAL archiving and point-in-time restore, protocol object-store
+  multipart/conditional PUT, zstd/CDC benchmarks, real-endpoint ablations, protocol E2E CI gates,
+  RIF entailment, G8 leaderboards and npm publication remain open.
+
 ## D-N8d corrections (snapshot schedule in-place editing)
 
 - **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` adds
