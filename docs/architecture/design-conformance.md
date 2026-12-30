@@ -13143,6 +13143,75 @@ document faces over committed ontology records, with an `ontology` startup block
   not replicated, there is no cross-process or cross-node run lock with lease heartbeats, and
   running-state recovery after a crash is not persisted.
 
+## D-N12m corrections (cross-node unified causal watermark and hybrid logical clock)
+
+- **Surface.** `packages/node/src/http/cluster-clock.ts` exports `CLUSTER_CLOCK_FILE`
+  (`cluster-clock.json`), `CLUSTER_CLOCK_SCHEMA` (1), `CLUSTER_WATERMARK_FILE`
+  (`cluster-watermark.json`), `CLUSTER_WATERMARK_SCHEMA` (1), `CLUSTER_CLOCK_NODE_ID_PATTERN`,
+  `CLUSTER_CLOCK_STAMP_PATTERN`, `MAX_CLUSTER_CLOCK_COUNTER` (999999), `CLUSTER_CLOCK_OPTION_KEYS`
+  (`nodeId`, `stateFile`, `watermarkStateFile`, `now`), `CLUSTER_CLOCK_OBSERVE_BODY_KEYS`
+  (`clock`), `CLUSTER_WATERMARK_WAIT_BODY_KEYS` (`minStamp`, `timeoutMs`),
+  `DEFAULT_CLUSTER_WATERMARK_WAIT_TIMEOUT_MS` (5000),
+  `MIN_CLUSTER_WATERMARK_WAIT_TIMEOUT_MS` (0), `MAX_CLUSTER_WATERMARK_WAIT_TIMEOUT_MS` (60000),
+  `CLUSTER_WATERMARK_WAIT_POLL_MS` (20), `CLUSTER_WATERMARK_MAX_PEERS` (64),
+  `formatClusterClockStamp`, `parseClusterClockStamp`, `compareClusterClockStamps`,
+  `parseClusterClockOptions`, `parseClusterClockObserveBody`, `parseClusterWatermarkWaitBody`,
+  `ClusterClock`, `CausalWatermark`, and the types `ClusterClockStamp`, `ClusterClockOptions`,
+  `ResolvedClusterClockOptions`, `ClusterClockStoreOptions`, `CausalWatermarkStoreOptions`,
+  `CausalPeerWatermark`, `CausalWatermarkSnapshot`, `CausalWatermarkWaitResult` and
+  `ClusterWatermarkWaitRequest`. `storage-fleet-replication.ts` adds `onRemoteClock` to
+  `STORAGE_FLEET_REPLICATION_OPTION_KEYS`, `StorageFleetReplicationOptions` and
+  `ResolvedStorageFleetReplicationOptions` (a non-function answers
+  `ConfigError('storageFleetReplication.onRemoteClock')`) and an optional `clock` stamp to
+  `STORAGE_FLEET_INGEST_BODY_KEYS` and `StorageFleetIngestRequest`. `server.ts` adds the
+  `clusterClock` server option and four routes: `GET /cluster/clock`,
+  `POST /cluster/clock/observe`, `GET /cluster/watermark` and `POST /cluster/watermark/wait`; with
+  a clock configured it wraps the fleet replicator observer so pulled and pushed stamps feed
+  `CausalWatermark.observePeer` and `ClusterClock.observe` before any user observer runs.
+  `errors.ts` adds `E_CLUSTER_CLOCK_STATE_FAILED` and `E_CLUSTER_WATERMARK_STATE_FAILED` (500,
+  retryable). All new symbols are re-exported from `packages/node/src/index.ts`.
+- **Semantics and boundaries.** Stamps format as `<wallMs>-<counter>-<nodeId>` where `wallMs` is a
+  safe non-negative integer and `counter` is in [0, 999999]; the total order compares wall
+  milliseconds, then counter, then node identifier. `ClusterClock.read()` never ticks; `now()`
+  floors a finite non-negative physical reading (anything else answers 400
+  `E_VALIDATION_FAILED`), adopts a larger physical wall with counter 0, otherwise increments the
+  counter and carries into the wall after the maximum; `observe()` requires a valid stamp and
+  merges without moving backwards (equal walls take the larger counter plus one, a larger remote
+  wall takes the remote counter plus one, a larger local wall takes the local counter plus one,
+  and overflow carries). Every mutation writes the state document atomically (temporary file with
+  mode 0600, then rename) before updating memory; write failures answer 500
+  `E_CLUSTER_CLOCK_STATE_FAILED` and leave memory untouched, and damaged, foreign-node or
+  wrong-schema documents load as an empty state. `CausalWatermark` never lists the local node,
+  ignores observations not newer than the recorded peer stamp, rejects a 65th peer with 400
+  `E_VALIDATION_FAILED`, keeps peers sorted by peer id, and defines `watermark` as the maximum of
+  the local clock and every peer entry. `waitFor` validates the target stamp and an integer
+  timeout in [0, 60000], resolves immediately when already covered, otherwise polls every 20 ms
+  without ticking the clock until covered or expired and reports `{ reached, watermark, waitedMs }`.
+  Without `clusterClock` all four routes answer 404 `E_NOT_FOUND` (`cluster clock is not
+  configured`) and query strings outside the closed sets answer 400. Fleet ingest validates an
+  optional `clock` stamp, and pull observes a peer clock only when an observer is configured;
+  malformed responses, unreachable sources and throwing observers are swallowed so replication
+  outcomes and source health do not change.
+- **Tests.** `cluster-clock.test.ts` reports 12 tests (stamp parsing, formatting and total order;
+  option parsing and config errors; clock progression across wall regressions, counter overflow
+  and invalid physical readings; persistence, restart reload, foreign and damaged documents and
+  write-failure rollback; peer watermark monotonicity, bounds, persistence and reload; `waitFor`
+  immediate, observed and timed-out verdicts; closed body validation; route 404 before
+  configuration; HTTP tick, observe and watermark flow; blocking wait over HTTP; fleet replication
+  observing pulled and pushed clocks across four real nodes; tolerance of malformed clocks and
+  unreachable peers). `storage-fleet-replication.test.ts` still reports 15 tests.
+  `npm run verify` exits 0 with 2092 tests (2091 pass, 1 `psql` skip, 0
+  fail), 196/196 files at or above 95 percent on all four dimensions (151 at 100
+  percent; `cluster-clock.ts` 100/100/100/97.63, `server.ts` 99.22/99.22/100/98.01,
+  `storage-fleet-replication.ts` 100/100/100/98.99), total lines 99.83 / statements
+  99.83 / functions 99.96 / branches 99.35 percent, lint 471 modules clean, layout gate 11
+  packages with zero deviations and docs gate OK.
+- **Honest remaining.** Stamps are advisory ordering metadata: no quorum fencing, lease guard or
+  read-barrier enforcement ties them to writes, snapshots or federation views, and `waitFor` does
+  not integrate with snapshot isolation. Clock and watermark state stay node-local files observed
+  over HTTP rather than records inside replicated fleet state documents, and HLC drift beyond
+  wall-clock skew is bounded only by the physical reading supplied to the clock.
+
 ## D-N12l corrections (abandoned run requeue and run ledger retention compaction)
 
 - **Surface.** `snapshot-schedule-run-ledger.ts` exports
