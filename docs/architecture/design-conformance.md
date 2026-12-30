@@ -13198,6 +13198,41 @@ document faces over committed ontology records, with an `ontology` startup block
   lines 99.83 / statements 99.83 / functions 99.96 / branches 99.33 percent, lint 475 modules clean,
   layout gate 11 packages with zero deviations and docs gate OK.
 
+## D-N12s corrections (bidirectional replication with deterministic conflict resolution)
+
+- **Surface.** `packages/node/src/http/cluster-replication.ts` exports the replication state file
+  `cluster-replication.json`, schema 1, the `clusterReplication` option keys (`stateFile`,
+  `capacity`, `conflictCapacity`, `now`), target pattern, key bounds, SHA-256 pattern, conflict id
+  pattern (`c[1-9][0-9]{0,15}`), closed key sets for write bodies, merge bodies, records, list
+  queries and conflict queries, `parseClusterReplicationOptions`,
+  `parseClusterReplicationWriteBody`, `parseClusterReplicationMergeBody`,
+  `parseClusterReplicationListQuery`, `parseClusterReplicationConflictQuery`,
+  `parseClusterReplicationRecord` and `ClusterReplicationLedger` (`write`, `merge`, `list`,
+  `export`, `conflicts`). `server.ts` adds `POST /cluster/replication/records` (201),
+  `GET /cluster/replication/records`, `GET /cluster/replication/export`,
+  `POST /cluster/replication/merge` and `GET /cluster/replication/conflicts`, all gated by
+  `clusterReplication` and requiring `clusterClock`. `errors.ts` adds
+  `E_CLUSTER_REPLICATION_STATE_FAILED` (500, retryable).
+- **Semantics and boundaries.** A local write stamps the entry with a fresh cluster clock tick and
+  records the previous clock reading as its causal floor; a tombstone carries a null digest and
+  zero size. Merging is a join-semilattice keyed by the total version order over stamp, floor and
+  payload: exact duplicates and stale versions leave the winner untouched, a version whose floor
+  covers the other's stamp is a causal overwrite, concurrent identical payloads converge on the
+  newer metadata without a conflict, and concurrent differing payloads record one conflict
+  resolved by the higher stamp (or by payload digest when a corrupted pair reuses one stamp). The
+  resolution signature suppresses duplicate conflict records on replayed merges; every changed
+  merge folds the highest accepted stamp into the local cluster clock. Capacity is 1 to 4096
+  entries (default 256, evicting the oldest stamp first with target and key tie-breaks) and 1 to
+  1024 conflicts (default 128, evicting the lowest conflict id); batches carry at most 512
+  records. State persists atomically (temporary file plus rename) before the in-memory register
+  changes, a failed write answers 500 `E_CLUSTER_REPLICATION_STATE_FAILED` without touching
+  memory, and a missing, damaged or foreign document starts an empty register. The ledger is
+  single-writer per node process; there is no automatic pull scheduler, no Workbench panel and no
+  signed conflict attestation.
+- **Tests.** `packages/node/test/cluster-replication.test.ts` adds 4 tests covering parser
+  contracts, deterministic ledger resolution and eviction, persistence with failure rollback and
+  damaged document matrices, and a two-node HTTP flow with real servers and files.
+
 ## D-N12r corrections (causal session tokens over the cluster clock)
 
 - **Surface.** `packages/node/src/http/cluster-session.ts` exports the session state file
