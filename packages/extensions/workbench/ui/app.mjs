@@ -3843,6 +3843,449 @@ extensionsApprovalsEl.addEventListener('click', (event) => {
   void decideExtensionApproval(approvalId, decision);
 });
 
+const runsRefreshEl = document.querySelector('#runs-refresh');
+const runsStatusEl = document.querySelector('#runs-status');
+const runsErrorEl = document.querySelector('#runs-error');
+const runsMetricsEl = document.querySelector('#runs-metrics');
+const runsBodyEl = document.querySelector('#runs-body');
+const runsBeginFormEl = document.querySelector('#runs-begin-form');
+const runsBeginIdEl = document.querySelector('#runs-begin-id');
+const runsBeginStepsEl = document.querySelector('#runs-begin-steps');
+const runsStepFormEl = document.querySelector('#runs-step-form');
+const runsStepIdEl = document.querySelector('#runs-step-id');
+const runsStepNameEl = document.querySelector('#runs-step-name');
+const runsStepStatusEl = document.querySelector('#runs-step-status');
+const runsStepReasonEl = document.querySelector('#runs-step-reason');
+const runsStepDetailEl = document.querySelector('#runs-step-detail');
+const runsCompleteFormEl = document.querySelector('#runs-complete-form');
+const runsCompleteIdEl = document.querySelector('#runs-complete-id');
+const runsCompleteStatusEl = document.querySelector('#runs-complete-status');
+const runsCompleteReasonEl = document.querySelector('#runs-complete-reason');
+const runsCompleteDetailEl = document.querySelector('#runs-complete-detail');
+const runsReplayFormEl = document.querySelector('#runs-replay-form');
+const runsReplayIdEl = document.querySelector('#runs-replay-id');
+const runsReplayAfterEl = document.querySelector('#runs-replay-after');
+const runsReplayStatusEl = document.querySelector('#runs-replay-status');
+const runsEventsEl = document.querySelector('#runs-events');
+const ledgerStatusEl = document.querySelector('#ledger-status');
+const ledgerBodyEl = document.querySelector('#ledger-body');
+const ledgerHeadFormEl = document.querySelector('#ledger-head-form');
+const ledgerHeadTargetEl = document.querySelector('#ledger-head-target');
+const ledgerHeadKeyEl = document.querySelector('#ledger-head-key');
+const ledgerHeadEl = document.querySelector('#ledger-head');
+const ledgerCommitFormEl = document.querySelector('#ledger-commit-form');
+const ledgerCommitTargetEl = document.querySelector('#ledger-commit-target');
+const ledgerCommitKeyEl = document.querySelector('#ledger-commit-key');
+const ledgerCommitShaEl = document.querySelector('#ledger-commit-sha');
+const ledgerCommitSizeEl = document.querySelector('#ledger-commit-size');
+const ledgerCommitGenerationEl = document.querySelector('#ledger-commit-generation');
+const ledgerCommitCreateEl = document.querySelector('#ledger-commit-create');
+
+function appendTextCell(row, text) {
+  const cell = document.createElement('td');
+  cell.textContent = text;
+  row.append(cell);
+}
+
+function renderEmptyRow(body, columns, message) {
+  const row = document.createElement('tr');
+  const cell = document.createElement('td');
+  cell.colSpan = columns;
+  cell.textContent = message;
+  row.append(cell);
+  body.replaceChildren(row);
+}
+
+async function readResponseBody(response) {
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+function responseError(response, body, fallback) {
+  const code =
+    body !== null && typeof body === 'object' && typeof body.code === 'string'
+      ? body.code
+      : `HTTP ${response.status}`;
+  const detail =
+    body !== null && typeof body === 'object' && typeof body.detail === 'string'
+      ? body.detail
+      : fallback;
+  return new Error(`${code}: ${detail}`);
+}
+
+function renderRunsTable(runs) {
+  if (!Array.isArray(runs) || runs.length === 0) {
+    renderEmptyRow(runsBodyEl, 6, 'No tracked runs.');
+    return;
+  }
+  const rows = runs.map((run) => {
+    const row = document.createElement('tr');
+    const steps = Array.isArray(run.steps) ? run.steps : [];
+    const done = steps.filter((step) => step.status === 'succeeded').length;
+    appendTextCell(row, String(run.runId));
+    appendTextCell(row, String(run.status));
+    appendTextCell(row, run.reason === null ? '-' : String(run.reason));
+    appendTextCell(row, `${done}/${steps.length} done`);
+    appendTextCell(row, String(run.startedAt));
+    appendTextCell(row, run.finishedAt === null ? '-' : String(run.finishedAt));
+    return row;
+  });
+  runsBodyEl.replaceChildren(...rows);
+}
+
+function renderLedgerTable(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    renderEmptyRow(ledgerBodyEl, 6, 'No object writes tracked.');
+    return;
+  }
+  const rows = entries.map((entry) => {
+    const row = document.createElement('tr');
+    appendTextCell(row, String(entry.target));
+    appendTextCell(row, String(entry.key));
+    appendTextCell(row, String(entry.generation));
+    appendTextCell(row, String(entry.size));
+    appendTextCell(row, String(entry.etag));
+    appendTextCell(row, String(entry.updatedAt));
+    return row;
+  });
+  ledgerBodyEl.replaceChildren(...rows);
+}
+
+function renderRunEvents(events) {
+  if (!Array.isArray(events) || events.length === 0) {
+    const item = document.createElement('li');
+    item.textContent = 'No run events.';
+    runsEventsEl.replaceChildren(item);
+    return;
+  }
+  const items = events.map((event) => {
+    const item = document.createElement('li');
+    const step = event.step === null ? '-' : String(event.step);
+    const status = event.stepStatus ?? event.runStatus ?? '-';
+    const reason = event.reason === null ? '-' : String(event.reason);
+    item.textContent = `${String(event.seq)} | ${String(event.type)} | ${step} | ${String(status)} | ${reason}`;
+    return item;
+  });
+  runsEventsEl.replaceChildren(...items);
+}
+
+function runMetricsLabel(metrics) {
+  if (metrics === null || typeof metrics !== 'object') {
+    return 'Run metrics: unavailable.';
+  }
+  const runs = metrics.runs ?? {};
+  const steps = metrics.steps ?? {};
+  return `Run metrics: ${metrics.events ?? 0} events; runs running ${runs.running ?? 0}, succeeded ${runs.succeeded ?? 0}, failed ${runs.failed ?? 0}, cancelled ${runs.cancelled ?? 0}; steps pending ${steps.pending ?? 0}, running ${steps.running ?? 0}, succeeded ${steps.succeeded ?? 0}, failed ${steps.failed ?? 0}, skipped ${steps.skipped ?? 0}, cancelled ${steps.cancelled ?? 0}.`;
+}
+
+async function loadRuns() {
+  const tenant = tenantEl.value.trim() || 'default';
+  const headers = { 'x-nova-tenant': tenant };
+  runsErrorEl.hidden = true;
+  runsErrorEl.textContent = '';
+  runsStatusEl.dataset.state = 'loading';
+  runsStatusEl.textContent = 'Loading runs...';
+  ledgerStatusEl.dataset.state = 'loading';
+  ledgerStatusEl.textContent = 'Loading ledger...';
+  try {
+    const [runsResponse, metricsResponse, ledgerResponse] = await Promise.all([
+      fetch('/snapshots/runs/progress', { headers }),
+      fetch('/snapshots/runs/progress/metrics', { headers }),
+      fetch('/storage/object-ledger?limit=50', { headers }),
+    ]);
+    const [runsBody, metricsBody, ledgerBody] = await Promise.all([
+      readResponseBody(runsResponse),
+      readResponseBody(metricsResponse),
+      readResponseBody(ledgerResponse),
+    ]);
+    if (runsResponse.status === 404 && runsBody?.detail === 'run progress is not configured') {
+      renderRunsTable([]);
+      runsMetricsEl.textContent = 'Run metrics: unavailable.';
+      runsStatusEl.dataset.state = 'idle';
+      runsStatusEl.textContent = 'Run progress is not configured.';
+    } else if (!runsResponse.ok) {
+      throw responseError(runsResponse, runsBody, `run list failed with HTTP ${runsResponse.status}`);
+    } else {
+      const results = runsBody?.results ?? {};
+      renderRunsTable(results.runs);
+      runsStatusEl.dataset.state = 'ready';
+      runsStatusEl.textContent = `Runs observed: ${results.total ?? 0} tracked.`;
+    }
+    if (metricsResponse.ok) {
+      runsMetricsEl.textContent = runMetricsLabel(metricsBody?.results ?? null);
+    } else {
+      runsMetricsEl.textContent = 'Run metrics: unavailable.';
+    }
+    if (
+      ledgerResponse.status === 404 &&
+      ledgerBody?.detail === 'storage write ledger is not configured'
+    ) {
+      renderLedgerTable([]);
+      ledgerStatusEl.dataset.state = 'idle';
+      ledgerStatusEl.textContent = 'Object write ledger is not configured.';
+    } else if (!ledgerResponse.ok) {
+      throw responseError(ledgerResponse, ledgerBody, `ledger list failed with HTTP ${ledgerResponse.status}`);
+    } else {
+      const results = ledgerBody?.results ?? {};
+      renderLedgerTable(results.entries);
+      ledgerStatusEl.dataset.state = 'ready';
+      ledgerStatusEl.textContent = `Ledger observed: ${results.total ?? 0} object(s).`;
+    }
+  } catch (error) {
+    runsStatusEl.dataset.state = 'error';
+    runsStatusEl.textContent = 'Runs observation failed.';
+    runsErrorEl.hidden = false;
+    runsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+function reportRunsError(error) {
+  runsStatusEl.dataset.state = 'error';
+  runsStatusEl.textContent = 'Run action failed.';
+  runsErrorEl.hidden = false;
+  runsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+}
+
+function reportLedgerError(error) {
+  ledgerStatusEl.dataset.state = 'error';
+  ledgerStatusEl.textContent = 'Ledger action failed.';
+  runsErrorEl.hidden = false;
+  runsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+}
+
+async function postJsonResults(path, body, tenant) {
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-nova-tenant': tenant },
+    body: JSON.stringify(body),
+  });
+  const payload = await readResponseBody(response);
+  if (!response.ok) {
+    throw responseError(response, payload, `request failed with HTTP ${response.status}`);
+  }
+  return payload?.results ?? {};
+}
+
+function stepReasonValue(select) {
+  return select.value === '' ? null : select.value;
+}
+
+function stepDetailValue(input) {
+  const trimmed = input.value.trim();
+  return trimmed === '' ? null : trimmed;
+}
+
+async function handleRunBegin(event) {
+  event.preventDefault();
+  const tenant = tenantEl.value.trim() || 'default';
+  const runId = runsBeginIdEl.value.trim();
+  const steps = runsBeginStepsEl.value
+    .split(',')
+    .map((step) => step.trim())
+    .filter((step) => step.length > 0);
+  runsErrorEl.hidden = true;
+  try {
+    if (runId.length === 0 || steps.length === 0) {
+      throw new Error('Run id and at least one step are required.');
+    }
+    await postJsonResults('/snapshots/runs/progress', { runId, steps }, tenant);
+    await loadRuns();
+    runsStatusEl.dataset.state = 'ready';
+    runsStatusEl.textContent = `Run ${runId} started.`;
+  } catch (error) {
+    reportRunsError(error);
+  }
+}
+
+async function handleRunStep(event) {
+  event.preventDefault();
+  const tenant = tenantEl.value.trim() || 'default';
+  const runId = runsStepIdEl.value.trim();
+  const step = runsStepNameEl.value.trim();
+  const status = runsStepStatusEl.value;
+  runsErrorEl.hidden = true;
+  try {
+    if (runId.length === 0 || step.length === 0) {
+      throw new Error('Run id and step are required.');
+    }
+    await postJsonResults(
+      `/snapshots/runs/progress/${encodeURIComponent(runId)}/steps`,
+      {
+        step,
+        status,
+        reason: stepReasonValue(runsStepReasonEl),
+        detail: stepDetailValue(runsStepDetailEl),
+      },
+      tenant,
+    );
+    await loadRuns();
+    runsStatusEl.dataset.state = 'ready';
+    runsStatusEl.textContent = `Step ${step} recorded as ${status}.`;
+  } catch (error) {
+    reportRunsError(error);
+  }
+}
+
+async function handleRunComplete(event) {
+  event.preventDefault();
+  const tenant = tenantEl.value.trim() || 'default';
+  const runId = runsCompleteIdEl.value.trim();
+  const status = runsCompleteStatusEl.value;
+  runsErrorEl.hidden = true;
+  try {
+    if (runId.length === 0) {
+      throw new Error('Run id is required.');
+    }
+    await postJsonResults(
+      `/snapshots/runs/progress/${encodeURIComponent(runId)}/complete`,
+      {
+        status,
+        reason: stepReasonValue(runsCompleteReasonEl),
+        detail: stepDetailValue(runsCompleteDetailEl),
+      },
+      tenant,
+    );
+    await loadRuns();
+    runsStatusEl.dataset.state = 'ready';
+    runsStatusEl.textContent = `Run ${runId} completed.`;
+  } catch (error) {
+    reportRunsError(error);
+  }
+}
+
+async function handleRunReplay(event) {
+  event.preventDefault();
+  const tenant = tenantEl.value.trim() || 'default';
+  const runId = runsReplayIdEl.value.trim();
+  const afterText = runsReplayAfterEl.value.trim();
+  runsErrorEl.hidden = true;
+  try {
+    if (runId.length === 0) {
+      throw new Error('Run id is required.');
+    }
+    if (!/^[0-9]+$/.test(afterText)) {
+      throw new Error('After sequence must be a non-negative integer.');
+    }
+    const response = await fetch(
+      `/snapshots/runs/progress/${encodeURIComponent(runId)}?afterSeq=${afterText}`,
+      { headers: { 'x-nova-tenant': tenant } },
+    );
+    const payload = await readResponseBody(response);
+    if (!response.ok) {
+      throw responseError(response, payload, `replay failed with HTTP ${response.status}`);
+    }
+    const results = payload?.results ?? {};
+    const events = results.events ?? [];
+    renderRunEvents(events);
+    runsReplayStatusEl.textContent = `Run ${runId}: ${events.length} event(s) after seq ${afterText}.`;
+  } catch (error) {
+    reportRunsError(error);
+  }
+}
+
+async function handleLedgerHead(event) {
+  event.preventDefault();
+  const tenant = tenantEl.value.trim() || 'default';
+  const target = ledgerHeadTargetEl.value.trim();
+  const key = ledgerHeadKeyEl.value.trim();
+  runsErrorEl.hidden = true;
+  try {
+    if (target.length === 0 || key.length === 0) {
+      throw new Error('Target and key are required.');
+    }
+    const response = await fetch(
+      `/storage/object-ledger/head?target=${encodeURIComponent(target)}&key=${encodeURIComponent(key)}`,
+      { headers: { 'x-nova-tenant': tenant } },
+    );
+    const payload = await readResponseBody(response);
+    if (!response.ok) {
+      throw responseError(response, payload, `object lookup failed with HTTP ${response.status}`);
+    }
+    const entry = payload?.results?.entry ?? null;
+    if (entry === null) {
+      ledgerHeadEl.textContent = `Object ${target}/${key} is not tracked.`;
+    } else {
+      ledgerHeadEl.textContent = `Object ${target}/${key}: generation ${entry.generation}, size ${entry.size}, etag ${entry.etag}, updated ${entry.updatedAt}.`;
+    }
+    ledgerStatusEl.dataset.state = 'ready';
+    ledgerStatusEl.textContent = 'Object lookup completed.';
+  } catch (error) {
+    reportLedgerError(error);
+  }
+}
+
+async function handleLedgerCommit(event) {
+  event.preventDefault();
+  const tenant = tenantEl.value.trim() || 'default';
+  const target = ledgerCommitTargetEl.value.trim();
+  const key = ledgerCommitKeyEl.value.trim();
+  const sha256 = ledgerCommitShaEl.value.trim();
+  const sizeText = ledgerCommitSizeEl.value.trim();
+  const generationText = ledgerCommitGenerationEl.value.trim();
+  const createOnly = ledgerCommitCreateEl.checked;
+  runsErrorEl.hidden = true;
+  try {
+    if (target.length === 0 || key.length === 0 || sha256.length === 0) {
+      throw new Error('Target, key and SHA-256 are required.');
+    }
+    if (!/^[0-9]+$/.test(sizeText)) {
+      throw new Error('Size must be a non-negative integer.');
+    }
+    if (createOnly && generationText.length > 0) {
+      throw new Error('Cannot combine create-only with an expected generation.');
+    }
+    const operation = { target, key, sha256, size: Number(sizeText) };
+    if (createOnly) {
+      operation.ifNoneMatch = true;
+    } else if (generationText.length > 0) {
+      if (!/^[0-9]+$/.test(generationText)) {
+        throw new Error('Expected generation must be a non-negative integer.');
+      }
+      operation.expectedGeneration = Number(generationText);
+    }
+    const results = await postJsonResults(
+      '/storage/object-ledger/commit',
+      { ops: [operation] },
+      tenant,
+    );
+    const committed = Array.isArray(results.committed) ? results.committed : [];
+    const first = committed[0] ?? null;
+    await loadRuns();
+    ledgerStatusEl.dataset.state = 'ready';
+    ledgerStatusEl.textContent = `Committed ${committed.length} object(s); ledger holds ${results.entries ?? 0}.`;
+    if (first !== null) {
+      ledgerHeadEl.textContent = `Object ${target}/${key}: generation ${first.generation}, size ${first.size}, etag ${first.etag}, updated ${first.updatedAt}.`;
+    }
+  } catch (error) {
+    reportLedgerError(error);
+  }
+}
+
+runsRefreshEl.addEventListener('click', () => {
+  void loadRuns();
+});
+runsBeginFormEl.addEventListener('submit', (event) => {
+  void handleRunBegin(event);
+});
+runsStepFormEl.addEventListener('submit', (event) => {
+  void handleRunStep(event);
+});
+runsCompleteFormEl.addEventListener('submit', (event) => {
+  void handleRunComplete(event);
+});
+runsReplayFormEl.addEventListener('submit', (event) => {
+  void handleRunReplay(event);
+});
+ledgerHeadFormEl.addEventListener('submit', (event) => {
+  void handleLedgerHead(event);
+});
+ledgerCommitFormEl.addEventListener('submit', (event) => {
+  void handleLedgerCommit(event);
+});
+
 loadManifest()
   .then(() => {
     document.documentElement.dataset.workbench = 'ready';
@@ -3857,3 +4300,4 @@ renderStorageActivity();
 void loadStorage();
 void loadStorageActivityMetrics();
 void loadExtensions();
+void loadRuns();

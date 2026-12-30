@@ -299,6 +299,186 @@
         <p id="storage-live-status" role="status" aria-live="polite" data-state="idle">Activity stream: idle.</p>
         <ol id="storage-activity" class="storage-activity" aria-labelledby="storage-activity-heading"></ol>
       </section>
+      <section aria-labelledby="runs-heading" id="runs-section">
+        <h2 id="runs-heading">Runs and object writes</h2>
+        <p class="lede">Start and advance run progress journals, replay their events, and inspect or commit object write ledger entries.</p>
+        <button id="runs-refresh" type="button">Refresh runs</button>
+        <p id="runs-status" role="status" aria-live="polite" data-state="idle">Runs not loaded.</p>
+        <div id="runs-error" role="alert" hidden></div>
+        <p id="runs-metrics" class="extensions-summary" role="status" aria-live="polite">Run metrics: unavailable.</p>
+        <div class="table-wrap" role="region" aria-label="Tracked runs" tabindex="0">
+          <table id="runs-table" aria-labelledby="runs-heading">
+            <thead>
+              <tr>
+                <th scope="col">Run</th>
+                <th scope="col">Status</th>
+                <th scope="col">Reason</th>
+                <th scope="col">Steps</th>
+                <th scope="col">Started</th>
+                <th scope="col">Finished</th>
+              </tr>
+            </thead>
+            <tbody id="runs-body"></tbody>
+          </table>
+        </div>
+        <form id="runs-begin-form" class="extensions-action-form" aria-labelledby="runs-begin-heading" novalidate>
+          <h3 id="runs-begin-heading">Start run</h3>
+          <div class="field">
+            <label for="runs-begin-id">Run id</label>
+            <input id="runs-begin-id" name="runId" type="text" spellcheck="false" placeholder="build-1">
+          </div>
+          <div class="field">
+            <label for="runs-begin-steps">Steps (comma-separated)</label>
+            <input id="runs-begin-steps" name="steps" type="text" spellcheck="false" placeholder="extract, load">
+          </div>
+          <button id="runs-begin-submit" type="submit">Start run</button>
+        </form>
+        <form id="runs-step-form" class="extensions-action-form" aria-labelledby="runs-step-heading" novalidate>
+          <h3 id="runs-step-heading">Update step</h3>
+          <div class="field">
+            <label for="runs-step-id">Run id</label>
+            <input id="runs-step-id" name="runId" type="text" spellcheck="false" placeholder="build-1">
+          </div>
+          <div class="field">
+            <label for="runs-step-name">Step</label>
+            <input id="runs-step-name" name="step" type="text" spellcheck="false" placeholder="extract">
+          </div>
+          <div class="field">
+            <label for="runs-step-status">Status</label>
+            <select id="runs-step-status" name="status">
+              <option value="running">running</option>
+              <option value="succeeded">succeeded</option>
+              <option value="failed">failed</option>
+              <option value="skipped">skipped</option>
+              <option value="cancelled">cancelled</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="runs-step-reason">Reason (failed or cancelled)</label>
+            <select id="runs-step-reason" name="reason">
+              <option value="">none</option>
+              <option value="timeout">timeout</option>
+              <option value="cancelled">cancelled</option>
+              <option value="lease-lost">lease-lost</option>
+              <option value="backend-error">backend-error</option>
+              <option value="validation-error">validation-error</option>
+              <option value="precondition-failed">precondition-failed</option>
+              <option value="not-found">not-found</option>
+              <option value="unknown">unknown</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="runs-step-detail">Detail (optional)</label>
+            <input id="runs-step-detail" name="detail" type="text" maxlength="240" spellcheck="false">
+          </div>
+          <button id="runs-step-submit" type="submit">Update step</button>
+        </form>
+        <form id="runs-complete-form" class="extensions-action-form" aria-labelledby="runs-complete-heading" novalidate>
+          <h3 id="runs-complete-heading">Complete run</h3>
+          <div class="field">
+            <label for="runs-complete-id">Run id</label>
+            <input id="runs-complete-id" name="runId" type="text" spellcheck="false" placeholder="build-1">
+          </div>
+          <div class="field">
+            <label for="runs-complete-status">Status</label>
+            <select id="runs-complete-status" name="status">
+              <option value="succeeded">succeeded</option>
+              <option value="failed">failed</option>
+              <option value="cancelled">cancelled</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="runs-complete-reason">Reason (failed or cancelled)</label>
+            <select id="runs-complete-reason" name="reason">
+              <option value="">none</option>
+              <option value="timeout">timeout</option>
+              <option value="cancelled">cancelled</option>
+              <option value="lease-lost">lease-lost</option>
+              <option value="backend-error">backend-error</option>
+              <option value="validation-error">validation-error</option>
+              <option value="precondition-failed">precondition-failed</option>
+              <option value="not-found">not-found</option>
+              <option value="unknown">unknown</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="runs-complete-detail">Detail (optional)</label>
+            <input id="runs-complete-detail" name="detail" type="text" maxlength="240" spellcheck="false">
+          </div>
+          <button id="runs-complete-submit" type="submit">Complete run</button>
+        </form>
+        <form id="runs-replay-form" class="extensions-action-form" aria-labelledby="runs-replay-heading" novalidate>
+          <h3 id="runs-replay-heading">Replay events</h3>
+          <div class="field">
+            <label for="runs-replay-id">Run id</label>
+            <input id="runs-replay-id" name="runId" type="text" spellcheck="false" placeholder="build-1">
+          </div>
+          <div class="field">
+            <label for="runs-replay-after">After sequence</label>
+            <input id="runs-replay-after" name="afterSeq" type="text" inputmode="numeric" value="0" spellcheck="false">
+          </div>
+          <button id="runs-replay-submit" type="submit">View events</button>
+        </form>
+        <p id="runs-replay-status" role="status" aria-live="polite">No run events loaded.</p>
+        <ol id="runs-events" class="event-list" aria-label="Run progress events"></ol>
+        <h3 id="ledger-heading">Object write ledger</h3>
+        <p id="ledger-status" role="status" aria-live="polite" data-state="idle">Ledger not loaded.</p>
+        <div class="table-wrap" role="region" aria-label="Object write ledger" tabindex="0">
+          <table id="ledger-table" aria-labelledby="ledger-heading">
+            <thead>
+              <tr>
+                <th scope="col">Target</th>
+                <th scope="col">Key</th>
+                <th scope="col">Generation</th>
+                <th scope="col">Size</th>
+                <th scope="col">ETag</th>
+                <th scope="col">Updated</th>
+              </tr>
+            </thead>
+            <tbody id="ledger-body"></tbody>
+          </table>
+        </div>
+        <form id="ledger-head-form" class="extensions-action-form" aria-labelledby="ledger-head-title" novalidate>
+          <h4 id="ledger-head-title">Look up object</h4>
+          <div class="field">
+            <label for="ledger-head-target">Target</label>
+            <input id="ledger-head-target" name="target" type="text" spellcheck="false" placeholder="b1">
+          </div>
+          <div class="field">
+            <label for="ledger-head-key">Key</label>
+            <input id="ledger-head-key" name="key" type="text" spellcheck="false" placeholder="obj">
+          </div>
+          <button id="ledger-head-submit" type="submit">Look up object</button>
+        </form>
+        <p id="ledger-head" role="status" aria-live="polite">No object looked up.</p>
+        <form id="ledger-commit-form" class="extensions-action-form" aria-labelledby="ledger-commit-title" novalidate>
+          <h4 id="ledger-commit-title">Commit object write</h4>
+          <div class="field">
+            <label for="ledger-commit-target">Target</label>
+            <input id="ledger-commit-target" name="target" type="text" spellcheck="false" placeholder="b1">
+          </div>
+          <div class="field">
+            <label for="ledger-commit-key">Key</label>
+            <input id="ledger-commit-key" name="key" type="text" spellcheck="false" placeholder="obj">
+          </div>
+          <div class="field">
+            <label for="ledger-commit-sha">SHA-256</label>
+            <input id="ledger-commit-sha" name="sha256" type="text" spellcheck="false" placeholder="64 hex digits">
+          </div>
+          <div class="field">
+            <label for="ledger-commit-size">Size (bytes)</label>
+            <input id="ledger-commit-size" name="size" type="text" inputmode="numeric" value="0" spellcheck="false">
+          </div>
+          <div class="field">
+            <label for="ledger-commit-generation">Expected generation (optional)</label>
+            <input id="ledger-commit-generation" name="expectedGeneration" type="text" inputmode="numeric" spellcheck="false" placeholder="any">
+          </div>
+          <label class="checkbox" for="ledger-commit-create">
+            <input id="ledger-commit-create" name="ifNoneMatch" type="checkbox"> Create only when absent
+          </label>
+          <button id="ledger-commit-submit" type="submit">Commit object</button>
+        </form>
+      </section>
       <section aria-labelledby="extensions-heading" id="extensions-section">
         <h2 id="extensions-heading">Extensions</h2>
         <p class="lede">Observe extension lifecycle states, approvals, rollouts and upgrade leases on this node.</p>

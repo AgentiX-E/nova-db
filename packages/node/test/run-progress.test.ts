@@ -778,6 +778,32 @@ test('run progress journal tracks transitions, typed reasons and replay events',
   assert.equal(metrics.failures['backend-error'], 0);
   assert.equal(metrics.events, 12);
 
+  const listed = journal.list();
+  assert.deepEqual(
+    listed.map((run) => [run.runId, run.status]),
+    [
+      ['run-2', 'succeeded'],
+      ['run-1', 'failed'],
+    ],
+  );
+  assert.equal(Object.isFrozen(listed), true);
+  assert.equal(Object.isFrozen(listed[0]), true);
+  const tied = new RunProgressJournal({ now: () => BASE_MS });
+  tied.begin({ runId: 'alpha', steps: ['a'] });
+  tied.begin({ runId: 'beta', steps: ['b'] });
+  tied.begin({ runId: 'gamma', steps: ['c'] });
+  assert.deepEqual(
+    tied.list().map((run) => run.runId),
+    ['gamma', 'beta', 'alpha'],
+  );
+  const reverseTied = new RunProgressJournal({ now: () => BASE_MS });
+  reverseTied.begin({ runId: 'zulu', steps: ['a'] });
+  reverseTied.begin({ runId: 'alpha', steps: ['b'] });
+  assert.deepEqual(
+    reverseTied.list().map((run) => run.runId),
+    ['zulu', 'alpha'],
+  );
+
   // Non-finite clocks are rejected before any change is made.
   assertValidation(
     () => journal.begin({ runId: 'clock-run', steps: ['a'] }, Number.NaN),
@@ -1121,6 +1147,7 @@ test('run progress HTTP routes begin, advance, complete, replay and export metri
       ['POST', '/snapshots/runs/progress', { runId: 'r1', steps: ['a'] }],
       ['POST', '/snapshots/runs/progress/r1/steps', { step: 'a', status: 'running' }],
       ['POST', '/snapshots/runs/progress/r1/complete', { status: 'succeeded' }],
+      ['GET', '/snapshots/runs/progress', undefined],
       ['GET', '/snapshots/runs/progress/r1', undefined],
       ['GET', '/snapshots/runs/progress/metrics', undefined],
     ] as const) {
@@ -1181,6 +1208,17 @@ test('run progress HTTP routes begin, advance, complete, replay and export metri
     const metrics = metricsJson.json!['results'] as Record<string, unknown>;
     assert.deepEqual(metrics['runs'], { running: 0, succeeded: 1, failed: 0, cancelled: 0 });
     assert.equal(metrics['events'], 4);
+    const listedRuns = await call(configured.base, 'GET', '/snapshots/runs/progress');
+    assert.equal(listedRuns.status, 200, JSON.stringify(listedRuns.json));
+    const listResults = listedRuns.json!['results'] as Record<string, unknown>;
+    assert.equal(listResults['total'], 1);
+    assert.deepEqual(
+      (listResults['runs'] as Array<Record<string, unknown>>).map((run) => [
+        run['runId'],
+        run['status'],
+      ]),
+      [['r1', 'succeeded']],
+    );
     const metricsProm = await call(
       configured.base,
       'GET',

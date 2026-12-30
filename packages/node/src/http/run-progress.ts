@@ -1126,6 +1126,22 @@ export class RunProgressJournal {
     });
   }
 
+  /**
+   * List every retained run without per-run events, newest first by
+   * `startedAt` and then `runId`.
+   */
+  list(): readonly RunProgressRun[] {
+    const runs = this.#currentState()
+      .runs.slice()
+      .sort((left, right) => {
+        if (left.startedAt !== right.startedAt) {
+          return left.startedAt < right.startedAt ? 1 : -1;
+        }
+        return left.runId < right.runId ? 1 : -1;
+      });
+    return Object.freeze(runs.map(viewOf));
+  }
+
   #currentState(): RunProgressState {
     const file = this.#file;
     if (file === null) return this.#memory;
