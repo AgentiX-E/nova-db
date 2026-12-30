@@ -246,6 +246,31 @@ import {
   type ClusterClockOptions,
 } from './cluster-clock.ts';
 import {
+  STORAGE_WRITE_LEDGER_FILE,
+  STORAGE_WRITE_LEDGER_LIST_QUERY_KEYS,
+  STORAGE_WRITE_LEDGER_HEAD_QUERY_KEYS,
+  ObjectWriteLedger,
+  parseStorageWriteLedgerOptions,
+  parseStorageWriteLedgerListQuery,
+  parseStorageWriteLedgerHeadQuery,
+  parseStorageWriteCommitBody,
+  type StorageWriteLedgerOptions,
+} from './storage-write-ledger.ts';
+import {
+  RUN_PROGRESS_FILE,
+  RUN_PROGRESS_ID_PATTERN,
+  RUN_PROGRESS_QUERY_KEYS,
+  RunProgressJournal,
+  formatRunProgressMetricsPrometheus,
+  parseRunProgressOptions,
+  parseRunProgressBeginBody,
+  parseRunProgressStepBody,
+  parseRunProgressCompleteBody,
+  parseRunProgressQuery,
+  parseRunProgressMetricsQuery,
+  type RunProgressOptions,
+} from './run-progress.ts';
+import {
   STORAGE_FLEET_ACTIVITY_QUERY_KEYS,
   STORAGE_FLEET_JOBS_QUERY_KEYS,
   STORAGE_FLEET_REPLICATION_FILE,
@@ -1156,6 +1181,30 @@ export interface NovaServerOptions {
    */
   readonly clusterClock?: ClusterClockOptions;
   /**
+   * Cross-process conditional-write ledger for stored objects served by
+   * `GET /storage/object-ledger`, `GET /storage/object-ledger/head` and
+   * `POST /storage/object-ledger/commit`. Each committed write owns a
+   * monotonic per-object generation and content ETag; conditional commits
+   * check `ifMatch`, `ifNoneMatch` and `expectedGeneration` under a
+   * cross-process lock and settle atomically. Optional `stateFile` overrides
+   * the document under `dataDir`; `capacity`, `now`, `lockTimeoutMs` and
+   * `lockStaleMs` tune retention, clock injection and lock timing. Omit this
+   * option to disable the routes (they answer `404`).
+   */
+  readonly storageWriteLedger?: StorageWriteLedgerOptions;
+  /**
+   * Durable step-level run progress journal served by
+   * `POST /snapshots/runs/progress`, `POST /snapshots/runs/progress/:runId/steps`,
+   * `POST /snapshots/runs/progress/:runId/complete`,
+   * `GET /snapshots/runs/progress/:runId` and
+   * `GET /snapshots/runs/progress/metrics`. Every transition records a typed
+   * reason and a globally sequenced event for incremental replay. Optional
+   * `stateFile` overrides the document under `dataDir`; `capacity`, `now`,
+   * `lockTimeoutMs` and `lockStaleMs` tune retention, clock injection and lock
+   * timing. Omit this option to disable the routes (they answer `404`).
+   */
+  readonly runProgress?: RunProgressOptions;
+  /**
    * Human-in-the-loop approval gates for destructive snapshot operations.
    * `operations` names which of `restore`, `delete` and `recycle` open a
    * pending approval record and answer `202` instead of executing
@@ -1459,6 +1508,30 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
               }),
         });
   const snapshotApprovals = parseSnapshotApprovalsOptions(options.snapshotApprovals);
+  const storageWriteLedgerOptions = parseStorageWriteLedgerOptions(options.storageWriteLedger);
+  const objectWriteLedger =
+    storageWriteLedgerOptions === null
+      ? null
+      : new ObjectWriteLedger({
+          file:
+            storageWriteLedgerOptions.stateFile ??
+            join(config.dataDir, STORAGE_WRITE_LEDGER_FILE),
+          capacity: storageWriteLedgerOptions.capacity,
+          ...(storageWriteLedgerOptions.now === null ? {} : { now: storageWriteLedgerOptions.now }),
+          lockTimeoutMs: storageWriteLedgerOptions.lockTimeoutMs,
+          lockStaleMs: storageWriteLedgerOptions.lockStaleMs,
+        });
+  const runProgressOptions = parseRunProgressOptions(options.runProgress);
+  const runProgress =
+    runProgressOptions === null
+      ? null
+      : new RunProgressJournal({
+          file: runProgressOptions.stateFile ?? join(config.dataDir, RUN_PROGRESS_FILE),
+          capacity: runProgressOptions.capacity,
+          ...(runProgressOptions.now === null ? {} : { now: runProgressOptions.now }),
+          lockTimeoutMs: runProgressOptions.lockTimeoutMs,
+          lockStaleMs: runProgressOptions.lockStaleMs,
+        });
   const snapshotNow = snapshotSchedules.nowMs;
   const storageEventCapacity =
     options.storageEvents?.capacity ??
@@ -4497,6 +4570,115 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const request = parseClusterWatermarkWaitBody(ctx.body);
     const wait = await watermark.waitFor(request.minStamp, request.timeoutMs);
     return { status: 200, results: { wait }, applied: engine.lsn };
+  });
+
+  const requireObjectWriteLedger = (): ObjectWriteLedger => {
+    if (objectWriteLedger === null) {
+      throw new NovaError('E_NOT_FOUND', 'storage write ledger is not configured');
+    }
+    return objectWriteLedger;
+  };
+
+  router.add('GET', '/storage/object-ledger', (_params, ctx) => {
+    checkQueryKeys(ctx.url, STORAGE_WRITE_LEDGER_LIST_QUERY_KEYS);
+    const ledger = requireObjectWriteLedger();
+    const query = parseStorageWriteLedgerListQuery(ctx.url);
+    const page = ledger.list(query);
+    return {
+      status: 200,
+      results: { entries: page.entries, total: page.total },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('GET', '/storage/object-ledger/head', (_params, ctx) => {
+    checkQueryKeys(ctx.url, STORAGE_WRITE_LEDGER_HEAD_QUERY_KEYS);
+    const ledger = requireObjectWriteLedger();
+    const query = parseStorageWriteLedgerHeadQuery(ctx.url);
+    return {
+      status: 200,
+      results: { entry: ledger.head(query.target, query.key) },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/storage/object-ledger/commit', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const ledger = requireObjectWriteLedger();
+    const operations = parseStorageWriteCommitBody(ctx.body);
+    const outcome = ledger.commit(operations);
+    return {
+      status: 200,
+      results: { committed: outcome.committed, entries: outcome.entries },
+      applied: engine.lsn,
+    };
+  });
+
+  const requireRunProgress = (): RunProgressJournal => {
+    if (runProgress === null) {
+      throw new NovaError('E_NOT_FOUND', 'run progress is not configured');
+    }
+    return runProgress;
+  };
+
+  const requireRunProgressId = (value: string | undefined): string => {
+    if (value === undefined || !RUN_PROGRESS_ID_PATTERN.test(value)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'path runId must be a run identifier');
+    }
+    return value;
+  };
+
+  router.add('GET', '/snapshots/runs/progress/metrics', (_params, ctx) => {
+    const journal = requireRunProgress();
+    const format = parseRunProgressMetricsQuery(ctx.url);
+    const metrics = journal.metrics();
+    if (format === 'prometheus') {
+      return {
+        status: 200,
+        applied: engine.lsn,
+        raw: {
+          status: 200,
+          contentType: 'text/plain; version=0.0.4; charset=utf-8',
+          body: formatRunProgressMetricsPrometheus(metrics),
+        },
+      };
+    }
+    return { status: 200, results: metrics, applied: engine.lsn };
+  });
+
+  router.add('GET', '/snapshots/runs/progress/:runId', (params, ctx) => {
+    checkQueryKeys(ctx.url, RUN_PROGRESS_QUERY_KEYS);
+    const journal = requireRunProgress();
+    const runId = requireRunProgressId(params.runId);
+    const query = parseRunProgressQuery(ctx.url);
+    const snapshot = journal.snapshot(runId, query.afterSeq);
+    if (snapshot === null) {
+      throw new NovaError('E_NOT_FOUND', `run progress ${runId} not found`);
+    }
+    return { status: 200, results: snapshot, applied: engine.lsn };
+  });
+
+  router.add('POST', '/snapshots/runs/progress', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const journal = requireRunProgress();
+    const request = parseRunProgressBeginBody(ctx.body);
+    return { status: 201, results: journal.begin(request), applied: engine.lsn };
+  });
+
+  router.add('POST', '/snapshots/runs/progress/:runId/steps', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const journal = requireRunProgress();
+    const runId = requireRunProgressId(params.runId);
+    const request = parseRunProgressStepBody(ctx.body);
+    return { status: 200, results: journal.updateStep(runId, request), applied: engine.lsn };
+  });
+
+  router.add('POST', '/snapshots/runs/progress/:runId/complete', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const journal = requireRunProgress();
+    const runId = requireRunProgressId(params.runId);
+    const request = parseRunProgressCompleteBody(ctx.body);
+    return { status: 200, results: journal.complete(runId, request), applied: engine.lsn };
   });
 
   router.add('GET', '/snapshots/:id', (params, ctx) => {
