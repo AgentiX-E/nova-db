@@ -16,7 +16,12 @@
  */
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { canonicalJson, isPlainObject } from '../envelope.ts';
-import { ConfigError, NovaError } from '../errors.ts';
+import {
+  ConfigError,
+  NovaError,
+  isNovaErrorCode,
+  isRetryableNovaErrorCode,
+} from '../errors.ts';
 import { isSnapshotLocked } from './storage-snapshot-lock.ts';
 import { SNAPSHOT_ID_PATTERN, type SnapshotCatalog } from './storage-snapshots.ts';
 
@@ -24,10 +29,12 @@ import { SNAPSHOT_ID_PATTERN, type SnapshotCatalog } from './storage-snapshots.t
 export const SNAPSHOT_SCHEDULES_FILE = 'snapshot-schedules.json';
 
 /** Schema version written to the schedule metadata document. */
-export const SNAPSHOT_SCHEDULES_SCHEMA = 10;
+export const SNAPSHOT_SCHEDULES_SCHEMA = 11;
 
 /** Schema versions accepted when loading an existing schedule document. */
-export const SNAPSHOT_SCHEDULES_READABLE_SCHEMAS = Object.freeze([1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const);
+export const SNAPSHOT_SCHEDULES_READABLE_SCHEMAS = Object.freeze([
+  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+] as const);
 
 /** Schedule job identifiers are sequential `j<number>` values. */
 export const SNAPSHOT_SCHEDULE_JOB_ID_PATTERN = /^j[1-9][0-9]{0,11}$/;
@@ -122,6 +129,21 @@ export const MIN_SNAPSHOT_SCHEDULE_RETRY_MAX_DELAY_SECONDS = 1;
 /** Largest accepted maximum delay of the automatic retry backoff, in seconds. */
 export const MAX_SNAPSHOT_SCHEDULE_RETRY_MAX_DELAY_SECONDS = 86_400;
 
+/** Smallest accepted retry jitter percentage. */
+export const MIN_SNAPSHOT_SCHEDULE_RETRY_JITTER_PERCENT = 0;
+
+/** Largest accepted retry jitter percentage (at most half of the base delay). */
+export const MAX_SNAPSHOT_SCHEDULE_RETRY_JITTER_PERCENT = 50;
+
+/** Default retry jitter percentage: deterministic exponential backoff. */
+export const DEFAULT_SNAPSHOT_SCHEDULE_RETRY_JITTER_PERCENT = 0;
+
+/** Largest number of caller-supplied non-retryable error codes per policy. */
+export const MAX_SNAPSHOT_SCHEDULE_NON_RETRYABLE_ERROR_CODES = 32;
+
+/** Pattern of an error code accepted in `nonRetryableErrorCodes`. */
+export const SNAPSHOT_SCHEDULE_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{2,63}$/;
+
 /** Closed key set of a `GET /snapshots/schedules/:id/jobs` query string. */
 export const SNAPSHOT_SCHEDULE_JOBS_QUERY_KEYS = Object.freeze(['limit', 'before'] as const);
 
@@ -195,6 +217,13 @@ const RETRY_POLICY_KEYS: readonly string[] = Object.freeze([
   'baseDelaySeconds',
   'maxDelaySeconds',
 ]);
+const RETRY_POLICY_KEYS_V11: readonly string[] = Object.freeze([
+  'maxRetries',
+  'baseDelaySeconds',
+  'maxDelaySeconds',
+  'jitterPercent',
+  'nonRetryableErrorCodes',
+]);
 const STATE_KEYS_V1: readonly string[] = Object.freeze(['schema', 'nextSequence', 'schedules']);
 const STATE_KEYS_V2: readonly string[] = Object.freeze([
   'schema',
@@ -254,6 +283,10 @@ const JOB_KEYS: readonly string[] = Object.freeze([
   'finishedAt',
   'nextRetryAt',
   'retryCancelledAt',
+]);
+const JOB_KEYS_V11: readonly string[] = Object.freeze([
+  ...JOB_KEYS,
+  'retrySuppressed',
 ]);
 const JOB_STATUSES: readonly string[] = Object.freeze(['captured', 'failed']);
 const SCHEDULE_KEYS_V2: readonly string[] = Object.freeze([
@@ -447,6 +480,12 @@ export interface SnapshotScheduleJob {
    * cancelled.
    */
   readonly retryCancelledAt: string | null;
+  /**
+   * True when the failure was classified as non-retryable at recording time
+   * (by the product error catalog or the schedule's `nonRetryableErrorCodes`),
+   * so no automatic retry was scheduled; manual retry stays available.
+   */
+  readonly retrySuppressed: boolean;
 }
 
 /** Retry policy for automatic backoff retries of failed jobs. */
@@ -457,6 +496,10 @@ export interface SnapshotScheduleRetryPolicy {
   readonly baseDelaySeconds: number;
   /** Cap on the exponential backoff delay in seconds (>= base, <= 86400). */
   readonly maxDelaySeconds: number;
+  /** Maximum additive jitter percentage of the base delay (0..50). */
+  readonly jitterPercent: number;
+  /** Additional error codes whose failures never schedule an automatic retry. */
+  readonly nonRetryableErrorCodes: readonly string[];
 }
 
 /** A schedule paired with a job whose automatic retry is due. */
@@ -588,18 +631,23 @@ export interface SnapshotSchedulesOptions {
   readonly now?: () => number;
   /** Background tick interval in milliseconds, or `null` to disable the timer. */
   readonly autoTickMs?: number | null;
+  /** Random source in `[0, 1)` for retry jitter; defaults to `Math.random`. */
+  readonly random?: () => number;
 }
 
 /** Validated scheduling options with defaults resolved. */
 export interface ResolvedSnapshotSchedulesOptions {
   readonly nowMs: () => number;
   readonly autoTickMs: number | null;
+  readonly random: () => number;
 }
 
 /** Options accepted by `SnapshotScheduleCatalog`. */
 export interface SnapshotScheduleCatalogOptions {
   /** Path of the metadata file; omitted keeps the catalog in memory. */
   readonly file?: string | null;
+  /** Random source in `[0, 1)` for retry jitter; defaults to `Math.random`. */
+  readonly random?: () => number;
 }
 
 /** Snapshot fields needed to evaluate a retention policy. */
@@ -636,6 +684,7 @@ export interface SnapshotScheduleRunResult {
   readonly trigger: SnapshotScheduleJobTrigger;
   readonly retryOf: string | null;
   readonly nextRetryAt: string | null;
+  readonly retrySuppressed: boolean;
 }
 
 interface ParsedScheduleState {
@@ -717,9 +766,12 @@ function parseRetryPolicy(
   raw: unknown,
   path: string,
   fail: (detail: string) => never,
+  schema?: number,
 ): SnapshotScheduleRetryPolicy {
   if (!isPlainObject(raw)) fail(`${path} must be an object`);
-  rejectUnknownFields(raw, RETRY_POLICY_KEYS, path, fail);
+  const persisted = schema !== undefined;
+  const extended = !persisted || schema >= 11;
+  rejectUnknownFields(raw, extended ? RETRY_POLICY_KEYS_V11 : RETRY_POLICY_KEYS, path, fail);
   const maxRetries = raw['maxRetries'];
   if (
     !isIntegerInRange(
@@ -759,25 +811,102 @@ function parseRetryPolicy(
   if (maxDelaySeconds < baseDelaySeconds) {
     fail(`${path}.maxDelaySeconds must not be smaller than baseDelaySeconds`);
   }
-  return Object.freeze({ maxRetries, baseDelaySeconds, maxDelaySeconds });
+  let jitterPercent = DEFAULT_SNAPSHOT_SCHEDULE_RETRY_JITTER_PERCENT;
+  if (extended && schema !== undefined && !('jitterPercent' in raw)) {
+    fail(`${path}.jitterPercent is required by schema ${schema}`);
+  }
+  const rawJitterPercent = raw['jitterPercent'];
+  if (extended && rawJitterPercent !== undefined) {
+    if (
+      !isIntegerInRange(
+        rawJitterPercent,
+        MIN_SNAPSHOT_SCHEDULE_RETRY_JITTER_PERCENT,
+        MAX_SNAPSHOT_SCHEDULE_RETRY_JITTER_PERCENT,
+      )
+    ) {
+      fail(
+        `${path}.jitterPercent must be an integer in [${MIN_SNAPSHOT_SCHEDULE_RETRY_JITTER_PERCENT}, ${MAX_SNAPSHOT_SCHEDULE_RETRY_JITTER_PERCENT}]`,
+      );
+    }
+    jitterPercent = rawJitterPercent;
+  }
+  const nonRetryableErrorCodes: string[] = [];
+  if (extended && schema !== undefined && !('nonRetryableErrorCodes' in raw)) {
+    fail(`${path}.nonRetryableErrorCodes is required by schema ${schema}`);
+  }
+  const rawCodes = raw['nonRetryableErrorCodes'];
+  if (extended && rawCodes !== undefined) {
+    if (!Array.isArray(rawCodes)) {
+      fail(`${path}.nonRetryableErrorCodes must be an array of error codes`);
+    }
+    if (rawCodes.length > MAX_SNAPSHOT_SCHEDULE_NON_RETRYABLE_ERROR_CODES) {
+      fail(
+        `${path}.nonRetryableErrorCodes must contain at most ${MAX_SNAPSHOT_SCHEDULE_NON_RETRYABLE_ERROR_CODES} codes`,
+      );
+    }
+    const seen = new Set<string>();
+    for (const code of rawCodes) {
+      if (typeof code !== 'string' || !SNAPSHOT_SCHEDULE_ERROR_CODE_PATTERN.test(code)) {
+        fail(`${path}.nonRetryableErrorCodes must contain valid error codes`);
+      }
+      if (seen.has(code)) {
+        fail(`${path}.nonRetryableErrorCodes must not contain duplicate codes`);
+      }
+      seen.add(code);
+      nonRetryableErrorCodes.push(code);
+    }
+    nonRetryableErrorCodes.sort();
+  }
+  return Object.freeze({
+    maxRetries,
+    baseDelaySeconds,
+    maxDelaySeconds,
+    jitterPercent,
+    nonRetryableErrorCodes: Object.freeze(nonRetryableErrorCodes),
+  });
 }
 
 /**
  * Exponential backoff delay before the next automatic retry. A failed job at
  * attempt `n` waits `baseDelaySeconds * 2^(n-1)` seconds, capped by
- * `maxDelaySeconds`.
+ * `maxDelaySeconds`, plus a bounded additive jitter of
+ * `jitterPercent` percent of that base delay.
  */
 export function snapshotScheduleRetryDelayMs(
   policy: SnapshotScheduleRetryPolicy,
   attempt: number,
+  jitterSample = 0,
 ): number {
   if (!isIntegerInRange(attempt, 1, MAX_SNAPSHOT_SCHEDULE_JOB_ATTEMPTS)) {
     invalid(
       `schedule retry attempt must be an integer in [1, ${MAX_SNAPSHOT_SCHEDULE_JOB_ATTEMPTS}]`,
     );
   }
+  if (!Number.isFinite(jitterSample) || jitterSample < 0 || jitterSample >= 1) {
+    invalid('schedule retry jitter sample must be a number in [0, 1)');
+  }
   const cap = policy.maxDelaySeconds * 1000;
-  return Math.min(cap, policy.baseDelaySeconds * 1000 * 2 ** (attempt - 1));
+  const base = Math.min(cap, policy.baseDelaySeconds * 1000 * 2 ** (attempt - 1));
+  const jitter = Math.floor((base * policy.jitterPercent * jitterSample) / 100);
+  return Math.min(cap, base + jitter);
+}
+
+/**
+ * Classify one recorded schedule failure. A caller-supplied
+ * `nonRetryableErrorCodes` entry always suppresses retries; otherwise codes
+ * present in the product error catalog follow its `retryable` flag and
+ * unknown or unprefixed failures stay retryable.
+ */
+export function isSnapshotScheduleRetryableFailure(
+  error: string,
+  policy: SnapshotScheduleRetryPolicy | null,
+): boolean {
+  const colon = error.indexOf(':');
+  const code = colon === -1 ? error : error.slice(0, colon);
+  if (!SNAPSHOT_SCHEDULE_ERROR_CODE_PATTERN.test(code)) return true;
+  if (policy !== null && policy.nonRetryableErrorCodes.includes(code)) return false;
+  if (isNovaErrorCode(code)) return isRetryableNovaErrorCode(code);
+  return true;
 }
 
 function sameRetryPolicy(
@@ -789,7 +918,10 @@ function sameRetryPolicy(
   return (
     left.maxRetries === right.maxRetries &&
     left.baseDelaySeconds === right.baseDelaySeconds &&
-    left.maxDelaySeconds === right.maxDelaySeconds
+    left.maxDelaySeconds === right.maxDelaySeconds &&
+    left.jitterPercent === right.jitterPercent &&
+    left.nonRetryableErrorCodes.length === right.nonRetryableErrorCodes.length &&
+    left.nonRetryableErrorCodes.every((code, index) => code === right.nonRetryableErrorCodes[index])
   );
 }
 
@@ -799,14 +931,16 @@ function sameRetryPolicy(
  * policy; pending retries the new policy does not allow, as well as failed
  * jobs that were never pending and never cancelled, are stamped with
  * `retryCancelledAt` at `max(nowMs, finishedAt)` so they stay terminal under
- * any later policy. Already cancelled jobs, retried parents and captured jobs
- * are never revived.
+ * any later policy. Failures classified as non-retryable by the new policy
+ * are marked `retrySuppressed` instead. Already cancelled, suppressed, retried
+ * parent and captured jobs are never revived.
  */
 function retimeScheduleJobsOnPolicyEdit(
   jobs: readonly SnapshotScheduleJob[],
   scheduleId: string,
   policy: SnapshotScheduleRetryPolicy | null,
   nowMs: number,
+  sampleRandom: () => number,
 ): readonly SnapshotScheduleJob[] {
   const retriedParents = new Set<string>();
   for (const job of jobs) {
@@ -814,6 +948,7 @@ function retimeScheduleJobsOnPolicyEdit(
   }
   return jobs.map((job) => {
     if (job.scheduleId !== scheduleId || job.status !== 'failed') return job;
+    if (job.retrySuppressed) return job;
     if (job.nextRetryAt !== null) {
       if (policy === null || job.attempt > policy.maxRetries) {
         return Object.freeze({
@@ -822,14 +957,27 @@ function retimeScheduleJobsOnPolicyEdit(
           retryCancelledAt: new Date(Math.max(nowMs, Date.parse(job.finishedAt))).toISOString(),
         });
       }
+      if (!isSnapshotScheduleRetryableFailure(job.error!, policy)) {
+        return Object.freeze({
+          ...job,
+          nextRetryAt: null,
+          retryCancelledAt: null,
+          retrySuppressed: true,
+        });
+      }
+      const sample = policy.jitterPercent === 0 ? 0 : sampleRandom();
       return Object.freeze({
         ...job,
         nextRetryAt: new Date(
-          Date.parse(job.finishedAt) + snapshotScheduleRetryDelayMs(policy, job.attempt),
+          Date.parse(job.finishedAt) +
+            snapshotScheduleRetryDelayMs(policy, job.attempt, sample),
         ).toISOString(),
       });
     }
     if (job.retryCancelledAt !== null || retriedParents.has(job.jobId)) return job;
+    if (!isSnapshotScheduleRetryableFailure(job.error!, policy)) {
+      return Object.freeze({ ...job, retrySuppressed: true });
+    }
     return Object.freeze({
       ...job,
       retryCancelledAt: new Date(Math.max(nowMs, Date.parse(job.finishedAt))).toISOString(),
@@ -1119,11 +1267,12 @@ export function parseSnapshotSchedulesOptions(value: unknown): ResolvedSnapshotS
     return Object.freeze({
       nowMs: () => Date.now(),
       autoTickMs: DEFAULT_SNAPSHOT_TICK_INTERVAL_MS,
+      random: Math.random,
     });
   }
   if (!isPlainObject(value)) throw new ConfigError('snapshotSchedules', 'must be an object');
   for (const key of Object.keys(value)) {
-    if (key !== 'now' && key !== 'autoTickMs') {
+    if (key !== 'now' && key !== 'autoTickMs' && key !== 'random') {
       throw new ConfigError('snapshotSchedules', `option ${key} is not supported`);
     }
   }
@@ -1134,6 +1283,14 @@ export function parseSnapshotSchedulesOptions(value: unknown): ResolvedSnapshotS
       throw new ConfigError('snapshotSchedules.now', 'must be a function');
     }
     nowMs = rawNow as () => number;
+  }
+  let random: () => number = Math.random;
+  const rawRandom = value['random'];
+  if (rawRandom !== undefined) {
+    if (typeof rawRandom !== 'function') {
+      throw new ConfigError('snapshotSchedules.random', 'must be a function');
+    }
+    random = rawRandom as () => number;
   }
   let autoTickMs: number | null = DEFAULT_SNAPSHOT_TICK_INTERVAL_MS;
   const rawTick = value['autoTickMs'];
@@ -1150,7 +1307,7 @@ export function parseSnapshotSchedulesOptions(value: unknown): ResolvedSnapshotS
     }
     autoTickMs = rawTick;
   }
-  return Object.freeze({ nowMs, autoTickMs });
+  return Object.freeze({ nowMs, autoTickMs, random });
 }
 
 /**
@@ -1271,7 +1428,12 @@ function parsePersistedSchedule(
     }
     const rawRetryPolicy = raw['retryPolicy'];
     if (rawRetryPolicy !== null) {
-      retryPolicy = parseRetryPolicy(rawRetryPolicy, `${path}.retryPolicy`, stateCorrupt);
+      retryPolicy = parseRetryPolicy(
+        rawRetryPolicy,
+        `${path}.retryPolicy`,
+        stateCorrupt,
+        schema,
+      );
     }
   }
   const createdAt = raw['createdAt'];
@@ -1466,7 +1628,13 @@ function parsePersistedJob(
   if (!isPlainObject(raw)) stateCorrupt(`${path} must be an object`);
   rejectUnknownFields(
     raw,
-    schema >= 4 ? JOB_KEYS : schema >= 3 ? JOB_KEYS_V3 : JOB_KEYS_V2,
+    schema >= 11
+      ? JOB_KEYS_V11
+      : schema >= 4
+        ? JOB_KEYS
+        : schema >= 3
+          ? JOB_KEYS_V3
+          : JOB_KEYS_V2,
     path,
     stateCorrupt,
   );
@@ -1583,6 +1751,16 @@ function parsePersistedJob(
       retryCancelledAt = rawCancelledAt;
     }
   }
+  let retrySuppressed = false;
+  if (schema >= 11) {
+    if (!('retrySuppressed' in raw)) {
+      stateCorrupt(`${path}.retrySuppressed is required by schema ${schema}`);
+    }
+    if (typeof raw['retrySuppressed'] !== 'boolean') {
+      stateCorrupt(`${path}.retrySuppressed must be a boolean`);
+    }
+    retrySuppressed = raw['retrySuppressed'];
+  }
   if (retryCancelledAt !== null) {
     if (status !== 'failed') {
       stateCorrupt(`${path} job with a cancelled retry must be failed`);
@@ -1590,8 +1768,19 @@ function parsePersistedJob(
     if (nextRetryAt !== null) {
       stateCorrupt(`${path} job with a cancelled retry must not keep a pending retry`);
     }
+    if (retrySuppressed) {
+      stateCorrupt(`${path} job cannot be both cancelled and non-retryable`);
+    }
     if (Date.parse(retryCancelledAt) < Date.parse(finishedAt)) {
       stateCorrupt(`${path}.retryCancelledAt must not precede finishedAt`);
+    }
+  }
+  if (retrySuppressed) {
+    if (status !== 'failed') {
+      stateCorrupt(`${path} non-retryable job must be failed`);
+    }
+    if (nextRetryAt !== null) {
+      stateCorrupt(`${path} non-retryable job must not keep a pending retry`);
     }
   }
   return Object.freeze({
@@ -1609,6 +1798,7 @@ function parsePersistedJob(
     finishedAt,
     nextRetryAt,
     retryCancelledAt,
+    retrySuppressed,
   });
 }
 
@@ -1723,14 +1913,18 @@ function parseScheduleStateDocument(raw: unknown): ParsedScheduleState {
         if (retriedParents.has(job.jobId)) {
           stateCorrupt(`schedule job ${job.jobId} already retried cannot keep a pending retry`);
         }
-        const expected = new Date(
-          Date.parse(job.finishedAt) + snapshotScheduleRetryDelayMs(policy, job.attempt),
-        ).toISOString();
-        if (job.nextRetryAt !== expected) {
+        const baseDelayMs = snapshotScheduleRetryDelayMs(policy, job.attempt);
+        const maxDelayMs = Math.min(
+          policy.maxDelaySeconds * 1000,
+          baseDelayMs + Math.floor((baseDelayMs * policy.jitterPercent) / 100),
+        );
+        const actualDelayMs = Date.parse(job.nextRetryAt) - Date.parse(job.finishedAt);
+        if (actualDelayMs < baseDelayMs || actualDelayMs > maxDelayMs) {
           stateCorrupt(`schedule job ${job.jobId} nextRetryAt does not match the retry backoff`);
         }
       } else if (
         job.status === 'failed' &&
+        !job.retrySuppressed &&
         !retriedParents.has(job.jobId) &&
         job.retryCancelledAt === null &&
         policy !== null &&
@@ -1929,12 +2123,17 @@ function jobNotRetryable(detail: string): never {
 export class SnapshotScheduleCatalog {
   readonly #schedules = new Map<string, SnapshotSchedule>();
   readonly #file: string | null;
+  readonly #random: () => number;
   #jobs: readonly SnapshotScheduleJob[] = [];
   #nextSequence = 1;
   #nextJobSequence = 1;
 
   constructor(options: SnapshotScheduleCatalogOptions = {}) {
+    if (options.random !== undefined && typeof options.random !== 'function') {
+      invalid('schedule random source must be a function');
+    }
     this.#file = options.file ?? null;
+    this.#random = options.random ?? Math.random;
     if (this.#file !== null) this.#load(this.#file);
   }
 
@@ -2243,7 +2442,13 @@ export class SnapshotScheduleCatalog {
     const previousJobs = this.#jobs;
     const nextJobs = sameRetryPolicy(schedule.retryPolicy, retryPolicy)
       ? this.#jobs
-      : retimeScheduleJobsOnPolicyEdit(this.#jobs, scheduleId, retryPolicy, nowMs);
+      : retimeScheduleJobsOnPolicyEdit(
+          this.#jobs,
+          scheduleId,
+          retryPolicy,
+          nowMs,
+          () => this.#sampleRandom(),
+        );
     this.#schedules.set(scheduleId, updated);
     this.#jobs = trimScheduleJobs(nextJobs, this.#schedules);
     try {
@@ -2448,15 +2653,20 @@ export class SnapshotScheduleCatalog {
     const jobId = `j${this.#nextJobSequence}`;
     const attempt = retryParent === null ? 1 : retryParent.attempt + 1;
     const policy = previous.retryPolicy;
+    const retrySuppressed =
+      snapshotId === null &&
+      !isSnapshotScheduleRetryableFailure(lastError!, policy);
     let nextRetryAt: string | null = null;
     if (
       snapshotId === null &&
+      !retrySuppressed &&
       policy !== null &&
       attempt <= policy.maxRetries &&
       attempt < MAX_SNAPSHOT_SCHEDULE_JOB_ATTEMPTS
     ) {
+      const sample = policy.jitterPercent === 0 ? 0 : this.#sampleRandom();
       nextRetryAt = new Date(
-        finishedAtMs + snapshotScheduleRetryDelayMs(policy, attempt),
+        finishedAtMs + snapshotScheduleRetryDelayMs(policy, attempt, sample),
       ).toISOString();
     }
     const job: SnapshotScheduleJob = Object.freeze({
@@ -2474,6 +2684,7 @@ export class SnapshotScheduleCatalog {
       finishedAt: new Date(finishedAtMs).toISOString(),
       nextRetryAt,
       retryCancelledAt: null,
+      retrySuppressed,
     });
     let updated: SnapshotSchedule = previous;
     if (trigger !== 'retry' && trigger !== 'auto') {
@@ -2523,6 +2734,14 @@ export class SnapshotScheduleCatalog {
       throw error;
     }
     return Object.freeze({ schedule: updated, job });
+  }
+
+  #sampleRandom(): number {
+    const sample = this.#random();
+    if (!Number.isFinite(sample) || sample < 0 || sample >= 1) {
+      invalid('schedule random source must return a number in [0, 1)');
+    }
+    return sample;
   }
 
   #load(file: string): void {

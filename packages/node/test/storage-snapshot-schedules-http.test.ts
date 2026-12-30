@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { InMemoryStorageBackend } from '@agentix-e/db-node/backup';
@@ -8,6 +8,7 @@ import type { IStorageBackend } from '@agentix-e/db-node/backup';
 import { parseUserConfig } from '../src/config.ts';
 import { ConfigError } from '../src/errors.ts';
 import { createNovaServer } from '../src/http/server.ts';
+import { SNAPSHOT_SCHEDULES_FILE } from '../src/http/storage-snapshot-schedules.ts';
 import {
   ObjectStoreRegistry,
   type ObjectStoreBackendRegistration,
@@ -132,6 +133,7 @@ async function startServer(options: {
   root?: string;
   clock: () => number;
   autoTickMs: number | null;
+  random?: () => number;
 }): Promise<TestServer> {
   const owned = options.root === undefined;
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'novadb-snapshot-schedules-'));
@@ -143,7 +145,11 @@ async function startServer(options: {
   });
   const server = createNovaServer(config, {
     objectStoreRegistry: options.registry,
-    snapshotSchedules: { now: options.clock, autoTickMs: options.autoTickMs },
+    snapshotSchedules: {
+      now: options.clock,
+      autoTickMs: options.autoTickMs,
+      ...(options.random === undefined ? {} : { random: options.random }),
+    },
   });
   const { host, port } = await server.listen();
   return {
@@ -699,6 +705,13 @@ test('createNovaServer rejects invalid snapshot scheduling options', () => {
         }),
       (error: unknown) => error instanceof ConfigError && error.path === 'snapshotSchedules',
     );
+    assert.throws(
+      () =>
+        createNovaServer(config, {
+          snapshotSchedules: { random: 'bad' } as never,
+        }),
+      (error: unknown) => error instanceof ConfigError && error.path === 'snapshotSchedules.random',
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -919,13 +932,15 @@ test('snapshot schedules automatically retry failures with exponential backoff a
       table: 'orders',
       intervalSeconds: 60,
       retention: { keepLast: 1 },
-      retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 15 },
+      retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 15 , jitterPercent: 0, nonRetryableErrorCodes: [] },
     });
     assertOk(created);
     assert.deepEqual(resultsOf(created)['retryPolicy'], {
       maxRetries: 2,
       baseDelaySeconds: 10,
       maxDelaySeconds: 15,
+      jitterPercent: 0,
+      nonRetryableErrorCodes: [],
     });
 
     backend.failUpload = true;
@@ -990,7 +1005,7 @@ test('snapshot schedules automatically retry failures with exponential backoff a
       table: 'orders',
       intervalSeconds: 600,
       retention: { keepLast: 1 },
-      retryPolicy: { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 5 },
+      retryPolicy: { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 5 , jitterPercent: 0, nonRetryableErrorCodes: [] },
     });
     assertOk(manualCreated);
     assert.equal(resultsOf(manualCreated)['scheduleId'], 'c2');
@@ -1014,7 +1029,7 @@ test('snapshot schedules automatically retry failures with exponential backoff a
       table: 'orders',
       intervalSeconds: 600,
       retention: { keepLast: 1 },
-      retryPolicy: { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 5 },
+      retryPolicy: { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 5 , jitterPercent: 0, nonRetryableErrorCodes: [] },
     });
     assertOk(restartCreated);
     assert.equal(resultsOf(restartCreated)['scheduleId'], 'c3');
@@ -1056,7 +1071,7 @@ test('snapshot schedules automatically retry failures with exponential backoff a
         table: 'orders',
         intervalSeconds: 600,
         retention: { keepLast: 1 },
-        retryPolicy: { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 5 },
+        retryPolicy: { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 5 , jitterPercent: 0, nonRetryableErrorCodes: [] },
       });
       assertOk(exhaustedCreated);
       assert.equal(resultsOf(exhaustedCreated)['scheduleId'], 'c4');
@@ -1107,7 +1122,7 @@ test('snapshot schedule retries can be cancelled and job timelines paginate by c
       table: 'orders',
       intervalSeconds: 60,
       retention: { keepLast: 1 },
-      retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 20 },
+      retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 20 , jitterPercent: 0, nonRetryableErrorCodes: [] },
     });
     assertOk(created);
     assert.equal(resultsOf(created)['scheduleId'], 'c1');
@@ -1425,7 +1440,7 @@ test('snapshot schedules can be paused and resumed without catch-up', async () =
       table: 'orders',
       intervalSeconds: 60,
       retention: { keepLast: 1 },
-      retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 10 },
+      retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 10 , jitterPercent: 0, nonRetryableErrorCodes: [] },
     });
     assertOk(retrying);
     assert.equal(resultsOf(retrying)['scheduleId'], 'c2');
@@ -1650,7 +1665,7 @@ test('forbid concurrency policy rejects overlapping runs and skips due schedules
       intervalSeconds: 60,
       retention: { keepLast: 1 },
       concurrencyPolicy: 'forbid',
-      retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 60 },
+      retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 60 , jitterPercent: 0, nonRetryableErrorCodes: [] },
     });
     assertOk(created);
     assert.equal(resultsOf(created)['concurrencyPolicy'], 'forbid');
@@ -1969,7 +1984,7 @@ test('starting deadlines miss late ticks while timely, manual and automatic retr
       table: 'orders',
       intervalSeconds: 3600,
       retention: { keepLast: 1 },
-      retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 60 },
+      retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 60 , jitterPercent: 0, nonRetryableErrorCodes: [] },
       startingDeadlineSeconds: 5,
     });
     assertOk(retrying);
@@ -2064,7 +2079,7 @@ test('active deadlines abort slow captures, roll back chunks and record timed-ou
       table: 'orders',
       intervalSeconds: 60,
       retention: { keepLast: 1 },
-      retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 60 },
+      retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 60 , jitterPercent: 0, nonRetryableErrorCodes: [] },
       activeDeadlineSeconds: 2,
     });
     assertOk(created);
@@ -2208,7 +2223,7 @@ test('schedule edits patch fields in place, trim history and record update event
       table: 'orders',
       intervalSeconds: 60,
       retention: { keepLast: 1 },
-      retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 60 },
+      retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 60 , jitterPercent: 0, nonRetryableErrorCodes: [] },
     });
     assertOk(created);
     assert.equal(resultsOf(created)['scheduleId'], 'c1');
@@ -2282,6 +2297,8 @@ test('schedule edits patch fields in place, trim history and record update event
       maxRetries: 1,
       baseDelaySeconds: 10,
       maxDelaySeconds: 60,
+      jitterPercent: 0,
+      nonRetryableErrorCodes: [],
     });
     const oneUpdate = await call(
       started.base,
@@ -2547,7 +2564,7 @@ test('schedule edits retime pending retries and survive restarts', async () => {
       table: 'orders',
       intervalSeconds: 600,
       retention: { keepLast: 1 },
-      retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 60 },
+      retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 60 , jitterPercent: 0, nonRetryableErrorCodes: [] },
     });
     assertOk(created);
     assert.equal(resultsOf(created)['scheduleId'], 'c1');
@@ -2562,13 +2579,15 @@ test('schedule edits retime pending retries and survive restarts', async () => {
     // Editing the policy reschedules the pending retry from the job finish instant.
     clockMs = BASE_MS + 5_000;
     const retimed = await call(started.base, 'PATCH', '/snapshots/schedules/c1', {
-      retryPolicy: { maxRetries: 2, baseDelaySeconds: 30, maxDelaySeconds: 120 },
+      retryPolicy: { maxRetries: 2, baseDelaySeconds: 30, maxDelaySeconds: 120 , jitterPercent: 0, nonRetryableErrorCodes: [] },
     });
     assertOk(retimed);
     assert.deepEqual(resultsOf(retimed)['retryPolicy'], {
       maxRetries: 2,
       baseDelaySeconds: 30,
       maxDelaySeconds: 120,
+      jitterPercent: 0,
+      nonRetryableErrorCodes: [],
     });
     const jobsAfterEdit = resultsOf(
       await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10'),
@@ -2641,7 +2660,7 @@ test('schedule edits retime pending retries and survive restarts', async () => {
       );
       clockMs = BASE_MS + 50_000;
       const restoredPolicy = await call(restarted.base, 'PATCH', '/snapshots/schedules/c1', {
-        retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 60 },
+        retryPolicy: { maxRetries: 2, baseDelaySeconds: 10, maxDelaySeconds: 60 , jitterPercent: 0, nonRetryableErrorCodes: [] },
       });
       assertOk(restoredPolicy);
       const revivedCheck = resultsOf(
@@ -2684,6 +2703,293 @@ test('schedule edits retime pending retries and survive restarts', async () => {
     } finally {
       await restarted.close();
     }
+  } finally {
+    await started.close();
+  }
+});
+
+test('snapshot schedule retry jitter and non-retryable classification persist across restarts', async () => {
+  const inner = new InMemoryStorageBackend();
+  let hook = new HookBackend(inner);
+  let clockMs = BASE_MS;
+  let jitterSample = 0.5;
+  const started = await startServer({
+    registry: new ObjectStoreRegistry([registration(hook)]),
+    clock: () => clockMs,
+    autoTickMs: null,
+    random: () => jitterSample,
+  });
+  try {
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+
+    for (const retryPolicy of [
+      { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 10, jitterPercent: 51 },
+      { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 10, jitterPercent: -1 },
+      { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 10, jitterPercent: 1.5 },
+      { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 10, jitterPercent: '25' },
+      { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 10, nonRetryableErrorCodes: 'E_BAD' },
+      { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 10, nonRetryableErrorCodes: ['bad'] },
+      {
+        maxRetries: 1,
+        baseDelaySeconds: 5,
+        maxDelaySeconds: 10,
+        nonRetryableErrorCodes: ['E_DUP', 'E_DUP'],
+      },
+      {
+        maxRetries: 1,
+        baseDelaySeconds: 5,
+        maxDelaySeconds: 10,
+        nonRetryableErrorCodes: Array.from({ length: 33 }, (_, index) => `E_CODE_${index}`),
+      },
+    ]) {
+      assertProblem(
+        await call(started.base, 'POST', '/snapshots/schedules', {
+          table: 'orders',
+          intervalSeconds: 60,
+          retention: { keepLast: 1 },
+          retryPolicy,
+        }),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+    }
+
+    const defaulted = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      retryPolicy: { maxRetries: 1, baseDelaySeconds: 5, maxDelaySeconds: 10 },
+    });
+    assertOk(defaulted);
+    assert.deepEqual(resultsOf(defaulted)['retryPolicy'], {
+      maxRetries: 1,
+      baseDelaySeconds: 5,
+      maxDelaySeconds: 10,
+      jitterPercent: 0,
+      nonRetryableErrorCodes: [],
+    });
+    assertOk(await call(started.base, 'DELETE', '/snapshots/schedules/c1'));
+
+    const policy = {
+      maxRetries: 3,
+      baseDelaySeconds: 10,
+      maxDelaySeconds: 15,
+      jitterPercent: 50,
+      nonRetryableErrorCodes: ['E_CUSTOM_CODE'],
+    };
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 3600,
+      retention: { keepLast: 1 },
+      retryPolicy: policy,
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['scheduleId'], 'c2');
+    assert.deepEqual(resultsOf(created)['retryPolicy'], policy);
+
+    hook.failUpload = true;
+    clockMs = BASE_MS + 60_000;
+    const failed = await call(started.base, 'POST', '/snapshots/schedules/c2/run', {});
+    assertOk(failed);
+    assert.equal(resultsOf(failed)['jobId'], 'j1');
+    assert.equal(resultsOf(failed)['status'], 'failed');
+    assert.equal(resultsOf(failed)['attempt'], 1);
+    assert.equal(resultsOf(failed)['retrySuppressed'], false);
+    assert.equal(resultsOf(failed)['nextRetryAt'], new Date(BASE_MS + 72_500).toISOString());
+
+    const jobsAfterFailure = resultsOf(
+      await call(started.base, 'GET', '/snapshots/schedules/c2/jobs?limit=10'),
+    )['jobs'] as Record<string, unknown>[];
+    assert.equal(jobsAfterFailure[0]!['jobId'], 'j1');
+    assert.equal(jobsAfterFailure[0]!['retrySuppressed'], false);
+    assert.equal(jobsAfterFailure[0]!['nextRetryAt'], new Date(BASE_MS + 72_500).toISOString());
+
+    jitterSample = 0.5;
+    const retimed = await call(started.base, 'PATCH', '/snapshots/schedules/c2', {
+      retryPolicy: { ...policy, jitterPercent: 25 },
+    });
+    assertOk(retimed);
+    assert.deepEqual(resultsOf(retimed)['retryPolicy'], { ...policy, jitterPercent: 25 });
+    const jobsAfterRetime = resultsOf(
+      await call(started.base, 'GET', '/snapshots/schedules/c2/jobs?limit=10'),
+    )['jobs'] as Record<string, unknown>[];
+    assert.equal(jobsAfterRetime[0]!['nextRetryAt'], new Date(BASE_MS + 71_250).toISOString());
+
+    clockMs = BASE_MS + 71_250;
+    const retryTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(retryTick);
+    const retryRuns = resultsOf(retryTick)['runs'] as Record<string, unknown>[];
+    assert.equal(retryRuns.length, 1);
+    assert.equal(retryRuns[0]!['jobId'], 'j2');
+    assert.equal(retryRuns[0]!['attempt'], 2);
+    assert.equal(retryRuns[0]!['trigger'], 'auto');
+    assert.equal(retryRuns[0]!['retryOf'], 'j1');
+    assert.equal(retryRuns[0]!['status'], 'failed');
+    assert.equal(retryRuns[0]!['retrySuppressed'], false);
+    assert.equal(retryRuns[0]!['nextRetryAt'], new Date(BASE_MS + 86_250).toISOString());
+
+    const suppressedPolicy = {
+      ...policy,
+      jitterPercent: 25,
+      nonRetryableErrorCodes: ['E_SNAPSHOT_WRITE_FAILED'],
+    };
+    const suppressedEdit = await call(started.base, 'PATCH', '/snapshots/schedules/c2', {
+      retryPolicy: suppressedPolicy,
+    });
+    assertOk(suppressedEdit);
+    assert.deepEqual(resultsOf(suppressedEdit)['retryPolicy'], suppressedPolicy);
+    const jobsAfterSuppression = resultsOf(
+      await call(started.base, 'GET', '/snapshots/schedules/c2/jobs?limit=10'),
+    )['jobs'] as Record<string, unknown>[];
+    assert.equal(jobsAfterSuppression[0]!['jobId'], 'j2');
+    assert.equal(jobsAfterSuppression[0]!['nextRetryAt'], null);
+    assert.equal(jobsAfterSuppression[0]!['retrySuppressed'], true);
+    assert.equal(jobsAfterSuppression[0]!['retryCancelledAt'], null);
+
+    clockMs = BASE_MS + 200_000;
+    const suppressedTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(suppressedTick);
+    assert.deepEqual(resultsOf(suppressedTick)['runs'], []);
+
+    const manualRetry = await call(started.base, 'POST', '/snapshots/schedules/c2/jobs/j2/retry', {});
+    assertOk(manualRetry);
+    assert.equal(resultsOf(manualRetry)['jobId'], 'j3');
+    assert.equal(resultsOf(manualRetry)['attempt'], 3);
+    assert.equal(resultsOf(manualRetry)['trigger'], 'retry');
+    assert.equal(resultsOf(manualRetry)['retryOf'], 'j2');
+    assert.equal(resultsOf(manualRetry)['status'], 'failed');
+    assert.equal(resultsOf(manualRetry)['retrySuppressed'], true);
+    assert.equal(resultsOf(manualRetry)['nextRetryAt'], null);
+
+    const quietTick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(quietTick);
+    assert.deepEqual(resultsOf(quietTick)['runs'], []);
+
+    const persisted = JSON.parse(
+      readFileSync(join(started.root, SNAPSHOT_SCHEDULES_FILE), 'utf8'),
+    ) as Record<string, unknown>;
+    assert.equal(persisted['schema'], 11);
+    const persistedSchedules = persisted['schedules'] as Record<string, unknown>[];
+    assert.equal(persistedSchedules.length, 1);
+    assert.deepEqual(persistedSchedules[0]!['retryPolicy'], suppressedPolicy);
+    const persistedJobs = persisted['jobs'] as Record<string, unknown>[];
+    const persistedById = new Map(persistedJobs.map((job) => [job['jobId'], job]));
+    assert.equal(persistedById.get('j1')?.['retrySuppressed'], false);
+    assert.equal(persistedById.get('j1')?.['nextRetryAt'], null);
+    assert.equal(persistedById.get('j2')?.['retrySuppressed'], true);
+    assert.equal(persistedById.get('j2')?.['nextRetryAt'], null);
+    assert.equal(persistedById.get('j3')?.['retrySuppressed'], true);
+
+    await started.closeKeep();
+    hook = new HookBackend(inner);
+    clockMs = BASE_MS + 300_000;
+    const restarted = await startServer({
+      registry: new ObjectStoreRegistry([registration(hook)]),
+      root: started.root,
+      clock: () => clockMs,
+      autoTickMs: null,
+      random: () => 0.5,
+    });
+    try {
+      const reloaded = await call(restarted.base, 'GET', '/snapshots/schedules/c2');
+      assertOk(reloaded);
+      assert.deepEqual(resultsOf(reloaded)['retryPolicy'], suppressedPolicy);
+      const reloadedJobs = resultsOf(
+        await call(restarted.base, 'GET', '/snapshots/schedules/c2/jobs?limit=10'),
+      )['jobs'] as Record<string, unknown>[];
+      assert.deepEqual(
+        reloadedJobs.map((job) => [job['jobId'], job['retrySuppressed'], job['nextRetryAt']]),
+        [
+          ['j3', true, null],
+          ['j2', true, null],
+          ['j1', false, null],
+        ],
+      );
+      const lateTick = await call(restarted.base, 'POST', '/snapshots/schedules/tick', {});
+      assertOk(lateTick);
+      assert.deepEqual(resultsOf(lateTick)['runs'], []);
+
+      const manualSuccess = await call(
+        restarted.base,
+        'POST',
+        '/snapshots/schedules/c2/jobs/j3/retry',
+        {},
+      );
+      assertOk(manualSuccess);
+      assert.equal(resultsOf(manualSuccess)['jobId'], 'j4');
+      assert.equal(resultsOf(manualSuccess)['attempt'], 4);
+      assert.equal(resultsOf(manualSuccess)['trigger'], 'retry');
+      assert.equal(resultsOf(manualSuccess)['retryOf'], 'j3');
+      assert.equal(resultsOf(manualSuccess)['status'], 'captured');
+      assert.equal(resultsOf(manualSuccess)['retrySuppressed'], false);
+      assert.equal(resultsOf(manualSuccess)['nextRetryAt'], null);
+      const capturedJobs = resultsOf(
+        await call(restarted.base, 'GET', '/snapshots/schedules/c2/jobs?limit=10'),
+      )['jobs'] as Record<string, unknown>[];
+      assert.equal(capturedJobs[0]!['jobId'], 'j4');
+      assert.notEqual(capturedJobs[0]!['snapshotId'], null);
+      assert.equal(capturedJobs[0]!['retrySuppressed'], false);
+      assert.equal(capturedJobs[0]!['nextRetryAt'], null);
+
+      assertProblem(
+        await call(restarted.base, 'POST', '/snapshots/schedules/c2/jobs/j3/retry', {}),
+        409,
+        'E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE',
+      );
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await started.close();
+  }
+});
+
+test('snapshot schedule run rejects an invalid jitter sample and rolls back', async () => {
+  const inner = new InMemoryStorageBackend();
+  const hook = new HookBackend(inner);
+  let clockMs = BASE_MS;
+  const started = await startServer({
+    registry: new ObjectStoreRegistry([registration(hook)]),
+    clock: () => clockMs,
+    autoTickMs: null,
+    random: () => 1,
+  });
+  try {
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 600,
+      retention: { keepLast: 1 },
+      retryPolicy: {
+        maxRetries: 2,
+        baseDelaySeconds: 10,
+        maxDelaySeconds: 15,
+        jitterPercent: 50,
+        nonRetryableErrorCodes: [],
+      },
+    });
+    assertOk(created);
+    hook.failUpload = true;
+    clockMs = BASE_MS + 60_000;
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/c1/run', {}),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    const jobs = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10');
+    assertOk(jobs);
+    assert.deepEqual(resultsOf(jobs)['jobs'], []);
+    const schedule = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(schedule);
+    assert.equal(resultsOf(schedule)['lastStatus'], 'pending');
+    assert.equal(resultsOf(schedule)['lastRunAt'], null);
+    assert.equal(resultsOf(schedule)['lastError'], null);
+    const events = resultsOf(
+      await call(started.base, 'GET', '/snapshots/events/history?type=schedule.ran&limit=10'),
+    )['events'] as Record<string, unknown>[];
+    assert.equal(events.length, 0);
   } finally {
     await started.close();
   }

@@ -1,5 +1,11 @@
 export { parseUserConfig } from './config.ts';
-export { ConfigError, NovaError, isNovaErrorCode, type NovaErrorCode } from './errors.ts';
+export {
+  ConfigError,
+  NovaError,
+  isNovaErrorCode,
+  isRetryableNovaErrorCode,
+  type NovaErrorCode,
+} from './errors.ts';
 export { canonicalJson, envelope, isPlainObject, mergePatch, type EnvelopeOptions } from './envelope.ts';
 export {
   Engine,
@@ -1044,6 +1050,11 @@ export {
   MAX_SNAPSHOT_SCHEDULE_RETRY_BASE_DELAY_SECONDS,
   MIN_SNAPSHOT_SCHEDULE_RETRY_MAX_DELAY_SECONDS,
   MAX_SNAPSHOT_SCHEDULE_RETRY_MAX_DELAY_SECONDS,
+  MIN_SNAPSHOT_SCHEDULE_RETRY_JITTER_PERCENT,
+  MAX_SNAPSHOT_SCHEDULE_RETRY_JITTER_PERCENT,
+  DEFAULT_SNAPSHOT_SCHEDULE_RETRY_JITTER_PERCENT,
+  MAX_SNAPSHOT_SCHEDULE_NON_RETRYABLE_ERROR_CODES,
+  SNAPSHOT_SCHEDULE_ERROR_CODE_PATTERN,
   MIN_SNAPSHOT_TICK_INTERVAL_MS,
   MAX_SNAPSHOT_TICK_INTERVAL_MS,
   DEFAULT_SNAPSHOT_TICK_INTERVAL_MS,
@@ -1063,6 +1074,7 @@ export {
   evaluateSnapshotScheduleActiveDeadline,
   evaluateSnapshotScheduleMissedRuns,
   selectSnapshotRetention,
+  isSnapshotScheduleRetryableFailure,
   snapshotScheduleRetryDelayMs,
   type ResolvedSnapshotSchedulesOptions,
   type SnapshotRetentionPolicy,

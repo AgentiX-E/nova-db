@@ -92,6 +92,14 @@
             <label for="storage-action-retry-max-delay-seconds">Retry max delay seconds</label>
             <input id="storage-action-retry-max-delay-seconds" name="retryMaxDelaySeconds" type="text" inputmode="numeric" spellcheck="false" value="3600">
           </div>
+          <div class="field">
+            <label for="storage-action-retry-jitter">Retry jitter percent</label>
+            <input id="storage-action-retry-jitter" name="retryJitterPercent" type="text" inputmode="numeric" spellcheck="false" value="0">
+          </div>
+          <div class="field">
+            <label for="storage-action-non-retryable">Non-retryable error codes (optional)</label>
+            <input id="storage-action-non-retryable" name="nonRetryableErrorCodes" type="text" spellcheck="false" placeholder="E_CODE, E_OTHER">
+          </div>
           <button id="storage-action-submit" type="submit">Run storage action</button>
         </form>
         <h3 id="storage-snapshots-heading">Active snapshots</h3>

@@ -1082,6 +1082,15 @@ export function isNovaErrorCode(value: string): value is NovaErrorCode {
   return Object.prototype.hasOwnProperty.call(CATALOG, value);
 }
 
+/**
+ * Report whether a catalog error code is safe to retry automatically.
+ * Unknown codes are not catalog errors and return `false`; callers that need
+ * fail-open handling must check `isNovaErrorCode` first.
+ */
+export function isRetryableNovaErrorCode(value: string): boolean {
+  return isNovaErrorCode(value) && CATALOG[value].retryable;
+}
+
 export class NovaError extends Error {
   declare readonly code: NovaErrorCode;
   declare readonly status: number;

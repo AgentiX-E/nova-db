@@ -1424,7 +1424,7 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
       table: 'orders',
       intervalSeconds: 1,
       retention: { keepLast: 1 },
-      retryPolicy: { maxRetries: 1, baseDelaySeconds: 1, maxDelaySeconds: 1 },
+      retryPolicy: { maxRetries: 1, baseDelaySeconds: 1, maxDelaySeconds: 1 , jitterPercent: 0, nonRetryableErrorCodes: [] },
       concurrencyPolicy: 'forbid',
       startingDeadlineSeconds: 45,
       activeDeadlineSeconds: 30,
@@ -1614,6 +1614,173 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
       (await page.locator('#storage-error').textContent()) ?? '',
       /E_SNAPSHOT_SCHEDULE_JOB_NOT_RETRYABLE/,
     );
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await ts.close();
+  }
+});
+
+test('workbench storage schedules edit jitter and non-retryable policies and mark suppressed jobs', async () => {
+  const inner = new InMemoryStorageBackend();
+  let failUpload = true;
+  const backend: IStorageBackend = {
+    name: 'hook',
+    upload: async (sourcePath, destKey) => {
+      if (failUpload) throw new Error('simulated upload failure');
+      await inner.upload(sourcePath, destKey);
+    },
+    download: (sourceKey, destPath) => inner.download(sourceKey, destPath),
+    list: (prefix) => inner.list(prefix),
+    delete: (key) => inner.delete(key),
+    health: () => inner.health(),
+    getUsageBytes: () => inner.getUsageBytes(),
+  };
+  const ts = await startServer({
+    registry: new ObjectStoreRegistry([registration(backend)]),
+  });
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    await createTable(ts.base, 'default');
+    const seeded = await call(ts.base, 'POST', '/tables/orders/items', {
+      items: [{ op: 'PUT', key: { partitionKey: 'a' }, value: { n: 1 } }],
+    });
+    assert.equal(seeded.status, 200, JSON.stringify(seeded.json));
+
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('#storage-status[data-state="ready"]');
+    const runAxe = await attachAxe(page);
+
+    await page.fill('#storage-action-table', 'orders');
+    await page.fill('#storage-action-interval-seconds', '3600');
+    await page.fill('#storage-action-keep-last', '2');
+    await page.fill('#storage-action-retry-max', '2');
+    await page.fill('#storage-action-retry-base-seconds', '10');
+    await page.fill('#storage-action-retry-max-delay-seconds', '30');
+    await page.fill('#storage-action-retry-jitter', '51');
+    await page.selectOption('#storage-action-name', 'create-schedule');
+    await page.click('#storage-action-submit');
+    await page.waitForSelector('#storage-status[data-state="error"]');
+    assert.match(
+      (await page.locator('#storage-error').textContent()) ?? '',
+      /Retry jitter percent must not exceed 50\./,
+    );
+
+    await page.fill('#storage-action-retry-jitter', '25');
+    await page.fill('#storage-action-non-retryable', ' E_CUSTOM_ONE , E_CUSTOM_TWO ');
+    await page.click('#storage-action-submit');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-status')?.textContent ===
+        'Storage action create-schedule completed.'
+      );
+    });
+    assert.match(
+      (await page.locator('#storage-schedules-body').textContent()) ?? '',
+      /c1[\s\S]*2 retries, 10-30 s, jitter 25%, non-retryable E_CUSTOM_ONE,E_CUSTOM_TWO/,
+    );
+    const schedules = resultsOf(await call(ts.base, 'GET', '/snapshots/schedules'))[
+      'schedules'
+    ] as Record<string, unknown>[];
+    assert.deepEqual(schedules[0]!['retryPolicy'], {
+      maxRetries: 2,
+      baseDelaySeconds: 10,
+      maxDelaySeconds: 30,
+      jitterPercent: 25,
+      nonRetryableErrorCodes: ['E_CUSTOM_ONE', 'E_CUSTOM_TWO'],
+    });
+
+    const created = await call(ts.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 3600,
+      retention: { keepLast: 1 },
+      retryPolicy: {
+        maxRetries: 1,
+        baseDelaySeconds: 5,
+        maxDelaySeconds: 10,
+        jitterPercent: 10,
+        nonRetryableErrorCodes: ['E_SNAPSHOT_WRITE_FAILED'],
+      },
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    assert.equal(resultsOf(created)['scheduleId'], 'c2');
+    const failed = await call(ts.base, 'POST', '/snapshots/schedules/c2/run', {});
+    assert.equal(failed.status, 200, JSON.stringify(failed.json));
+    assert.equal(resultsOf(failed)['jobId'], 'j1');
+    assert.equal(resultsOf(failed)['status'], 'failed');
+    assert.equal(resultsOf(failed)['retrySuppressed'], true);
+    assert.equal(resultsOf(failed)['nextRetryAt'], null);
+
+    await page.click('#storage-refresh');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const schedulesText = scope.document.querySelector('#storage-schedules-body')?.textContent ?? '';
+      const jobsText = scope.document.querySelector('#storage-schedule-jobs')?.textContent ?? '';
+      return schedulesText.includes('c2') && jobsText.includes('non-retryable');
+    });
+    assert.match(
+      (await page.locator('#storage-schedules-body').textContent()) ?? '',
+      /c2[\s\S]*1 retries, 5-10 s, jitter 10%, non-retryable E_SNAPSHOT_WRITE_FAILED/,
+    );
+    const suppressedTimeline = (await page.locator('#storage-schedule-jobs').textContent()) ?? '';
+    assert.match(
+      suppressedTimeline,
+      /j1 \| c2 \| manual attempt 1 \| failed \| error E_SNAPSHOT_WRITE_FAILED[^|]*\| finished [^|]*\| non-retryable/,
+    );
+    assert.equal(await page.locator('button[data-schedule-cancel-id="j1"]').count(), 0);
+    assert.equal(await page.locator('button[data-schedule-job-id="j1"]').count(), 1);
+    assert.equal(
+      await page.locator('#storage-schedule-jobs-status').textContent(),
+      'Schedule jobs: 1 shown, 1 failed.',
+    );
+    assert.deepEqual(await runAxe(), []);
+
+    failUpload = false;
+    await page.locator('button[data-schedule-job-id="j1"]').click();
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-status')?.textContent ===
+        'Schedule job retried: j2 attempt 2 (captured).'
+      );
+    });
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-schedule-jobs')?.textContent ?? ''
+      ).includes('j2 | c2 | retry attempt 2 retryOf j1 | captured | snapshot');
+    });
+    const retriedTimeline = (await page.locator('#storage-schedule-jobs').textContent()) ?? '';
+    assert.match(
+      retriedTimeline,
+      /j2 \| c2 \| retry attempt 2 retryOf j1 \| captured \| snapshot s\d+/,
+    );
+    assert.match(retriedTimeline, /j1 \| c2 \| manual attempt 1 \| failed[^\n]*\| non-retryable/);
+    assert.equal(await page.locator('button[data-schedule-job-id="j2"]').count(), 0);
+    assert.equal(await page.locator('button[data-schedule-job-id="j1"]').count(), 1);
+    assert.equal(
+      await page.locator('#storage-schedule-jobs-status').textContent(),
+      'Schedule jobs: 2 shown, 1 failed.',
+    );
+    assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {
     await browser.close();

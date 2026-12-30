@@ -29,6 +29,8 @@ const storageActionMaxAgeEl = document.querySelector('#storage-action-max-age-se
 const storageActionRetryMaxEl = document.querySelector('#storage-action-retry-max');
 const storageActionRetryBaseEl = document.querySelector('#storage-action-retry-base-seconds');
 const storageActionRetryMaxDelayEl = document.querySelector('#storage-action-retry-max-delay-seconds');
+const storageActionRetryJitterEl = document.querySelector('#storage-action-retry-jitter');
+const storageActionNonRetryableEl = document.querySelector('#storage-action-non-retryable');
 const storageApprovalStateEl = document.querySelector('#storage-approval-state');
 const storageApprovalOperationEl = document.querySelector('#storage-approval-operation');
 const storageApprovalSearchEl = document.querySelector('#storage-approval-search');
@@ -2215,7 +2217,8 @@ function scheduleJobLabel(job) {
   const nextRetry = job.nextRetryAt === null ? '' : ` | next retry ${job.nextRetryAt}`;
   const cancelled =
     job.retryCancelledAt === null ? '' : ` | retry cancelled ${job.retryCancelledAt}`;
-  return `${job.jobId} | ${job.scheduleId} | ${job.trigger} attempt ${job.attempt}${retryOf} | ${job.status} | ${outcome} | finished ${job.finishedAt}${nextRetry}${cancelled}`;
+  const suppressed = job.retrySuppressed ? ' | non-retryable' : '';
+  return `${job.jobId} | ${job.scheduleId} | ${job.trigger} attempt ${job.attempt}${retryOf} | ${job.status} | ${outcome} | finished ${job.finishedAt}${nextRetry}${cancelled}${suppressed}`;
 }
 
 function renderStorageScheduleJobs(jobs) {
@@ -2265,6 +2268,19 @@ function renderStorageScheduleJobs(jobs) {
   );
 }
 
+function scheduleRetryPolicyLabel(policy) {
+  if (policy === null) return '-';
+  let text = `${policy.maxRetries} retries, ${policy.baseDelaySeconds}-${policy.maxDelaySeconds} s`;
+  if (policy.jitterPercent > 0) text += `, jitter ${policy.jitterPercent}%`;
+  if (
+    Array.isArray(policy.nonRetryableErrorCodes) &&
+    policy.nonRetryableErrorCodes.length > 0
+  ) {
+    text += `, non-retryable ${policy.nonRetryableErrorCodes.join(',')}`;
+  }
+  return text;
+}
+
 function renderStorageSchedules(schedules) {
   if (schedules.length === 0) {
     renderExtensionTable(storageSchedulesBodyEl, [], 'No retention schedules.', 16);
@@ -2281,9 +2297,7 @@ function renderStorageSchedules(schedules) {
         schedule.retention.maxAgeSeconds === null
           ? '-'
           : String(schedule.retention.maxAgeSeconds),
-        schedule.retryPolicy === null
-          ? '-'
-          : `${schedule.retryPolicy.maxRetries} retries, ${schedule.retryPolicy.baseDelaySeconds}-${schedule.retryPolicy.maxDelaySeconds} s`,
+        scheduleRetryPolicyLabel(schedule.retryPolicy),
         schedule.concurrencyPolicy,
         schedule.startingDeadlineSeconds === null
           ? '-'
@@ -3158,7 +3172,21 @@ function storageRetryPolicyBody() {
   if (maxDelaySeconds < baseDelaySeconds) {
     throw new Error('Retry max delay seconds must not be smaller than retry base seconds.');
   }
-  return { maxRetries, baseDelaySeconds, maxDelaySeconds };
+  const jitterPercent = parseStorageInteger(
+    storageActionRetryJitterEl,
+    'Retry jitter percent',
+    0,
+  );
+  if (jitterPercent > 50) {
+    throw new Error('Retry jitter percent must not exceed 50.');
+  }
+  const policy = { maxRetries, baseDelaySeconds, maxDelaySeconds, jitterPercent };
+  const rawCodes = storageActionNonRetryableEl.value
+    .split(',')
+    .map((code) => code.trim())
+    .filter((code) => code.length > 0);
+  if (rawCodes.length > 0) policy.nonRetryableErrorCodes = rawCodes;
+  return policy;
 }
 
 async function storageActionRequest(tenant) {

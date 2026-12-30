@@ -1344,6 +1344,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   });
   const scheduleCatalog = new SnapshotScheduleCatalog({
     file: join(config.dataDir, SNAPSHOT_SCHEDULES_FILE),
+    random: snapshotSchedules.random,
   });
   const approvalCatalog = new SnapshotApprovalCatalog({
     file: join(config.dataDir, SNAPSHOT_APPROVALS_FILE),
@@ -1882,6 +1883,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         trigger: job.trigger,
         retryOf: job.retryOf,
         nextRetryAt: job.nextRetryAt,
+        retrySuppressed: job.retrySuppressed,
       });
     } finally {
       runs.delete(token);
