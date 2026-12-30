@@ -856,6 +856,17 @@ export {
   type BuiltinObjectStoreOptions,
 } from './http/storage-backends.ts';
 export {
+  STORAGE_ABORT_ERROR_CODE,
+  createStorageAbortError,
+  isStorageAbortError,
+  linkStorageAbort,
+  sleepWithStorageAbort,
+  throwIfStorageAborted,
+  uploadStorageObject,
+  type SignalAwareStorageBackend,
+  type StorageAbortError,
+} from './http/storage-abort.ts';
+export {
   S3_DEFAULT_REGION,
   S3_DEFAULT_REQUEST_BUDGET,
   S3_DEFAULT_REQUEST_TIMEOUT_MS,

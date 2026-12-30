@@ -24,6 +24,7 @@ import {
   ObjectStoreRegistry,
   createBuiltinObjectStoreRegistrations,
   createDefaultObjectStoreRegistry,
+  isStorageAbortError,
 } from '../src/index.ts';
 import { FileObjectStoreBackend } from '../src/http/storage-backends.ts';
 
@@ -254,6 +255,43 @@ test('builtin registrations cover memory and file and leave other schemes fail c
     assert.deepEqual(
       plain.list().map((entry) => entry.name),
       [BUILTIN_FILE_BACKEND_NAME, BUILTIN_MEMORY_BACKEND_NAME],
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('file object store cancels uploads with AbortSignal and removes staged partials', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'novadb-fs-backend-abort-'));
+  try {
+    const root = join(base, 'bucket');
+    const sources = join(base, 'sources');
+    mkdirSync(sources, { recursive: true });
+    const source = join(sources, 'payload.bin');
+    writeFileSync(source, 'cancellable-bytes');
+    const backend = new FileObjectStoreBackend({ root });
+
+    const live = new AbortController();
+    await backend.upload(source, 'objects/live.bin', live.signal);
+    assert.equal(readFileSync(join(root, 'objects', 'live.bin'), 'utf8'), 'cancellable-bytes');
+
+    const pre = new AbortController();
+    pre.abort();
+    await assert.rejects(
+      backend.upload(source, 'objects/pre.bin', pre.signal),
+      (error: unknown) =>
+        isStorageAbortError(error) && error.message === 'file upload objects/pre.bin aborted',
+    );
+    assert.equal(existsSync(join(root, 'objects', 'pre.bin')), false);
+
+    const mid = new AbortController();
+    const pending = backend.upload(source, 'objects/mid.bin', mid.signal);
+    mid.abort();
+    await assert.rejects(pending, (error: unknown) => isStorageAbortError(error));
+    assert.equal(existsSync(join(root, 'objects', 'mid.bin')), false);
+    assert.equal(
+      existsSync(join(root, 'objects', `mid.bin${FILE_OBJECT_STORE_PARTIAL_SUFFIX}`)),
+      false,
     );
   } finally {
     rmSync(base, { recursive: true, force: true });

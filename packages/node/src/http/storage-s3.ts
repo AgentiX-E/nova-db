@@ -10,6 +10,12 @@ import type { RequestOptions } from 'node:https';
 import type { IStorageBackend } from '@agentix-e/db-node/backup';
 import { NovaError } from '../errors.ts';
 import {
+  createStorageAbortError,
+  isStorageAbortError,
+  sleepWithStorageAbort,
+  throwIfStorageAborted,
+} from './storage-abort.ts';
+import {
   BUILTIN_OBJECT_STORE_PACKAGE,
   MAX_OBJECT_STORE_KEY_LENGTH,
 } from './storage-backends.ts';
@@ -484,12 +490,6 @@ async function hashFile(path: string): Promise<string> {
   return hash.digest('hex');
 }
 
-async function sleep(milliseconds: number): Promise<void> {
-  await new Promise<void>((resolve) => {
-    setTimeout(resolve, milliseconds);
-  });
-}
-
 class RequestBudget {
   #available: number;
   readonly #waiters: Array<() => void> = [];
@@ -629,26 +629,32 @@ export class S3ObjectStoreBackend implements IStorageBackend {
     this.#retryMaxDelayMs = retryMaxDelayMs;
   }
 
-  async upload(sourcePath: string, destKey: string): Promise<void> {
+  async upload(sourcePath: string, destKey: string, signal?: AbortSignal): Promise<void> {
     const key = validateObjectKey(destKey, 'object key');
+    throwIfStorageAborted(signal, `s3 upload ${key}`);
     const info = await stat(sourcePath);
     if (!info.isFile()) invalid('object source must be a regular file');
     const payloadHash = await hashFile(sourcePath);
-    await this.#withRetry(`upload ${key}`, (credentials) =>
-      this.#exchange(
-        {
-          method: 'PUT',
-          path: this.#objectPath(key),
-          query: [],
-          payloadHash,
-          sourcePath,
-          contentLength: info.size,
-        },
-        credentials,
-        async (response) => {
-          await collectText(response);
-        },
-      ),
+    await this.#withRetry(
+      `upload ${key}`,
+      (credentials) =>
+        this.#exchange(
+          {
+            method: 'PUT',
+            path: this.#objectPath(key),
+            query: [],
+            payloadHash,
+            sourcePath,
+            contentLength: info.size,
+          },
+          credentials,
+          async (response) => {
+            await collectText(response);
+          },
+          signal,
+        ),
+      this.#maxAttempts,
+      signal,
     );
   }
 
@@ -840,14 +846,23 @@ export class S3ObjectStoreBackend implements IStorageBackend {
     meta: S3AttemptMeta,
     credentials: S3Credentials,
     consume: (response: IncomingMessage) => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T> {
+    const operation = `s3 ${meta.method} ${meta.path}`;
     const controller = new AbortController();
     let timedOut = false;
+    let cancelled = false;
+    const onAbort = (): void => {
+      cancelled = true;
+      controller.abort();
+    };
+    if (signal !== undefined) signal.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
       timedOut = true;
       controller.abort();
     }, this.#requestTimeoutMs);
     try {
+      throwIfStorageAborted(signal, operation);
       const headers = this.#signedHeaders(meta, credentials);
       const response = await this.#send(meta, headers, controller.signal);
       const status = Number(response.statusCode);
@@ -857,10 +872,14 @@ export class S3ObjectStoreBackend implements IStorageBackend {
       }
       return await consume(response);
     } catch (error) {
+      if (cancelled || (!timedOut && isStorageAbortError(error))) {
+        throw createStorageAbortError(operation);
+      }
       if (error instanceof AttemptFailure) throw error;
       throw transportFailure(meta.method, meta.path, error, timedOut, this.#requestTimeoutMs);
     } finally {
       clearTimeout(timer);
+      if (signal !== undefined) signal.removeEventListener('abort', onAbort);
     }
   }
 
@@ -929,6 +948,7 @@ export class S3ObjectStoreBackend implements IStorageBackend {
     operation: string,
     run: (credentials: S3Credentials) => Promise<T>,
     limit: number = this.#maxAttempts,
+    signal?: AbortSignal,
   ): Promise<T> {
     let attempt = 0;
     for (;;) {
@@ -937,6 +957,7 @@ export class S3ObjectStoreBackend implements IStorageBackend {
       try {
         return await this.#budget.run(() => run(credentials));
       } catch (error) {
+        if (isStorageAbortError(error)) throw error;
         const failure = error as AttemptFailure;
         if (!failure.retryable || attempt >= limit) {
           throw new S3ObjectStoreError(
@@ -945,7 +966,11 @@ export class S3ObjectStoreBackend implements IStorageBackend {
             failure.code,
           );
         }
-        await sleep(this.#retryDelayMs(attempt, failure.retryAfterMs));
+        await sleepWithStorageAbort(
+          this.#retryDelayMs(attempt, failure.retryAfterMs),
+          signal,
+          operation,
+        );
       }
     }
   }

@@ -1,9 +1,11 @@
-import { constants } from 'node:fs';
+import { constants, createReadStream, createWriteStream } from 'node:fs';
 import { access, copyFile, mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { InMemoryStorageBackend } from '@agentix-e/db-node/backup';
 import type { IStorageBackend } from '@agentix-e/db-node/backup';
 import { NovaError } from '../errors.ts';
+import { throwIfStorageAborted } from './storage-abort.ts';
 import {
   ObjectStoreRegistry,
   type ObjectStoreBackendRegistration,
@@ -123,12 +125,17 @@ export class FileObjectStoreBackend implements IStorageBackend {
     }
   }
 
-  async upload(sourcePath: string, destKey: string): Promise<void> {
+  async upload(sourcePath: string, destKey: string, signal?: AbortSignal): Promise<void> {
     const target = this.#pathFor(destKey);
+    throwIfStorageAborted(signal, `file upload ${destKey}`);
     await mkdir(dirname(target), { recursive: true });
     const partial = `${target}${FILE_OBJECT_STORE_PARTIAL_SUFFIX}`;
     try {
-      await copyFile(sourcePath, partial);
+      if (signal === undefined) {
+        await copyFile(sourcePath, partial);
+      } else {
+        await pipeline(createReadStream(sourcePath), createWriteStream(partial), { signal });
+      }
       await rename(partial, target);
     } catch (error) {
       await rm(partial, { force: true });

@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { InMemoryStorageBackend } from '@agentix-e/db-node/backup';
 import type { IStorageBackend } from '@agentix-e/db-node/backup';
 import { ConfigError, NovaError } from '../src/errors.ts';
+import { createStorageAbortError } from '../src/http/storage-abort.ts';
 import { ObjectStoreRegistry } from '../src/http/storage-registry.ts';
 import {
   DEFAULT_UPLOAD_SESSION_TTL_MS,
@@ -91,15 +92,17 @@ class FaultyBackend implements IStorageBackend {
   throwString = false;
   uploadCalls = 0;
   deleteCalls = 0;
-  onUpload: ((key: string) => Promise<void> | void) | null = null;
+  onUpload:
+    | ((key: string, signal: AbortSignal | undefined) => Promise<void> | void)
+    | null = null;
 
   constructor(inner: InMemoryStorageBackend) {
     this.inner = inner;
   }
 
-  async upload(sourcePath: string, destKey: string): Promise<void> {
+  async upload(sourcePath: string, destKey: string, signal?: AbortSignal): Promise<void> {
     this.uploadCalls += 1;
-    if (this.onUpload !== null) await this.onUpload(destKey);
+    if (this.onUpload !== null) await this.onUpload(destKey, signal);
     if (this.throwString) throw 'simulated string failure';
     if (this.failUploadKey !== null && destKey === this.failUploadKey) {
       throw new Error('simulated upload failure');
@@ -1249,4 +1252,105 @@ test('abortUploadSession and recycleUploadSessions clean staging and report fail
   assert.equal(missingBackend.failed.length, 1);
   assert.equal(missingBackend.failed[0]!.code, 'E_UPLOAD_BACKEND_UNAVAILABLE');
   assert.ok(catalog.get('acme', 'u9') !== null);
+});
+
+test('storeUploadPart and completeUploadSession honour cancellation signals', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new FaultyBackend(inner);
+  const registry = registryFor(backend);
+  const catalog = new UploadCatalog({ nowMs: () => 7_000_000 });
+  const body = Buffer.from('cancel-body');
+
+  createUploadSession(
+    catalog,
+    registry,
+    'acme',
+    { backendId: 'uploads-mem', key: 'objects/cancel-part.bin', partCount: 1 },
+    60_000,
+  );
+  const pre = new AbortController();
+  pre.abort();
+  const preAborted = await expectAsyncError(
+    storeUploadPart(catalog, registry, 'acme', 'u1', '1', body, digest(body), undefined, pre.signal),
+    'E_UPLOAD_WRITE_FAILED',
+    502,
+  );
+  assert.match(preAborted.message, /upload part 1 cancelled/);
+  assert.equal(backend.uploadCalls, 0);
+  assert.deepEqual(catalog.get('acme', 'u1')?.parts, []);
+
+  let notifyStarted!: () => void;
+  const uploadStarted = new Promise<void>((resolve) => {
+    notifyStarted = resolve;
+  });
+  backend.onUpload = (_key, signal) => {
+    notifyStarted();
+    return new Promise<void>((_resolve, reject) => {
+      signal?.addEventListener(
+        'abort',
+        () => reject(createStorageAbortError('faulty part upload')),
+        { once: true },
+      );
+    });
+  };
+  const inFlight = new AbortController();
+  const pending = storeUploadPart(
+    catalog,
+    registry,
+    'acme',
+    'u1',
+    '1',
+    body,
+    digest(body),
+    undefined,
+    inFlight.signal,
+  );
+  await uploadStarted;
+  inFlight.abort();
+  const interrupted = await expectAsyncError(pending, 'E_UPLOAD_WRITE_FAILED', 502);
+  assert.match(interrupted.message, /upload part 1 cancelled/);
+  assert.deepEqual(catalog.get('acme', 'u1')?.parts, []);
+  backend.onUpload = null;
+
+  createUploadSession(
+    catalog,
+    registry,
+    'acme',
+    { backendId: 'uploads-mem', key: 'objects/cancel-complete.bin', partCount: 1 },
+    60_000,
+  );
+  await storeUploadPart(catalog, registry, 'acme', 'u2', '1', body, digest(body));
+  const preComplete = new AbortController();
+  preComplete.abort();
+  const preCompleteError = await expectAsyncError(
+    completeUploadSession(catalog, registry, 'acme', 'u2', preComplete.signal),
+    'E_UPLOAD_WRITE_FAILED',
+    502,
+  );
+  assert.match(preCompleteError.message, /upload u2 cancelled before completion/);
+  assert.equal(catalog.get('acme', 'u2')?.parts.length, 1);
+
+  let notifyComplete!: () => void;
+  const completeStarted = new Promise<void>((resolve) => {
+    notifyComplete = resolve;
+  });
+  backend.onUpload = (_key, signal) => {
+    notifyComplete();
+    return new Promise<void>((_resolve, reject) => {
+      signal?.addEventListener(
+        'abort',
+        () => reject(createStorageAbortError('faulty final write')),
+        { once: true },
+      );
+    });
+  };
+  const completeAbort = new AbortController();
+  const pendingComplete = completeUploadSession(catalog, registry, 'acme', 'u2', completeAbort.signal);
+  await completeStarted;
+  completeAbort.abort();
+  const completeError = await expectAsyncError(pendingComplete, 'E_UPLOAD_WRITE_FAILED', 502);
+  assert.match(completeError.message, /upload u2 cancelled during final write/);
+  backend.onUpload = null;
+  assert.equal(catalog.get('acme', 'u2')?.parts.length, 1);
+  assert.deepEqual(await inner.list('objects/cancel-complete.bin'), []);
 });

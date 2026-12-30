@@ -166,6 +166,7 @@ import {
   type SnapshotApprovalOutboxQueuedDelivery,
 } from './storage-snapshot-approval-outbox.ts';
 import { readWalFile } from '../store/wal.ts';
+import { uploadStorageObject } from './storage-abort.ts';
 import {
   STORAGE_UPLOADS_FILE,
   UploadCatalog,
@@ -467,6 +468,7 @@ interface RequestContext {
   readonly idempotencyKey: string | undefined;
   readonly remoteAddress: string | undefined;
   readonly secure: boolean;
+  readonly signal?: AbortSignal;
 }
 
 interface RawReply {
@@ -1486,28 +1488,6 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     | { readonly status: 'done' }
     | { readonly status: 'failed'; readonly error: unknown }
     | { readonly status: 'timeout' };
-  const awaitUploadWithDeadline = (
-    upload: Promise<void>,
-    remainingMs: number,
-  ): Promise<UploadDeadlineOutcome> => {
-    return new Promise((resolve) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const finish = (outcome: UploadDeadlineOutcome): void => {
-        if (settled) return;
-        settled = true;
-        if (timer !== undefined) clearTimeout(timer);
-        resolve(outcome);
-      };
-      timer = setTimeout(() => {
-        finish({ status: 'timeout' });
-      }, Math.max(0, remainingMs));
-      upload.then(
-        () => finish({ status: 'done' }),
-        (error) => finish({ status: 'failed', error }),
-      );
-    });
-  };
   const captureSnapshot = async (
     tenant: string,
     request: SnapshotCreateRequest,
@@ -1575,6 +1555,44 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         }
       }
     };
+    const runChunkUpload = (
+      sourcePath: string,
+      key: string,
+      remainingMs: number,
+    ): Promise<UploadDeadlineOutcome> => {
+      const controller = new AbortController();
+      const upload = uploadStorageObject(target.backend, sourcePath, key, controller.signal);
+      return new Promise((resolve) => {
+        let settled = false;
+        let timedOut = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const finish = (outcome: UploadDeadlineOutcome): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(outcome);
+        };
+        const settleLate = (): void => {
+          if (!timedOut) return;
+          void target.backend.delete(key).catch(() => {});
+        };
+        timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+          finish({ status: 'timeout' });
+        }, Math.max(0, remainingMs));
+        upload.then(
+          () => {
+            settleLate();
+            finish({ status: 'done' });
+          },
+          (error) => {
+            settleLate();
+            finish({ status: 'failed', error });
+          },
+        );
+      });
+    };
     try {
       for (let index = 0; index < chunks.length; index += 1) {
         if (runExpired()) {
@@ -1597,10 +1615,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             } else {
               const remainingMs =
                 deadline.startedAtMs + deadline.deadlineSeconds * 1000 - deadline.now();
-              const outcome = await awaitUploadWithDeadline(
-                target.backend.upload(sourcePath, key),
-                remainingMs,
-              );
+              const outcome = await runChunkUpload(sourcePath, key, remainingMs);
               if (outcome.status === 'timeout') throw timeoutError();
               if (outcome.status === 'failed') throw outcome.error;
             }
@@ -3100,6 +3115,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       params.part,
       ctx.body,
       ctx.headers['x-nova-part-sha256'],
+      undefined,
+      ctx.signal,
     );
     return {
       status: 200,
@@ -3116,6 +3133,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       objectStoreRegistry,
       ctx.tenant,
       params.id!,
+      ctx.signal,
     );
     storageEvents.record({
       type: 'upload.completed',
@@ -6208,6 +6226,14 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return lifecycleReply(outcome, 'rollout');
   });
 
+  const requestAbortSignal = (res: ServerResponse): AbortSignal => {
+    const controller = new AbortController();
+    res.once('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+    return controller.signal;
+  };
+
   const server = createServer((req, res) => {
     void handle(req, res);
   });
@@ -6216,6 +6242,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     let releaseTenant: (() => void) | null = null;
     let openAiFacade = false;
     let sparqlRoute = false;
+    const signal = requestAbortSignal(res);
     try {
       const url = new URL(req.url as string, 'http://localhost');
       openAiFacade = aiGateway !== null && aiGateway.isOpenAiPath(url.pathname);
@@ -6307,6 +6334,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         idempotencyKey: keyHeader,
         remoteAddress: req.socket.remoteAddress,
         secure: (req.socket as { readonly encrypted?: boolean }).encrypted === true,
+        signal,
       };
       const matched = router.match(method, pathname);
       if (matched === null) {

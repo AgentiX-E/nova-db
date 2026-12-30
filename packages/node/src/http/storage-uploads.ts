@@ -41,6 +41,11 @@ import { join } from 'node:path';
 import type { IStorageBackend } from '@agentix-e/db-node/backup';
 import { canonicalJson, isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError } from '../errors.ts';
+import {
+  isStorageAbortError,
+  throwIfStorageAborted,
+  uploadStorageObject,
+} from './storage-abort.ts';
 import type { ObjectStoreRegistry } from './storage-registry.ts';
 
 /** Metadata file written under the data directory. */
@@ -955,6 +960,7 @@ export async function storeUploadPart(
   body: unknown,
   checksumRaw: unknown,
   limits: UploadSizeLimits = {},
+  signal?: AbortSignal,
 ): Promise<UploadPartOutcome> {
   const partNumber = parseUploadPartNumber(partNumberRaw);
   const expectedChecksum = parseUploadPartChecksum(checksumRaw);
@@ -1015,14 +1021,28 @@ export async function storeUploadPart(
       view: describeUploadSession(session),
     });
   }
+  if (signal?.aborted === true) {
+    throw new NovaError(
+      'E_UPLOAD_WRITE_FAILED',
+      `upload part ${partNumber} cancelled`,
+      { uploadId, partNumber },
+    );
+  }
   const stagingKey = uploadStagingKey(uploadId, partNumber);
   const tempDir = mkdtempSync(join(tmpdir(), 'novadb-upload-part-'));
   try {
     const sourcePath = join(tempDir, 'part.bin');
     writeFileSync(sourcePath, body);
     try {
-      await backend.upload(sourcePath, stagingKey);
+      await uploadStorageObject(backend, sourcePath, stagingKey, signal);
     } catch (error) {
+      if (isStorageAbortError(error)) {
+        throw new NovaError(
+          'E_UPLOAD_WRITE_FAILED',
+          `upload part ${partNumber} cancelled`,
+          { uploadId, partNumber },
+        );
+      }
       throw new NovaError(
         'E_UPLOAD_WRITE_FAILED',
         `upload part ${partNumber} write failed: ${describeError(error)}`,
@@ -1117,6 +1137,7 @@ export async function completeUploadSession(
   registry: ObjectStoreRegistry,
   tenant: string,
   uploadId: string,
+  signal?: AbortSignal,
 ): Promise<UploadCompleteResult> {
   const session = requireSession(catalog, tenant, uploadId, true);
   const ordered = orderedParts(session);
@@ -1128,6 +1149,13 @@ export async function completeUploadSession(
     );
   }
   const backend = requireBackend(registry, session.backendId);
+  if (signal?.aborted === true) {
+    throw new NovaError(
+      'E_UPLOAD_WRITE_FAILED',
+      `upload ${uploadId} cancelled before completion`,
+      { uploadId },
+    );
+  }
   const tempDir = mkdtempSync(join(tmpdir(), 'novadb-upload-complete-'));
   try {
     const assembledPath = join(tempDir, 'assembled.bin');
@@ -1202,8 +1230,16 @@ export async function completeUploadSession(
         );
       }
       try {
-        await backend.upload(assembledPath, session.key);
+        throwIfStorageAborted(signal, `upload ${uploadId}`);
+        await uploadStorageObject(backend, assembledPath, session.key, signal);
       } catch (error) {
+        if (isStorageAbortError(error)) {
+          throw new NovaError(
+            'E_UPLOAD_WRITE_FAILED',
+            `upload ${uploadId} cancelled during final write`,
+            { uploadId, key: session.key },
+          );
+        }
         throw new NovaError(
           'E_UPLOAD_WRITE_FAILED',
           `upload ${uploadId} final write failed: ${describeError(error)}`,

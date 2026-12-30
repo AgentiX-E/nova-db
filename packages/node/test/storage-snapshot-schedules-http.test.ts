@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { InMemoryStorageBackend } from '@agentix-e/db-node/backup';
@@ -8,6 +8,7 @@ import type { IStorageBackend } from '@agentix-e/db-node/backup';
 import { parseUserConfig } from '../src/config.ts';
 import { ConfigError } from '../src/errors.ts';
 import { createNovaServer } from '../src/http/server.ts';
+import { createStorageAbortError } from '../src/http/storage-abort.ts';
 import {
   MAX_SNAPSHOT_SCHEDULE_CATCHUP_RUNS,
   SNAPSHOT_SCHEDULES_FILE,
@@ -71,15 +72,23 @@ class HookBackend implements IStorageBackend {
   readonly name = 'hook';
   readonly inner: InMemoryStorageBackend;
   failUpload = false;
-  onUpload: ((key: string) => Promise<void> | void) | null = null;
+  failDelete = false;
+  skipInnerUpload = false;
+  deleteCalls = 0;
+  lastSignal: AbortSignal | null = null;
+  onUpload:
+    | ((key: string, signal: AbortSignal | undefined) => Promise<void> | void)
+    | null = null;
 
   constructor(inner: InMemoryStorageBackend) {
     this.inner = inner;
   }
 
-  async upload(sourcePath: string, destKey: string): Promise<void> {
-    if (this.onUpload !== null) await this.onUpload(destKey);
+  async upload(sourcePath: string, destKey: string, signal?: AbortSignal): Promise<void> {
+    this.lastSignal = signal ?? null;
+    if (this.onUpload !== null) await this.onUpload(destKey, signal);
     if (this.failUpload) throw new Error('simulated upload failure');
+    if (this.skipInnerUpload) return;
     await this.inner.upload(sourcePath, destKey);
   }
 
@@ -91,8 +100,10 @@ class HookBackend implements IStorageBackend {
     return this.inner.list(prefix);
   }
 
-  delete(key: string): Promise<void> {
-    return this.inner.delete(key);
+  async delete(key: string): Promise<void> {
+    this.deleteCalls += 1;
+    if (this.failDelete) throw new Error('simulated delete failure');
+    await this.inner.delete(key);
   }
 
   health(): Promise<{ ok: boolean; message?: string }> {
@@ -3366,6 +3377,102 @@ test('missed-run thresholds suspend fire-once runs and interrupt catchup backfil
     )['jobs'] as Record<string, unknown>[];
     assert.equal(jobs.length, 1);
     assert.equal(jobs[0]!['scheduleId'], 'c2');
+  } finally {
+    await started.close();
+  }
+});
+
+test('active deadlines cancel chunk uploads and reap late completions', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new HookBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(backend)]);
+  let clockMs = BASE_MS;
+  const started = await startServer({ registry, clock: () => clockMs, autoTickMs: null });
+  try {
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const lateSource = join(started.root, 'late-chunk.bin');
+    writeFileSync(lateSource, 'late-chunk-bytes');
+
+    const first = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 2 },
+      activeDeadlineSeconds: 1,
+    });
+    assertOk(first);
+    assert.equal(resultsOf(first)['scheduleId'], 'c1');
+    backend.onUpload = (_key, signal) =>
+      new Promise<void>((_resolve, reject) => {
+        assert.ok(signal !== undefined);
+        signal.addEventListener('abort', () => reject(createStorageAbortError('hook upload')), {
+          once: true,
+        });
+      });
+    const deletesBeforeAbort = backend.deleteCalls;
+    const abortedRun = await call(started.base, 'POST', '/snapshots/schedules/c1/run');
+    assertOk(abortedRun);
+    assert.equal(resultsOf(abortedRun)['status'], 'failed');
+    assert.equal(
+      asRecord(resultsOf(abortedRun)['error'])['code'],
+      'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT',
+    );
+    assert.equal(backend.lastSignal?.aborted, true);
+    await waitFor(async () => backend.deleteCalls > deletesBeforeAbort);
+    assert.deepEqual(await inner.list(''), []);
+
+    const second = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 2 },
+      activeDeadlineSeconds: 1,
+    });
+    assertOk(second);
+    assert.equal(resultsOf(second)['scheduleId'], 'c2');
+    backend.failDelete = true;
+    backend.skipInnerUpload = true;
+    backend.onUpload = async (key) => {
+      await new Promise((resolve) => setTimeout(resolve, 1300));
+      await inner.upload(lateSource, key);
+    };
+    const deletesBeforeLate = backend.deleteCalls;
+    const lateRun = await call(started.base, 'POST', '/snapshots/schedules/c2/run');
+    assertOk(lateRun);
+    assert.equal(resultsOf(lateRun)['status'], 'failed');
+    assert.equal(
+      asRecord(resultsOf(lateRun)['error'])['code'],
+      'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT',
+    );
+    await waitFor(async () => backend.deleteCalls > deletesBeforeLate);
+    const reaped = await inner.list('');
+    assert.equal(reaped.length, 1, 'failed cleanup leaves the orphan object for inspection');
+    const afterLate = await call(started.base, 'GET', '/snapshots');
+    assertOk(afterLate);
+    assert.deepEqual(resultsOf(afterLate)['snapshots'], []);
+    backend.failDelete = false;
+    backend.skipInnerUpload = false;
+    for (const entry of reaped) await inner.delete(entry.key);
+
+    const third = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 2 },
+      activeDeadlineSeconds: 1,
+    });
+    assertOk(third);
+    assert.equal(resultsOf(third)['scheduleId'], 'c3');
+    backend.onUpload = () => {
+      throw new Error('boom');
+    };
+    const failingRun = await call(started.base, 'POST', '/snapshots/schedules/c3/run');
+    assertOk(failingRun);
+    assert.equal(resultsOf(failingRun)['status'], 'failed');
+    assert.equal(asRecord(resultsOf(failingRun)['error'])['code'], 'E_SNAPSHOT_WRITE_FAILED');
+    assert.equal(backend.lastSignal?.aborted, false);
+    backend.onUpload = null;
+    const snapshots = await call(started.base, 'GET', '/snapshots');
+    assertOk(snapshots);
+    assert.deepEqual(resultsOf(snapshots)['snapshots'], []);
   } finally {
     await started.close();
   }

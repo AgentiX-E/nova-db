@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { InMemoryStorageBackend } from '@agentix-e/db-node/backup';
@@ -9,6 +10,7 @@ import type { IStorageBackend } from '@agentix-e/db-node/backup';
 import { parseUserConfig } from '../src/config.ts';
 import { ConfigError, NovaError } from '../src/errors.ts';
 import { createNovaServer } from '../src/http/server.ts';
+import { createStorageAbortError } from '../src/http/storage-abort.ts';
 import {
   ObjectStoreRegistry,
   type ObjectStoreBackendRegistration,
@@ -114,6 +116,57 @@ class FaultyBackend implements IStorageBackend {
       throw new Error('simulated delete failure');
     }
     await this.inner.delete(key);
+  }
+
+  health(): Promise<{ ok: boolean; message?: string }> {
+    return this.inner.health();
+  }
+
+  getUsageBytes(): Promise<number> {
+    return this.inner.getUsageBytes();
+  }
+}
+
+
+
+class HangingSignalBackend implements IStorageBackend {
+  readonly name = 'hanging-signal';
+  readonly inner: InMemoryStorageBackend;
+  started: (() => void) | null = null;
+  lastSignal: AbortSignal | null = null;
+
+  constructor(inner: InMemoryStorageBackend) {
+    this.inner = inner;
+  }
+
+  upload(sourcePath: string, destKey: string, signal?: AbortSignal): Promise<void> {
+    this.lastSignal = signal ?? null;
+    this.started?.();
+    return new Promise<void>((_resolve, reject) => {
+      if (signal === undefined) {
+        reject(new Error('missing cancellation signal'));
+        return;
+      }
+      if (signal.aborted) {
+        reject(createStorageAbortError('hanging upload'));
+        return;
+      }
+      signal.addEventListener('abort', () => reject(createStorageAbortError('hanging upload')), {
+        once: true,
+      });
+    });
+  }
+
+  download(sourceKey: string, destPath: string): Promise<void> {
+    return this.inner.download(sourceKey, destPath);
+  }
+
+  list(prefix: string): Promise<Array<{ key: string; size: number; lastModified: string }>> {
+    return this.inner.list(prefix);
+  }
+
+  delete(key: string): Promise<void> {
+    return this.inner.delete(key);
   }
 
   health(): Promise<{ ok: boolean; message?: string }> {
@@ -714,6 +767,63 @@ test('expired upload sessions answer 410 and recycle cleans staging with failure
     assert.deepEqual(resultsOf(recycleAfter)['recycled'], [ghostId]);
   } finally {
     await server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('multipart upload parts cancel in-flight backend writes when the client disconnects', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new HangingSignalBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(backend, 'uploads-signal')]);
+  const root = mkdtempSync(join(tmpdir(), 'novadb-uploads-disconnect-'));
+  try {
+    const server = await startServer(root, registry, { sessionTtlMs: 60_000 });
+    try {
+      const created = await jsonCall(server.base, 'POST', '/admin/storage/uploads', {
+        backendId: 'uploads-signal',
+        key: 'archives/disconnect.bin',
+        partCount: 1,
+      });
+      assert.equal(created.status, 200, JSON.stringify(created.json));
+      const uploadId = String(resultsOf(created)['uploadId']);
+      const body = Buffer.from('disconnect-part');
+      let notifyStarted!: () => void;
+      const uploadStarted = new Promise<void>((resolve) => {
+        notifyStarted = resolve;
+      });
+      backend.started = notifyStarted;
+      const url = new URL(`${server.base}/admin/storage/uploads/${uploadId}/parts/1`);
+      const request = http.request({
+        hostname: url.hostname,
+        port: Number(url.port),
+        method: 'PUT',
+        path: `${url.pathname}${url.search}`,
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-length': String(body.length),
+          [UPLOAD_PART_CHECKSUM_HEADER]: digest(body),
+        },
+      });
+      request.on('error', () => {});
+      request.end(body);
+      await uploadStarted;
+      const aborted = new Promise<void>((resolve) => {
+        const signal = backend.lastSignal;
+        if (signal?.aborted === true) resolve();
+        else signal?.addEventListener('abort', () => resolve(), { once: true });
+      });
+      request.destroy();
+      await aborted;
+      assert.equal(backend.lastSignal?.aborted, true);
+      const session = await jsonCall(server.base, 'GET', `/admin/storage/uploads/${uploadId}`);
+      assert.equal(session.status, 200);
+      assert.equal(resultsOf(session)['receivedParts'], 0);
+      assert.deepEqual(resultsOf(session)['missingParts'], [1]);
+      assert.deepEqual(await inner.list('multipart-uploads/'), []);
+    } finally {
+      await server.close();
+    }
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

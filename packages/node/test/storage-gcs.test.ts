@@ -897,3 +897,102 @@ test('gcs backend treats delete of an absent object as idempotent success', asyn
     await server.close();
   }
 });
+
+test('gcs backend cancels uploads through AbortSignal without retrying', async () => {
+  const server = new FakeGcsServer({ ...CREDS });
+  const endpoint = await server.start();
+  const base = mkdtempSync(join(tmpdir(), 'novadb-gcs-abort-'));
+  try {
+    const source = join(base, 'source.txt');
+    writeFileSync(source, 'cancel-payload');
+    const backend = new GcsObjectStoreBackend({
+      bucket: server.bucket,
+      endpoint,
+      requestTimeoutMs: 300,
+      credentials: CREDS,
+      maxAttempts: 3,
+      retryBaseDelayMs: 1,
+    });
+    const isAbort = (error: unknown): boolean =>
+      error instanceof Error &&
+      error.name === 'AbortError' &&
+      (error as { code?: string }).code === 'ABORT_ERR';
+
+    const pre = new AbortController();
+    pre.abort();
+    const beforePre = server.requests.length;
+    await assert.rejects(backend.upload(source, 'abort/pre.txt', pre.signal), isAbort);
+    assert.equal(server.requests.length, beforePre);
+    assert.equal(server.objectBody('abort/pre.txt'), undefined);
+
+    let requestStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      requestStarted = resolve;
+    });
+    server.fault = async (request) => {
+      if (request.method === 'POST' && request.url?.includes('in-flight.txt') === true) {
+        requestStarted();
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      }
+      return false;
+    };
+    const beforeInFlight = server.requests.length;
+    const inFlight = new AbortController();
+    const pending = backend.upload(source, 'abort/in-flight.txt', inFlight.signal);
+    await started;
+    inFlight.abort();
+    await assert.rejects(pending, isAbort);
+    assert.equal(server.requests.length - beforeInFlight, 1);
+    server.fault = null;
+
+    server.fault = (request, response) => {
+      if (request.method === 'POST' && request.url?.includes('backoff.txt') === true) {
+        response.writeHead(503, { 'content-type': 'application/xml' });
+        response.end('<?xml version="1.0"?><Error><Code>SlowDown</Code></Error>');
+        return true;
+      }
+      return false;
+    };
+    const backoffBackend = new GcsObjectStoreBackend({
+      bucket: server.bucket,
+      endpoint,
+      requestTimeoutMs: 300,
+      credentials: CREDS,
+      maxAttempts: 3,
+      retryBaseDelayMs: 1_000,
+      retryMaxDelayMs: 1_000,
+    });
+    const backoff = new AbortController();
+    const startedAt = Date.now();
+    const backoffRun = backoffBackend.upload(source, 'abort/backoff.txt', backoff.signal);
+    setTimeout(() => backoff.abort(), 30);
+    await assert.rejects(backoffRun, isAbort);
+    assert.ok(Date.now() - startedAt < 700, 'abort during backoff must not wait for the retry delay');
+    assert.equal(
+      server.requests.filter((entry) => entry.url.includes('backoff.txt')).length,
+      1,
+    );
+    server.fault = null;
+
+    const credentialAbort = new AbortController();
+    const credentialBackend = new GcsObjectStoreBackend({
+      bucket: server.bucket,
+      endpoint,
+      requestTimeoutMs: 300,
+      credentials: async () => {
+        credentialAbort.abort();
+        return CREDS;
+      },
+    });
+    const beforeCredential = server.requests.length;
+    await assert.rejects(
+      credentialBackend.upload(source, 'abort/credentials.txt', credentialAbort.signal),
+      isAbort,
+    );
+    assert.equal(server.requests.length, beforeCredential);
+  } finally {
+    server.fault = null;
+    await server.close();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
