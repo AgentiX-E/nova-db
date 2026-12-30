@@ -13085,6 +13085,64 @@ document faces over committed ontology records, with an `ontology` startup block
   benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF entailment, G8 leaderboards and npm
   publication remain open.
 
+## D-N12c corrections (snapshot schedule retry jitter and non-retryable error classification)
+
+- **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` advances the schedule state
+  document to schema 11 (readable schemas `[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]`; schema 1 through 10
+  documents load with `jitterPercent: 0`, `nonRetryableErrorCodes: []` and `retrySuppressed: false`
+  and are rewritten as schema 11 on the next mutation). `SnapshotScheduleRetryPolicy` gains
+  `jitterPercent` (integer 0..50, default 0) and `nonRetryableErrorCodes` (deduplicated sorted array
+  of at most 32 codes matching `/^[A-Z][A-Z0-9_]{2,63}$/`, default empty); `SnapshotScheduleJob`
+  gains `retrySuppressed: boolean`; `SnapshotSchedulesOptions` and `SnapshotScheduleCatalogOptions`
+  accept an injectable `random: () => number` source (default `Math.random`), and
+  `SnapshotScheduleRunResult` exposes `retrySuppressed`. `index.ts` exports
+  `isRetryableNovaErrorCode`, `MIN/MAX/DEFAULT_SNAPSHOT_SCHEDULE_RETRY_JITTER_PERCENT`,
+  `MAX_SNAPSHOT_SCHEDULE_NON_RETRYABLE_ERROR_CODES`, `SNAPSHOT_SCHEDULE_ERROR_CODE_PATTERN` and
+  `isSnapshotScheduleRetryableFailure`; `packages/node/src/errors.ts` adds
+  `isRetryableNovaErrorCode(value) = isNovaErrorCode(value) && CATALOG[value].retryable`. The
+  storage event closed set stays at 31 types.
+- **Semantics and boundaries.** The retry delay is `min(maxDelaySeconds * 1000, baseDelay +
+  floor(baseDelay * jitterPercent * sample / 100))` with `baseDelay = min(maxDelaySeconds * 1000,
+  baseDelaySeconds * 1000 * 2^(attempt - 1))` and `sample` in `[0, 1)`; `jitterPercent: 0` never
+  samples the source, and a sample outside `[0, 1)` or a throwing source is refused with
+  `E_VALIDATION_FAILED` while rolling the job write back. Failure classification uses the token
+  before the first `:` of the recorded error: explicit `nonRetryableErrorCodes` are checked first,
+  then the product error catalog's `retryable` flag, and unknown or unprefixed failures remain
+  retryable. Suppressed failures record no `nextRetryAt` and no automatic retry but stay manually
+  retryable through `POST /snapshots/schedules/{id}/jobs/{jobId}/retry`; `retrySuppressed` and
+  `retryCancelledAt` are mutually exclusive, state loading requires `retrySuppressed: false` for
+  captured jobs and no `nextRetryAt` when suppressed, validates missing/ill-typed/duplicate/oversized
+  policy fields, and checks that a pending `nextRetryAt` lies within the schema's jitter range.
+  `retimeScheduleJobsOnPolicyEdit` compares the two new policy fields in `sameRetryPolicy`, retimes
+  pending retries with the new jitter, suppresses pending retries the new policy classifies
+  non-retryable, and marks never-pending, never-cancelled, non-retried-parent failed jobs suppressed
+  when the new policy classifies them non-retryable; suppressed, cancelled, retried-parent and
+  captured jobs never revive.
+- **Tests.** `storage-snapshot-schedules.test.ts` reports 37 tests (2 new: the closed jitter and
+  error-code input matrix with delay caps, zero-sampling and classification cases, `random` option
+  injection and `ConfigError`, plus a real file-backed catalog flow covering deterministic jitter,
+  suppressed custom-code failures, manual retry, restart persistence, schema 10 migration, the
+  corrupt-state matrix for the new fields and `nextRetryAt` bounds, policy-edit retiming and
+  suppression, no revival and invalid-sample rollback); `storage-snapshot-schedules-http.test.ts`
+  reports 19 tests (2 new real HTTP flows: jittered failure and automatic retry, policy edits that
+  retime and suppress jobs, manual retry of suppressed jobs, schema 11 file inspection and restart
+  persistence; and an invalid jitter sample rejected with 400 `E_VALIDATION_FAILED` without jobs,
+  schedule changes or `schedule.ran` events); `workbench-storage-browser.test.ts` reports 8 real
+  Chromium/axe tests (1 new: jitter above 50 rejected in the form, creation with jitter and
+  non-retryable codes, policy column rendering, suppressed job row `non-retryable` marker without a
+  cancel button, manual retry of a suppressed job and zero axe violations); `storage-events.test.ts`
+  asserts the 31-type closed set. `npm run verify` exits 0 with **2013** tests (2012 pass, 1 `psql`
+  skip, 0 fail), 191/191 files at or above 95 percent on all four dimensions (150 at 100 percent;
+  `storage-snapshot-schedules.ts` 100/100/100/100, `server.ts` 99.27/99.27/100/98.23), total lines
+  99.83 / statements 99.83 / functions 99.95 / branches 99.38 percent, lint 460 modules clean,
+  layout gate 11 packages with zero deviations and docs gate OK.
+- **Honest remaining.** D-N12c closes the jitter and non-retryable classification gaps recorded in
+  the D-N8f correction. Still open: no full catch-up backfill runs missed grid points one by one
+  (Airflow `catchup` semantics), no missed-run threshold alarm stops a schedule, transport-level
+  upload cancellation awaits an `AbortSignal`, cross-node activity logs and schedule job ledgers are
+  not replicated, there is no cross-process or cross-node run lock with lease heartbeats, and
+  running-state recovery after a crash is not persisted.
+
 ## D-N8f corrections (snapshot schedule retry policy edits)
 
 - **Surface.** `packages/node/src/http/storage-snapshot-schedules.ts` now re-evaluates a
