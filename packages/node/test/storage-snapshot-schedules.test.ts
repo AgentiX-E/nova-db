@@ -18,6 +18,7 @@ import {
   DEFAULT_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
   DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT,
   MAX_SNAPSHOT_SCHEDULE_NON_RETRYABLE_ERROR_CODES,
+  MAX_SNAPSHOT_SCHEDULE_CATCHUP_RUNS,
   MAX_SNAPSHOT_SCHEDULE_RETRY_JITTER_PERCENT,
   MIN_SNAPSHOT_SCHEDULE_RETRY_JITTER_PERCENT,
   DEFAULT_SNAPSHOT_TICK_INTERVAL_MS,
@@ -48,6 +49,7 @@ import {
   SNAPSHOT_SCHEDULE_CONCURRENCY_POLICIES,
   SNAPSHOT_SCHEDULE_JOB_TRIGGERS,
   SNAPSHOT_SCHEDULE_MISFIRE_POLICIES,
+  SNAPSHOT_SCHEDULE_PAUSE_REASONS,
   SNAPSHOT_SCHEDULE_PATCH_BODY_KEYS,
   SnapshotScheduleCatalog,
   applySnapshotRetention,
@@ -123,6 +125,8 @@ function scheduleRecord(overrides: Partial<SnapshotSchedule> = {}): SnapshotSche
     misfirePolicy: 'skip',
     missedRunCount: 0,
     lastMissedAt: null,
+    missedRunThreshold: null,
+    pauseReason: null,
     ...overrides,
   };
 }
@@ -150,6 +154,8 @@ function rawPending(overrides: Record<string, unknown> = {}): Record<string, unk
     misfirePolicy: 'skip',
     missedRunCount: 0,
     lastMissedAt: null,
+    missedRunThreshold: null,
+    pauseReason: null,
     ...overrides,
   };
 }
@@ -176,6 +182,8 @@ function stripRetryPolicyExtension(schedules: unknown[]): unknown[] {
       delete legacyPolicy['nonRetryableErrorCodes'];
       copy['retryPolicy'] = legacyPolicy;
     }
+    delete copy['missedRunThreshold'];
+    delete copy['pauseReason'];
     return copy;
   });
 }
@@ -185,6 +193,7 @@ function stripRetrySuppressed(jobs: unknown[]): unknown[] {
     if (typeof job !== 'object' || job === null) return job;
     const copy = { ...(job as Record<string, unknown>) };
     delete copy['retrySuppressed'];
+    delete copy['scheduledFor'];
     return copy;
   });
 }
@@ -206,12 +215,16 @@ function rawStateV1(schedules: unknown[], nextSequence = 2): Record<string, unkn
       delete copy['misfirePolicy'];
       delete copy['missedRunCount'];
       delete copy['lastMissedAt'];
+      delete copy['missedRunThreshold'];
+      delete copy['pauseReason'];
       return copy;
     }),
   };
 }
 
 function rawJob(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const trigger = overrides['trigger'] ?? 'schedule';
+  const scheduled = trigger === 'schedule' || trigger === 'catchup';
   return {
     jobId: 'j1',
     scheduleId: 'c1',
@@ -225,6 +238,7 @@ function rawJob(overrides: Record<string, unknown> = {}): Record<string, unknown
     error: null,
     startedAt: BASE_ISO,
     finishedAt: BASE_ISO,
+    scheduledFor: scheduled ? BASE_ISO : null,
     nextRetryAt: null,
     retryCancelledAt: null,
     retrySuppressed: false,
@@ -278,6 +292,7 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
     startingDeadlineSeconds: DEFAULT_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
     activeDeadlineSeconds: DEFAULT_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS,
     misfirePolicy: DEFAULT_SNAPSHOT_SCHEDULE_MISFIRE_POLICY,
+    missedRunThreshold: null,
   });
   for (const policy of SNAPSHOT_SCHEDULE_MISFIRE_POLICIES) {
     assert.equal(
@@ -543,7 +558,7 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
       activeDeadlineSeconds: true,
     },
     { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, misfirePolicy: null },
-    { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, misfirePolicy: 'catchup' },
+    { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, misfirePolicy: 'catch-up' },
     { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, misfirePolicy: 1 },
     { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, misfirePolicy: true },
   ];
@@ -816,6 +831,7 @@ test('SnapshotScheduleCatalog tracks identities, due runs and persistence', () =
       error: null,
       startedAt: new Date(runAt).toISOString(),
       finishedAt: new Date(runAt).toISOString(),
+      scheduledFor: new Date(runAt).toISOString(),
       nextRetryAt: null,
       retryCancelledAt: null,
       retrySuppressed: false,
@@ -1235,6 +1251,7 @@ test('SnapshotScheduleCatalog records durable job chains and retries', () => {
     error: 'E_SNAPSHOT_WRITE_FAILED: down',
     startedAt: iso(60_000),
     finishedAt: iso(61_000),
+    scheduledFor: null,
     nextRetryAt: null,
     retryCancelledAt: null,
     retrySuppressed: false,
@@ -1656,6 +1673,40 @@ function rawStateV10(
     schedules: stripRetryPolicyExtension(schedules),
     jobs: stripRetrySuppressed(jobs),
   };
+}
+
+function rawStateV11(
+  schedules: unknown[],
+  jobs: unknown[] = [],
+  nextSequence = 2,
+  nextJobSequence = 1,
+): Record<string, unknown> {
+  return {
+    schema: 11,
+    nextSequence,
+    nextJobSequence,
+    schedules: stripCatchupFields(schedules),
+    jobs: stripScheduledFor(jobs),
+  };
+}
+
+function stripCatchupFields(schedules: unknown[]): unknown[] {
+  return schedules.map((schedule) => {
+    if (typeof schedule !== 'object' || schedule === null) return schedule;
+    const copy = { ...(schedule as Record<string, unknown>) };
+    delete copy['missedRunThreshold'];
+    delete copy['pauseReason'];
+    return copy;
+  });
+}
+
+function stripScheduledFor(jobs: unknown[]): unknown[] {
+  return jobs.map((job) => {
+    if (typeof job !== 'object' || job === null) return job;
+    const copy = { ...(job as Record<string, unknown>) };
+    delete copy['scheduledFor'];
+    return copy;
+  });
 }
 
 function rawStateV7(
@@ -3133,6 +3184,7 @@ test('parseSnapshotSchedulePatchBody accepts editable fields and rejects everyth
     'startingDeadlineSeconds',
     'activeDeadlineSeconds',
     'misfirePolicy',
+    'missedRunThreshold',
   ]);
   const full = parseSnapshotSchedulePatchBody({
     intervalSeconds: 120,
@@ -3144,6 +3196,7 @@ test('parseSnapshotSchedulePatchBody accepts editable fields and rejects everyth
     startingDeadlineSeconds: 30,
     activeDeadlineSeconds: 45,
     misfirePolicy: 'fire-once',
+    missedRunThreshold: 3,
   });
   assert.deepEqual(full, {
     intervalSeconds: 120,
@@ -3155,6 +3208,7 @@ test('parseSnapshotSchedulePatchBody accepts editable fields and rejects everyth
     startingDeadlineSeconds: 30,
     activeDeadlineSeconds: 45,
     misfirePolicy: 'fire-once',
+    missedRunThreshold: 3,
   });
   assert.deepEqual(parseSnapshotSchedulePatchBody({ intervalSeconds: 60 }), {
     intervalSeconds: 60,
@@ -3232,7 +3286,7 @@ test('parseSnapshotSchedulePatchBody accepts editable fields and rejects everyth
     { activeDeadlineSeconds: MAX_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS + 1 },
     { activeDeadlineSeconds: 1.5 },
     { misfirePolicy: null },
-    { misfirePolicy: 'catchup' },
+    { misfirePolicy: 'catch-up' },
     { misfirePolicy: 1 },
     { misfirePolicy: true },
   ];
@@ -3726,7 +3780,7 @@ test('SnapshotScheduleCatalog migrates schema 9 schedules and rejects corrupt mi
     (v9WithNewField['schedules'] as Record<string, unknown>[])[0]!['misfirePolicy'] = 'skip';
     expectCorrupt(v9WithNewField);
     expectCorrupt(rawState([rawPending({ extra: true })]));
-    expectCorrupt(rawState([rawPending({ misfirePolicy: 'catchup' })]));
+    expectCorrupt(rawState([rawPending({ misfirePolicy: 'catch-up' })]));
     expectCorrupt(rawState([rawPending({ misfirePolicy: null })]));
     expectCorrupt(rawState([rawPending({ misfirePolicy: 1 })]));
     expectCorrupt(rawState([rawPending({ misfirePolicy: undefined })]));
@@ -3960,7 +4014,8 @@ test('SnapshotScheduleCatalog applies jitter, suppresses non-retryable failures 
     assert.equal(reloaded.getJob('acme', 'j2')?.retrySuppressed, true);
     assert.equal(reloaded.getJob('acme', 'j3')?.nextRetryAt, iso(103_500));
     const validText = readFileSync(file, 'utf8');
-    assert.equal((JSON.parse(validText) as Record<string, unknown>)['schema'], 11);
+    assert.equal((JSON.parse(validText) as Record<string, unknown>)['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
+    assert.equal(SNAPSHOT_SCHEDULES_SCHEMA, 12);
 
     const corruptWith = (mutate: (doc: Record<string, unknown>) => void): void => {
       const doc = JSON.parse(validText) as Record<string, unknown>;
@@ -4028,7 +4083,7 @@ test('SnapshotScheduleCatalog applies jitter, suppresses non-retryable failures 
     migrated.rescheduleSkippedRun('acme', 'c1', BASE_MS + 70_000);
     assert.equal(
       (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>)['schema'],
-      11,
+      SNAPSHOT_SCHEDULES_SCHEMA,
     );
 
     let calls = 0;
@@ -4142,6 +4197,391 @@ test('SnapshotScheduleCatalog applies jitter, suppresses non-retryable failures 
       );
     }
     assert.deepEqual(badCatalog.listJobs('acme', 'c1'), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SnapshotScheduleCatalog catches up on the grid and suspends schedules at the missed-run threshold', () => {
+  assert.equal(MAX_SNAPSHOT_SCHEDULE_CATCHUP_RUNS, 10);
+  assert.deepEqual([...SNAPSHOT_SCHEDULE_MISFIRE_POLICIES], ['skip', 'fire-once', 'catchup']);
+  assert.deepEqual([...SNAPSHOT_SCHEDULE_PAUSE_REASONS], ['manual', 'missed-run-threshold']);
+  assert.deepEqual(
+    [...SNAPSHOT_SCHEDULE_JOB_TRIGGERS],
+    ['schedule', 'manual', 'retry', 'auto', 'catchup'],
+  );
+
+  assert.equal(
+    parseSnapshotScheduleCreateBody({
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+    }).missedRunThreshold,
+    null,
+  );
+  for (const threshold of [1, MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS]) {
+    const parsed = parseSnapshotScheduleCreateBody({
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      misfirePolicy: 'catchup',
+      missedRunThreshold: threshold,
+    });
+    assert.equal(parsed.missedRunThreshold, threshold);
+    assert.equal(parsed.misfirePolicy, 'catchup');
+  }
+  for (const bad of [0, -1, 1.5, MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS + 1, '3', true, {}, []]) {
+    expectSyncError(
+      () =>
+        parseSnapshotScheduleCreateBody({
+          table: 'orders',
+          intervalSeconds: 60,
+          retention: { keepLast: 1 },
+          missedRunThreshold: bad,
+        }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+    expectSyncError(
+      () => parseSnapshotSchedulePatchBody({ missedRunThreshold: bad }),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+  }
+  assert.deepEqual(parseSnapshotSchedulePatchBody({ missedRunThreshold: null }), {
+    missedRunThreshold: null,
+  });
+  assert.deepEqual(parseSnapshotSchedulePatchBody({ missedRunThreshold: 4 }), {
+    missedRunThreshold: 4,
+  });
+
+  const catalog = new SnapshotScheduleCatalog();
+  catalog.add(
+    scheduleRecord({
+      misfirePolicy: 'catchup',
+      startingDeadlineSeconds: 30,
+      missedRunThreshold: 3,
+    }),
+  );
+  const partial = catalog.recordMisfire('acme', 'c1', 2, BASE_MS + 90_000, false)!;
+  assert.equal(partial.missedRunCount, 2);
+  assert.equal(partial.paused, false);
+  assert.equal(partial.pauseReason, null);
+  assert.equal(partial.nextRunAt, iso(60_000));
+  const suspended = catalog.recordMisfire('acme', 'c1', 1, BASE_MS + 150_000, false)!;
+  assert.equal(suspended.missedRunCount, 3);
+  assert.equal(suspended.paused, true);
+  assert.equal(suspended.pauseReason, 'missed-run-threshold');
+  assert.equal(suspended.missedRunThreshold, 3);
+  assert.deepEqual(catalog.due(BASE_MS + 200_000), []);
+  assert.equal(catalog.pause('acme', 'c1').pauseReason, 'missed-run-threshold');
+  const resumed = catalog.resume('acme', 'c1', BASE_MS + 200_000);
+  assert.equal(resumed.paused, false);
+  assert.equal(resumed.pauseReason, null);
+  assert.equal(resumed.missedRunCount, 0);
+  assert.equal(resumed.lastMissedAt, null);
+  assert.equal(resumed.nextRunAt, iso(260_000));
+  const manualPause = catalog.pause('acme', 'c1');
+  assert.equal(manualPause.pauseReason, 'manual');
+  assert.equal(catalog.resume('acme', 'c1', BASE_MS + 250_000).pauseReason, null);
+
+  const gridMs = BASE_MS + 60_000;
+  const catchup = catalog.recordJobRun(
+    'acme',
+    'c1',
+    BASE_MS + 200_000,
+    { snapshotId: 's9' },
+    { trigger: 'catchup', scheduledForMs: gridMs, finishedAtMs: BASE_MS + 200_500 },
+  );
+  assert.equal(catchup.job?.trigger, 'catchup');
+  assert.equal(catchup.job?.scheduledFor, iso(60_000));
+  assert.equal(catchup.job?.startedAt, iso(200_000));
+  assert.equal(catchup.job?.finishedAt, iso(200_500));
+  assert.equal(catchup.schedule?.lastRunAt, iso(200_000));
+  assert.equal(catchup.schedule?.nextRunAt, iso(120_000));
+  const scheduled = catalog.recordJobRun(
+    'acme',
+    'c1',
+    BASE_MS + 260_000,
+    { snapshotId: 's10' },
+    { trigger: 'schedule', scheduledForMs: BASE_MS + 250_000 },
+  );
+  assert.equal(scheduled.job?.scheduledFor, iso(250_000));
+  assert.equal(scheduled.schedule?.nextRunAt, iso(320_000));
+  const defaulted = catalog.recordJobRun(
+    'acme',
+    'c1',
+    BASE_MS + 330_000,
+    { snapshotId: 's11' },
+    { trigger: 'schedule' },
+  );
+  assert.equal(defaulted.job?.scheduledFor, iso(330_000));
+  for (const [trigger, scheduledForMs] of [
+    ['manual', BASE_MS + 340_000],
+    ['retry', BASE_MS + 340_000],
+    ['auto', BASE_MS + 340_000],
+  ] as const) {
+    expectSyncError(
+      () =>
+        catalog.recordJobRun(
+          'acme',
+          'c1',
+          BASE_MS + 340_000,
+          { snapshotId: 's12' },
+          { trigger, scheduledForMs },
+        ),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+  }
+  for (const scheduledForMs of [Number.NaN, BASE_MS + 340_001, BASE_MS - 1]) {
+    expectSyncError(
+      () =>
+        catalog.recordJobRun(
+          'acme',
+          'c1',
+          BASE_MS + 340_000,
+          { snapshotId: 's12' },
+          { trigger: 'schedule', scheduledForMs },
+        ),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+  }
+
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-catchup-'));
+  try {
+    const file = join(root, SNAPSHOT_SCHEDULES_FILE);
+    const persisted = new SnapshotScheduleCatalog({ file });
+    persisted.nextScheduleId();
+    persisted.add(
+      scheduleRecord({
+        misfirePolicy: 'catchup',
+        startingDeadlineSeconds: 30,
+        missedRunThreshold: 2,
+      }),
+    );
+    persisted.recordJobRun(
+      'acme',
+      'c1',
+      BASE_MS + 200_000,
+      { snapshotId: 's1' },
+      { trigger: 'catchup', scheduledForMs: gridMs, finishedAtMs: BASE_MS + 200_000 },
+    );
+    persisted.recordMisfire('acme', 'c1', 2, BASE_MS + 200_000, false);
+    const reloaded = new SnapshotScheduleCatalog({ file });
+    const stored = reloaded.get('acme', 'c1')!;
+    assert.equal(stored.misfirePolicy, 'catchup');
+    assert.equal(stored.missedRunThreshold, 2);
+    assert.equal(stored.paused, true);
+    assert.equal(stored.pauseReason, 'missed-run-threshold');
+    assert.equal(stored.missedRunCount, 2);
+    assert.equal(stored.nextRunAt, iso(120_000));
+    assert.equal(stored.lastRunAt, iso(200_000));
+    const storedJob = reloaded.getJob('acme', 'j1')!;
+    assert.equal(storedJob.trigger, 'catchup');
+    assert.equal(storedJob.scheduledFor, iso(60_000));
+    const doc = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(doc['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
+    const storedDoc = (doc['schedules'] as Record<string, unknown>[])[0]!;
+    assert.equal(storedDoc['missedRunThreshold'], 2);
+    assert.equal(storedDoc['pauseReason'], 'missed-run-threshold');
+    assert.equal((doc['jobs'] as Record<string, unknown>[])[0]!['scheduledFor'], iso(60_000));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  const editCatalog = new SnapshotScheduleCatalog();
+  editCatalog.add(
+    scheduleRecord({ misfirePolicy: 'catchup', startingDeadlineSeconds: 30, missedRunThreshold: 4 }),
+  );
+  editCatalog.recordJobRun(
+    'acme',
+    'c1',
+    BASE_MS + 200_000,
+    { snapshotId: 's1' },
+    { trigger: 'catchup', scheduledForMs: gridMs },
+  );
+  const stillCatchup = editCatalog.update(
+    'acme',
+    'c1',
+    { missedRunThreshold: 6 },
+    BASE_MS + 210_000,
+  );
+  assert.equal(stillCatchup.missedRunThreshold, 6);
+  assert.equal(stillCatchup.nextRunAt, iso(120_000));
+  const reanchored = editCatalog.update(
+    'acme',
+    'c1',
+    { misfirePolicy: 'skip' },
+    BASE_MS + 220_000,
+  );
+  assert.equal(reanchored.misfirePolicy, 'skip');
+  assert.equal(reanchored.nextRunAt, iso(280_000));
+  assert.equal(editCatalog.get('acme', 'c1')?.nextRunAt, iso(280_000));
+  const unrelatedEdit = editCatalog.update(
+    'acme',
+    'c1',
+    { missedRunThreshold: null },
+    BASE_MS + 230_000,
+  );
+  assert.equal(unrelatedEdit.missedRunThreshold, null);
+  assert.equal(unrelatedEdit.nextRunAt, iso(280_000));
+});
+
+test('SnapshotScheduleCatalog migrates schema 11 states and rejects corrupt catch-up fields', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-catchup-migrate-'));
+  try {
+    const file = join(root, SNAPSHOT_SCHEDULES_FILE);
+    writeFileSync(
+      file,
+      JSON.stringify(
+        rawStateV11(
+          [rawPending({ paused: true })],
+          [rawJob(), rawJob({ jobId: 'j2', trigger: 'manual', snapshotId: 's2' })],
+          2,
+          3,
+        ),
+      ),
+    );
+    const migrated = new SnapshotScheduleCatalog({ file });
+    const schedule = migrated.get('acme', 'c1')!;
+    assert.equal(schedule.missedRunThreshold, null);
+    assert.equal(schedule.pauseReason, 'manual');
+    assert.equal(migrated.getJob('acme', 'j1')?.scheduledFor, BASE_ISO);
+    assert.equal(migrated.getJob('acme', 'j2')?.scheduledFor, null);
+    migrated.rescheduleSkippedRun('acme', 'c1', BASE_MS + 70_000);
+    const doc = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(doc['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
+    const stored = (doc['schedules'] as Record<string, unknown>[])[0]!;
+    assert.equal(stored['missedRunThreshold'], null);
+    assert.equal(stored['pauseReason'], 'manual');
+    const storedJobs = doc['jobs'] as Record<string, unknown>[];
+    assert.equal(storedJobs[0]!['scheduledFor'], BASE_ISO);
+    assert.equal(storedJobs[1]!['scheduledFor'], null);
+
+    const expectCorrupt = (state: Record<string, unknown>): void => {
+      writeFileSync(file, JSON.stringify(state));
+      expectSyncError(
+        () => new SnapshotScheduleCatalog({ file }),
+        'E_SNAPSHOT_SCHEDULE_STATE_CORRUPT',
+        500,
+      );
+    };
+    const expectLoaded = (state: Record<string, unknown>): SnapshotSchedule => {
+      writeFileSync(file, JSON.stringify(state));
+      return new SnapshotScheduleCatalog({ file }).get('acme', 'c1')!;
+    };
+
+    const missingThreshold = rawPending();
+    delete missingThreshold['missedRunThreshold'];
+    expectCorrupt(rawState([missingThreshold]));
+    for (const bad of [0, -1, 1.5, '3', true, MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS + 1]) {
+      expectCorrupt(rawState([rawPending({ missedRunThreshold: bad })]));
+    }
+    const missingReason = rawPending();
+    delete missingReason['pauseReason'];
+    expectCorrupt(rawState([missingReason]));
+    for (const bad of ['auto', 'threshold', 1, true, []]) {
+      expectCorrupt(rawState([rawPending({ pauseReason: bad })]));
+    }
+    expectCorrupt(rawState([rawPending({ paused: true, pauseReason: null })]));
+    expectCorrupt(rawState([rawPending({ paused: false, pauseReason: 'manual' })]));
+    expectCorrupt(rawState([rawPending({ paused: false, pauseReason: 'missed-run-threshold' })]));
+    const suspendedDoc = expectLoaded(
+      rawState([rawPending({ paused: true, pauseReason: 'missed-run-threshold' })]),
+    );
+    assert.equal(suspendedDoc.paused, true);
+    assert.equal(suspendedDoc.pauseReason, 'missed-run-threshold');
+
+    const missingScheduledFor = rawJob();
+    delete missingScheduledFor['scheduledFor'];
+    expectCorrupt(rawState([rawPending()], 2, { nextJobSequence: 2, jobs: [missingScheduledFor] }));
+    expectCorrupt(
+      rawState([rawPending()], 2, { nextJobSequence: 2, jobs: [rawJob({ scheduledFor: null })] }),
+    );
+    expectCorrupt(
+      rawState([rawPending()], 2, {
+        nextJobSequence: 2,
+        jobs: [rawJob({ trigger: 'manual', scheduledFor: iso(60_000) })],
+      }),
+    );
+    expectCorrupt(
+      rawState([rawPending()], 2, {
+        nextJobSequence: 2,
+        jobs: [rawJob({ scheduledFor: 'not-a-time' })],
+      }),
+    );
+    expectCorrupt(
+      rawState([rawPending()], 2, {
+        nextJobSequence: 2,
+        jobs: [
+          rawJob({
+            scheduledFor: iso(60_000),
+            startedAt: iso(30_000),
+            finishedAt: iso(30_000),
+          }),
+        ],
+      }),
+    );
+    expectCorrupt(
+      rawState([rawPending()], 2, {
+        nextJobSequence: 2,
+        jobs: [rawJob({ scheduledFor: iso(-1) })],
+      }),
+    );
+    expectCorrupt(
+      rawState([rawPending()], 2, {
+        nextJobSequence: 2,
+        jobs: [
+          rawJob({
+            trigger: 'catchup',
+            scheduledFor: BASE_ISO,
+            attempt: 2,
+            retryOf: 'j0',
+          }),
+        ],
+      }),
+    );
+    const catchupState = expectLoaded(
+      rawState([rawPending({ misfirePolicy: 'catchup' })], 2, {
+        nextJobSequence: 2,
+        jobs: [
+          rawJob({
+            trigger: 'catchup',
+            scheduledFor: iso(60_000),
+            startedAt: iso(180_000),
+            finishedAt: iso(180_000),
+          }),
+        ],
+      }),
+    );
+    assert.equal(catchupState.misfirePolicy, 'catchup');
+
+    expectCorrupt(
+      rawState([
+        rawPending({
+          misfirePolicy: 'skip',
+          lastStatus: 'captured',
+          lastRunAt: iso(120_000),
+          lastSnapshotId: 's1',
+          nextRunAt: iso(120_000),
+        }),
+      ]),
+    );
+    const lagging = expectLoaded(
+      rawState([
+        rawPending({
+          misfirePolicy: 'catchup',
+          lastStatus: 'captured',
+          lastRunAt: iso(120_000),
+          lastSnapshotId: 's1',
+          nextRunAt: iso(120_000),
+        }),
+      ]),
+    );
+    assert.equal(lagging.nextRunAt, iso(120_000));
+    assert.equal(lagging.lastRunAt, iso(120_000));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

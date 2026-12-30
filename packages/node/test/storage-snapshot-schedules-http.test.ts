@@ -8,7 +8,11 @@ import type { IStorageBackend } from '@agentix-e/db-node/backup';
 import { parseUserConfig } from '../src/config.ts';
 import { ConfigError } from '../src/errors.ts';
 import { createNovaServer } from '../src/http/server.ts';
-import { SNAPSHOT_SCHEDULES_FILE } from '../src/http/storage-snapshot-schedules.ts';
+import {
+  MAX_SNAPSHOT_SCHEDULE_CATCHUP_RUNS,
+  SNAPSHOT_SCHEDULES_FILE,
+  SNAPSHOT_SCHEDULES_SCHEMA,
+} from '../src/http/storage-snapshot-schedules.ts';
 import {
   ObjectStoreRegistry,
   type ObjectStoreBackendRegistration,
@@ -2414,7 +2418,7 @@ test('misfire policies count missed runs and fire once late across restarts', as
         table: 'orders',
         intervalSeconds: 60,
         retention: { keepLast: 1 },
-        misfirePolicy: 'catchup',
+        misfirePolicy: 'catch-up',
       }),
       400,
       'E_VALIDATION_FAILED',
@@ -2483,7 +2487,7 @@ test('misfire policies count missed runs and fire once late across restarts', as
     assert.equal(resultsOf(afterLateAgain)['lastMissedAt'], new Date(clockMs).toISOString());
 
     assertProblem(
-      await call(started.base, 'PATCH', '/snapshots/schedules/c1', { misfirePolicy: 'catchup' }),
+      await call(started.base, 'PATCH', '/snapshots/schedules/c1', { misfirePolicy: 'catch-up' }),
       400,
       'E_VALIDATION_FAILED',
     );
@@ -2869,7 +2873,7 @@ test('snapshot schedule retry jitter and non-retryable classification persist ac
     const persisted = JSON.parse(
       readFileSync(join(started.root, SNAPSHOT_SCHEDULES_FILE), 'utf8'),
     ) as Record<string, unknown>;
-    assert.equal(persisted['schema'], 11);
+    assert.equal(persisted['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
     const persistedSchedules = persisted['schedules'] as Record<string, unknown>[];
     assert.equal(persistedSchedules.length, 1);
     assert.deepEqual(persistedSchedules[0]!['retryPolicy'], suppressedPolicy);
@@ -2990,6 +2994,378 @@ test('snapshot schedule run rejects an invalid jitter sample and rolls back', as
       await call(started.base, 'GET', '/snapshots/events/history?type=schedule.ran&limit=10'),
     )['events'] as Record<string, unknown>[];
     assert.equal(events.length, 0);
+  } finally {
+    await started.close();
+  }
+});
+
+test('catchup misfire policy backfills missed grid points and missed-run thresholds auto-pause schedules', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(new HookBackend(inner))]);
+  let clockMs = BASE_MS;
+  const started = await startServer({ registry, clock: () => clockMs, autoTickMs: null });
+  try {
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    for (const threshold of [0, -1, 1.5, '3', true]) {
+      assertProblem(
+        await call(started.base, 'POST', '/snapshots/schedules', {
+          table: 'orders',
+          intervalSeconds: 60,
+          retention: { keepLast: 30 },
+          missedRunThreshold: threshold,
+        }),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+    }
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 30 },
+      startingDeadlineSeconds: 30,
+      misfirePolicy: 'catchup',
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['misfirePolicy'], 'catchup');
+    assert.equal(resultsOf(created)['missedRunThreshold'], null);
+    assert.equal(resultsOf(created)['pauseReason'], null);
+
+    clockMs = BASE_MS + 211_000;
+    const first = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(first);
+    const firstRuns = resultsOf(first)['runs'] as Record<string, unknown>[];
+    assert.equal(firstRuns.length, 3);
+    assert.deepEqual(
+      firstRuns.map((run) => [
+        run['trigger'],
+        run['status'],
+        run['scheduledFor'],
+        run['retryOf'],
+      ]),
+      [
+        ['catchup', 'captured', new Date(BASE_MS + 60_000).toISOString(), null],
+        ['catchup', 'captured', new Date(BASE_MS + 120_000).toISOString(), null],
+        ['catchup', 'captured', new Date(BASE_MS + 180_000).toISOString(), null],
+      ],
+    );
+    assert.equal(firstRuns[2]!['nextRunAt'], new Date(BASE_MS + 240_000).toISOString());
+    const afterFirst = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(afterFirst);
+    assert.equal(resultsOf(afterFirst)['missedRunCount'], 3);
+    assert.equal(resultsOf(afterFirst)['lastMissedAt'], new Date(clockMs).toISOString());
+    assert.equal(resultsOf(afterFirst)['nextRunAt'], new Date(BASE_MS + 240_000).toISOString());
+    assert.equal(resultsOf(afterFirst)['lastRunAt'], new Date(clockMs).toISOString());
+    assert.equal(resultsOf(afterFirst)['lastStatus'], 'captured');
+    const firstJobs = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10');
+    assertOk(firstJobs);
+    const firstJobRows = resultsOf(firstJobs)['jobs'] as Record<string, unknown>[];
+    assert.deepEqual(
+      firstJobRows.map((job) => [job['jobId'], job['trigger'], job['scheduledFor']]),
+      [
+        ['j3', 'catchup', new Date(BASE_MS + 180_000).toISOString()],
+        ['j2', 'catchup', new Date(BASE_MS + 120_000).toISOString()],
+        ['j1', 'catchup', new Date(BASE_MS + 60_000).toISOString()],
+      ],
+    );
+    const missedEvents = resultsOf(
+      await call(started.base, 'GET', '/snapshots/events/history?type=schedule.run_missed&limit=10'),
+    )['events'] as Record<string, unknown>[];
+    assert.equal(missedEvents.length, 1);
+    assert.match(
+      String(missedEvents[0]!['summary']),
+      /c1 missed its starting deadline of 30 s; misfirePolicy catchup backfills 3 missed grid point\(s\) from 2026-12-29T00:01:00\.000Z/,
+    );
+
+    // A long outage backfills at most MAX_SNAPSHOT_SCHEDULE_CATCHUP_RUNS grid points per tick.
+    clockMs = BASE_MS + 920_000;
+    const capped = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(capped);
+    const cappedRuns = resultsOf(capped)['runs'] as Record<string, unknown>[];
+    assert.equal(cappedRuns.length, MAX_SNAPSHOT_SCHEDULE_CATCHUP_RUNS);
+    assert.equal(cappedRuns[0]!['scheduledFor'], new Date(BASE_MS + 240_000).toISOString());
+    assert.equal(
+      cappedRuns[MAX_SNAPSHOT_SCHEDULE_CATCHUP_RUNS - 1]!['scheduledFor'],
+      new Date(BASE_MS + 780_000).toISOString(),
+    );
+    const afterCapped = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(afterCapped);
+    assert.equal(resultsOf(afterCapped)['nextRunAt'], new Date(BASE_MS + 840_000).toISOString());
+    assert.equal(resultsOf(afterCapped)['missedRunCount'], 13);
+    assert.equal(resultsOf(afterCapped)['paused'], false);
+    assert.equal(resultsOf(afterCapped)['pauseReason'], null);
+
+    await started.closeKeep();
+    const restarted = await startServer({
+      registry: new ObjectStoreRegistry([registration(inner)]),
+      root: started.root,
+      clock: () => clockMs,
+      autoTickMs: null,
+    });
+    try {
+      const resumedCatchup = await call(restarted.base, 'GET', '/snapshots/schedules/c1');
+      assertOk(resumedCatchup);
+      assert.equal(
+        resultsOf(resumedCatchup)['nextRunAt'],
+        new Date(BASE_MS + 840_000).toISOString(),
+      );
+      assert.equal(resultsOf(resumedCatchup)['misfirePolicy'], 'catchup');
+      const remainder = await call(restarted.base, 'POST', '/snapshots/schedules/tick', {});
+      assertOk(remainder);
+      const remainderRuns = resultsOf(remainder)['runs'] as Record<string, unknown>[];
+      assert.equal(remainderRuns.length, 2);
+      assert.equal(remainderRuns[0]!['scheduledFor'], new Date(BASE_MS + 840_000).toISOString());
+      assert.equal(remainderRuns[1]!['scheduledFor'], new Date(BASE_MS + 900_000).toISOString());
+      assert.equal(remainderRuns[1]!['nextRunAt'], new Date(BASE_MS + 960_000).toISOString());
+      const settled = await call(restarted.base, 'GET', '/snapshots/schedules/c1');
+      assertOk(settled);
+      // The 900 s grid point still sits inside its 30 s starting deadline at
+      // the 920 s tick, so only the 840 s grid point adds to the miss counter.
+      assert.equal(resultsOf(settled)['missedRunCount'], 14);
+      assert.equal(resultsOf(settled)['nextRunAt'], new Date(BASE_MS + 960_000).toISOString());
+      const persisted = JSON.parse(
+        readFileSync(join(restarted.root, SNAPSHOT_SCHEDULES_FILE), 'utf8'),
+      ) as Record<string, unknown>;
+      assert.equal(persisted['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
+      const persistedJobs = persisted['jobs'] as Record<string, unknown>[];
+      assert.equal(persistedJobs.length, 15);
+      assert.equal(persistedJobs[0]!['scheduledFor'], new Date(BASE_MS + 60_000).toISOString());
+      assert.equal(persistedJobs[0]!['trigger'], 'catchup');
+
+      // The schedule then resumes its on-time cadence at the 960 s grid point.
+      clockMs = BASE_MS + 960_000;
+      const onTimeTick = await call(restarted.base, 'POST', '/snapshots/schedules/tick', {});
+      assertOk(onTimeTick);
+      const onTimeRuns = resultsOf(onTimeTick)['runs'] as Record<string, unknown>[];
+      assert.equal(onTimeRuns.length, 1);
+      assert.equal(onTimeRuns[0]!['trigger'], 'schedule');
+      assert.equal(onTimeRuns[0]!['scheduledFor'], new Date(BASE_MS + 960_000).toISOString());
+      assert.equal(onTimeRuns[0]!['nextRunAt'], new Date(clockMs + 60_000).toISOString());
+      const settledJobs = await call(restarted.base, 'GET', '/snapshots/schedules/c1/jobs?limit=5');
+      assertOk(settledJobs);
+      const jobRows = resultsOf(settledJobs)['jobs'] as Record<string, unknown>[];
+      assert.equal(jobRows[0]!['trigger'], 'schedule');
+      assert.equal(jobRows[0]!['scheduledFor'], new Date(BASE_MS + 960_000).toISOString());
+
+      // Park c1 so the threshold scenario exercises c2 in isolation.
+      const parked = await call(restarted.base, 'POST', '/snapshots/schedules/c1/pause', {});
+      assertOk(parked);
+      assert.equal(resultsOf(parked)['pauseReason'], 'manual');
+
+      // A missed-run threshold suspends the schedule once cumulative misses reach it.
+      const thresholded = await call(restarted.base, 'POST', '/snapshots/schedules', {
+        table: 'orders',
+        intervalSeconds: 60,
+        retention: { keepLast: 30 },
+        startingDeadlineSeconds: 30,
+        misfirePolicy: 'skip',
+        missedRunThreshold: 4,
+      });
+      assertOk(thresholded);
+      assert.equal(resultsOf(thresholded)['scheduleId'], 'c2');
+      assert.equal(resultsOf(thresholded)['missedRunThreshold'], 4);
+      assert.equal(
+        resultsOf(thresholded)['nextRunAt'],
+        new Date(BASE_MS + 1_020_000).toISOString(),
+      );
+
+      clockMs = BASE_MS + 1_111_000;
+      const secondMiss = await call(restarted.base, 'POST', '/snapshots/schedules/tick', {});
+      assertOk(secondMiss);
+      assert.deepEqual(resultsOf(secondMiss)['runs'], []);
+      const afterSecondMiss = await call(restarted.base, 'GET', '/snapshots/schedules/c2');
+      assertOk(afterSecondMiss);
+      assert.equal(resultsOf(afterSecondMiss)['missedRunCount'], 2);
+      assert.equal(resultsOf(afterSecondMiss)['paused'], false);
+      assert.equal(
+        resultsOf(afterSecondMiss)['nextRunAt'],
+        new Date(clockMs + 60_000).toISOString(),
+      );
+
+      clockMs = BASE_MS + 1_202_000;
+      const thirdMiss = await call(restarted.base, 'POST', '/snapshots/schedules/tick', {});
+      assertOk(thirdMiss);
+      assert.deepEqual(resultsOf(thirdMiss)['runs'], []);
+      const afterThirdMiss = await call(restarted.base, 'GET', '/snapshots/schedules/c2');
+      assertOk(afterThirdMiss);
+      assert.equal(resultsOf(afterThirdMiss)['missedRunCount'], 3);
+      assert.equal(resultsOf(afterThirdMiss)['paused'], false);
+      assert.equal(
+        resultsOf(afterThirdMiss)['nextRunAt'],
+        new Date(clockMs + 60_000).toISOString(),
+      );
+
+      clockMs = BASE_MS + 1_323_001;
+      const suspended = await call(restarted.base, 'POST', '/snapshots/schedules/tick', {});
+      assertOk(suspended);
+      assert.deepEqual(resultsOf(suspended)['runs'], []);
+      const afterSuspend = await call(restarted.base, 'GET', '/snapshots/schedules/c2');
+      assertOk(afterSuspend);
+      assert.equal(resultsOf(afterSuspend)['missedRunCount'], 5);
+      assert.equal(resultsOf(afterSuspend)['paused'], true);
+      assert.equal(resultsOf(afterSuspend)['pauseReason'], 'missed-run-threshold');
+      assert.equal(
+        resultsOf(afterSuspend)['nextRunAt'],
+        new Date(clockMs + 60_000).toISOString(),
+      );
+      const pausedEvents = (
+        resultsOf(
+          await call(restarted.base, 'GET', '/snapshots/events/history?type=schedule.paused&limit=10'),
+        )['events'] as Record<string, unknown>[]
+      ).filter((event) => event['subjectId'] === 'c2');
+      assert.equal(pausedEvents.length, 1);
+      assert.equal(
+        pausedEvents[0]!['summary'],
+        'Schedule c2 auto-paused after 5 missed runs reached its threshold of 4',
+      );
+      const manualPause = await call(restarted.base, 'POST', '/snapshots/schedules/c2/pause', {});
+      assertOk(manualPause);
+      assert.equal(resultsOf(manualPause)['pauseReason'], 'missed-run-threshold');
+      const quiet = await call(restarted.base, 'POST', '/snapshots/schedules/tick', {});
+      assertOk(quiet);
+      assert.deepEqual(resultsOf(quiet)['runs'], []);
+
+      const cleared = await call(restarted.base, 'PATCH', '/snapshots/schedules/c2', {
+        missedRunThreshold: null,
+      });
+      assertOk(cleared);
+      assert.equal(resultsOf(cleared)['missedRunThreshold'], null);
+      assert.equal(resultsOf(cleared)['paused'], true);
+      const tightened = await call(restarted.base, 'PATCH', '/snapshots/schedules/c2', {
+        missedRunThreshold: 2,
+      });
+      assertOk(tightened);
+      assert.equal(resultsOf(tightened)['missedRunThreshold'], 2);
+      assertProblem(
+        await call(restarted.base, 'PATCH', '/snapshots/schedules/c2', {
+          missedRunThreshold: '2',
+        }),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+      const resumed = await call(restarted.base, 'POST', '/snapshots/schedules/c2/resume', {});
+      assertOk(resumed);
+      assert.equal(resultsOf(resumed)['paused'], false);
+      assert.equal(resultsOf(resumed)['pauseReason'], null);
+      assert.equal(resultsOf(resumed)['missedRunCount'], 0);
+      assert.equal(resultsOf(resumed)['lastMissedAt'], null);
+      assert.equal(
+        resultsOf(resumed)['nextRunAt'],
+        new Date(clockMs + 60_000).toISOString(),
+      );
+
+      clockMs = BASE_MS + 1_384_001;
+      const onTimeC2 = await call(restarted.base, 'POST', '/snapshots/schedules/tick', {});
+      assertOk(onTimeC2);
+      const c2Runs = resultsOf(onTimeC2)['runs'] as Record<string, unknown>[];
+      assert.equal(c2Runs.length, 1);
+      assert.equal(c2Runs[0]!['trigger'], 'schedule');
+      assert.equal(c2Runs[0]!['scheduledFor'], new Date(clockMs - 1_000).toISOString());
+      assert.equal(c2Runs[0]!['nextRunAt'], new Date(clockMs + 60_000).toISOString());
+      const afterOnTime = await call(restarted.base, 'GET', '/snapshots/schedules/c2');
+      assertOk(afterOnTime);
+      assert.equal(resultsOf(afterOnTime)['missedRunCount'], 0);
+      assert.equal(resultsOf(afterOnTime)['paused'], false);
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await started.close();
+  }
+});
+
+
+test('missed-run thresholds suspend fire-once runs and interrupt catchup backfills', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  let clockMs = BASE_MS;
+  const started = await startServer({
+    registry,
+    clock: () => clockMs,
+    autoTickMs: null,
+  });
+  try {
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+
+    const fireOnce = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 30 },
+      startingDeadlineSeconds: 30,
+      misfirePolicy: 'fire-once',
+      missedRunThreshold: 1,
+    });
+    assertOk(fireOnce);
+    assert.equal(resultsOf(fireOnce)['scheduleId'], 'c1');
+
+    const catchup = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 30 },
+      startingDeadlineSeconds: 30,
+      misfirePolicy: 'catchup',
+      missedRunThreshold: 2,
+    });
+    assertOk(catchup);
+    assert.equal(resultsOf(catchup)['scheduleId'], 'c2');
+
+    // c1 misses two grid points at once and auto-pauses before firing late;
+    // c2 backfills one grid point, then the second late grid point reaches
+    // its threshold and suspends the schedule mid-loop.
+    clockMs = BASE_MS + 155_000;
+    const tick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(tick);
+    const runs = resultsOf(tick)['runs'] as Record<string, unknown>[];
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0]!['scheduleId'], 'c2');
+    assert.equal(runs[0]!['trigger'], 'catchup');
+    assert.equal(runs[0]!['scheduledFor'], new Date(BASE_MS + 60_000).toISOString());
+
+    const pausedFireOnce = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(pausedFireOnce);
+    assert.equal(resultsOf(pausedFireOnce)['paused'], true);
+    assert.equal(resultsOf(pausedFireOnce)['pauseReason'], 'missed-run-threshold');
+    assert.equal(resultsOf(pausedFireOnce)['missedRunCount'], 2);
+    // fire-once does not reschedule before pausing, so the cursor stays on
+    // the missed grid point until an operator resumes the schedule.
+    assert.equal(
+      resultsOf(pausedFireOnce)['nextRunAt'],
+      new Date(BASE_MS + 60_000).toISOString(),
+    );
+
+    const pausedCatchup = await call(started.base, 'GET', '/snapshots/schedules/c2');
+    assertOk(pausedCatchup);
+    assert.equal(resultsOf(pausedCatchup)['paused'], true);
+    assert.equal(resultsOf(pausedCatchup)['pauseReason'], 'missed-run-threshold');
+    assert.equal(resultsOf(pausedCatchup)['missedRunCount'], 2);
+    assert.equal(
+      resultsOf(pausedCatchup)['nextRunAt'],
+      new Date(BASE_MS + 120_000).toISOString(),
+    );
+
+    const pauseEvents = resultsOf(
+      await call(started.base, 'GET', '/snapshots/events/history?type=schedule.paused&limit=10'),
+    )['events'] as Record<string, unknown>[];
+    assert.equal(pauseEvents.length, 2);
+    const bySubject = new Map(pauseEvents.map((event) => [event['subjectId'], event['summary']]));
+    assert.equal(
+      bySubject.get('c1'),
+      'Schedule c1 auto-paused after 2 missed runs reached its threshold of 1',
+    );
+    assert.equal(
+      bySubject.get('c2'),
+      'Schedule c2 auto-paused after 2 missed runs reached its threshold of 2',
+    );
+
+    const quiet = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(quiet);
+    assert.deepEqual(resultsOf(quiet)['runs'], []);
+    const jobs = resultsOf(
+      await call(started.base, 'GET', '/snapshots/schedules/c2/jobs?limit=3'),
+    )['jobs'] as Record<string, unknown>[];
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0]!['scheduleId'], 'c2');
   } finally {
     await started.close();
   }

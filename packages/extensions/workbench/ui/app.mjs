@@ -31,6 +31,9 @@ const storageActionRetryBaseEl = document.querySelector('#storage-action-retry-b
 const storageActionRetryMaxDelayEl = document.querySelector('#storage-action-retry-max-delay-seconds');
 const storageActionRetryJitterEl = document.querySelector('#storage-action-retry-jitter');
 const storageActionNonRetryableEl = document.querySelector('#storage-action-non-retryable');
+const storageActionMisfireEl = document.querySelector('#storage-action-misfire');
+const storageActionStartingDeadlineEl = document.querySelector('#storage-action-starting-deadline');
+const storageActionMissedThresholdEl = document.querySelector('#storage-action-missed-threshold');
 const storageApprovalStateEl = document.querySelector('#storage-approval-state');
 const storageApprovalOperationEl = document.querySelector('#storage-approval-operation');
 const storageApprovalSearchEl = document.querySelector('#storage-approval-search');
@@ -2218,7 +2221,8 @@ function scheduleJobLabel(job) {
   const cancelled =
     job.retryCancelledAt === null ? '' : ` | retry cancelled ${job.retryCancelledAt}`;
   const suppressed = job.retrySuppressed ? ' | non-retryable' : '';
-  return `${job.jobId} | ${job.scheduleId} | ${job.trigger} attempt ${job.attempt}${retryOf} | ${job.status} | ${outcome} | finished ${job.finishedAt}${nextRetry}${cancelled}${suppressed}`;
+  const scheduledFor = job.scheduledFor === null ? '' : ` | for ${job.scheduledFor}`;
+  return `${job.jobId} | ${job.scheduleId} | ${job.trigger} attempt ${job.attempt}${retryOf} | ${job.status} | ${outcome} | finished ${job.finishedAt}${nextRetry}${cancelled}${suppressed}${scheduledFor}`;
 }
 
 function renderStorageScheduleJobs(jobs) {
@@ -2283,7 +2287,7 @@ function scheduleRetryPolicyLabel(policy) {
 
 function renderStorageSchedules(schedules) {
   if (schedules.length === 0) {
-    renderExtensionTable(storageSchedulesBodyEl, [], 'No retention schedules.', 16);
+    renderExtensionTable(storageSchedulesBodyEl, [], 'No retention schedules.', 17);
     return;
   }
   storageSchedulesBodyEl.replaceChildren(
@@ -2307,10 +2311,11 @@ function renderStorageSchedules(schedules) {
           : `${schedule.activeDeadlineSeconds} s`,
         schedule.misfirePolicy,
         String(schedule.missedRunCount),
+        schedule.missedRunThreshold === null ? '-' : String(schedule.missedRunThreshold),
         `${schedule.successfulJobsHistoryLimit} ok / ${schedule.failedJobsHistoryLimit} failed`,
         schedule.nextRunAt,
         schedule.lastStatus,
-        schedule.paused ? 'paused' : 'active',
+        schedule.paused ? `paused (${schedule.pauseReason ?? 'manual'})` : 'active',
       ];
       for (const text of cells) {
         const cell = document.createElement('td');
@@ -3227,16 +3232,26 @@ async function storageActionRequest(tenant) {
   if (action === 'create-schedule') {
     const table = requireStorageField(storageActionTableEl, 'Table');
     const intervalSeconds = parseStorageInteger(storageActionIntervalEl, 'Interval seconds', 1);
-    return {
-      action,
-      path: '/snapshots/schedules',
-      body: {
-        table,
-        intervalSeconds,
-        retention: storageRetentionBody(),
-        retryPolicy: storageRetryPolicyBody(),
-      },
+    const startingDeadlineSeconds = optionalStorageInteger(
+      storageActionStartingDeadlineEl,
+      'Starting deadline seconds',
+      1,
+    );
+    const missedRunThreshold = optionalStorageInteger(
+      storageActionMissedThresholdEl,
+      'Missed run threshold',
+      1,
+    );
+    const body = {
+      table,
+      intervalSeconds,
+      retention: storageRetentionBody(),
+      retryPolicy: storageRetryPolicyBody(),
+      misfirePolicy: storageActionMisfireEl.value,
+      ...(startingDeadlineSeconds === null ? {} : { startingDeadlineSeconds }),
+      ...(missedRunThreshold === null ? {} : { missedRunThreshold }),
     };
+    return { action, path: '/snapshots/schedules', body };
   }
   if (action === 'apply-retention') {
     const table = requireStorageField(storageActionTableEl, 'Table');

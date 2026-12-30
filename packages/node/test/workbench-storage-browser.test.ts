@@ -1787,3 +1787,144 @@ test('workbench storage schedules edit jitter and non-retryable policies and mar
     await ts.close();
   }
 });
+
+test('workbench storage schedules configure catchup backfill and missed-run auto-pause', async () => {
+  const inner = new InMemoryStorageBackend();
+  const registry = new ObjectStoreRegistry([registration(inner)]);
+  const ts = await startServer({ registry });
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    await createTable(ts.base, 'default');
+    const seeded = await call(ts.base, 'POST', '/tables/orders/items', {
+      items: [{ op: 'PUT', key: { partitionKey: 'a' }, value: { n: 1 } }],
+    });
+    assert.equal(seeded.status, 200, JSON.stringify(seeded.json));
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('#storage-status[data-state="ready"]');
+    const runAxe = await attachAxe(page);
+    const runAction = async (action: string): Promise<void> => {
+      await page.selectOption('#storage-action-name', action);
+      await page.click('#storage-action-submit');
+    };
+    const waitStatus = async (expected: string | RegExp): Promise<void> => {
+      if (typeof expected === 'string') {
+        await page.waitForFunction(
+          (text: string) => {
+            const scope = globalThis as unknown as {
+              document: { querySelector(selector: string): { textContent: string | null } | null };
+            };
+            return scope.document.querySelector('#storage-status')?.textContent === text;
+          },
+          expected,
+        );
+        return;
+      }
+      await page.waitForFunction(
+        (source: string) => {
+          const scope = globalThis as unknown as {
+            document: { querySelector(selector: string): { textContent: string | null } | null };
+          };
+          return new RegExp(source).test(
+            scope.document.querySelector('#storage-status')?.textContent ?? '',
+          );
+        },
+        expected.source,
+      );
+    };
+
+    assert.match(
+      (await page.locator('#storage-schedules thead').textContent()) ?? '',
+      /Threshold/,
+    );
+    await page.fill('#storage-action-table', 'orders');
+    await page.fill('#storage-action-interval-seconds', '1');
+    await page.fill('#storage-action-keep-last', '1');
+    await page.fill('#storage-action-starting-deadline', '1');
+    await page.selectOption('#storage-action-misfire', 'catchup');
+    await page.fill('#storage-action-missed-threshold', 'abc');
+    await runAction('create-schedule');
+    await waitStatus('Storage action failed.');
+    assert.match(
+      (await page.locator('#storage-error').textContent()) ?? '',
+      /Missed run threshold must be an integer of at least 1\./,
+    );
+
+    await page.fill('#storage-action-missed-threshold', '');
+    await runAction('create-schedule');
+    await waitStatus('Storage action create-schedule completed.');
+    const catchupRow = (await page.locator('#storage-schedules-body tr').first().textContent()) ?? '';
+    assert.match(catchupRow, /c1[\s\S]*catchup[\s\S]*-\s*[\s\S]*active/);
+
+    await new Promise((resolve) => setTimeout(resolve, 2300));
+    await runAction('tick-schedules');
+    await waitStatus('Storage action tick-schedules completed.');
+    await page.waitForSelector('#storage-schedule-jobs li');
+    const jobsText = (await page.locator('#storage-schedule-jobs').textContent()) ?? '';
+    assert.match(jobsText, /catchup attempt 1 \| captured \| snapshot s\d+ \| finished [^|]+\| for /);
+    assert.match(jobsText, /snapshot s\d+/);
+    const afterCatchup = (await page.locator('#storage-schedules-body tr').first().textContent()) ?? '';
+    assert.match(afterCatchup, /catchup[\s\S]*[\s\S]*active/);
+
+    await page.fill('#storage-action-table', 'orders');
+    await page.fill('#storage-action-interval-seconds', '1');
+    await page.fill('#storage-action-keep-last', '1');
+    await page.fill('#storage-action-starting-deadline', '1');
+    await page.selectOption('#storage-action-misfire', 'skip');
+    await page.fill('#storage-action-missed-threshold', '1');
+    await runAction('create-schedule');
+    await waitStatus('Storage action create-schedule completed.');
+    await new Promise((resolve) => setTimeout(resolve, 2100));
+    await runAction('tick-schedules');
+    await waitStatus('Storage action tick-schedules completed.');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#storage-schedules-body')?.textContent ?? ''
+      ).includes('paused (missed-run-threshold)');
+    });
+    const c2Row = page.locator('#storage-schedules-body tr').nth(1);
+    const c2Cells = await c2Row.locator('td').allTextContents();
+    assert.equal(c2Cells[0], 'c2');
+    assert.equal(c2Cells[9], 'skip');
+    assert.ok(Number(c2Cells[10]) >= 1, `expected at least one missed run, got ${c2Cells[10]}`);
+    assert.equal(c2Cells[11], '1');
+    assert.equal(c2Cells[15], 'paused (missed-run-threshold)');
+    assert.deepEqual(await runAxe(), []);
+
+    await page
+      .locator('button[data-schedule-toggle-id="c2"][data-schedule-toggle-action="resume"]')
+      .click();
+    await waitStatus('Schedule resumed: c2.');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+          querySelectorAll(
+            selector: string,
+          ): ArrayLike<{ textContent: string | null }>;
+        };
+      };
+      const rows = Array.from(
+        scope.document.querySelectorAll('#storage-schedules-body tr'),
+      ).map((row) => row.textContent ?? '');
+      const c2 = rows.find((text) => text.startsWith('c2')) ?? '';
+      return c2.includes('active') && !c2.includes('paused');
+    });
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await ts.close();
+  }
+});

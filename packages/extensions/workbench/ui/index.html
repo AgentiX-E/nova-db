@@ -100,6 +100,22 @@
             <label for="storage-action-non-retryable">Non-retryable error codes (optional)</label>
             <input id="storage-action-non-retryable" name="nonRetryableErrorCodes" type="text" spellcheck="false" placeholder="E_CODE, E_OTHER">
           </div>
+          <div class="field">
+            <label for="storage-action-misfire">Misfire policy</label>
+            <select id="storage-action-misfire" name="misfirePolicy">
+              <option value="skip">skip</option>
+              <option value="fire-once">fire-once</option>
+              <option value="catchup">catchup</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="storage-action-starting-deadline">Starting deadline seconds (optional)</label>
+            <input id="storage-action-starting-deadline" name="startingDeadlineSeconds" type="text" inputmode="numeric" spellcheck="false" placeholder="no misfire deadline">
+          </div>
+          <div class="field">
+            <label for="storage-action-missed-threshold">Missed run threshold (optional)</label>
+            <input id="storage-action-missed-threshold" name="missedRunThreshold" type="text" inputmode="numeric" spellcheck="false" placeholder="no auto-pause">
+          </div>
           <button id="storage-action-submit" type="submit">Run storage action</button>
         </form>
         <h3 id="storage-snapshots-heading">Active snapshots</h3>
@@ -137,6 +153,7 @@
                 <th scope="col">Timeout</th>
                 <th scope="col">Misfire</th>
                 <th scope="col">Missed</th>
+                <th scope="col">Threshold</th>
                 <th scope="col">History</th>
                 <th scope="col">Next run</th>
                 <th scope="col">Last status</th>

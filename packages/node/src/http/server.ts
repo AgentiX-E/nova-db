@@ -84,6 +84,7 @@ import {
   parseSnapshotLockBody,
 } from './storage-snapshot-lock.ts';
 import {
+  MAX_SNAPSHOT_SCHEDULE_CATCHUP_RUNS,
   SNAPSHOT_SCHEDULES_FILE,
   SnapshotScheduleCatalog,
   applySnapshotRetention,
@@ -1683,50 +1684,21 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   }
   const activeScheduleRuns = new Map<string, Set<ActiveScheduleRun>>();
   let scheduleRunSequence = 1;
-  const runSnapshotSchedule = async (
-    schedule: SnapshotSchedule,
+  const recordAutoPause = (schedule: SnapshotSchedule, threshold: number): void => {
+    storageEvents.record({
+      type: 'schedule.paused',
+      tenant: schedule.tenant,
+      subjectId: schedule.scheduleId,
+      summary: `Schedule ${schedule.scheduleId} auto-paused after ${schedule.missedRunCount} missed runs reached its threshold of ${threshold}`,
+    });
+  };
+  const performScheduleRun = async (
+    current: SnapshotSchedule,
     nowMs: number,
-    trigger: SnapshotScheduleJobTrigger = 'schedule',
-    retryOf: string | null = null,
+    trigger: SnapshotScheduleJobTrigger,
+    retryOf: string | null,
+    scheduledForMs?: number,
   ): Promise<SnapshotScheduleRunResult | null> => {
-    const current = scheduleCatalog.get(schedule.tenant, schedule.scheduleId);
-    if (current === null) return null;
-    if (
-      trigger === 'schedule' &&
-      evaluateSnapshotScheduleStartingDeadline(
-        current.startingDeadlineSeconds,
-        Date.parse(current.nextRunAt),
-        nowMs,
-      )
-    ) {
-      const missedRuns = evaluateSnapshotScheduleMissedRuns(
-        current.intervalSeconds,
-        Date.parse(current.nextRunAt),
-        nowMs,
-      );
-      const misfired = scheduleCatalog.recordMisfire(
-        current.tenant,
-        current.scheduleId,
-        missedRuns,
-        nowMs,
-        current.misfirePolicy === 'skip',
-      )!;
-      if (current.misfirePolicy === 'skip') {
-        storageEvents.record({
-          type: 'schedule.run_missed',
-          tenant: current.tenant,
-          subjectId: current.scheduleId,
-          summary: `Schedule ${current.scheduleId} missed its starting deadline of ${current.startingDeadlineSeconds} s; next run at ${misfired.nextRunAt}`,
-        });
-        return null;
-      }
-      storageEvents.record({
-        type: 'schedule.run_missed',
-        tenant: current.tenant,
-        subjectId: current.scheduleId,
-        summary: `Schedule ${current.scheduleId} missed its starting deadline of ${current.startingDeadlineSeconds} s; misfirePolicy fire-once fires one late run`,
-      });
-    }
     const key = `${current.tenant}\0${current.scheduleId}`;
     const active = activeScheduleRuns.get(key);
     const decision = evaluateSnapshotScheduleConcurrency(
@@ -1740,7 +1712,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           `snapshot schedule ${current.scheduleId} already has an active run`,
         );
       }
-      if (trigger === 'schedule') {
+      if (trigger === 'schedule' || trigger === 'catchup') {
         const rescheduled = scheduleCatalog.rescheduleSkippedRun(
           current.tenant,
           current.scheduleId,
@@ -1841,7 +1813,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         current.scheduleId,
         nowMs,
         outcome,
-        { trigger, retryOf, finishedAtMs: snapshotNow() },
+        {
+          trigger,
+          retryOf,
+          finishedAtMs: snapshotNow(),
+          ...(scheduledForMs === undefined ? {} : { scheduledForMs }),
+        },
       );
       if (recorded.schedule === null || recorded.job === null) return null;
       const updated = recorded.schedule;
@@ -1882,6 +1859,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         attempt: job.attempt,
         trigger: job.trigger,
         retryOf: job.retryOf,
+        scheduledFor: job.scheduledFor,
         nextRetryAt: job.nextRetryAt,
         retrySuppressed: job.retrySuppressed,
       });
@@ -1889,6 +1867,103 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       runs.delete(token);
       if (runs.size === 0) activeScheduleRuns.delete(key);
     }
+  };
+  const runSnapshotSchedule = async (
+    schedule: SnapshotSchedule,
+    nowMs: number,
+    trigger: 'manual' | 'retry' | 'auto',
+    retryOf: string | null = null,
+  ): Promise<SnapshotScheduleRunResult | null> => {
+    const current = scheduleCatalog.get(schedule.tenant, schedule.scheduleId);
+    if (current === null) return null;
+    return performScheduleRun(current, nowMs, trigger, retryOf);
+  };
+  const runCatchupGridPoints = async (
+    schedule: SnapshotSchedule,
+    nowMs: number,
+  ): Promise<readonly SnapshotScheduleRunResult[]> => {
+    const results: SnapshotScheduleRunResult[] = [];
+    for (let count = 0; count < MAX_SNAPSHOT_SCHEDULE_CATCHUP_RUNS; count += 1) {
+      const current = scheduleCatalog.get(schedule.tenant, schedule.scheduleId);
+      if (current === null || current.paused) break;
+      const gridMs = Date.parse(current.nextRunAt);
+      if (gridMs > nowMs) break;
+      // A grid point still inside its starting deadline starts as an
+      // on-time run; only late grid points add to the missed-run counter.
+      const late = evaluateSnapshotScheduleStartingDeadline(
+        current.startingDeadlineSeconds,
+        gridMs,
+        nowMs,
+      );
+      const candidate = late
+        ? scheduleCatalog.recordMisfire(current.tenant, current.scheduleId, 1, nowMs, false)!
+        : current;
+      if (
+        candidate.pauseReason === 'missed-run-threshold' &&
+        candidate.missedRunThreshold !== null
+      ) {
+        recordAutoPause(candidate, candidate.missedRunThreshold);
+        break;
+      }
+      const result = await performScheduleRun(candidate, nowMs, 'catchup', null, gridMs);
+      if (result === null) break;
+      results.push(result);
+    }
+    return Object.freeze(results);
+  };
+  const runDueSchedule = async (
+    schedule: SnapshotSchedule,
+    nowMs: number,
+  ): Promise<readonly SnapshotScheduleRunResult[]> => {
+    const current = scheduleCatalog.get(schedule.tenant, schedule.scheduleId);
+    if (current === null) return [];
+    const dueAtMs = Date.parse(current.nextRunAt);
+    const late = evaluateSnapshotScheduleStartingDeadline(
+      current.startingDeadlineSeconds,
+      dueAtMs,
+      nowMs,
+    );
+    if (!late) {
+      const single = await performScheduleRun(current, nowMs, 'schedule', null, dueAtMs);
+      return single === null ? [] : [single];
+    }
+    const missedRuns = evaluateSnapshotScheduleMissedRuns(
+      current.intervalSeconds,
+      dueAtMs,
+      nowMs,
+    );
+    if (current.misfirePolicy === 'catchup') {
+      storageEvents.record({
+        type: 'schedule.run_missed',
+        tenant: current.tenant,
+        subjectId: current.scheduleId,
+        summary: `Schedule ${current.scheduleId} missed its starting deadline of ${current.startingDeadlineSeconds} s; misfirePolicy catchup backfills ${missedRuns} missed grid point(s) from ${current.nextRunAt}`,
+      });
+      return runCatchupGridPoints(current, nowMs);
+    }
+    const skip = current.misfirePolicy === 'skip';
+    const misfired = scheduleCatalog.recordMisfire(
+      current.tenant,
+      current.scheduleId,
+      missedRuns,
+      nowMs,
+      skip,
+    )!;
+    storageEvents.record({
+      type: 'schedule.run_missed',
+      tenant: current.tenant,
+      subjectId: current.scheduleId,
+      summary: skip
+        ? `Schedule ${current.scheduleId} missed its starting deadline of ${current.startingDeadlineSeconds} s; next run at ${misfired.nextRunAt}`
+        : `Schedule ${current.scheduleId} missed its starting deadline of ${current.startingDeadlineSeconds} s; misfirePolicy fire-once fires one late run`,
+    });
+    if (misfired.pauseReason === 'missed-run-threshold' && misfired.missedRunThreshold !== null) {
+      recordAutoPause(misfired, misfired.missedRunThreshold);
+      return [];
+    }
+    if (skip) return [];
+    const single = await performScheduleRun(misfired, nowMs, 'schedule', null, dueAtMs);
+    return single === null ? [] : [single];
   };
   let scheduleTickTail: Promise<void> = Promise.resolve();
   const executeDueSnapshotSchedules = (
@@ -1899,8 +1974,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       const due = scheduleCatalog.due(nowMs, tenant);
       const results: SnapshotScheduleRunResult[] = [];
       for (const schedule of due) {
-        const result = await runSnapshotSchedule(schedule, nowMs);
-        if (result !== null) results.push(result);
+        for (const result of await runDueSchedule(schedule, nowMs)) results.push(result);
       }
       for (const entry of scheduleCatalog.dueRetries(nowMs, tenant)) {
         try {
@@ -3145,6 +3219,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       misfirePolicy: request.misfirePolicy,
       missedRunCount: 0,
       lastMissedAt: null,
+      missedRunThreshold: request.missedRunThreshold,
+      pauseReason: request.paused ? 'manual' : null,
     });
     scheduleCatalog.add(schedule);
     storageEvents.record({
