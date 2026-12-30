@@ -13143,6 +13143,65 @@ document faces over committed ontology records, with an `ontology` startup block
   not replicated, there is no cross-process or cross-node run lock with lease heartbeats, and
   running-state recovery after a crash is not persisted.
 
+## D-N12h corrections (durable snapshot schedule run ledger and crash recovery)
+
+- **Surface.** New `packages/node/src/http/snapshot-schedule-run-ledger.ts` exports
+  `SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE` (`snapshot-schedule-run-ledger.json`),
+  `SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA` (1),
+  `MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY` (10),
+  `MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY` (4096),
+  `DEFAULT_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY` (256),
+  `DEFAULT_SNAPSHOT_SCHEDULE_RUN_LEDGER_LIMIT` (20),
+  `MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_LIMIT` (100),
+  `SNAPSHOT_SCHEDULE_RUN_STATUSES`, `SNAPSHOT_SCHEDULE_RUN_LEDGER_OPTION_KEYS`,
+  `SNAPSHOT_SCHEDULE_RUN_LEDGER_QUERY_KEYS`, `SNAPSHOT_SCHEDULE_RUN_ID_PATTERN`,
+  `SnapshotScheduleRunLedger`, `parseSnapshotScheduleRunLedgerOptions`,
+  `parseSnapshotScheduleRunLedgerQuery` and the types `SnapshotScheduleRunStatus`,
+  `SnapshotScheduleRunLedgerOptions`, `ResolvedSnapshotScheduleRunLedgerOptions`,
+  `SnapshotScheduleRunRecord`, `SnapshotScheduleRunStartInput`,
+  `SnapshotScheduleRunCompletionStatus`, `SnapshotScheduleRunCompletion`,
+  `SnapshotScheduleRunLedgerListOptions`, `SnapshotScheduleRunLedgerPage`,
+  `SnapshotScheduleRunLedgerQuery` and `SnapshotScheduleRunLedgerStoreOptions`;
+  `packages/node/src/index.ts` re-exports all of them. `NovaServerOptions` gains optional
+  `snapshotScheduleRunLedger`. New HTTP routes: `GET /snapshots/schedules/runs` and
+  `POST /snapshots/schedules/runs/recover`. `schedule.run_abandoned` joins the storage
+  event closed set (32 types) and Workbench offers the matching activity filter.
+- **Semantics and boundaries.** The option accepts optional non-empty `stateFile` (default
+  `<dataDir>/snapshot-schedule-run-ledger.json`) and `capacity` (integer in `[10, 4096]`,
+  default 256). `startRun` opens a `running` record from the persisted `nextSequence`
+  (`r<sequence>`), records `tenant`, `scheduleId`, `table`, `trigger`, `retryOf`, optional
+  `scheduledFor` and `holderId`, and requires finite timestamps. `completeRun` closes a
+  running record once with `captured`, `failed`, `replaced` or `lease_lost` (`snapshotId`,
+  `error`, `jobId`, finite `finishedAt`), answers `null` for unknown identifiers and
+  returns settled records unchanged so late completions never overwrite an outcome or a
+  recovery. `recoverAbandoned` marks unprotected `running` records of the requested tenant
+  `abandoned` with one recovery instant and returns them; a record counts as protected
+  while its run is active in this process or the run lease for its tenant and schedule
+  still names the same holder with `expiresAt` after the recovery instant. A no-op
+  recovery never rewrites the document and never reads the clock, and non-finite clocks or
+  timestamps answer `E_VALIDATION_FAILED` instead of an internal error. Mutations reload
+  the document under the shared extension ledger lock and write atomically through a
+  temporary sibling renamed into place (mode `0600`); missing, damaged or foreign
+  documents load empty, malformed records and duplicate identifiers are skipped, and
+  `nextSequence` is repaired from the retained identifiers. Capacity eviction drops the
+  oldest terminal records first and lifts running records while a terminal record can be
+  evicted; all-running ledgers may exceed capacity. `GET /snapshots/schedules/runs` filters
+  `limit` (1..100, default 20), exclusive `before`, `scheduleId` and `status`, returning
+  newest identifiers first with `nextBefore`; `POST /snapshots/schedules/runs/recover`
+  rejects query strings and bodies and returns the tenant's abandoned records. Startup
+  recovers abandoned runs once, every tick recovers its tenant before selecting due
+  schedules, and each abandoned record records one `schedule.run_abandoned` event.
+- **Tests.** `snapshot-schedule-run-ledger.test.ts` reports 13 tests (option parsing,
+  query parsing, record lifecycle and durable identity, paging and filtering,
+  lease-protected recovery, non-finite timestamp rejection with clock-free no-op recovery,
+  damaged document tolerance, capacity eviction, persistence failures with temporary file
+  cleanup, server option validation, HTTP ledger reads, live running and recovery over
+  HTTP with lease protection and expiry, and crash recovery across a real restart).
+  `npm run verify` exits 0 with **2060** tests (2059 pass, 1 `psql` skip, 0 fail), 195/195
+  files at or above 95 percent on all four dimensions (151 at 100 percent;
+  `snapshot-schedule-run-ledger.ts` 100/100/100/99.5, `server.ts` 99.18/99.18/100/97.98),
+  total lines 99.83 / statements 99.83 / functions 99.95 / branches 99.36 percent, lint
+  469 modules clean, layout gate 11 packages with zero deviations and docs gate OK.
 ## D-N12g corrections (cross-node activity and schedule job ledger replication)
 
 - **Surface.** New `packages/node/src/http/storage-fleet-replication.ts` exports
