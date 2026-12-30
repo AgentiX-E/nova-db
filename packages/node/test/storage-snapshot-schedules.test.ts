@@ -41,6 +41,7 @@ import {
   SNAPSHOT_SCHEDULES_SCHEMA,
   SNAPSHOT_SCHEDULE_CONCURRENCY_POLICIES,
   SNAPSHOT_SCHEDULE_JOB_TRIGGERS,
+  SNAPSHOT_SCHEDULE_PATCH_BODY_KEYS,
   SnapshotScheduleCatalog,
   applySnapshotRetention,
   describeSnapshotScheduleFailure,
@@ -49,6 +50,7 @@ import {
   evaluateSnapshotScheduleStartingDeadline,
   parseSnapshotRetentionBody,
   parseSnapshotScheduleCreateBody,
+  parseSnapshotSchedulePatchBody,
   parseSnapshotScheduleJobsQuery,
   parseSnapshotSchedulesOptions,
   selectSnapshotRetention,
@@ -2976,6 +2978,256 @@ test('SnapshotScheduleCatalog preserves the active deadline across mutations and
       ...rawStateV7([]),
       schedules: [rawPending({ activeDeadlineSeconds: 30 })],
     });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
+test('parseSnapshotSchedulePatchBody accepts editable fields and rejects everything else', () => {
+  assert.deepEqual([...SNAPSHOT_SCHEDULE_PATCH_BODY_KEYS], [
+    'intervalSeconds',
+    'retention',
+    'retryPolicy',
+    'successfulJobsHistoryLimit',
+    'failedJobsHistoryLimit',
+    'concurrencyPolicy',
+    'startingDeadlineSeconds',
+    'activeDeadlineSeconds',
+  ]);
+  const full = parseSnapshotSchedulePatchBody({
+    intervalSeconds: 120,
+    retention: { keepLast: 3, maxAgeSeconds: 3600 },
+    retryPolicy: { maxRetries: 2, baseDelaySeconds: 5, maxDelaySeconds: 30 },
+    successfulJobsHistoryLimit: 4,
+    failedJobsHistoryLimit: 5,
+    concurrencyPolicy: 'replace',
+    startingDeadlineSeconds: 30,
+    activeDeadlineSeconds: 45,
+  });
+  assert.deepEqual(full, {
+    intervalSeconds: 120,
+    retention: { keepLast: 3, maxAgeSeconds: 3600 },
+    retryPolicy: { maxRetries: 2, baseDelaySeconds: 5, maxDelaySeconds: 30 },
+    successfulJobsHistoryLimit: 4,
+    failedJobsHistoryLimit: 5,
+    concurrencyPolicy: 'replace',
+    startingDeadlineSeconds: 30,
+    activeDeadlineSeconds: 45,
+  });
+  assert.deepEqual(parseSnapshotSchedulePatchBody({ intervalSeconds: 60 }), {
+    intervalSeconds: 60,
+  });
+  assert.deepEqual(
+    parseSnapshotSchedulePatchBody({
+      retryPolicy: null,
+      startingDeadlineSeconds: null,
+      activeDeadlineSeconds: null,
+    }),
+    { retryPolicy: null, startingDeadlineSeconds: null, activeDeadlineSeconds: null },
+  );
+  assert.deepEqual(
+    parseSnapshotSchedulePatchBody({
+      retention: { keepLast: 1 },
+      successfulJobsHistoryLimit: MIN_SNAPSHOT_SCHEDULE_HISTORY_LIMIT,
+      failedJobsHistoryLimit: MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT,
+    }),
+    {
+      retention: { keepLast: 1, maxAgeSeconds: null },
+      successfulJobsHistoryLimit: MIN_SNAPSHOT_SCHEDULE_HISTORY_LIMIT,
+      failedJobsHistoryLimit: MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT,
+    },
+  );
+  assert.deepEqual(
+    parseSnapshotSchedulePatchBody({
+      startingDeadlineSeconds: MIN_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
+      activeDeadlineSeconds: MAX_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS,
+      intervalSeconds: MAX_SNAPSHOT_INTERVAL_SECONDS,
+      concurrencyPolicy: 'forbid',
+    }),
+    {
+      startingDeadlineSeconds: MIN_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
+      activeDeadlineSeconds: MAX_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS,
+      intervalSeconds: MAX_SNAPSHOT_INTERVAL_SECONDS,
+      concurrencyPolicy: 'forbid',
+    },
+  );
+  for (const bad of [null, undefined, [], 'x', 7]) {
+    expectSyncError(() => parseSnapshotSchedulePatchBody(bad), 'E_VALIDATION_FAILED', 400);
+  }
+  const rejections: unknown[] = [
+    {},
+    { table: 'orders' },
+    { paused: true },
+    { scheduleId: 'c1' },
+    { nextRunAt: BASE_ISO },
+    { unknownField: 1 },
+    { intervalSeconds: 0 },
+    { intervalSeconds: MIN_SNAPSHOT_INTERVAL_SECONDS - 1 },
+    { intervalSeconds: MAX_SNAPSHOT_INTERVAL_SECONDS + 1 },
+    { intervalSeconds: 1.5 },
+    { intervalSeconds: '60' },
+    { intervalSeconds: null },
+    { retention: null },
+    { retention: { keepLast: 0 } },
+    { retention: { keepLast: 1, maxAgeSeconds: -1 } },
+    { retention: { keepLast: 1, extra: true } },
+    { retryPolicy: 'none' },
+    { retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 5 } },
+    { retryPolicy: { maxRetries: -1, baseDelaySeconds: 1, maxDelaySeconds: 1 } },
+    { successfulJobsHistoryLimit: -1 },
+    { successfulJobsHistoryLimit: MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT + 1 },
+    { successfulJobsHistoryLimit: 1.5 },
+    { failedJobsHistoryLimit: -1 },
+    { failedJobsHistoryLimit: MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT + 1 },
+    { failedJobsHistoryLimit: '3' },
+    { concurrencyPolicy: 'skip' },
+    { concurrencyPolicy: 1 },
+    { startingDeadlineSeconds: true },
+    { startingDeadlineSeconds: 0 },
+    { startingDeadlineSeconds: MAX_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS + 1 },
+    { activeDeadlineSeconds: true },
+    { activeDeadlineSeconds: 0 },
+    { activeDeadlineSeconds: MAX_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS + 1 },
+    { activeDeadlineSeconds: 1.5 },
+  ];
+  for (const input of rejections) {
+    expectSyncError(
+      () => parseSnapshotSchedulePatchBody(input),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+  }
+  assert.equal(parseSnapshotSchedulePatchBody({ retryPolicy: null }).retryPolicy, null);
+});
+
+test('SnapshotScheduleCatalog updates schedules in place and trims history quotas', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-edit-'));
+  try {
+    const file = join(root, SNAPSHOT_SCHEDULES_FILE);
+    const catalog = new SnapshotScheduleCatalog({ file });
+    catalog.nextScheduleId();
+    catalog.add(
+      scheduleRecord({
+        concurrencyPolicy: 'forbid',
+        startingDeadlineSeconds: 30,
+        activeDeadlineSeconds: 45,
+        successfulJobsHistoryLimit: 3,
+        failedJobsHistoryLimit: 3,
+      }),
+    );
+    expectSyncError(
+      () => catalog.update('acme', 'c1', { intervalSeconds: 30 }, Number.NaN),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+    expectSyncError(
+      () => catalog.update('acme', 'c9', { intervalSeconds: 30 }, BASE_MS),
+      'E_NOT_FOUND',
+      404,
+    );
+    expectSyncError(
+      () => catalog.update('beta', 'c1', { intervalSeconds: 30 }, BASE_MS),
+      'E_NOT_FOUND',
+      404,
+    );
+    expectSyncError(
+      () => catalog.update('acme', 'x1', { intervalSeconds: 30 }, BASE_MS),
+      'E_NOT_FOUND',
+      404,
+    );
+
+    // Non-interval edits keep nextRunAt and every untouched field.
+    const renamedRetention = catalog.update(
+      'acme',
+      'c1',
+      {
+        retention: { keepLast: 5, maxAgeSeconds: 600 },
+        retryPolicy: { maxRetries: 2, baseDelaySeconds: 4, maxDelaySeconds: 40 },
+        concurrencyPolicy: 'allow',
+        startingDeadlineSeconds: 15,
+        activeDeadlineSeconds: null,
+      },
+      BASE_MS + 5_000,
+    );
+    assert.equal(renamedRetention.nextRunAt, iso(60_000));
+    assert.deepEqual(renamedRetention.retention, { keepLast: 5, maxAgeSeconds: 600 });
+    assert.deepEqual(renamedRetention.retryPolicy, {
+      maxRetries: 2,
+      baseDelaySeconds: 4,
+      maxDelaySeconds: 40,
+    });
+    assert.equal(renamedRetention.concurrencyPolicy, 'allow');
+    assert.equal(renamedRetention.startingDeadlineSeconds, 15);
+    assert.equal(renamedRetention.activeDeadlineSeconds, null);
+    assert.equal(renamedRetention.successfulJobsHistoryLimit, 3);
+    assert.equal(renamedRetention.failedJobsHistoryLimit, 3);
+    assert.equal(renamedRetention.createdAt, BASE_ISO);
+    assert.equal(renamedRetention.table, 'orders');
+
+    // Re-applying the same interval keeps nextRunAt; a new interval restarts it.
+    const sameInterval = catalog.update('acme', 'c1', { intervalSeconds: 60 }, BASE_MS + 9_000);
+    assert.equal(sameInterval.nextRunAt, iso(60_000));
+    const faster = catalog.update('acme', 'c1', { intervalSeconds: 30 }, BASE_MS + 10_000);
+    assert.equal(faster.intervalSeconds, 30);
+    assert.equal(faster.nextRunAt, iso(40_000));
+    assert.equal(catalog.resume('acme', 'c1', BASE_MS + 10_000).nextRunAt, iso(40_000));
+
+    // Patching a paused schedule keeps its pause state and advances the wait on interval edits.
+    assert.equal(catalog.pause('acme', 'c1').paused, true);
+    const pausedEdit = catalog.update('acme', 'c1', { intervalSeconds: 600 }, BASE_MS + 20_000);
+    assert.equal(pausedEdit.paused, true);
+    assert.equal(pausedEdit.nextRunAt, iso(620_000));
+    assert.equal(catalog.resume('acme', 'c1', BASE_MS + 20_000).paused, false);
+
+    const cleared = catalog.update('acme', 'c1', { retryPolicy: null }, BASE_MS + 20_000);
+    assert.equal(cleared.retryPolicy, null);
+    assert.equal(cleared.activeDeadlineSeconds, null);
+
+    // Shrinking a history quota trims that schedule's existing jobs immediately.
+    for (let index = 0; index < 4; index += 1) {
+      catalog.recordJobRun('acme', 'c1', BASE_MS + index, { snapshotId: `s${index + 1}` }, {
+        trigger: 'manual',
+      });
+    }
+    assert.equal(catalog.listJobs('acme', 'c1', { limit: 10 }).length, 3);
+    const shrunk = catalog.update(
+      'acme',
+      'c1',
+      { successfulJobsHistoryLimit: 2, failedJobsHistoryLimit: 1 },
+      BASE_MS + 30_000,
+    );
+    assert.equal(shrunk.successfulJobsHistoryLimit, 2);
+    assert.equal(shrunk.failedJobsHistoryLimit, 1);
+    const remaining = catalog.listJobs('acme', 'c1', { limit: 10 });
+    assert.deepEqual(
+      remaining.map((job) => job.jobId),
+      ['j4', 'j3'],
+    );
+
+    const doc = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(doc['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
+    assert.equal((doc['jobs'] as unknown[]).length, 2);
+    const stored = (doc['schedules'] as Record<string, unknown>[])[0]!;
+    assert.equal(stored['intervalSeconds'], 600);
+    assert.equal(stored['successfulJobsHistoryLimit'], 2);
+    assert.equal(stored['failedJobsHistoryLimit'], 1);
+    assert.equal(stored['retryPolicy'], null);
+    const reloaded = new SnapshotScheduleCatalog({ file });
+    assert.equal(reloaded.get('acme', 'c1')?.intervalSeconds, 600);
+    assert.equal(reloaded.get('acme', 'c1')?.nextRunAt, iso(600_003));
+    assert.equal(reloaded.listJobs('acme', 'c1', { limit: 10 }).length, 2);
+
+    // A failed write rolls back both the schedule and the trimmed job timeline.
+    rmSync(root, { recursive: true, force: true });
+    expectSyncError(
+      () => catalog.update('acme', 'c1', { intervalSeconds: 900 }, BASE_MS + 40_000),
+      'E_SNAPSHOT_SCHEDULE_STATE_FAILED',
+      500,
+    );
+    assert.equal(catalog.get('acme', 'c1')?.intervalSeconds, 600);
+    assert.equal(catalog.get('acme', 'c1')?.nextRunAt, iso(600_003));
+    assert.equal(catalog.listJobs('acme', 'c1', { limit: 10 }).length, 2);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

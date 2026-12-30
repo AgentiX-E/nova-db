@@ -1487,6 +1487,10 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
       await page.locator('#storage-activity-type option[value="schedule.run_timed_out"]').count(),
       1,
     );
+    assert.equal(
+      await page.locator('#storage-activity-type option[value="schedule.updated"]').count(),
+      1,
+    );
     assert.match((await page.locator('#storage-schedules-body tr').first().textContent()) ?? '', /active/);
     assert.match(
       (await page.locator('#storage-schedules-body tr').first().textContent()) ?? '',

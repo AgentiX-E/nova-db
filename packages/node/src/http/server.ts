@@ -93,6 +93,7 @@ import {
   evaluateSnapshotScheduleStartingDeadline,
   parseSnapshotRetentionBody,
   parseSnapshotScheduleCreateBody,
+  parseSnapshotSchedulePatchBody,
   parseSnapshotScheduleJobsQuery,
   parseSnapshotSchedulesOptions,
   type SnapshotSchedule,
@@ -3186,6 +3187,21 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       results: { scheduleId, deleted: true },
       applied: engine.lsn,
     };
+  });
+
+  router.add('PATCH', '/snapshots/schedules/:id', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const scheduleId = params.id!;
+    const request = parseSnapshotSchedulePatchBody(ctx.body);
+    const schedule = scheduleCatalog.update(ctx.tenant, scheduleId, request, snapshotNow());
+    const fields = Object.keys(request);
+    storageEvents.record({
+      type: 'schedule.updated',
+      tenant: ctx.tenant,
+      subjectId: scheduleId,
+      summary: `Schedule ${scheduleId} updated: ${fields.join(', ')}`,
+    });
+    return { status: 200, results: schedule, applied: engine.lsn };
   });
 
   router.add('POST', '/snapshots/schedules/:id/pause', (params, ctx) => {

@@ -163,6 +163,18 @@ export const SNAPSHOT_SCHEDULE_CREATE_BODY_KEYS = Object.freeze([
   'activeDeadlineSeconds',
 ] as const);
 
+/** Closed key set of a `PATCH /snapshots/schedules/{id}` request body. */
+export const SNAPSHOT_SCHEDULE_PATCH_BODY_KEYS = Object.freeze([
+  'intervalSeconds',
+  'retention',
+  'retryPolicy',
+  'successfulJobsHistoryLimit',
+  'failedJobsHistoryLimit',
+  'concurrencyPolicy',
+  'startingDeadlineSeconds',
+  'activeDeadlineSeconds',
+] as const);
+
 /** Closed key set of a `POST /snapshots/retention` request body. */
 export const SNAPSHOT_RETENTION_BODY_KEYS = Object.freeze(['table', 'retention'] as const);
 
@@ -495,6 +507,18 @@ export interface SnapshotScheduleCreateRequest {
   readonly concurrencyPolicy: SnapshotScheduleConcurrencyPolicy;
   readonly startingDeadlineSeconds: number | null;
   readonly activeDeadlineSeconds: number | null;
+}
+
+/** Validated `PATCH /snapshots/schedules/{id}` request body; absent fields stay unchanged. */
+export interface SnapshotSchedulePatchRequest {
+  readonly intervalSeconds?: number;
+  readonly retention?: SnapshotRetentionPolicy;
+  readonly retryPolicy?: SnapshotScheduleRetryPolicy | null;
+  readonly successfulJobsHistoryLimit?: number;
+  readonly failedJobsHistoryLimit?: number;
+  readonly concurrencyPolicy?: SnapshotScheduleConcurrencyPolicy;
+  readonly startingDeadlineSeconds?: number | null;
+  readonly activeDeadlineSeconds?: number | null;
 }
 
 /** Validated `POST /snapshots/retention` request body. */
@@ -857,6 +881,93 @@ export function parseSnapshotScheduleCreateBody(body: unknown): SnapshotSchedule
     startingDeadlineSeconds,
     activeDeadlineSeconds,
   });
+}
+
+/**
+ * Validate the closed `PATCH /snapshots/schedules/{id}` request body. Only
+ * mutable schedule fields are accepted and at least one must be present;
+ * `table`, identifiers, pause state and run outcomes are rejected as
+ * unsupported fields.
+ */
+export function parseSnapshotSchedulePatchBody(body: unknown): SnapshotSchedulePatchRequest {
+  if (!isPlainObject(body)) invalid('request body must be a JSON object');
+  rejectUnknownFields(body, SNAPSHOT_SCHEDULE_PATCH_BODY_KEYS, 'body', invalid);
+  const patch: {
+    -readonly [K in keyof SnapshotSchedulePatchRequest]: SnapshotSchedulePatchRequest[K];
+  } = {};
+  let fields = 0;
+  if ('intervalSeconds' in body) {
+    const intervalSeconds = body['intervalSeconds'];
+    if (
+      !isIntegerInRange(
+        intervalSeconds,
+        MIN_SNAPSHOT_INTERVAL_SECONDS,
+        MAX_SNAPSHOT_INTERVAL_SECONDS,
+      )
+    ) {
+      invalid(
+        `body.intervalSeconds must be an integer in [${MIN_SNAPSHOT_INTERVAL_SECONDS}, ${MAX_SNAPSHOT_INTERVAL_SECONDS}]`,
+      );
+    }
+    patch.intervalSeconds = intervalSeconds;
+    fields += 1;
+  }
+  if ('retention' in body) {
+    patch.retention = parseRetentionPolicy(body['retention'], 'body.retention', invalid);
+    fields += 1;
+  }
+  if ('retryPolicy' in body) {
+    const rawRetryPolicy = body['retryPolicy'];
+    patch.retryPolicy =
+      rawRetryPolicy === null
+        ? null
+        : parseRetryPolicy(rawRetryPolicy, 'body.retryPolicy', invalid);
+    fields += 1;
+  }
+  if ('successfulJobsHistoryLimit' in body) {
+    patch.successfulJobsHistoryLimit = parseHistoryLimit(
+      body['successfulJobsHistoryLimit'],
+      'body.successfulJobsHistoryLimit',
+      DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT,
+      invalid,
+    );
+    fields += 1;
+  }
+  if ('failedJobsHistoryLimit' in body) {
+    patch.failedJobsHistoryLimit = parseHistoryLimit(
+      body['failedJobsHistoryLimit'],
+      'body.failedJobsHistoryLimit',
+      DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT,
+      invalid,
+    );
+    fields += 1;
+  }
+  if ('concurrencyPolicy' in body) {
+    patch.concurrencyPolicy = parseConcurrencyPolicy(
+      body['concurrencyPolicy'],
+      'body.concurrencyPolicy',
+      invalid,
+    );
+    fields += 1;
+  }
+  if ('startingDeadlineSeconds' in body) {
+    patch.startingDeadlineSeconds = parseStartingDeadlineSeconds(
+      body['startingDeadlineSeconds'],
+      'body.startingDeadlineSeconds',
+      invalid,
+    );
+    fields += 1;
+  }
+  if ('activeDeadlineSeconds' in body) {
+    patch.activeDeadlineSeconds = parseActiveDeadlineSeconds(
+      body['activeDeadlineSeconds'],
+      'body.activeDeadlineSeconds',
+      invalid,
+    );
+    fields += 1;
+  }
+  if (fields === 0) invalid('body must include at least one editable schedule field');
+  return Object.freeze(patch);
 }
 
 /** Validate the closed `POST /snapshots/retention` request body. */
@@ -1867,6 +1978,66 @@ export class SnapshotScheduleCatalog {
       this.#persist();
     } catch (error) {
       this.#schedules.set(scheduleId, previous);
+      throw error;
+    }
+    return updated;
+  }
+
+  /**
+   * Edit an existing schedule in place. Mutable fields are `intervalSeconds`,
+   * `retention`, `retryPolicy`, `successfulJobsHistoryLimit`,
+   * `failedJobsHistoryLimit`, `concurrencyPolicy`, `startingDeadlineSeconds`
+   * and `activeDeadlineSeconds`; table, identifiers and pause state are not
+   * editable here (use pause and resume). Changing `intervalSeconds`
+   * recomputes `nextRunAt` as one full new interval after `nowMs`; every other
+   * edit keeps the existing `nextRunAt`. Shrinking a history limit trims that
+   * schedule's existing jobs immediately while pending retries stay protected.
+   */
+  update(
+    tenant: string,
+    scheduleId: string,
+    patch: SnapshotSchedulePatchRequest,
+    nowMs: number,
+  ): SnapshotSchedule {
+    if (!Number.isFinite(nowMs)) {
+      invalid('schedule edit clock must be a finite millisecond value');
+    }
+    const schedule = this.get(tenant, scheduleId);
+    if (schedule === null) {
+      throw new NovaError('E_NOT_FOUND', `snapshot schedule ${scheduleId} not found`);
+    }
+    const intervalSeconds = patch.intervalSeconds ?? schedule.intervalSeconds;
+    const nextRunAt =
+      intervalSeconds !== schedule.intervalSeconds
+        ? new Date(nowMs + intervalSeconds * 1000).toISOString()
+        : schedule.nextRunAt;
+    const updated: SnapshotSchedule = Object.freeze({
+      ...schedule,
+      intervalSeconds,
+      retention: patch.retention ?? schedule.retention,
+      retryPolicy: patch.retryPolicy === undefined ? schedule.retryPolicy : patch.retryPolicy,
+      successfulJobsHistoryLimit:
+        patch.successfulJobsHistoryLimit ?? schedule.successfulJobsHistoryLimit,
+      failedJobsHistoryLimit: patch.failedJobsHistoryLimit ?? schedule.failedJobsHistoryLimit,
+      concurrencyPolicy: patch.concurrencyPolicy ?? schedule.concurrencyPolicy,
+      startingDeadlineSeconds:
+        patch.startingDeadlineSeconds === undefined
+          ? schedule.startingDeadlineSeconds
+          : patch.startingDeadlineSeconds,
+      activeDeadlineSeconds:
+        patch.activeDeadlineSeconds === undefined
+          ? schedule.activeDeadlineSeconds
+          : patch.activeDeadlineSeconds,
+      nextRunAt,
+    });
+    const previousJobs = this.#jobs;
+    this.#schedules.set(scheduleId, updated);
+    this.#jobs = trimScheduleJobs(this.#jobs, this.#schedules);
+    try {
+      this.#persist();
+    } catch (error) {
+      this.#schedules.set(scheduleId, schedule);
+      this.#jobs = previousJobs;
       throw error;
     }
     return updated;

@@ -2193,3 +2193,192 @@ test('active deadlines abort slow captures, roll back chunks and record timed-ou
     await started.close();
   }
 });
+
+test('schedule edits patch fields in place, trim history and record update events', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new HookBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(backend)]);
+  let clockMs = BASE_MS;
+  const started = await startServer({ registry, clock: () => clockMs, autoTickMs: null });
+  try {
+    await createTenant(started.base, 'beta');
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      retryPolicy: { maxRetries: 1, baseDelaySeconds: 10, maxDelaySeconds: 60 },
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['scheduleId'], 'c1');
+
+    for (let index = 0; index < 3; index += 1) {
+      clockMs = BASE_MS + index * 1_000;
+      const run = await call(started.base, 'POST', '/snapshots/schedules/c1/run');
+      assertOk(run);
+      assert.equal(resultsOf(run)['status'], 'captured');
+    }
+    const beforeJobs = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10');
+    assertOk(beforeJobs);
+    assert.equal((resultsOf(beforeJobs)['jobs'] as unknown[]).length, 3);
+
+    // Shrinking a history quota trims existing jobs immediately.
+    const trimmed = await call(started.base, 'PATCH', '/snapshots/schedules/c1', {
+      successfulJobsHistoryLimit: 2,
+    });
+    assertOk(trimmed);
+    assert.equal(resultsOf(trimmed)['successfulJobsHistoryLimit'], 2);
+    assert.equal(resultsOf(trimmed)['failedJobsHistoryLimit'], 20);
+    const afterTrim = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10');
+    assertOk(afterTrim);
+    assert.deepEqual(
+      (resultsOf(afterTrim)['jobs'] as Record<string, unknown>[]).map((job) => job['jobId']),
+      ['j3', 'j2'],
+    );
+
+    // Invalid patches are rejected without touching the schedule or the journal.
+    assertProblem(
+      await call(started.base, 'PATCH', '/snapshots/schedules/c1', {}),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'PATCH', '/snapshots/schedules/c1', { table: 'orders' }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'PATCH', '/snapshots/schedules/c1', { paused: true }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'PATCH', '/snapshots/schedules/c1', { activeDeadlineSeconds: 0 }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'PATCH', '/snapshots/schedules/c1?x=1', { intervalSeconds: 90 }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'PATCH', '/snapshots/schedules/c99', { intervalSeconds: 90 }),
+      404,
+      'E_NOT_FOUND',
+    );
+    assertProblem(
+      await call(started.base, 'PATCH', '/snapshots/schedules/c1', { intervalSeconds: 90 }, {
+        'x-nova-tenant': 'beta',
+      }),
+      404,
+      'E_NOT_FOUND',
+    );
+    const unchanged = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(unchanged);
+    assert.equal(resultsOf(unchanged)['intervalSeconds'], 60);
+    assert.deepEqual(resultsOf(unchanged)['retryPolicy'], {
+      maxRetries: 1,
+      baseDelaySeconds: 10,
+      maxDelaySeconds: 60,
+    });
+    const oneUpdate = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.updated&limit=10',
+    );
+    assertOk(oneUpdate);
+    assert.equal((resultsOf(oneUpdate)['events'] as unknown[]).length, 1);
+
+    // A full edit replaces policy fields, clears the retry policy and restarts the interval.
+    clockMs = BASE_MS + 30_000;
+    const edited = await call(started.base, 'PATCH', '/snapshots/schedules/c1', {
+      intervalSeconds: 120,
+      retention: { keepLast: 3, maxAgeSeconds: 600 },
+      retryPolicy: null,
+      concurrencyPolicy: 'forbid',
+      startingDeadlineSeconds: 20,
+      activeDeadlineSeconds: 15,
+      failedJobsHistoryLimit: 1,
+    });
+    assertOk(edited);
+    assert.equal(resultsOf(edited)['intervalSeconds'], 120);
+    assert.deepEqual(resultsOf(edited)['retention'], { keepLast: 3, maxAgeSeconds: 600 });
+    assert.equal(resultsOf(edited)['retryPolicy'], null);
+    assert.equal(resultsOf(edited)['concurrencyPolicy'], 'forbid');
+    assert.equal(resultsOf(edited)['startingDeadlineSeconds'], 20);
+    assert.equal(resultsOf(edited)['activeDeadlineSeconds'], 15);
+    assert.equal(resultsOf(edited)['failedJobsHistoryLimit'], 1);
+    assert.equal(resultsOf(edited)['paused'], false);
+    assert.equal(resultsOf(edited)['nextRunAt'], new Date(BASE_MS + 150_000).toISOString());
+
+    // Re-applying the same interval keeps the pending next run.
+    clockMs = BASE_MS + 40_000;
+    const sameInterval = await call(started.base, 'PATCH', '/snapshots/schedules/c1', {
+      intervalSeconds: 120,
+    });
+    assertOk(sameInterval);
+    assert.equal(resultsOf(sameInterval)['nextRunAt'], new Date(BASE_MS + 150_000).toISOString());
+
+    // The edited interval governs the next tick and the schedule keeps its new policies.
+    clockMs = BASE_MS + 150_000;
+    const tick = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(tick);
+    const runs = resultsOf(tick)['runs'] as Record<string, unknown>[];
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0]!['status'], 'captured');
+    const afterTick = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(afterTick);
+    assert.equal(resultsOf(afterTick)['nextRunAt'], new Date(BASE_MS + 270_000).toISOString());
+    assert.equal(resultsOf(afterTick)['concurrencyPolicy'], 'forbid');
+    assert.equal(resultsOf(afterTick)['activeDeadlineSeconds'], 15);
+    const updateHistory = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.updated&limit=10',
+    );
+    assertOk(updateHistory);
+    const updateEvents = resultsOf(updateHistory)['events'] as Record<string, unknown>[];
+    assert.equal(updateEvents.length, 3);
+    const summaries = updateEvents.map((event) => String(event['summary']));
+    assert.ok(summaries.includes('Schedule c1 updated: successfulJobsHistoryLimit'));
+    assert.ok(
+      summaries.some(
+        (summary) => summary.includes('intervalSeconds') && summary.includes('activeDeadlineSeconds'),
+      ),
+    );
+    assert.equal(updateEvents[0]!['subjectId'], 'c1');
+
+    await started.closeKeep();
+    const restarted = await startServer({
+      registry: new ObjectStoreRegistry([registration(inner)]),
+      root: started.root,
+      clock: () => clockMs,
+      autoTickMs: null,
+    });
+    try {
+      const reloaded = await call(restarted.base, 'GET', '/snapshots/schedules/c1');
+      assertOk(reloaded);
+      assert.equal(resultsOf(reloaded)['intervalSeconds'], 120);
+      assert.deepEqual(resultsOf(reloaded)['retention'], { keepLast: 3, maxAgeSeconds: 600 });
+      assert.equal(resultsOf(reloaded)['retryPolicy'], null);
+      assert.equal(resultsOf(reloaded)['concurrencyPolicy'], 'forbid');
+      assert.equal(resultsOf(reloaded)['startingDeadlineSeconds'], 20);
+      assert.equal(resultsOf(reloaded)['activeDeadlineSeconds'], 15);
+      assert.equal(resultsOf(reloaded)['successfulJobsHistoryLimit'], 2);
+      assert.equal(resultsOf(reloaded)['failedJobsHistoryLimit'], 1);
+      const reloadedUpdates = await call(
+        restarted.base,
+        'GET',
+        '/snapshots/events/history?type=schedule.updated&limit=10',
+      );
+      assertOk(reloadedUpdates);
+      assert.equal((resultsOf(reloadedUpdates)['events'] as unknown[]).length, 3);
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await started.close();
+  }
+});
