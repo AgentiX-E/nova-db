@@ -108,8 +108,19 @@ import {
 import {
   SNAPSHOT_SCHEDULE_RUN_LEASE_DIRECTORY,
   SnapshotScheduleRunLeaseStore,
+  snapshotScheduleRunLeaseFile,
   type SnapshotScheduleRunLease,
 } from './snapshot-schedule-runs.ts';
+import { readExtensionLedgerLease } from './extension-ledger-lease.ts';
+import {
+  SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE,
+  SnapshotScheduleRunLedger,
+  parseSnapshotScheduleRunLedgerOptions,
+  parseSnapshotScheduleRunLedgerQuery,
+  type SnapshotScheduleRunCompletion,
+  type SnapshotScheduleRunLedgerOptions,
+  type SnapshotScheduleRunRecord,
+} from './snapshot-schedule-run-ledger.ts';
 import {
   assertSnapshotPitrTarget,
   describeSnapshotPitrFailure,
@@ -1073,6 +1084,18 @@ export interface NovaServerOptions {
    */
   readonly snapshotSchedules?: SnapshotSchedulesOptions;
   /**
+   * Durable ledger of in-flight and finished snapshot schedule runs. Every
+   * run opens a `running` record that is closed with `captured`, `failed`,
+   * `replaced` or `lease_lost`; runs left behind by a dead process are
+   * recovered as `abandoned` on startup and on ticks. Optional `stateFile`
+   * overrides the state document `snapshot-schedule-run-ledger.json` under
+   * `dataDir` and `capacity` bounds retained records (`10` to `4096`, default
+   * `256`). Reads and recovery are served by
+   * `GET /snapshots/schedules/runs` and
+   * `POST /snapshots/schedules/runs/recover`.
+   */
+  readonly snapshotScheduleRunLedger?: SnapshotScheduleRunLedgerOptions;
+  /**
    * Cross-node replication of the storage activity journal and the snapshot
    * schedule job ledger: `sources` names the peer nodes pulled in order on
    * every round, each through `GET /snapshots/events/history`,
@@ -1340,6 +1363,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         });
   const storageUploads = parseStorageUploadsOptions(options.storageUploads);
   const snapshotSchedules = parseSnapshotSchedulesOptions(options.snapshotSchedules);
+  const snapshotRunLedger = parseSnapshotScheduleRunLedgerOptions(
+    options.snapshotScheduleRunLedger,
+  );
+  const scheduleRunLeaseDirectory = join(config.dataDir, SNAPSHOT_SCHEDULE_RUN_LEASE_DIRECTORY);
   const storageFleetReplication = parseStorageFleetReplicationOptions(
     options.storageFleetReplication,
   );
@@ -1389,10 +1416,15 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     random: snapshotSchedules.random,
   });
   const scheduleRunLeases = new SnapshotScheduleRunLeaseStore({
-    directory: join(config.dataDir, SNAPSHOT_SCHEDULE_RUN_LEASE_DIRECTORY),
+    directory: scheduleRunLeaseDirectory,
     holderId: snapshotSchedules.runLease.holderId,
     leaseMs: snapshotSchedules.runLease.leaseMs,
     heartbeatMs: snapshotSchedules.runLease.heartbeatMs,
+    now: snapshotNow,
+  });
+  const scheduleRunLedger = new SnapshotScheduleRunLedger({
+    file: snapshotRunLedger.stateFile ?? join(config.dataDir, SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE),
+    capacity: snapshotRunLedger.capacity,
     now: snapshotNow,
   });
   const approvalCatalog = new SnapshotApprovalCatalog({
@@ -1744,7 +1776,6 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     replaced: boolean;
   }
   const activeScheduleRuns = new Map<string, Set<ActiveScheduleRun>>();
-  let scheduleRunSequence = 1;
   const recordAutoPause = (schedule: SnapshotSchedule, threshold: number): void => {
     storageEvents.record({
       type: 'schedule.paused',
@@ -1838,6 +1869,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     if (decision === 'replace') {
       for (const old of runs) {
         old.replaced = true;
+        scheduleRunLedger.completeRun(old.runId, {
+          status: 'replaced',
+          finishedAtMs: snapshotNow(),
+        });
         storageEvents.record({
           type: 'schedule.run_replaced',
           tenant: current.tenant,
@@ -1847,14 +1882,23 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       }
       runs.clear();
     }
+    const started = scheduleRunLedger.startRun({
+      tenant: current.tenant,
+      scheduleId: current.scheduleId,
+      table: current.table,
+      trigger,
+      retryOf,
+      scheduledForMs: scheduledForMs ?? null,
+      holderId: runLease.holderId,
+      startedAtMs: nowMs,
+    });
     const token: ActiveScheduleRun = {
-      runId: `r${scheduleRunSequence}`,
+      runId: started.runId,
       startedAtMs: nowMs,
       trigger,
       retryOf,
       replaced: false,
     };
-    scheduleRunSequence += 1;
     runs.add(token);
     try {
       let snapshotId: string | null = null;
@@ -1905,6 +1949,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         }
       }
       if (replaced) {
+        scheduleRunLedger.completeRun(token.runId, {
+          status: 'replaced',
+          finishedAtMs: snapshotNow(),
+        });
         if (trigger === 'manual' || trigger === 'retry') {
           throw new NovaError(
             'E_SNAPSHOT_SCHEDULE_RUN_REPLACED',
@@ -1914,6 +1962,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         return null;
       }
       if (leaseLost) {
+        scheduleRunLedger.completeRun(token.runId, {
+          status: 'lease_lost',
+          snapshotId: discardedSnapshotId,
+          finishedAtMs: snapshotNow(),
+        });
         storageEvents.record({
           type: 'schedule.run_skipped',
           tenant: current.tenant,
@@ -1935,6 +1988,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         failure === null
           ? { snapshotId: snapshotId! }
           : { error: `${failure.code}: ${failure.message}` };
+      const finishedMs = snapshotNow();
       const recorded = scheduleCatalog.recordJobRun(
         current.tenant,
         current.scheduleId,
@@ -1943,14 +1997,28 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         {
           trigger,
           retryOf,
-          finishedAtMs: snapshotNow(),
+          finishedAtMs: finishedMs,
           ...(scheduledForMs === undefined ? {} : { scheduledForMs }),
         },
       );
-      if (recorded.schedule === null || recorded.job === null) return null;
+      if (recorded.schedule === null || recorded.job === null) {
+        scheduleRunLedger.completeRun(token.runId, {
+          status: 'failed',
+          error: 'snapshot schedule was removed before the run completed',
+          finishedAtMs: finishedMs,
+        });
+        return null;
+      }
       const updated = recorded.schedule;
       const job = recorded.job;
       const status: 'captured' | 'failed' = failure === null ? 'captured' : 'failed';
+      scheduleRunLedger.completeRun(token.runId, {
+        status,
+        snapshotId,
+        error: failure === null ? null : `${failure.code}: ${failure.message}`,
+        jobId: job.jobId,
+        finishedAtMs: finishedMs,
+      });
       const label =
         trigger === 'retry'
           ? `Schedule ${current.scheduleId} job ${job.jobId} (retry attempt ${job.attempt})`
@@ -2112,11 +2180,53 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const single = await performScheduleRun(misfired, nowMs, 'schedule', null, dueAtMs);
     return single === null ? [] : [single];
   };
+  const isActiveScheduleRun = (runId: string): boolean => {
+    for (const runs of activeScheduleRuns.values()) {
+      for (const run of runs) {
+        if (run.runId === runId) return true;
+      }
+    }
+    return false;
+  };
+  const recoverAbandonedScheduleRuns = (
+    tenant?: string,
+  ): readonly SnapshotScheduleRunRecord[] => {
+    const nowMs = snapshotNow();
+    const abandoned = scheduleRunLedger.recoverAbandoned(
+      (record) => {
+        if (isActiveScheduleRun(record.runId)) return true;
+        const file = snapshotScheduleRunLeaseFile(
+          scheduleRunLeaseDirectory,
+          record.tenant,
+          record.scheduleId,
+        );
+        const lease = readExtensionLedgerLease(file);
+        return (
+          lease.holder !== null &&
+          lease.holder.id === record.holderId &&
+          lease.holder.expiresAt > nowMs
+        );
+      },
+      nowMs,
+      tenant,
+    );
+    for (const record of abandoned) {
+      storageEvents.record({
+        type: 'schedule.run_abandoned',
+        tenant: record.tenant,
+        subjectId: record.scheduleId,
+        summary: `Schedule ${record.scheduleId} run ${record.runId} held by ${record.holderId} was abandoned; its run lease is no longer active`,
+      });
+    }
+    return abandoned;
+  };
+  recoverAbandonedScheduleRuns();
   let scheduleTickTail: Promise<void> = Promise.resolve();
   const executeDueSnapshotSchedules = (
     tenant?: string,
   ): Promise<readonly SnapshotScheduleRunResult[]> => {
     const run = scheduleTickTail.then(async () => {
+      recoverAbandonedScheduleRuns(tenant);
       const nowMs = snapshotNow();
       const due = scheduleCatalog.due(nowMs, tenant);
       const results: SnapshotScheduleRunResult[] = [];
@@ -3390,6 +3500,30 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       results: { schedules: scheduleCatalog.list(ctx.tenant) },
       applied: engine.lsn,
     };
+  });
+
+  router.add('GET', '/snapshots/schedules/runs', (params, ctx) => {
+    void params;
+    const query = parseSnapshotScheduleRunLedgerQuery(ctx.url);
+    const page = scheduleRunLedger.list(ctx.tenant, {
+      limit: query.limit,
+      before: query.before,
+      scheduleId: query.scheduleId,
+      status: query.status,
+    });
+    return {
+      status: 200,
+      results: { runs: page.runs, nextBefore: page.nextBefore },
+      applied: engine.lsn,
+    };
+  });
+
+  router.add('POST', '/snapshots/schedules/runs/recover', (params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    void params;
+    const abandoned = recoverAbandonedScheduleRuns(ctx.tenant);
+    return { status: 200, results: { abandoned }, applied: engine.lsn };
   });
 
   router.add('POST', '/snapshots/schedules/tick', async (params, ctx) => {
