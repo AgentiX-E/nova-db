@@ -13198,6 +13198,38 @@ document faces over committed ontology records, with an `ontology` startup block
   lines 99.83 / statements 99.83 / functions 99.96 / branches 99.33 percent, lint 475 modules clean,
   layout gate 11 packages with zero deviations and docs gate OK.
 
+## D-N12r corrections (causal session tokens over the cluster clock)
+
+- **Surface.** `packages/node/src/http/cluster-session.ts` exports the session state file
+  `cluster-sessions.json`, schema 1, the `clusterSessions` option keys (`stateFile`, `capacity`,
+  `ttlMs`, `now`), session id pattern (`s[1-9][0-9]{0,15}`), token prefix `cs1:`, closed body key
+  sets for create, advance, await and token await, `parseClusterSessionOptions`,
+  `parseClusterSessionId`, `formatClusterSessionToken`, `parseClusterSessionToken`,
+  `parseClusterSessionCreateBody`, `parseClusterSessionAdvanceBody`,
+  `parseClusterSessionAwaitBody`, `parseClusterSessionTokenAwaitBody` and
+  `ClusterSessionLedger` (`create`, `get`, `list`, `advance`, `close`, `await`, `awaitToken`).
+  `server.ts` adds `POST /cluster/sessions` (201), `GET /cluster/sessions`,
+  `POST /cluster/sessions/token/await`, `GET` and `DELETE /cluster/sessions/:id`,
+  `POST /cluster/sessions/:id/advance` and `POST /cluster/sessions/:id/await`, all gated by
+  `clusterSessions` and requiring `clusterClock`. `errors.ts` adds
+  `E_CLUSTER_SESSION_STATE_FAILED` (500, retryable).
+- **Semantics and boundaries.** A session's causal floor is the hybrid logical clock stamp taken
+  when it is created; the token `cs1:<sessionId>:<stamp>` carries the session id and the current
+  floor. `advance` raises the floor monotonically and is a no-op without rewrite at or below the
+  current floor. `await` waits for the unified watermark to cover the floor observed at call start;
+  `awaitToken` validates the token text and waits for its stamp without requiring or creating a
+  local session record, and treats the token as a causal hint rather than an attestation. Sessions
+  are bounded (capacity 1 to 1024, default 64, evicting the lowest session number first; TTL 1000
+  to 86400000 ms default 300000), persist atomically before the in-memory table changes (a failed
+  write answers 500 `E_CLUSTER_SESSION_STATE_FAILED` and leaves the table untouched), and expired
+  or closed sessions answer 404 `E_NOT_FOUND`; expired entries are pruned by the next mutation and
+  excluded from reads. The document is single-writer per node process; peer nodes exchange tokens,
+  not session documents. No Workbench panel, no per-session metrics export and no token signing are
+  included.
+- **Tests.** `packages/node/test/cluster-session.test.ts` adds 5 tests covering parser contracts,
+  the ledger lifecycle and persistence, failure rollback including cleanup failure, the damaged
+  document matrix with reordered listing, and a two-node HTTP flow with real servers and files.
+
 ## D-N12q corrections (run progress SSE stream and Workbench live follow)
 
 - **Surface.** `RunProgressJournal` in `packages/node/src/http/run-progress.ts` gains
