@@ -13143,6 +13143,50 @@ document faces over committed ontology records, with an `ontology` startup block
   not replicated, there is no cross-process or cross-node run lock with lease heartbeats, and
   running-state recovery after a crash is not persisted.
 
+## D-N12i corrections (cancellation reasons and run ledger metrics)
+
+- **Surface.** `storage-snapshot-schedules.ts` exports `SNAPSHOT_SCHEDULES_SCHEMA` (13),
+  `SNAPSHOT_SCHEDULES_READABLE_SCHEMAS` (1..13), `SNAPSHOT_SCHEDULE_CANCEL_REASON_MAX_LENGTH` (200),
+  `SNAPSHOT_SCHEDULE_RETRY_CANCEL_QUERY_KEYS` (`reason`), `SNAPSHOT_SCHEDULE_POLICY_CANCEL_REASON`
+  (`retry policy changed`) and `parseSnapshotScheduleRetryCancelQuery`; `SnapshotScheduleJob` gains
+  `retryCancelledReason` and `cancelPendingRetry` accepts an optional reason. `snapshot-schedule-run-ledger.ts`
+  exports `SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA` (2), `SNAPSHOT_SCHEDULE_RUN_LEDGER_READABLE_SCHEMAS`
+  (`[1, 2]`), `SNAPSHOT_SCHEDULE_RUN_LEDGER_SUMMARY_QUERY_KEYS` (`scheduleId`), the reason constants
+  `SNAPSHOT_SCHEDULE_RUN_REPLACED_REASON` (`replaced by newer run`),
+  `SNAPSHOT_SCHEDULE_RUN_LEASE_LOST_REASON` (`run lease lost`),
+  `SNAPSHOT_SCHEDULE_RUN_SCHEDULE_REMOVED_REASON` (`schedule removed before completion`) and
+  `SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON` (`owner inactive or run lease expired`),
+  `parseSnapshotScheduleRunLedgerSummaryQuery`, the summary types `SnapshotScheduleRunLedgerSummary`,
+  `SnapshotScheduleRunLedgerSummaryOptions`, `SnapshotScheduleRunStatusCounts`,
+  `SnapshotScheduleRunScheduleSummary`, `SnapshotScheduleRunReasonCount` and
+  `SnapshotScheduleRunDurationSummary`, and the `summary(tenant, options)` method of
+  `SnapshotScheduleRunLedger`. `packages/node/src/index.ts` re-exports all of them. New route:
+  `GET /snapshots/schedules/runs/summary`. Workbench renders `#storage-schedule-runs-status`.
+- **Semantics and boundaries.** `DELETE /snapshots/schedules/:id/jobs/:jobId/retry` accepts only the
+  optional `reason` query parameter (non-empty, at most 200 characters; any other parameter answers
+  `E_VALIDATION_FAILED`); the reason is stored on the job, returned by the endpoint and job listings, and
+  appended to the `schedule.retry_cancelled` activity summary. Retry-policy edits that cancel pending or
+  legacy retries stamp `SNAPSHOT_SCHEDULE_POLICY_CANCEL_REASON`. Schedule documents written by schema 12
+  load with `null` reasons; schema 13 requires the field, and a reason without a cancellation timestamp is
+  corrupt. Run records carry `reason` (bounded, at most 200 characters, required from schema 2; schema 1
+  documents load with `null` and rewrite as schema 2); `running` and `captured` records must have a null
+  reason and `completeRun` rejects a reason on `captured` completions or non-bounded reasons with
+  `E_VALIDATION_FAILED`. The server records the exported reason constants for replaced, lease-lost,
+  removed-schedule and abandoned outcomes and the failure code for failed captures. `summary` counts
+  `total`, `running`, `captured`, `failed`, `replaced`, `lease_lost`, `abandoned` and `unsuccessful`
+  (`failed + replaced + lease_lost + abandoned`), lists per-schedule rows sorted by identifier, reason counts
+  sorted by count descending then reason ascending, and `capturedDurationMs` (`average` rounded to the
+  nearest millisecond, `max`) or `null` when no captured run has a finish timestamp. Workbench shows the
+  summary text above the schedule jobs and appends `: <reason>` to cancelled retry entries.
+- **Tests.** `snapshot-schedule-run-ledger.test.ts` reports 15 tests (adding summary aggregation and
+  reason validation with schema 1 migration), `storage-snapshot-schedules.test.ts` 40 tests (adding
+  cancellation reasons, policy reasons and schema 12 migration) and
+  `storage-snapshot-schedules-http.test.ts` 23 tests (adding query reason validation and persistence).
+  `npm run verify` exits 0 with **2064** tests (2063 pass, 1 `psql` skip, 0 fail), 195/195 files at or
+  above 95 percent on all four dimensions (151 at 100 percent; `snapshot-schedule-run-ledger.ts`
+  100/100/100/99.61, `server.ts` 99.19/99.19/100/97.98, `storage-snapshot-schedules.ts`
+  100/100/100/100), total lines 99.83 / statements 99.83 / functions 99.95 / branches 99.36 percent, lint
+  469 modules clean, layout gate 11 packages with zero deviations and docs gate OK.
 ## D-N12h corrections (durable snapshot schedule run ledger and crash recovery)
 
 - **Surface.** New `packages/node/src/http/snapshot-schedule-run-ledger.ts` exports
