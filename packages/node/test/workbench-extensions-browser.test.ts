@@ -1639,3 +1639,72 @@ test('workbench shows lifecycle slots replayed from the checkpoint after a real 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('workbench extension panel keeps live status when a manual refresh overlaps the active stream', async () => {
+  const registry = await startRegistry();
+  registry.publish('ai', '1.0.0', { 'index.js': extensionSource('1.0.0') });
+  const ts = await startServer({
+    extensionLifecycle: {
+      nodeId: 'node-ui',
+      registries: [{ url: registry.url }],
+    },
+  });
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('#extensions-status[data-state="ready"]');
+    await page.click('#extensions-live');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#extensions-status')?.textContent?.startsWith('Live:') === true
+      );
+    });
+    const overviewResponse = page.waitForResponse(
+      (reply) => reply.url().endsWith('/workbench/extensions'),
+    );
+    await page.click('#extensions-refresh');
+    await overviewResponse;
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { getAttribute(name: string): string | null } | null;
+        };
+      };
+      return (
+        scope.document.querySelector('#extensions-status')?.getAttribute('data-state') !== 'loading'
+      );
+    });
+    assert.equal(
+      (await page.locator('#extensions-status').textContent())?.startsWith('Live:'),
+      true,
+    );
+    await page.click('#extensions-live');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { getAttribute(name: string): string | null } | null;
+        };
+      };
+      return (
+        scope.document.querySelector('#extensions-live')?.getAttribute('aria-pressed') === 'false'
+      );
+    });
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await ts.close();
+    await registry.close();
+  }
+});

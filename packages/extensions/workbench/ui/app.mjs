@@ -3503,11 +3503,13 @@ async function runExtensionAction(event) {
     if (!response.ok) throw new Error(`${payload.code}: ${payload.detail ?? payload.title}`);
     const approval = payload.results?.approval;
     await loadExtensions();
-    extensionsStatusEl.dataset.state = 'ready';
-    extensionsStatusEl.textContent =
-      response.status === 202 && approval !== undefined
-        ? `Approval requested: ${approval.id}.`
-        : `Action ${action} on ${slotId} completed.`;
+    if (extensionLiveAbort === null) {
+      extensionsStatusEl.dataset.state = 'ready';
+      extensionsStatusEl.textContent =
+        response.status === 202 && approval !== undefined
+          ? `Approval requested: ${approval.id}.`
+          : `Action ${action} on ${slotId} completed.`;
+    }
   } catch (error) {
     extensionsStatusEl.dataset.state = 'error';
     extensionsStatusEl.textContent = 'Extensions action failed.';
@@ -3526,11 +3528,14 @@ function setExtensionLive(active) {
   extensionsLiveEl.textContent = active ? 'Stop live' : 'Live updates';
 }
 
+function extensionObservationText(overview, live) {
+  if (!overview.available) return 'Extensions observation is not configured on this node.';
+  return `${live ? 'Live' : 'Extensions observed'}: ${overview.summary.slots.total} slots, ${overview.summary.pendingApprovals} pending approvals.`;
+}
+
 function setExtensionLiveStatus(overview) {
   extensionsStatusEl.dataset.state = 'ready';
-  extensionsStatusEl.textContent = overview.available
-    ? `Live: ${overview.summary.slots.total} slots, ${overview.summary.pendingApprovals} pending approvals.`
-    : 'Extensions observation is not configured on this node.';
+  extensionsStatusEl.textContent = extensionObservationText(overview, true);
 }
 
 function handleExtensionFrame(frame) {
@@ -3676,9 +3681,7 @@ async function loadExtensions() {
       overviewAudits.length === 0 ? null : overviewAudits[overviewAudits.length - 1].seq;
     renderExtensions(results);
     extensionsStatusEl.dataset.state = 'ready';
-    extensionsStatusEl.textContent = results.available
-      ? `Extensions observed: ${results.summary.slots.total} slots, ${results.summary.pendingApprovals} pending approvals.`
-      : 'Extensions observation is not configured on this node.';
+    extensionsStatusEl.textContent = extensionObservationText(results, extensionLiveAbort !== null);
     await refreshExtensionHistogram(results);
   } catch (error) {
     extensionsStatusEl.dataset.state = 'error';
