@@ -13,6 +13,7 @@ import {
   DEFAULT_SNAPSHOT_SCHEDULE_CONCURRENCY_POLICY,
   DEFAULT_SNAPSHOT_SCHEDULE_FAILED_HISTORY_LIMIT,
   DEFAULT_SNAPSHOT_SCHEDULE_JOB_LIMIT,
+  DEFAULT_SNAPSHOT_SCHEDULE_MISFIRE_POLICY,
   DEFAULT_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
   DEFAULT_SNAPSHOT_SCHEDULE_SUCCESSFUL_HISTORY_LIMIT,
   DEFAULT_SNAPSHOT_TICK_INTERVAL_MS,
@@ -25,6 +26,7 @@ import {
   MAX_SNAPSHOT_SCHEDULE_HISTORY_LIMIT,
   MAX_SNAPSHOT_SCHEDULE_JOBS,
   MAX_SNAPSHOT_SCHEDULE_JOBS_PER_SCHEDULE,
+  MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS,
   MAX_SNAPSHOT_SCHEDULE_RETRY_BASE_DELAY_SECONDS,
   MAX_SNAPSHOT_SCHEDULE_RETRY_MAX_DELAY_SECONDS,
   MAX_SNAPSHOT_SCHEDULE_RETRY_MAX_RETRIES,
@@ -41,12 +43,14 @@ import {
   SNAPSHOT_SCHEDULES_SCHEMA,
   SNAPSHOT_SCHEDULE_CONCURRENCY_POLICIES,
   SNAPSHOT_SCHEDULE_JOB_TRIGGERS,
+  SNAPSHOT_SCHEDULE_MISFIRE_POLICIES,
   SNAPSHOT_SCHEDULE_PATCH_BODY_KEYS,
   SnapshotScheduleCatalog,
   applySnapshotRetention,
   describeSnapshotScheduleFailure,
   evaluateSnapshotScheduleActiveDeadline,
   evaluateSnapshotScheduleConcurrency,
+  evaluateSnapshotScheduleMissedRuns,
   evaluateSnapshotScheduleStartingDeadline,
   parseSnapshotRetentionBody,
   parseSnapshotScheduleCreateBody,
@@ -110,6 +114,9 @@ function scheduleRecord(overrides: Partial<SnapshotSchedule> = {}): SnapshotSche
     concurrencyPolicy: 'allow',
     startingDeadlineSeconds: null,
     activeDeadlineSeconds: null,
+    misfirePolicy: 'skip',
+    missedRunCount: 0,
+    lastMissedAt: null,
     ...overrides,
   };
 }
@@ -134,6 +141,9 @@ function rawPending(overrides: Record<string, unknown> = {}): Record<string, unk
     concurrencyPolicy: 'allow',
     startingDeadlineSeconds: null,
     activeDeadlineSeconds: null,
+    misfirePolicy: 'skip',
+    missedRunCount: 0,
+    lastMissedAt: null,
     ...overrides,
   };
 }
@@ -163,6 +173,9 @@ function rawStateV1(schedules: unknown[], nextSequence = 2): Record<string, unkn
       delete copy['concurrencyPolicy'];
       delete copy['startingDeadlineSeconds'];
       delete copy['activeDeadlineSeconds'];
+      delete copy['misfirePolicy'];
+      delete copy['missedRunCount'];
+      delete copy['lastMissedAt'];
       return copy;
     }),
   };
@@ -233,7 +246,19 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
     concurrencyPolicy: DEFAULT_SNAPSHOT_SCHEDULE_CONCURRENCY_POLICY,
     startingDeadlineSeconds: DEFAULT_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
     activeDeadlineSeconds: DEFAULT_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS,
+    misfirePolicy: DEFAULT_SNAPSHOT_SCHEDULE_MISFIRE_POLICY,
   });
+  for (const policy of SNAPSHOT_SCHEDULE_MISFIRE_POLICIES) {
+    assert.equal(
+      parseSnapshotScheduleCreateBody({
+        table: 'orders',
+        intervalSeconds: 60,
+        retention: { keepLast: 1 },
+        misfirePolicy: policy,
+      }).misfirePolicy,
+      policy,
+    );
+  }
   for (const deadline of [
     null,
     MIN_SNAPSHOT_SCHEDULE_STARTING_DEADLINE_SECONDS,
@@ -486,6 +511,10 @@ test('parseSnapshotScheduleCreateBody validates the closed request matrix', () =
       retention: { keepLast: 1 },
       activeDeadlineSeconds: true,
     },
+    { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, misfirePolicy: null },
+    { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, misfirePolicy: 'catchup' },
+    { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, misfirePolicy: 1 },
+    { table: 'orders', intervalSeconds: 60, retention: { keepLast: 1 }, misfirePolicy: true },
   ];
   for (const input of invalidInputs) {
     expectSyncError(
@@ -1478,6 +1507,9 @@ function stripPaused(schedules: unknown[]): unknown[] {
     delete copy['concurrencyPolicy'];
     delete copy['startingDeadlineSeconds'];
     delete copy['activeDeadlineSeconds'];
+    delete copy['misfirePolicy'];
+    delete copy['missedRunCount'];
+    delete copy['lastMissedAt'];
     return copy;
   });
 }
@@ -1491,6 +1523,9 @@ function stripHistoryQuota(schedules: unknown[]): unknown[] {
     delete copy['concurrencyPolicy'];
     delete copy['startingDeadlineSeconds'];
     delete copy['activeDeadlineSeconds'];
+    delete copy['misfirePolicy'];
+    delete copy['missedRunCount'];
+    delete copy['lastMissedAt'];
     return copy;
   });
 }
@@ -1502,6 +1537,9 @@ function stripConcurrencyPolicy(schedules: unknown[]): unknown[] {
     delete copy['concurrencyPolicy'];
     delete copy['startingDeadlineSeconds'];
     delete copy['activeDeadlineSeconds'];
+    delete copy['misfirePolicy'];
+    delete copy['missedRunCount'];
+    delete copy['lastMissedAt'];
     return copy;
   });
 }
@@ -1512,6 +1550,9 @@ function stripStartingDeadline(schedules: unknown[]): unknown[] {
     const copy = { ...(schedule as Record<string, unknown>) };
     delete copy['startingDeadlineSeconds'];
     delete copy['activeDeadlineSeconds'];
+    delete copy['misfirePolicy'];
+    delete copy['missedRunCount'];
+    delete copy['lastMissedAt'];
     return copy;
   });
 }
@@ -1521,6 +1562,9 @@ function stripActiveDeadline(schedules: unknown[]): unknown[] {
     if (typeof schedule !== 'object' || schedule === null) return schedule;
     const copy = { ...(schedule as Record<string, unknown>) };
     delete copy['activeDeadlineSeconds'];
+    delete copy['misfirePolicy'];
+    delete copy['missedRunCount'];
+    delete copy['lastMissedAt'];
     return copy;
   });
 }
@@ -1536,6 +1580,32 @@ function rawStateV8(
     nextSequence,
     nextJobSequence,
     schedules: stripActiveDeadline(schedules),
+    jobs,
+  };
+}
+
+function stripMisfireFields(schedules: unknown[]): unknown[] {
+  return schedules.map((schedule) => {
+    if (typeof schedule !== 'object' || schedule === null) return schedule;
+    const copy = { ...(schedule as Record<string, unknown>) };
+    delete copy['misfirePolicy'];
+    delete copy['missedRunCount'];
+    delete copy['lastMissedAt'];
+    return copy;
+  });
+}
+
+function rawStateV9(
+  schedules: unknown[],
+  jobs: unknown[] = [],
+  nextSequence = 2,
+  nextJobSequence = 1,
+): Record<string, unknown> {
+  return {
+    schema: 9,
+    nextSequence,
+    nextJobSequence,
+    schedules: stripMisfireFields(schedules),
     jobs,
   };
 }
@@ -2994,6 +3064,7 @@ test('parseSnapshotSchedulePatchBody accepts editable fields and rejects everyth
     'concurrencyPolicy',
     'startingDeadlineSeconds',
     'activeDeadlineSeconds',
+    'misfirePolicy',
   ]);
   const full = parseSnapshotSchedulePatchBody({
     intervalSeconds: 120,
@@ -3004,6 +3075,7 @@ test('parseSnapshotSchedulePatchBody accepts editable fields and rejects everyth
     concurrencyPolicy: 'replace',
     startingDeadlineSeconds: 30,
     activeDeadlineSeconds: 45,
+    misfirePolicy: 'fire-once',
   });
   assert.deepEqual(full, {
     intervalSeconds: 120,
@@ -3014,6 +3086,7 @@ test('parseSnapshotSchedulePatchBody accepts editable fields and rejects everyth
     concurrencyPolicy: 'replace',
     startingDeadlineSeconds: 30,
     activeDeadlineSeconds: 45,
+    misfirePolicy: 'fire-once',
   });
   assert.deepEqual(parseSnapshotSchedulePatchBody({ intervalSeconds: 60 }), {
     intervalSeconds: 60,
@@ -3090,6 +3163,10 @@ test('parseSnapshotSchedulePatchBody accepts editable fields and rejects everyth
     { activeDeadlineSeconds: 0 },
     { activeDeadlineSeconds: MAX_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS + 1 },
     { activeDeadlineSeconds: 1.5 },
+    { misfirePolicy: null },
+    { misfirePolicy: 'catchup' },
+    { misfirePolicy: 1 },
+    { misfirePolicy: true },
   ];
   for (const input of rejections) {
     expectSyncError(
@@ -3228,6 +3305,190 @@ test('SnapshotScheduleCatalog updates schedules in place and trims history quota
     assert.equal(catalog.get('acme', 'c1')?.intervalSeconds, 600);
     assert.equal(catalog.get('acme', 'c1')?.nextRunAt, iso(600_003));
     assert.equal(catalog.listJobs('acme', 'c1', { limit: 10 }).length, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('evaluateSnapshotScheduleMissedRuns counts missed grid points and validates inputs', () => {
+  assert.equal(evaluateSnapshotScheduleMissedRuns(60, BASE_MS, BASE_MS), 0);
+  assert.equal(evaluateSnapshotScheduleMissedRuns(60, BASE_MS, BASE_MS - 1), 0);
+  assert.equal(evaluateSnapshotScheduleMissedRuns(60, BASE_MS, BASE_MS + 1), 1);
+  assert.equal(evaluateSnapshotScheduleMissedRuns(60, BASE_MS, BASE_MS + 59_999), 1);
+  assert.equal(evaluateSnapshotScheduleMissedRuns(60, BASE_MS, BASE_MS + 60_000), 1);
+  assert.equal(evaluateSnapshotScheduleMissedRuns(60, BASE_MS, BASE_MS + 60_001), 2);
+  assert.equal(evaluateSnapshotScheduleMissedRuns(60, BASE_MS, BASE_MS + 90_001), 2);
+  assert.equal(evaluateSnapshotScheduleMissedRuns(60, BASE_MS, BASE_MS + 150_000), 3);
+  assert.equal(evaluateSnapshotScheduleMissedRuns(1, BASE_MS, BASE_MS + 1_500), 2);
+  assert.equal(evaluateSnapshotScheduleMissedRuns(3_600, BASE_MS, BASE_MS + 13_800_000), 4);
+  assert.equal(
+    evaluateSnapshotScheduleMissedRuns(1, 0, Number.MAX_VALUE),
+    MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS,
+  );
+  for (const [intervalSeconds, scheduledAt, nowMs] of [
+    [1.5, BASE_MS, BASE_MS + 1],
+    [0, BASE_MS, BASE_MS + 1],
+    [MAX_SNAPSHOT_INTERVAL_SECONDS + 1, BASE_MS, BASE_MS + 1],
+    [60, Number.NaN, BASE_MS],
+    [60, BASE_MS, Number.POSITIVE_INFINITY],
+  ] as const) {
+    expectSyncError(
+      () => evaluateSnapshotScheduleMissedRuns(intervalSeconds, scheduledAt, nowMs),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+  }
+});
+
+test('SnapshotScheduleCatalog records misfires, clamps counters and rolls back failed writes', () => {
+  const catalog = new SnapshotScheduleCatalog();
+  catalog.add(scheduleRecord({ startingDeadlineSeconds: 30 }));
+  assert.equal(catalog.recordMisfire('acme', 'missing', 1, BASE_MS, true), null);
+  assert.equal(catalog.recordMisfire('other', 'c1', 1, BASE_MS, true), null);
+  assert.equal(catalog.recordMisfire('acme', 'bad-id', 1, BASE_MS, true), null);
+  for (const [missedRuns, missedAtMs] of [
+    [0, BASE_MS],
+    [-1, BASE_MS],
+    [1.5, BASE_MS],
+    [Number.MAX_SAFE_INTEGER + 1, BASE_MS],
+    [1, Number.NaN],
+    [1, Number.POSITIVE_INFINITY],
+  ] as const) {
+    expectSyncError(
+      () => catalog.recordMisfire('acme', 'c1', missedRuns, missedAtMs, true),
+      'E_VALIDATION_FAILED',
+      400,
+    );
+  }
+  const skipped = catalog.recordMisfire('acme', 'c1', 3, BASE_MS + 90_000, true)!;
+  assert.equal(skipped.missedRunCount, 3);
+  assert.equal(skipped.lastMissedAt, iso(90_000));
+  assert.equal(skipped.nextRunAt, iso(150_000));
+  assert.equal(skipped.misfirePolicy, 'skip');
+  const late = catalog.recordMisfire('acme', 'c1', 2, BASE_MS + 200_000, false)!;
+  assert.equal(late.missedRunCount, 5);
+  assert.equal(late.lastMissedAt, iso(200_000));
+  assert.equal(late.nextRunAt, iso(150_000));
+
+  const capped = new SnapshotScheduleCatalog();
+  capped.add(
+    scheduleRecord({
+      scheduleId: 'c1',
+      missedRunCount: MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS - 1,
+      lastMissedAt: iso(0),
+    }),
+  );
+  const clamped = capped.recordMisfire('acme', 'c1', 5, BASE_MS + 60_000, true)!;
+  assert.equal(clamped.missedRunCount, MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS);
+
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-misfire-'));
+  try {
+    const file = join(root, SNAPSHOT_SCHEDULES_FILE);
+    const persisted = new SnapshotScheduleCatalog({ file });
+    persisted.nextScheduleId();
+    persisted.add(scheduleRecord({ startingDeadlineSeconds: 30, misfirePolicy: 'fire-once' }));
+    persisted.recordMisfire('acme', 'c1', 2, BASE_MS + 90_000, false);
+    const reopened = new SnapshotScheduleCatalog({ file });
+    const reloaded = reopened.get('acme', 'c1')!;
+    assert.equal(reloaded.misfirePolicy, 'fire-once');
+    assert.equal(reloaded.missedRunCount, 2);
+    assert.equal(reloaded.lastMissedAt, iso(90_000));
+    const doc = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(doc['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  const rollbackRoot = mkdtempSync(join(tmpdir(), 'novadb-schedules-misfire-rollback-'));
+  try {
+    const rollbackFile = join(rollbackRoot, SNAPSHOT_SCHEDULES_FILE);
+    const rollback = new SnapshotScheduleCatalog({ file: rollbackFile });
+    rollback.add(scheduleRecord({ startingDeadlineSeconds: 30 }));
+    rmSync(rollbackRoot, { recursive: true, force: true });
+    expectSyncError(
+      () => rollback.recordMisfire('acme', 'c1', 2, BASE_MS + 90_000, true),
+      'E_SNAPSHOT_SCHEDULE_STATE_FAILED',
+      500,
+    );
+    const kept = rollback.get('acme', 'c1')!;
+    assert.equal(kept.missedRunCount, 0);
+    assert.equal(kept.lastMissedAt, null);
+    assert.equal(kept.nextRunAt, iso(60_000));
+  } finally {
+    rmSync(rollbackRoot, { recursive: true, force: true });
+  }
+});
+
+test('SnapshotScheduleCatalog migrates schema 9 schedules and rejects corrupt misfire state', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedules-misfire-migrate-'));
+  try {
+    const file = join(root, SNAPSHOT_SCHEDULES_FILE);
+    writeFileSync(file, JSON.stringify(rawStateV9([rawPending({ startingDeadlineSeconds: 30 })])));
+    const legacy = new SnapshotScheduleCatalog({ file });
+    const migrated = legacy.get('acme', 'c1')!;
+    assert.equal(migrated.misfirePolicy, DEFAULT_SNAPSHOT_SCHEDULE_MISFIRE_POLICY);
+    assert.equal(migrated.missedRunCount, 0);
+    assert.equal(migrated.lastMissedAt, null);
+    assert.equal(migrated.startingDeadlineSeconds, 30);
+    legacy.update('acme', 'c1', { misfirePolicy: 'fire-once' }, BASE_MS + 60_000);
+    const doc = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(doc['schema'], SNAPSHOT_SCHEDULES_SCHEMA);
+
+    const expectCorrupt = (doc: unknown): void => {
+      writeFileSync(file, JSON.stringify(doc));
+      expectSyncError(
+        () => new SnapshotScheduleCatalog({ file }),
+        'E_SNAPSHOT_SCHEDULE_STATE_CORRUPT',
+        500,
+      );
+    };
+    const v9WithNewField = rawStateV9([rawPending()]);
+    (v9WithNewField['schedules'] as Record<string, unknown>[])[0]!['misfirePolicy'] = 'skip';
+    expectCorrupt(v9WithNewField);
+    expectCorrupt(rawState([rawPending({ extra: true })]));
+    expectCorrupt(rawState([rawPending({ misfirePolicy: 'catchup' })]));
+    expectCorrupt(rawState([rawPending({ misfirePolicy: null })]));
+    expectCorrupt(rawState([rawPending({ misfirePolicy: 1 })]));
+    expectCorrupt(rawState([rawPending({ misfirePolicy: undefined })]));
+    expectCorrupt(rawState([rawPending({ missedRunCount: -1 })]));
+    expectCorrupt(rawState([rawPending({ missedRunCount: 1.5 })]));
+    expectCorrupt(rawState([rawPending({ missedRunCount: '1' })]));
+    expectCorrupt(rawState([rawPending({ missedRunCount: MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS + 1 })]));
+    expectCorrupt(rawState([rawPending({ missedRunCount: 1 })]));
+    expectCorrupt(rawState([rawPending({ lastMissedAt: iso(0) })]));
+    expectCorrupt(rawState([rawPending({ missedRunCount: 1, lastMissedAt: 'soon' })]));
+    expectCorrupt(rawState([rawPending({ missedRunCount: 1, lastMissedAt: iso(-1) })]));
+    for (const key of ['misfirePolicy', 'missedRunCount', 'lastMissedAt']) {
+      const missing = rawPending();
+      delete missing[key];
+      expectCorrupt(rawState([missing]));
+    }
+    const noLastMissed = rawPending({ scheduleId: 'c2', nextRunAt: iso(120_000) });
+    delete noLastMissed['lastMissedAt'];
+    expectCorrupt(
+      rawState(
+        [
+          rawPending({ missedRunCount: 1, lastMissedAt: iso(1) }),
+          noLastMissed,
+        ],
+        3,
+      ),
+    );
+    writeFileSync(
+      file,
+      JSON.stringify(
+        rawState([
+          rawPending({
+            misfirePolicy: 'fire-once',
+            missedRunCount: 2,
+            lastMissedAt: iso(90_000),
+          }),
+        ]),
+      ),
+    );
+    const reopened = new SnapshotScheduleCatalog({ file });
+    assert.equal(reopened.get('acme', 'c1')?.misfirePolicy, 'fire-once');
+    assert.equal(reopened.get('acme', 'c1')?.missedRunCount, 2);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

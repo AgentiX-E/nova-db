@@ -24,10 +24,10 @@ import { SNAPSHOT_ID_PATTERN, type SnapshotCatalog } from './storage-snapshots.t
 export const SNAPSHOT_SCHEDULES_FILE = 'snapshot-schedules.json';
 
 /** Schema version written to the schedule metadata document. */
-export const SNAPSHOT_SCHEDULES_SCHEMA = 9;
+export const SNAPSHOT_SCHEDULES_SCHEMA = 10;
 
 /** Schema versions accepted when loading an existing schedule document. */
-export const SNAPSHOT_SCHEDULES_READABLE_SCHEMAS = Object.freeze([1, 2, 3, 4, 5, 6, 7, 8, 9] as const);
+export const SNAPSHOT_SCHEDULES_READABLE_SCHEMAS = Object.freeze([1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const);
 
 /** Schedule job identifiers are sequential `j<number>` values. */
 export const SNAPSHOT_SCHEDULE_JOB_ID_PATTERN = /^j[1-9][0-9]{0,11}$/;
@@ -77,6 +77,15 @@ export const MAX_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS = 86_400;
 
 /** Default active deadline when a schedule does not declare one (`null` waits indefinitely). */
 export const DEFAULT_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS: number | null = null;
+
+/** Closed set of policies applied to a schedule tick that missed its starting deadline. */
+export const SNAPSHOT_SCHEDULE_MISFIRE_POLICIES = Object.freeze(['skip', 'fire-once'] as const);
+
+/** Default misfire policy: a tick that missed its starting deadline is skipped. */
+export const DEFAULT_SNAPSHOT_SCHEDULE_MISFIRE_POLICY = 'skip' as const;
+
+/** Largest cumulative missed-run counter kept for one schedule. */
+export const MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS = Number.MAX_SAFE_INTEGER;
 
 /** Largest retry attempt accepted for a schedule job chain. */
 export const MAX_SNAPSHOT_SCHEDULE_JOB_ATTEMPTS = 10;
@@ -161,6 +170,7 @@ export const SNAPSHOT_SCHEDULE_CREATE_BODY_KEYS = Object.freeze([
   'concurrencyPolicy',
   'startingDeadlineSeconds',
   'activeDeadlineSeconds',
+  'misfirePolicy',
 ] as const);
 
 /** Closed key set of a `PATCH /snapshots/schedules/{id}` request body. */
@@ -173,6 +183,7 @@ export const SNAPSHOT_SCHEDULE_PATCH_BODY_KEYS = Object.freeze([
   'concurrencyPolicy',
   'startingDeadlineSeconds',
   'activeDeadlineSeconds',
+  'misfirePolicy',
 ] as const);
 
 /** Closed key set of a `POST /snapshots/retention` request body. */
@@ -341,6 +352,26 @@ const SCHEDULE_KEYS_V8: readonly string[] = Object.freeze([
   'concurrencyPolicy',
   'startingDeadlineSeconds',
 ]);
+const SCHEDULE_KEYS_V9: readonly string[] = Object.freeze([
+  'scheduleId',
+  'tenant',
+  'table',
+  'intervalSeconds',
+  'retention',
+  'retryPolicy',
+  'createdAt',
+  'nextRunAt',
+  'lastRunAt',
+  'lastSnapshotId',
+  'lastStatus',
+  'lastError',
+  'paused',
+  'successfulJobsHistoryLimit',
+  'failedJobsHistoryLimit',
+  'concurrencyPolicy',
+  'startingDeadlineSeconds',
+  'activeDeadlineSeconds',
+]);
 const SCHEDULE_KEYS: readonly string[] = Object.freeze([
   'scheduleId',
   'tenant',
@@ -360,6 +391,9 @@ const SCHEDULE_KEYS: readonly string[] = Object.freeze([
   'concurrencyPolicy',
   'startingDeadlineSeconds',
   'activeDeadlineSeconds',
+  'misfirePolicy',
+  'missedRunCount',
+  'lastMissedAt',
 ]);
 const SCHEDULE_STATUSES: readonly string[] = Object.freeze(['pending', 'captured', 'failed']);
 const MAX_NAME_LENGTH = 256;
@@ -380,6 +414,10 @@ export type SnapshotScheduleStatus = 'pending' | 'captured' | 'failed';
 /** Behaviour when a trigger arrives while a run of the same schedule is in flight. */
 export type SnapshotScheduleConcurrencyPolicy =
   (typeof SNAPSHOT_SCHEDULE_CONCURRENCY_POLICIES)[number];
+
+/** What happens to a due scheduled tick that arrives past its starting deadline. */
+export type SnapshotScheduleMisfirePolicy =
+  (typeof SNAPSHOT_SCHEDULE_MISFIRE_POLICIES)[number];
 
 /** Trigger that started one schedule job. */
 export type SnapshotScheduleJobTrigger = (typeof SNAPSHOT_SCHEDULE_JOB_TRIGGERS)[number];
@@ -493,6 +531,12 @@ export interface SnapshotSchedule {
    * as failed; `null` lets a run finish regardless of duration.
    */
   readonly activeDeadlineSeconds: number | null;
+  /** Whether a tick that missed its starting deadline is skipped or fired once late. */
+  readonly misfirePolicy: SnapshotScheduleMisfirePolicy;
+  /** Cumulative scheduled runs discarded or fired late past the starting deadline. */
+  readonly missedRunCount: number;
+  /** When the latest missed run was recorded, or `null` before the first miss. */
+  readonly lastMissedAt: string | null;
 }
 
 /** Validated `POST /snapshots/schedules` request body. */
@@ -507,6 +551,7 @@ export interface SnapshotScheduleCreateRequest {
   readonly concurrencyPolicy: SnapshotScheduleConcurrencyPolicy;
   readonly startingDeadlineSeconds: number | null;
   readonly activeDeadlineSeconds: number | null;
+  readonly misfirePolicy: SnapshotScheduleMisfirePolicy;
 }
 
 /** Validated `PATCH /snapshots/schedules/{id}` request body; absent fields stay unchanged. */
@@ -519,6 +564,7 @@ export interface SnapshotSchedulePatchRequest {
   readonly concurrencyPolicy?: SnapshotScheduleConcurrencyPolicy;
   readonly startingDeadlineSeconds?: number | null;
   readonly activeDeadlineSeconds?: number | null;
+  readonly misfirePolicy?: SnapshotScheduleMisfirePolicy;
 }
 
 /** Validated `POST /snapshots/retention` request body. */
@@ -807,6 +853,20 @@ function parseActiveDeadlineSeconds(
   return raw;
 }
 
+function parseMisfirePolicy(
+  raw: unknown,
+  path: string,
+  fail: (detail: string) => never,
+): SnapshotScheduleMisfirePolicy {
+  if (
+    typeof raw !== 'string' ||
+    !(SNAPSHOT_SCHEDULE_MISFIRE_POLICIES as readonly string[]).includes(raw)
+  ) {
+    fail(`${path} must be one of ${SNAPSHOT_SCHEDULE_MISFIRE_POLICIES.join(', ')}`);
+  }
+  return raw as SnapshotScheduleMisfirePolicy;
+}
+
 /** Validate the closed `POST /snapshots/schedules` request body. */
 export function parseSnapshotScheduleCreateBody(body: unknown): SnapshotScheduleCreateRequest {
   if (!isPlainObject(body)) invalid('request body must be a JSON object');
@@ -869,6 +929,11 @@ export function parseSnapshotScheduleCreateBody(body: unknown): SnapshotSchedule
     rawActiveDeadline === undefined
       ? DEFAULT_SNAPSHOT_SCHEDULE_ACTIVE_DEADLINE_SECONDS
       : parseActiveDeadlineSeconds(rawActiveDeadline, 'body.activeDeadlineSeconds', invalid);
+  const rawMisfirePolicy = body['misfirePolicy'];
+  const misfirePolicy =
+    rawMisfirePolicy === undefined
+      ? DEFAULT_SNAPSHOT_SCHEDULE_MISFIRE_POLICY
+      : parseMisfirePolicy(rawMisfirePolicy, 'body.misfirePolicy', invalid);
   return Object.freeze({
     table,
     intervalSeconds,
@@ -880,6 +945,7 @@ export function parseSnapshotScheduleCreateBody(body: unknown): SnapshotSchedule
     concurrencyPolicy,
     startingDeadlineSeconds,
     activeDeadlineSeconds,
+    misfirePolicy,
   });
 }
 
@@ -964,6 +1030,10 @@ export function parseSnapshotSchedulePatchBody(body: unknown): SnapshotScheduleP
       'body.activeDeadlineSeconds',
       invalid,
     );
+    fields += 1;
+  }
+  if ('misfirePolicy' in body) {
+    patch.misfirePolicy = parseMisfirePolicy(body['misfirePolicy'], 'body.misfirePolicy', invalid);
     fields += 1;
   }
   if (fields === 0) invalid('body must include at least one editable schedule field');
@@ -1088,10 +1158,12 @@ function parsePersistedSchedule(
   if (!isPlainObject(raw)) stateCorrupt(`${path} must be an object`);
   rejectUnknownFields(
     raw,
-    schema >= 9
+    schema >= 10
       ? SCHEDULE_KEYS
-      : schema >= 8
-        ? SCHEDULE_KEYS_V8
+      : schema >= 9
+        ? SCHEDULE_KEYS_V9
+        : schema >= 8
+          ? SCHEDULE_KEYS_V8
         : schema >= 7
           ? SCHEDULE_KEYS_V7
           : schema >= 6
@@ -1236,6 +1308,42 @@ function parsePersistedSchedule(
       stateCorrupt,
     );
   }
+  let misfirePolicy: SnapshotScheduleMisfirePolicy = DEFAULT_SNAPSHOT_SCHEDULE_MISFIRE_POLICY;
+  let missedRunCount = 0;
+  let lastMissedAt: string | null = null;
+  if (schema >= 10) {
+    if (!('misfirePolicy' in raw)) {
+      stateCorrupt(`${path}.misfirePolicy is required by schema ${schema}`);
+    }
+    misfirePolicy = parseMisfirePolicy(
+      raw['misfirePolicy'],
+      `${path}.misfirePolicy`,
+      stateCorrupt,
+    );
+    if (!('missedRunCount' in raw)) {
+      stateCorrupt(`${path}.missedRunCount is required by schema ${schema}`);
+    }
+    if (!isIntegerInRange(raw['missedRunCount'], 0, MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS)) {
+      stateCorrupt(`${path}.missedRunCount must be a non-negative safe integer`);
+    }
+    missedRunCount = raw['missedRunCount'] as number;
+    if (!('lastMissedAt' in raw)) {
+      stateCorrupt(`${path}.lastMissedAt is required by schema ${schema}`);
+    }
+    const rawLastMissedAt = raw['lastMissedAt'];
+    if (rawLastMissedAt !== null) {
+      if (!isIsoTimestamp(rawLastMissedAt)) {
+        stateCorrupt(`${path}.lastMissedAt must be an ISO timestamp or null`);
+      }
+      lastMissedAt = rawLastMissedAt;
+    }
+    if ((missedRunCount === 0) !== (lastMissedAt === null)) {
+      stateCorrupt(`${path} missedRunCount and lastMissedAt must agree`);
+    }
+    if (lastMissedAt !== null && Date.parse(lastMissedAt) < Date.parse(createdAt)) {
+      stateCorrupt(`${path}.lastMissedAt must not precede createdAt`);
+    }
+  }
   if (lastStatus === 'pending') {
     if (lastRunAt !== null || lastSnapshotId !== null || lastError !== null) {
       stateCorrupt(`${path} pending schedule must not carry a run outcome`);
@@ -1280,6 +1388,9 @@ function parsePersistedSchedule(
     concurrencyPolicy,
     startingDeadlineSeconds,
     activeDeadlineSeconds,
+    misfirePolicy,
+    missedRunCount,
+    lastMissedAt,
   });
 }
 
@@ -1652,6 +1763,37 @@ export function evaluateSnapshotScheduleActiveDeadline(
     );
   }
   return nowMs > startedAtMs + deadlineSeconds * 1000;
+}
+
+/**
+ * Count the scheduled grid points that a misfired run covers: every whole
+ * interval that elapsed since `scheduledAtMs`, at least one because the tick
+ * already started late. A tick at or before `scheduledAtMs` missed nothing.
+ */
+export function evaluateSnapshotScheduleMissedRuns(
+  intervalSeconds: number,
+  scheduledAtMs: number,
+  nowMs: number,
+): number {
+  if (!Number.isFinite(scheduledAtMs) || !Number.isFinite(nowMs)) {
+    invalid('schedule missed-run clock must be a finite millisecond value');
+  }
+  if (
+    !isIntegerInRange(
+      intervalSeconds,
+      MIN_SNAPSHOT_INTERVAL_SECONDS,
+      MAX_SNAPSHOT_INTERVAL_SECONDS,
+    )
+  ) {
+    invalid(
+      `schedule intervalSeconds must be an integer in [${MIN_SNAPSHOT_INTERVAL_SECONDS}, ${MAX_SNAPSHOT_INTERVAL_SECONDS}]`,
+    );
+  }
+  if (nowMs <= scheduledAtMs) return 0;
+  return Math.min(
+    MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS,
+    Math.ceil((nowMs - scheduledAtMs) / (intervalSeconds * 1000)),
+  );
 }
 
 /** Validate the query string of `GET /snapshots/schedules/:id/jobs`. */
@@ -2028,6 +2170,7 @@ export class SnapshotScheduleCatalog {
         patch.activeDeadlineSeconds === undefined
           ? schedule.activeDeadlineSeconds
           : patch.activeDeadlineSeconds,
+      misfirePolicy: patch.misfirePolicy ?? schedule.misfirePolicy,
       nextRunAt,
     });
     const previousJobs = this.#jobs;
@@ -2061,6 +2204,52 @@ export class SnapshotScheduleCatalog {
     const updated: SnapshotSchedule = Object.freeze({
       ...schedule,
       nextRunAt: new Date(nowMs + schedule.intervalSeconds * 1000).toISOString(),
+    });
+    this.#schedules.set(scheduleId, updated);
+    try {
+      this.#persist();
+    } catch (error) {
+      this.#schedules.set(scheduleId, schedule);
+      throw error;
+    }
+    return updated;
+  }
+
+  /**
+   * Record a scheduled tick that missed its starting deadline. `missedRuns`
+   * grid points are added to the cumulative counter, `lastMissedAt` becomes
+   * `missedAtMs`, and when `reschedule` is true `nextRunAt` advances one full
+   * interval past `missedAtMs` (skip policy). When false the due time stays
+   * in place for a late run (fire-once policy). Returns the updated schedule,
+   * or `null` when it is not visible to `tenant`.
+   */
+  recordMisfire(
+    tenant: string,
+    scheduleId: string,
+    missedRuns: number,
+    missedAtMs: number,
+    reschedule: boolean,
+  ): SnapshotSchedule | null {
+    if (!Number.isFinite(missedAtMs)) {
+      invalid('schedule misfire clock must be a finite millisecond value');
+    }
+    if (!isIntegerInRange(missedRuns, 1, MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS)) {
+      invalid(
+        `schedule missed runs must be an integer in [1, ${MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS}]`,
+      );
+    }
+    const schedule = this.get(tenant, scheduleId);
+    if (schedule === null) return null;
+    const updated: SnapshotSchedule = Object.freeze({
+      ...schedule,
+      nextRunAt: reschedule
+        ? new Date(missedAtMs + schedule.intervalSeconds * 1000).toISOString()
+        : schedule.nextRunAt,
+      missedRunCount: Math.min(
+        MAX_SNAPSHOT_SCHEDULE_MISSED_RUNS,
+        schedule.missedRunCount + missedRuns,
+      ),
+      lastMissedAt: new Date(missedAtMs).toISOString(),
     });
     this.#schedules.set(scheduleId, updated);
     try {
@@ -2237,6 +2426,9 @@ export class SnapshotScheduleCatalog {
         concurrencyPolicy: previous.concurrencyPolicy,
         startingDeadlineSeconds: previous.startingDeadlineSeconds,
         activeDeadlineSeconds: previous.activeDeadlineSeconds,
+        misfirePolicy: previous.misfirePolicy,
+        missedRunCount: previous.missedRunCount,
+        lastMissedAt: previous.lastMissedAt,
       });
     }
     const previousJobs = this.#jobs;

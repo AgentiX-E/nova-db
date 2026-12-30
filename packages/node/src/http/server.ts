@@ -90,6 +90,7 @@ import {
   describeSnapshotScheduleFailure,
   evaluateSnapshotScheduleConcurrency,
   evaluateSnapshotScheduleActiveDeadline,
+  evaluateSnapshotScheduleMissedRuns,
   evaluateSnapshotScheduleStartingDeadline,
   parseSnapshotRetentionBody,
   parseSnapshotScheduleCreateBody,
@@ -1697,18 +1698,33 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         nowMs,
       )
     ) {
-      const rescheduled = scheduleCatalog.rescheduleSkippedRun(
+      const missedRuns = evaluateSnapshotScheduleMissedRuns(
+        current.intervalSeconds,
+        Date.parse(current.nextRunAt),
+        nowMs,
+      );
+      const misfired = scheduleCatalog.recordMisfire(
         current.tenant,
         current.scheduleId,
+        missedRuns,
         nowMs,
+        current.misfirePolicy === 'skip',
       )!;
+      if (current.misfirePolicy === 'skip') {
+        storageEvents.record({
+          type: 'schedule.run_missed',
+          tenant: current.tenant,
+          subjectId: current.scheduleId,
+          summary: `Schedule ${current.scheduleId} missed its starting deadline of ${current.startingDeadlineSeconds} s; next run at ${misfired.nextRunAt}`,
+        });
+        return null;
+      }
       storageEvents.record({
         type: 'schedule.run_missed',
         tenant: current.tenant,
         subjectId: current.scheduleId,
-        summary: `Schedule ${current.scheduleId} missed its starting deadline of ${current.startingDeadlineSeconds} s; next run at ${rescheduled.nextRunAt}`,
+        summary: `Schedule ${current.scheduleId} missed its starting deadline of ${current.startingDeadlineSeconds} s; misfirePolicy fire-once fires one late run`,
       });
-      return null;
     }
     const key = `${current.tenant}\0${current.scheduleId}`;
     const active = activeScheduleRuns.get(key);
@@ -3124,6 +3140,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       concurrencyPolicy: request.concurrencyPolicy,
       startingDeadlineSeconds: request.startingDeadlineSeconds,
       activeDeadlineSeconds: request.activeDeadlineSeconds,
+      misfirePolicy: request.misfirePolicy,
+      missedRunCount: 0,
+      lastMissedAt: null,
     });
     scheduleCatalog.add(schedule);
     storageEvents.record({

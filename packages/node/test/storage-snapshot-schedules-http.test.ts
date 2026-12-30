@@ -2382,3 +2382,151 @@ test('schedule edits patch fields in place, trim history and record update event
     await started.close();
   }
 });
+
+test('misfire policies count missed runs and fire once late across restarts', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new HookBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(backend)]);
+  let clockMs = BASE_MS;
+  const started = await startServer({ registry, clock: () => clockMs, autoTickMs: null });
+  try {
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules', {
+        table: 'orders',
+        intervalSeconds: 60,
+        retention: { keepLast: 1 },
+        misfirePolicy: 'catchup',
+      }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules', {
+        table: 'orders',
+        intervalSeconds: 60,
+        retention: { keepLast: 1 },
+        misfirePolicy: null,
+      }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+      startingDeadlineSeconds: 30,
+      misfirePolicy: 'fire-once',
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['misfirePolicy'], 'fire-once');
+    assert.equal(resultsOf(created)['missedRunCount'], 0);
+    assert.equal(resultsOf(created)['lastMissedAt'], null);
+
+    clockMs = BASE_MS + 90_001;
+    const late = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(late);
+    const lateRuns = resultsOf(late)['runs'] as Record<string, unknown>[];
+    assert.equal(lateRuns.length, 1);
+    assert.equal(lateRuns[0]!['jobId'], 'j1');
+    assert.equal(lateRuns[0]!['trigger'], 'schedule');
+    assert.equal(lateRuns[0]!['status'], 'captured');
+    assert.equal(lateRuns[0]!['nextRunAt'], new Date(clockMs + 60_000).toISOString());
+    const afterLate = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(afterLate);
+    assert.equal(resultsOf(afterLate)['misfirePolicy'], 'fire-once');
+    assert.equal(resultsOf(afterLate)['missedRunCount'], 1);
+    assert.equal(resultsOf(afterLate)['lastMissedAt'], new Date(clockMs).toISOString());
+    assert.equal(resultsOf(afterLate)['lastStatus'], 'captured');
+    const lateMissedEvents = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.run_missed&limit=10',
+    );
+    assertOk(lateMissedEvents);
+    const lateMissed = resultsOf(lateMissedEvents)['events'] as Record<string, unknown>[];
+    assert.equal(lateMissed.length, 1);
+    assert.match(
+      String(lateMissed[0]!['summary']),
+      /c1 missed its starting deadline of 30 s; misfirePolicy fire-once fires one late run/,
+    );
+
+    const firstNextRun = clockMs + 60_000;
+    clockMs = firstNextRun + 150_001;
+    const lateAgain = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(lateAgain);
+    const lateAgainRuns = resultsOf(lateAgain)['runs'] as Record<string, unknown>[];
+    assert.equal(lateAgainRuns.length, 1);
+    assert.equal(lateAgainRuns[0]!['jobId'], 'j2');
+    assert.equal(lateAgainRuns[0]!['status'], 'captured');
+    const afterLateAgain = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(afterLateAgain);
+    assert.equal(resultsOf(afterLateAgain)['missedRunCount'], 4);
+    assert.equal(resultsOf(afterLateAgain)['lastMissedAt'], new Date(clockMs).toISOString());
+
+    assertProblem(
+      await call(started.base, 'PATCH', '/snapshots/schedules/c1', { misfirePolicy: 'catchup' }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    assertProblem(
+      await call(started.base, 'PATCH', '/snapshots/schedules/c1', { misfirePolicy: 1 }),
+      400,
+      'E_VALIDATION_FAILED',
+    );
+    const patched = await call(started.base, 'PATCH', '/snapshots/schedules/c1', {
+      misfirePolicy: 'skip',
+    });
+    assertOk(patched);
+    assert.equal(resultsOf(patched)['misfirePolicy'], 'skip');
+    assert.equal(resultsOf(patched)['missedRunCount'], 4);
+    assert.equal(
+      resultsOf(patched)['nextRunAt'],
+      new Date(clockMs + 60_000).toISOString(),
+    );
+    const secondNextRun = clockMs + 60_000;
+
+    clockMs = secondNextRun + 60_000 + 20_001;
+    const skipped = await call(started.base, 'POST', '/snapshots/schedules/tick', {});
+    assertOk(skipped);
+    assert.deepEqual(resultsOf(skipped)['runs'], []);
+    const afterSkip = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(afterSkip);
+    assert.equal(resultsOf(afterSkip)['missedRunCount'], 6);
+    assert.equal(resultsOf(afterSkip)['lastMissedAt'], new Date(clockMs).toISOString());
+    assert.equal(
+      resultsOf(afterSkip)['nextRunAt'],
+      new Date(clockMs + 60_000).toISOString(),
+    );
+    const jobsAfterSkip = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs?limit=10');
+    assertOk(jobsAfterSkip);
+    assert.deepEqual(
+      (resultsOf(jobsAfterSkip)['jobs'] as Record<string, unknown>[]).map((job) => job['jobId']),
+      ['j2', 'j1'],
+    );
+
+    await started.closeKeep();
+    const restarted = await startServer({
+      registry: new ObjectStoreRegistry([registration(inner)]),
+      root: started.root,
+      clock: () => clockMs,
+      autoTickMs: null,
+    });
+    try {
+      const reloaded = await call(restarted.base, 'GET', '/snapshots/schedules/c1');
+      assertOk(reloaded);
+      assert.equal(resultsOf(reloaded)['misfirePolicy'], 'skip');
+      assert.equal(resultsOf(reloaded)['missedRunCount'], 6);
+      assert.equal(resultsOf(reloaded)['lastMissedAt'], new Date(clockMs).toISOString());
+      assert.equal(
+        resultsOf(reloaded)['nextRunAt'],
+        new Date(clockMs + 60_000).toISOString(),
+      );
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await started.close();
+  }
+});
