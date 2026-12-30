@@ -115,11 +115,15 @@ import {
 import { readExtensionLedgerLease } from './extension-ledger-lease.ts';
 import {
   SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON,
+  SNAPSHOT_SCHEDULE_RUN_CANCEL_QUERY_KEYS,
+  SNAPSHOT_SCHEDULE_RUN_ID_PATTERN,
   SNAPSHOT_SCHEDULE_RUN_LEASE_LOST_REASON,
   SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE,
+  MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_LIMIT,
   SNAPSHOT_SCHEDULE_RUN_REPLACED_REASON,
   SNAPSHOT_SCHEDULE_RUN_SCHEDULE_REMOVED_REASON,
   SnapshotScheduleRunLedger,
+  parseSnapshotScheduleRunCancelQuery,
   parseSnapshotScheduleRunLedgerOptions,
   parseSnapshotScheduleRunLedgerQuery,
   parseSnapshotScheduleRunLedgerSummaryQuery,
@@ -1574,14 +1578,20 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     readonly startedAtMs: number;
     readonly now: () => number;
   };
+  type SnapshotCaptureCancel = {
+    readonly signal: AbortSignal;
+    readonly reason: () => string;
+  };
   type UploadDeadlineOutcome =
     | { readonly status: 'done' }
     | { readonly status: 'failed'; readonly error: unknown }
-    | { readonly status: 'timeout' };
+    | { readonly status: 'timeout' }
+    | { readonly status: 'cancelled' };
   const captureSnapshot = async (
     tenant: string,
     request: SnapshotCreateRequest,
     deadline: SnapshotCaptureDeadline | null = null,
+    cancel: SnapshotCaptureCancel | null = null,
   ) => {
     const currentLsn = engine.lsn;
     if (request.lsn !== currentLsn) {
@@ -1636,6 +1646,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT',
         `snapshot capture exceeded its active deadline of ${deadline!.deadlineSeconds} s before snapshot ${snapshotId} was committed`,
       );
+    const cancelError = (): NovaError =>
+      new NovaError(
+        'E_SNAPSHOT_SCHEDULE_RUN_CANCELLED',
+        `snapshot capture cancelled before snapshot ${snapshotId} was committed: ${cancel!.reason()}`,
+      );
     const rollbackUploaded = async (): Promise<void> => {
       for (const uploaded of uploadedKeys) {
         try {
@@ -1648,29 +1663,43 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     const runChunkUpload = (
       sourcePath: string,
       key: string,
-      remainingMs: number,
+      remainingMs: number | null,
+      cancelSignal: SnapshotCaptureCancel | null,
     ): Promise<UploadDeadlineOutcome> => {
       const controller = new AbortController();
       const upload = uploadStorageObject(target.backend, sourcePath, key, controller.signal);
       return new Promise((resolve) => {
         let settled = false;
-        let timedOut = false;
+        let aborted = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
+        let onCancel: (() => void) | null = null;
         const finish = (outcome: UploadDeadlineOutcome): void => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          if (timer !== undefined) clearTimeout(timer);
+          if (onCancel !== null) cancelSignal!.signal.removeEventListener('abort', onCancel);
           resolve(outcome);
         };
         const settleLate = (): void => {
-          if (!timedOut) return;
+          if (!aborted) return;
           void target.backend.delete(key).catch(() => {});
         };
-        timer = setTimeout(() => {
-          timedOut = true;
-          controller.abort();
-          finish({ status: 'timeout' });
-        }, Math.max(0, remainingMs));
+        if (remainingMs !== null) {
+          timer = setTimeout(() => {
+            aborted = true;
+            controller.abort(timeoutError());
+            finish({ status: 'timeout' });
+          }, Math.max(0, remainingMs));
+        }
+        if (cancelSignal !== null) {
+          onCancel = () => {
+            aborted = true;
+            const error = cancelError();
+            controller.abort(error);
+            finish({ status: 'cancelled' });
+          };
+          cancelSignal.signal.addEventListener('abort', onCancel, { once: true });
+        }
         upload.then(
           () => {
             settleLate();
@@ -1700,18 +1729,25 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           const sourcePath = join(tempDir, `chunk-${index}.json`);
           writeFileSync(sourcePath, encoded.data);
           try {
-            if (deadline === null) {
+            if (deadline === null && cancel === null) {
               await target.backend.upload(sourcePath, key);
             } else {
               const remainingMs =
-                deadline.startedAtMs + deadline.deadlineSeconds * 1000 - deadline.now();
-              const outcome = await runChunkUpload(sourcePath, key, remainingMs);
+                deadline === null
+                  ? null
+                  : deadline.startedAtMs + deadline.deadlineSeconds * 1000 - deadline.now();
+              const outcome = await runChunkUpload(sourcePath, key, remainingMs, cancel);
               if (outcome.status === 'timeout') throw timeoutError();
+              if (outcome.status === 'cancelled') throw cancelError();
               if (outcome.status === 'failed') throw outcome.error;
             }
           } catch (error) {
             await rollbackUploaded();
-            if (error instanceof NovaError && error.code === 'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT') {
+            if (
+              error instanceof NovaError &&
+              (error.code === 'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT' ||
+                error.code === 'E_SNAPSHOT_SCHEDULE_RUN_CANCELLED')
+            ) {
               throw error;
             }
             const detail = error instanceof Error ? error.message : String(error);
@@ -1782,10 +1818,16 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   };
   interface ActiveScheduleRun {
     readonly runId: string;
+    readonly tenant: string;
+    readonly scheduleId: string;
     readonly startedAtMs: number;
     readonly trigger: SnapshotScheduleJobTrigger;
     readonly retryOf: string | null;
+    readonly cancelController: AbortController;
+    readonly finished: Promise<void>;
     replaced: boolean;
+    cancelled: boolean;
+    cancelReason: string | null;
   }
   const activeScheduleRuns = new Map<string, Set<ActiveScheduleRun>>();
   const recordAutoPause = (schedule: SnapshotSchedule, threshold: number): void => {
@@ -1905,12 +1947,22 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       holderId: runLease.holderId,
       startedAtMs: nowMs,
     });
+    let settleRun!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      settleRun = resolve;
+    });
     const token: ActiveScheduleRun = {
       runId: started.runId,
+      tenant: current.tenant,
+      scheduleId: current.scheduleId,
       startedAtMs: nowMs,
       trigger,
       retryOf,
+      cancelController: new AbortController(),
+      finished,
       replaced: false,
+      cancelled: false,
+      cancelReason: null,
     };
     runs.add(token);
     try {
@@ -1922,6 +1974,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       let failure: SnapshotScheduleRunError | null = null;
       let replaced = false;
       let leaseLost = false;
+      let cancelled = false;
       let discardedSnapshotId: string | null = null;
       try {
         const activeDeadlineSeconds = current.activeDeadlineSeconds;
@@ -1937,6 +1990,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           activeDeadlineSeconds === null
             ? null
             : { deadlineSeconds: activeDeadlineSeconds, startedAtMs: nowMs, now: snapshotNow },
+          {
+            signal: token.cancelController.signal,
+            reason: () => token.cancelReason!,
+          },
         );
         if (token.replaced) {
           replaced = true;
@@ -1955,11 +2012,38 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           );
         }
       } catch (error) {
-        if (runLease.isLost()) {
+        if (token.cancelled) {
+          cancelled = true;
+        } else if (runLease.isLost()) {
           leaseLost = true;
         } else {
           failure = describeSnapshotScheduleFailure(error);
         }
+      }
+      if (cancelled) {
+        const cancelReason = token.cancelReason!;
+        const finishedMs = snapshotNow();
+        scheduleRunLedger.completeRun(token.runId, {
+          status: 'cancelled',
+          reason: cancelReason,
+          finishedAtMs: finishedMs,
+        });
+        if (trigger === 'schedule' || trigger === 'catchup') {
+          scheduleCatalog.rescheduleSkippedRun(current.tenant, current.scheduleId, nowMs);
+        }
+        storageEvents.record({
+          type: 'schedule.run_cancelled',
+          tenant: current.tenant,
+          subjectId: current.scheduleId,
+          summary: `Schedule ${current.scheduleId} ${trigger} run ${token.runId} was cancelled before recording a snapshot: ${cancelReason}`,
+        });
+        if (trigger === 'manual' || trigger === 'retry') {
+          throw new NovaError(
+            'E_SNAPSHOT_SCHEDULE_RUN_CANCELLED',
+            `snapshot schedule ${current.scheduleId} run ${token.runId} was cancelled: ${cancelReason}`,
+          );
+        }
+        return null;
       }
       if (replaced) {
         scheduleRunLedger.completeRun(token.runId, {
@@ -2078,6 +2162,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     } finally {
       runs.delete(token);
       if (runs.size === 0) activeScheduleRuns.delete(key);
+      settleRun();
     }
   };
   const runSnapshotSchedule = async (
@@ -2204,6 +2289,17 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       }
     }
     return false;
+  };
+  const findActiveScheduleRun = (
+    tenant: string,
+    runId: string,
+  ): ActiveScheduleRun | null => {
+    for (const runs of activeScheduleRuns.values()) {
+      for (const run of runs) {
+        if (run.runId === runId && run.tenant === tenant) return run;
+      }
+    }
+    return null;
   };
   const recoverAbandonedScheduleRuns = (
     tenant?: string,
@@ -3548,6 +3644,45 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     void params;
     const abandoned = recoverAbandonedScheduleRuns(ctx.tenant);
     return { status: 200, results: { abandoned }, applied: engine.lsn };
+  });
+
+  router.add('POST', '/snapshots/schedules/runs/:runId/cancel', async (params, ctx) => {
+    checkQueryKeys(ctx.url, SNAPSHOT_SCHEDULE_RUN_CANCEL_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const runId = params.runId!;
+    if (!SNAPSHOT_SCHEDULE_RUN_ID_PATTERN.test(runId)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'runId must be a schedule run identifier');
+    }
+    const reason = parseSnapshotScheduleRunCancelQuery(ctx.url);
+    const token = findActiveScheduleRun(ctx.tenant, runId);
+    if (token === null) {
+      throw new NovaError(
+        'E_SNAPSHOT_SCHEDULE_RUN_NOT_ACTIVE',
+        `snapshot schedule run ${runId} is not active`,
+      );
+    }
+    if (!token.cancelled) {
+      token.cancelled = true;
+      token.cancelReason = reason;
+      token.cancelController.abort(
+        new NovaError(
+          'E_SNAPSHOT_SCHEDULE_RUN_CANCELLED',
+          `snapshot capture cancelled: ${reason}`,
+        ),
+      );
+    }
+    await token.finished;
+    const record = scheduleRunLedger
+      .list(ctx.tenant, {
+        scheduleId: token.scheduleId,
+        limit: MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_LIMIT,
+      })
+      .runs.find((entry) => entry.runId === runId)!;
+    return {
+      status: 200,
+      results: { run: record, cancelled: true, reason: record.reason },
+      applied: engine.lsn,
+    };
   });
 
   router.add('POST', '/snapshots/schedules/tick', async (params, ctx) => {

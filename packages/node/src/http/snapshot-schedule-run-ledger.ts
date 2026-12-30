@@ -17,9 +17,10 @@
  * while a terminal one can be evicted instead.
  *
  * Every terminal record also carries the reason it ended without a snapshot:
- * a superseded run, a lost lease, a failed capture or an abandoned attempt.
- * `summary` aggregates those outcomes per tenant and schedule so operators
- * read cancellation and failure metrics straight from the ledger.
+ * a superseded run, a lost lease, an explicit cancellation, a failed capture
+ * or an abandoned attempt. `summary` aggregates those outcomes per tenant and
+ * schedule so operators read cancellation and failure metrics straight from
+ * the ledger.
  *
  * Identity is durable: run identifiers come from a persisted monotonic
  * sequence, so identifiers stay unique across restarts and across nodes that
@@ -27,7 +28,8 @@
  * process lock, applies the change and writes it back atomically through a
  * temporary sibling file and rename. Missing, damaged or foreign documents
  * load as an empty ledger instead of blocking the node. Documents written by
- * schema 1 load with a `null` reason and are rewritten as schema 2.
+ * earlier schemas load with a `null` reason where the schema predates it and
+ * are rewritten as schema 3.
  */
 import {
   chmodSync,
@@ -56,15 +58,21 @@ import type { SnapshotScheduleJobTrigger } from './storage-snapshot-schedules.ts
 export const SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE = 'snapshot-schedule-run-ledger.json';
 
 /** Schema version written to the run ledger document. */
-export const SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA = 2;
+export const SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA = 3;
 
 /** Schema versions accepted when loading an existing run ledger document. */
-export const SNAPSHOT_SCHEDULE_RUN_LEDGER_READABLE_SCHEMAS = Object.freeze([1, 2] as const);
+export const SNAPSHOT_SCHEDULE_RUN_LEDGER_READABLE_SCHEMAS = Object.freeze([1, 2, 3] as const);
 
 /** Query parameters accepted by `GET /snapshots/schedules/runs/summary`. */
 export const SNAPSHOT_SCHEDULE_RUN_LEDGER_SUMMARY_QUERY_KEYS: ReadonlySet<string> = new Set([
   'scheduleId',
 ]);
+
+/** Query parameters accepted by `POST /snapshots/schedules/runs/:runId/cancel`. */
+export const SNAPSHOT_SCHEDULE_RUN_CANCEL_QUERY_KEYS: ReadonlySet<string> = new Set(['reason']);
+
+/** Reason recorded when an in-flight run is cancelled without an explicit reason. */
+export const SNAPSHOT_SCHEDULE_RUN_CANCEL_DEFAULT_REASON = 'cancelled by operator';
 
 /** Reason recorded when a newer trigger replaces an active run. */
 export const SNAPSHOT_SCHEDULE_RUN_REPLACED_REASON = 'replaced by newer run';
@@ -100,6 +108,7 @@ export const SNAPSHOT_SCHEDULE_RUN_STATUSES = Object.freeze([
   'failed',
   'replaced',
   'lease_lost',
+  'cancelled',
   'abandoned',
 ] as const);
 
@@ -187,7 +196,8 @@ export type SnapshotScheduleRunCompletionStatus =
   | 'captured'
   | 'failed'
   | 'replaced'
-  | 'lease_lost';
+  | 'lease_lost'
+  | 'cancelled';
 
 /** Completion reported when a run settles. */
 export interface SnapshotScheduleRunCompletion {
@@ -228,8 +238,9 @@ export interface SnapshotScheduleRunStatusCounts {
   readonly failed: number;
   readonly replaced: number;
   readonly lease_lost: number;
+  readonly cancelled: number;
   readonly abandoned: number;
-  /** Runs that ended without a snapshot: `failed`, `replaced`, `lease_lost` and `abandoned`. */
+  /** Runs that ended without a snapshot: `failed`, `replaced`, `lease_lost`, `cancelled` and `abandoned`. */
   readonly unsuccessful: number;
 }
 
@@ -373,6 +384,7 @@ function parseStoredRun(value: unknown, schema: number): SnapshotScheduleRunReco
     }
   }
   if (status === 'running' && normalizedReason !== null) return null;
+  if (status === 'cancelled' && (schema < 3 || normalizedReason === null)) return null;
   return Object.freeze({
     runId,
     tenant,
@@ -556,6 +568,24 @@ export function parseSnapshotScheduleRunLedgerSummaryQuery(url: URL): string | n
   return rawScheduleId;
 }
 
+/** Parse the query of `POST /snapshots/schedules/runs/:runId/cancel`. */
+export function parseSnapshotScheduleRunCancelQuery(url: URL): string {
+  for (const key of url.searchParams.keys()) {
+    if (!(SNAPSHOT_SCHEDULE_RUN_CANCEL_QUERY_KEYS as ReadonlySet<string>).has(key)) {
+      throw new NovaError('E_VALIDATION_FAILED', `query parameter ${key} is not supported here`);
+    }
+  }
+  const rawReason = url.searchParams.get('reason');
+  if (rawReason === null) return SNAPSHOT_SCHEDULE_RUN_CANCEL_DEFAULT_REASON;
+  if (rawReason.length === 0 || rawReason.length > SNAPSHOT_SCHEDULE_CANCEL_REASON_MAX_LENGTH) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      `query reason must be a non-empty string of at most ${SNAPSHOT_SCHEDULE_CANCEL_REASON_MAX_LENGTH} characters`,
+    );
+  }
+  return rawReason;
+}
+
 function normalizeRunReason(value: string | null | undefined): string | null {
   if (value === undefined || value === null) return null;
   if (value.length === 0 || value.length > SNAPSHOT_SCHEDULE_CANCEL_REASON_MAX_LENGTH) {
@@ -573,11 +603,20 @@ interface MutableStatusCounts {
   failed: number;
   replaced: number;
   lease_lost: number;
+  cancelled: number;
   abandoned: number;
 }
 
 function emptyStatusCounts(): MutableStatusCounts {
-  return { running: 0, captured: 0, failed: 0, replaced: 0, lease_lost: 0, abandoned: 0 };
+  return {
+    running: 0,
+    captured: 0,
+    failed: 0,
+    replaced: 0,
+    lease_lost: 0,
+    cancelled: 0,
+    abandoned: 0,
+  };
 }
 
 function countRun(counts: MutableStatusCounts, status: SnapshotScheduleRunStatus): void {
@@ -591,6 +630,7 @@ function finalizeStatusCounts(counts: MutableStatusCounts): SnapshotScheduleRunS
     counts.failed +
     counts.replaced +
     counts.lease_lost +
+    counts.cancelled +
     counts.abandoned;
   return Object.freeze({
     total,
@@ -599,8 +639,10 @@ function finalizeStatusCounts(counts: MutableStatusCounts): SnapshotScheduleRunS
     failed: counts.failed,
     replaced: counts.replaced,
     lease_lost: counts.lease_lost,
+    cancelled: counts.cancelled,
     abandoned: counts.abandoned,
-    unsuccessful: counts.failed + counts.replaced + counts.lease_lost + counts.abandoned,
+    unsuccessful:
+      counts.failed + counts.replaced + counts.lease_lost + counts.cancelled + counts.abandoned,
   });
 }
 
@@ -680,6 +722,9 @@ export class SnapshotScheduleRunLedger {
       const reason = normalizeRunReason(completion.reason);
       if (completion.status === 'captured' && reason !== null) {
         throw new NovaError('E_VALIDATION_FAILED', 'captured schedule runs carry no reason');
+      }
+      if (completion.status === 'cancelled' && reason === null) {
+        throw new NovaError('E_VALIDATION_FAILED', 'cancelled schedule runs require a reason');
       }
       const updated: SnapshotScheduleRunRecord = Object.freeze({
         ...existing,

@@ -28,6 +28,8 @@ import {
   MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_LIMIT,
   MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_CAPACITY,
   SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON,
+  SNAPSHOT_SCHEDULE_RUN_CANCEL_DEFAULT_REASON,
+  SNAPSHOT_SCHEDULE_RUN_CANCEL_QUERY_KEYS,
   SNAPSHOT_SCHEDULE_RUN_ID_PATTERN,
   SNAPSHOT_SCHEDULE_RUN_LEASE_LOST_REASON,
   SNAPSHOT_SCHEDULE_RUN_LEDGER_FILE,
@@ -39,6 +41,7 @@ import {
   SNAPSHOT_SCHEDULE_RUN_REPLACED_REASON,
   SNAPSHOT_SCHEDULE_RUN_STATUSES,
   SnapshotScheduleRunLedger,
+  parseSnapshotScheduleRunCancelQuery,
   parseSnapshotScheduleRunLedgerOptions,
   parseSnapshotScheduleRunLedgerQuery,
   parseSnapshotScheduleRunLedgerSummaryQuery,
@@ -316,9 +319,11 @@ test('parses run ledger options with defaults, bounds and closed keys', () => {
     [...SNAPSHOT_SCHEDULE_RUN_LEDGER_OPTION_KEYS],
     ['stateFile', 'capacity'],
   );
-  assert.equal(SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA, 2);
-  assert.deepEqual([...SNAPSHOT_SCHEDULE_RUN_LEDGER_READABLE_SCHEMAS], [1, 2]);
+  assert.equal(SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA, 3);
+  assert.deepEqual([...SNAPSHOT_SCHEDULE_RUN_LEDGER_READABLE_SCHEMAS], [1, 2, 3]);
   assert.deepEqual([...SNAPSHOT_SCHEDULE_RUN_LEDGER_SUMMARY_QUERY_KEYS], ['scheduleId']);
+  assert.deepEqual([...SNAPSHOT_SCHEDULE_RUN_CANCEL_QUERY_KEYS], ['reason']);
+  assert.equal(SNAPSHOT_SCHEDULE_RUN_CANCEL_DEFAULT_REASON, 'cancelled by operator');
   assert.equal(SNAPSHOT_SCHEDULE_RUN_REPLACED_REASON, 'replaced by newer run');
   assert.equal(SNAPSHOT_SCHEDULE_RUN_LEASE_LOST_REASON, 'run lease lost');
   assert.equal(SNAPSHOT_SCHEDULE_RUN_ABANDON_REASON, 'owner inactive or run lease expired');
@@ -353,6 +358,7 @@ test('parses run ledger query filters and rejects malformed input', () => {
     'failed',
     'replaced',
     'lease_lost',
+    'cancelled',
     'abandoned',
   ]);
   assert.ok(SNAPSHOT_SCHEDULE_RUN_ID_PATTERN.test('r1'));
@@ -390,6 +396,26 @@ test('parses run ledger query filters and rejects malformed input', () => {
     assert.throws(
       () =>
         parseSnapshotScheduleRunLedgerSummaryQuery(new URL(`http://localhost/summary${query}`)),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+  }
+  assert.equal(
+    parseSnapshotScheduleRunCancelQuery(new URL('http://localhost/cancel')),
+    'cancelled by operator',
+  );
+  assert.equal(
+    parseSnapshotScheduleRunCancelQuery(new URL('http://localhost/cancel?reason=maintenance')),
+    'maintenance',
+  );
+  assert.equal(
+    parseSnapshotScheduleRunCancelQuery(
+      new URL(`http://localhost/cancel?reason=${'x'.repeat(200)}`),
+    ).length,
+    200,
+  );
+  for (const query of ['?reason=', '?reason=' + 'x'.repeat(201), '?extra=1', '?reason=a&nope=1']) {
+    assert.throws(
+      () => parseSnapshotScheduleRunCancelQuery(new URL(`http://localhost/cancel${query}`)),
       (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
     );
   }
@@ -485,7 +511,7 @@ test('records running runs, settles them idempotently and keeps durable identity
     assert.equal(ledger.completeRun('r99', { status: 'failed' }), null);
 
     const document = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-    assert.equal(document['schema'], 2);
+    assert.equal(document['schema'], 3);
     assert.equal(document['nextSequence'], 4);
     const storedRuns = document['runs'] as Record<string, unknown>[];
     assert.deepEqual(
@@ -1506,7 +1532,7 @@ test('validates completion reasons and migrates schema 1 ledgers with null reaso
     const started = ledger.startRun(startInput({ startedAtMs: BASE_MS }));
     assert.equal(started.runId, 'r3');
     const migrated = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-    assert.equal(migrated['schema'], 2);
+    assert.equal(migrated['schema'], 3);
     const stored = migrated['runs'] as Record<string, unknown>[];
     assert.deepEqual(
       stored.map((run) => run['reason']),
@@ -1551,6 +1577,118 @@ test('validates completion reasons and migrates schema 1 ledgers with null reaso
     const strictSummary = strict.summary('tenant-a');
     assert.equal(strictSummary.captured, 1);
     assert.equal(strictSummary.capturedDurationMs, null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
+test('cancelled runs require a reason, stay immutable and load from schema 3 documents', () => {
+  const root = mkdtempSync(join(tmpdir(), 'novadb-schedule-run-cancelled-'));
+  try {
+    const ledger = new SnapshotScheduleRunLedger({ capacity: 16, now: () => BASE_MS });
+    ledger.startRun(startInput({ startedAtMs: BASE_MS }));
+    ledger.startRun(startInput({ startedAtMs: BASE_MS }));
+    assert.throws(
+      () => ledger.completeRun('r1', { status: 'cancelled', finishedAtMs: BASE_MS + 10 }),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+    assert.throws(
+      () =>
+        ledger.completeRun('r1', {
+          status: 'cancelled',
+          reason: 'x'.repeat(201),
+          finishedAtMs: BASE_MS + 10,
+        }),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+    const cancelled = ledger.completeRun('r1', {
+      status: 'cancelled',
+      reason: 'operator maintenance',
+      finishedAtMs: BASE_MS + 10,
+    });
+    assert.equal(cancelled?.status, 'cancelled');
+    assert.equal(cancelled?.reason, 'operator maintenance');
+    assert.equal(cancelled?.snapshotId, null);
+    assert.equal(cancelled?.error, null);
+    const late = ledger.completeRun('r1', {
+      status: 'captured',
+      snapshotId: 's9',
+      finishedAtMs: BASE_MS + 20,
+    });
+    assert.equal(late?.status, 'cancelled');
+    assert.equal(late?.snapshotId, null);
+    const summary = ledger.summary('tenant-a');
+    assert.equal(summary.cancelled, 1);
+    assert.equal(summary.running, 1);
+    assert.equal(summary.total, 2);
+    assert.equal(summary.unsuccessful, 1);
+    assert.deepEqual(summary.reasons, [{ reason: 'operator maintenance', count: 1 }]);
+    assert.equal(summary.schedules[0]!.cancelled, 1);
+    assert.deepEqual(ledger.list('tenant-a', { status: 'cancelled' }).runs.map((r) => r.runId), [
+      'r1',
+    ]);
+
+    const file = join(root, 'ledger.json');
+    const record = (runId: string, overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+      runId,
+      tenant: 'tenant-a',
+      scheduleId: 'c1',
+      table: 'orders',
+      trigger: 'schedule',
+      retryOf: null,
+      scheduledFor: BASE_ISO,
+      holderId: 'node-a',
+      startedAt: BASE_ISO,
+      finishedAt: BASE_ISO,
+      abandonedAt: null,
+      status: 'cancelled',
+      reason: 'flushed',
+      snapshotId: null,
+      error: null,
+      jobId: null,
+      ...overrides,
+    });
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: 3,
+        nextSequence: 6,
+        runs: [
+          record('r1'),
+          record('r2', { reason: null }),
+          record('r3', { reason: '' }),
+          record('r4', { status: 'captured', reason: null, snapshotId: 's4' }),
+        ],
+      }),
+    );
+    const loaded = new SnapshotScheduleRunLedger({ file, now: () => BASE_MS });
+    assert.deepEqual(
+      loaded.list('tenant-a').runs.map((run) => [run.runId, run.status, run.reason]),
+      [
+        ['r4', 'captured', null],
+        ['r1', 'cancelled', 'flushed'],
+      ],
+    );
+
+    // Schema 2 documents reject cancelled records and upgrade on the next write.
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: 2,
+        nextSequence: 3,
+        runs: [
+          record('r1', { status: 'failed', error: 'E_X: down', reason: 'E_X' }),
+          record('r2'),
+        ],
+      }),
+    );
+    const upgraded = new SnapshotScheduleRunLedger({ file, now: () => BASE_MS });
+    assert.deepEqual(upgraded.list('tenant-a').runs.map((run) => run.runId), ['r1']);
+    upgraded.startRun(startInput({ startedAtMs: BASE_MS }));
+    const document = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(document['schema'], 3);
+    assert.equal((document['runs'] as unknown[]).length, 2);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

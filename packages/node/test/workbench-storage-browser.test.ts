@@ -1456,7 +1456,7 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
     );
     assert.equal(
       await page.locator('#storage-schedule-runs-status').textContent(),
-      'Schedule runs: 1 total | 0 captured | 0 running | 1 failed | 0 replaced | 0 lease lost | 0 abandoned | 1 unsuccessful.',
+      'Schedule runs: 1 total | 0 captured | 0 running | 1 failed | 0 replaced | 0 lease lost | 0 cancelled | 0 abandoned | 1 unsuccessful.',
     );
     const failedTimeline = (await page.locator('#storage-schedule-jobs').textContent()) ?? '';
     assert.match(
@@ -1501,6 +1501,10 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
     );
     assert.equal(
       await page.locator('#storage-activity-type option[value="schedule.run_timed_out"]').count(),
+      1,
+    );
+    assert.equal(
+      await page.locator('#storage-activity-type option[value="schedule.run_cancelled"]').count(),
       1,
     );
     assert.equal(
@@ -1620,7 +1624,7 @@ test('workbench storage schedule jobs show the retry timeline and retry failed j
       };
       return (
         scope.document.querySelector('#storage-schedule-runs-status')?.textContent ===
-        'Schedule runs: 2 total | 1 captured | 0 running | 1 failed | 0 replaced | 0 lease lost | 0 abandoned | 1 unsuccessful.'
+        'Schedule runs: 2 total | 1 captured | 0 running | 1 failed | 0 replaced | 0 lease lost | 0 cancelled | 0 abandoned | 1 unsuccessful.'
       );
     });
     assert.deepEqual(await runAxe(), []);

@@ -82,6 +82,8 @@ export type NovaErrorCode =
   | 'E_SNAPSHOT_SCHEDULE_RUN_IN_PROGRESS'
   | 'E_SNAPSHOT_SCHEDULE_RUN_REPLACED'
   | 'E_SNAPSHOT_SCHEDULE_RUN_TIMEOUT'
+  | 'E_SNAPSHOT_SCHEDULE_RUN_CANCELLED'
+  | 'E_SNAPSHOT_SCHEDULE_RUN_NOT_ACTIVE'
   | 'E_SNAPSHOT_PITR_TARGET_INVALID'
   | 'E_SNAPSHOT_APPROVAL_LIMIT'
   | 'E_SNAPSHOT_APPROVAL_STATE'
@@ -514,6 +516,16 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     status: 504,
     title: 'Snapshot schedule run exceeded its active deadline',
     retryable: true,
+  },
+  E_SNAPSHOT_SCHEDULE_RUN_CANCELLED: {
+    status: 409,
+    title: 'Snapshot schedule run was cancelled',
+    retryable: false,
+  },
+  E_SNAPSHOT_SCHEDULE_RUN_NOT_ACTIVE: {
+    status: 409,
+    title: 'Snapshot schedule run is not active',
+    retryable: false,
   },
   E_SNAPSHOT_PITR_TARGET_INVALID: {
     status: 409,

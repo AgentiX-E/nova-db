@@ -2232,7 +2232,7 @@ function scheduleRunsSummaryLabel(summary) {
   if (summary === null || typeof summary !== 'object') {
     return 'Schedule runs: unavailable.';
   }
-  return `Schedule runs: ${summary.total} total | ${summary.captured} captured | ${summary.running} running | ${summary.failed} failed | ${summary.replaced} replaced | ${summary.lease_lost} lease lost | ${summary.abandoned} abandoned | ${summary.unsuccessful} unsuccessful.`;
+  return `Schedule runs: ${summary.total} total | ${summary.captured} captured | ${summary.running} running | ${summary.failed} failed | ${summary.replaced} replaced | ${summary.lease_lost} lease lost | ${summary.cancelled} cancelled | ${summary.abandoned} abandoned | ${summary.unsuccessful} unsuccessful.`;
 }
 
 function renderStorageScheduleJobs(jobs) {

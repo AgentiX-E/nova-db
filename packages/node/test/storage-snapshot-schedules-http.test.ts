@@ -3572,3 +3572,200 @@ test('snapshot schedule retry cancellations accept and persist a bounded reason'
     await started.close();
   }
 });
+
+
+test('in-flight captures can be cancelled with a reason that propagates to the storage transport', async () => {
+  const inner = new InMemoryStorageBackend();
+  const backend = new HookBackend(inner);
+  const registry = new ObjectStoreRegistry([registration(backend)]);
+  let clockMs = BASE_MS;
+  const started = await startServer({ registry, clock: () => clockMs, autoTickMs: null });
+  try {
+    await createTenant(started.base, 'beta');
+    await createTable(started.base, 'orders');
+    await seedRows(started.base, 'orders', [{ pk: 'a', value: { n: 1 } }]);
+    const created = await call(started.base, 'POST', '/snapshots/schedules', {
+      table: 'orders',
+      intervalSeconds: 60,
+      retention: { keepLast: 1 },
+    });
+    assertOk(created);
+    assert.equal(resultsOf(created)['scheduleId'], 'c1');
+    const initialNextRunAt = resultsOf(created)['nextRunAt'];
+
+    const badCancels: Array<[string, unknown]> = [
+      ['/snapshots/schedules/runs/r0/cancel', undefined],
+      ['/snapshots/schedules/runs/run1/cancel', undefined],
+      ['/snapshots/schedules/runs/r1/cancel?extra=1', undefined],
+      ['/snapshots/schedules/runs/r1/cancel?reason=', undefined],
+      [`/snapshots/schedules/runs/r1/cancel?reason=${'x'.repeat(201)}`, undefined],
+      ['/snapshots/schedules/runs/r1/cancel', { reason: 'body' }],
+    ];
+    for (const [path, body] of badCancels) {
+      assertProblem(
+        await call(started.base, 'POST', path, body),
+        400,
+        'E_VALIDATION_FAILED',
+      );
+    }
+    assertProblem(
+      await call(started.base, 'POST', '/snapshots/schedules/runs/r99/cancel'),
+      409,
+      'E_SNAPSHOT_SCHEDULE_RUN_NOT_ACTIVE',
+    );
+
+    const uploadSignals: AbortSignal[] = [];
+    backend.onUpload = (_key, signal) => {
+      assert.ok(signal !== undefined);
+      uploadSignals.push(signal);
+      return new Promise<void>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(createStorageAbortError('hook upload')), {
+          once: true,
+        });
+      });
+    };
+    const manualPromise = call(started.base, 'POST', '/snapshots/schedules/c1/run');
+    let runId = '';
+    await waitFor(async () => {
+      const runs = await call(started.base, 'GET', '/snapshots/schedules/runs?status=running');
+      assertOk(runs);
+      const list = resultsOf(runs)['runs'] as Record<string, unknown>[];
+      if (list.length === 0) return false;
+      runId = String(list[0]!['runId']);
+      return true;
+    });
+    assert.equal(runId, 'r1');
+    const activeBefore = await call(started.base, 'GET', '/snapshots/schedules/runs?status=running');
+    const runningRecord = (resultsOf(activeBefore)['runs'] as Record<string, unknown>[])[0]!;
+    assert.equal(runningRecord['reason'], null);
+
+    assertProblem(
+      await call(
+        started.base,
+        'POST',
+        `/snapshots/schedules/runs/${runId}/cancel?reason=wrong%20tenant`,
+        undefined,
+        { 'x-nova-tenant': 'beta' },
+      ),
+      409,
+      'E_SNAPSHOT_SCHEDULE_RUN_NOT_ACTIVE',
+    );
+
+    const cancelled = await call(
+      started.base,
+      'POST',
+      `/snapshots/schedules/runs/${runId}/cancel?reason=${encodeURIComponent('maintenance window')}`,
+    );
+    assertOk(cancelled);
+    const cancelledBody = resultsOf(cancelled);
+    assert.equal(cancelledBody['cancelled'], true);
+    assert.equal(cancelledBody['reason'], 'maintenance window');
+    const cancelledRun = asRecord(cancelledBody['run']);
+    assert.equal(cancelledRun['runId'], 'r1');
+    assert.equal(cancelledRun['status'], 'cancelled');
+    assert.equal(cancelledRun['reason'], 'maintenance window');
+    assert.equal(cancelledRun['snapshotId'], null);
+    assert.equal(cancelledRun['jobId'], null);
+    assert.equal(cancelledRun['finishedAt'], new Date(BASE_MS).toISOString());
+    assertProblem(
+      await manualPromise,
+      409,
+      'E_SNAPSHOT_SCHEDULE_RUN_CANCELLED',
+    );
+    const uploadSignal = uploadSignals[0]!;
+    assert.equal(uploadSignal.aborted, true);
+    const abortReason = uploadSignal.reason as { code?: string; message?: string };
+    assert.equal(abortReason.code, 'E_SNAPSHOT_SCHEDULE_RUN_CANCELLED');
+    assert.match(abortReason.message ?? '', /maintenance window/);
+    assertProblem(
+      await call(started.base, 'POST', `/snapshots/schedules/runs/${runId}/cancel`),
+      409,
+      'E_SNAPSHOT_SCHEDULE_RUN_NOT_ACTIVE',
+    );
+
+    const snapshotsAfter = await call(started.base, 'GET', '/snapshots');
+    assertOk(snapshotsAfter);
+    assert.deepEqual(resultsOf(snapshotsAfter)['snapshots'], []);
+    assert.deepEqual(await inner.list(''), []);
+    const jobsAfter = await call(started.base, 'GET', '/snapshots/schedules/c1/jobs');
+    assertOk(jobsAfter);
+    assert.deepEqual(resultsOf(jobsAfter)['jobs'], []);
+    const scheduleAfter = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(scheduleAfter);
+    assert.equal(resultsOf(scheduleAfter)['nextRunAt'], initialNextRunAt);
+    const events = await call(
+      started.base,
+      'GET',
+      '/snapshots/events/history?type=schedule.run_cancelled&limit=10',
+    );
+    assertOk(events);
+    const eventList = resultsOf(events)['events'] as Record<string, unknown>[];
+    assert.equal(eventList.length, 1);
+    assert.match(
+      String(eventList[0]!['summary']),
+      /Schedule c1 manual run r1 was cancelled before recording a snapshot: maintenance window/,
+    );
+    const summaryAfterManual = await call(started.base, 'GET', '/snapshots/schedules/runs/summary');
+    assertOk(summaryAfterManual);
+    const summaryBody = resultsOf(summaryAfterManual)['summary'] as Record<string, unknown>;
+    assert.equal(summaryBody['cancelled'], 1);
+    assert.equal(summaryBody['unsuccessful'], 1);
+    assert.deepEqual(summaryBody['reasons'], [{ reason: 'maintenance window', count: 1 }]);
+    const ledgerFile = JSON.parse(
+      readFileSync(join(started.root, 'snapshot-schedule-run-ledger.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    assert.equal(ledgerFile['schema'], 3);
+    const storedRuns = ledgerFile['runs'] as Record<string, unknown>[];
+    assert.equal(storedRuns[0]!['status'], 'cancelled');
+    assert.equal(storedRuns[0]!['reason'], 'maintenance window');
+
+    // A due schedule run cancelled mid-capture reschedules its next grid point.
+    clockMs = BASE_MS + 60_000;
+    const tickPromise = call(started.base, 'POST', '/snapshots/schedules/tick');
+    let tickRunId = '';
+    await waitFor(async () => {
+      const runs = await call(started.base, 'GET', '/snapshots/schedules/runs?status=running');
+      assertOk(runs);
+      const list = resultsOf(runs)['runs'] as Record<string, unknown>[];
+      if (list.length === 0) return false;
+      tickRunId = String(list[0]!['runId']);
+      return true;
+    });
+    assert.equal(tickRunId, 'r2');
+    const tickCancel = await call(
+      started.base,
+      'POST',
+      `/snapshots/schedules/runs/${tickRunId}/cancel`,
+    );
+    assertOk(tickCancel);
+    assert.equal(resultsOf(tickCancel)['reason'], 'cancelled by operator');
+    const tickResult = await tickPromise;
+    assertOk(tickResult);
+    assert.deepEqual(resultsOf(tickResult)['runs'], []);
+    const scheduleRescheduled = await call(started.base, 'GET', '/snapshots/schedules/c1');
+    assertOk(scheduleRescheduled);
+    assert.equal(
+      resultsOf(scheduleRescheduled)['nextRunAt'],
+      new Date(BASE_MS + 120_000).toISOString(),
+    );
+    assert.equal(resultsOf(scheduleRescheduled)['lastStatus'], 'pending');
+
+    backend.onUpload = null;
+    const later = await call(started.base, 'POST', '/snapshots/schedules/c1/run');
+    assertOk(later);
+    assert.equal(resultsOf(later)['status'], 'captured');
+    const summaryFinal = await call(started.base, 'GET', '/snapshots/schedules/runs/summary');
+    assertOk(summaryFinal);
+    const finalBody = resultsOf(summaryFinal)['summary'] as Record<string, unknown>;
+    assert.equal(finalBody['total'], 3);
+    assert.equal(finalBody['cancelled'], 2);
+    assert.equal(finalBody['captured'], 1);
+    assert.equal(finalBody['unsuccessful'], 2);
+    assert.deepEqual(finalBody['reasons'], [
+      { reason: 'cancelled by operator', count: 1 },
+      { reason: 'maintenance window', count: 1 },
+    ]);
+  } finally {
+    await started.close();
+  }
+});
