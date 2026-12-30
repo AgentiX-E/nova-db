@@ -13143,6 +13143,71 @@ document faces over committed ontology records, with an `ontology` startup block
   not replicated, there is no cross-process or cross-node run lock with lease heartbeats, and
   running-state recovery after a crash is not persisted.
 
+## D-N12g corrections (cross-node activity and schedule job ledger replication)
+
+- **Surface.** New `packages/node/src/http/storage-fleet-replication.ts` exports
+  `STORAGE_FLEET_REPLICATION_FILE` (`storage-fleet-replication.json`),
+  `STORAGE_FLEET_REPLICATION_SCHEMA` (1), `MAX_STORAGE_FLEET_REPLICATION_SOURCES` (16),
+  `DEFAULT_STORAGE_FLEET_REPLICATION_INTERVAL_MS` (2000),
+  `MIN_STORAGE_FLEET_REPLICATION_INTERVAL_MS` (100),
+  `MAX_STORAGE_FLEET_REPLICATION_INTERVAL_MS` (60000),
+  `DEFAULT_STORAGE_FLEET_REPLICATION_MAX_PAGES` (10),
+  `MAX_STORAGE_FLEET_REPLICATION_MAX_PAGES` (100),
+  `DEFAULT_STORAGE_FLEET_ACTIVITY_CAPACITY` (1000),
+  `MIN_STORAGE_FLEET_ACTIVITY_CAPACITY` (1), `MAX_STORAGE_FLEET_ACTIVITY_CAPACITY` (10000),
+  `DEFAULT_STORAGE_FLEET_JOB_CAPACITY` (1000), `STORAGE_FLEET_REPLICATION_OPTION_KEYS`,
+  `STORAGE_FLEET_ACTIVITY_QUERY_KEYS`, `STORAGE_FLEET_JOBS_QUERY_KEYS`,
+  `STORAGE_FLEET_REPLICATION_SOURCE_ID_PATTERN`, `StorageFleetReplicator`,
+  `parseStorageFleetReplicationOptions`, `parseStorageFleetActivityQuery`,
+  `parseStorageFleetJobsQuery` and the types `StorageFleetReplicationSource`,
+  `StorageFleetReplicationOptions`, `ResolvedStorageFleetReplicationOptions`,
+  `StorageFleetActivityRecord`, `StorageFleetJobRecord`, `StorageFleetActivityOptions`,
+  `StorageFleetJobOptions`, `StorageFleetActivityReplicationResult`,
+  `StorageFleetJobsReplicationResult`, `StorageFleetReplicationSourceResult`,
+  `StorageFleetReplicationReport`, `StorageFleetReplicationCursor` and
+  `StorageFleetReplicatorStatus`; `packages/node/src/index.ts` re-exports all of them.
+  `NovaServerOptions` gains optional `storageFleetReplication`. New HTTP routes:
+  `GET /snapshots/fleet/activity`, `GET /snapshots/fleet/jobs`,
+  `GET /snapshots/fleet/replication` and `POST /snapshots/fleet/replication/tick`. No new
+  event type (closed set stays 31) or persisted schedule schema field is introduced.
+- **Semantics and boundaries.** The option accepts one to sixteen `sources`
+  (`id` matching `[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}`, http(s) `baseUrl`, optional string
+  `headers`), optional `stateFile` (default `<dataDir>/storage-fleet-replication.json`),
+  `intervalMs` (default 2000, `null` disables background polling), `activityLimit`
+  (1..200, default 50), `jobLimit` (1..100, default 20), `maxPages` (1..100, default 10),
+  `activityCapacity`/`jobCapacity` (1..10000, default 1000) plus injectable `fetch` and
+  `now`. Each round pulls each source independently: activity uses
+  `GET /snapshots/events/history?after=storage-<cursor>&limit=<activityLimit>` forward
+  from the durable cursor, and a source without a cursor (or one answered 409
+  `E_RESUME_UNAVAILABLE` because its cursor fell behind the peer retention window)
+  bootstraps from the newest retained page and walks older pages with `before` for at
+  most `maxPages` pages; schedule jobs read `GET /snapshots/schedules` and
+  `GET /snapshots/schedules/:id/jobs?limit=<jobLimit>` newest page first, stopping when a
+  page is already fully replicated, when the peer answers 404 for a vanished schedule or
+  after `maxPages` pages. Records are keyed by source id plus native event or job id so
+  repeated pulls and restarts are idempotent; malformed remote pages fail only that
+  source section with a recorded error and malformed individual records are skipped;
+  job capacity eviction removes the oldest `startedAt`. The merged ledger and cursors
+  persist best effort to the state document; missing, damaged or foreign documents are
+  ignored and persistence failures never fail a round. `GET /snapshots/fleet/activity`
+  filters `limit`, `source`, `type`; `GET /snapshots/fleet/jobs` filters `limit`,
+  `source`, `scheduleId`, `status`; both answer records oldest first keeping the newest
+  `limit`; `POST /snapshots/fleet/replication/tick` runs one round on demand. All four
+  routes answer 404 `E_NOT_FOUND` when replication is not configured and the replicator
+  is disposed by `NovaServer.close`.
+- **Tests.** `storage-fleet-replication.test.ts` reports 9 tests (option defaults and
+  bounds, query parsing, bootstrap and incremental paging with deduplication and state
+  persistence plus restart restore, stale-cursor 409 reset and failing-source isolation,
+  malformed remote pages and records tolerated, damaged state documents ignored, ledger
+  capacities and state persistence failures tolerated, background polling stopping on
+  dispose, and a two-node live HTTP run covering tick, filtered reads, status, query
+  validation, 404 when unconfigured and restart recovery). `npm run verify` exits 0 with
+  **2047** tests (2046 pass, 1 `psql` skip, 0 fail), 194/194 files at or above 95 percent
+  on all four dimensions (151 at 100 percent; `storage-fleet-replication.ts`
+  100/100/100/98.65, `server.ts` 99.18/99.18/100/98.02), total lines 99.83 / statements
+  99.83 / functions 99.95 / branches 99.36 percent, lint 467 modules clean, layout gate
+  11 packages with zero deviations and docs gate OK.
+
 ## D-N12f corrections (cross-process snapshot schedule run leases)
 
 - **Surface.** New `packages/node/src/http/snapshot-schedule-runs.ts` exports
