@@ -13143,6 +13143,63 @@ document faces over committed ontology records, with an `ontology` startup block
   not replicated, there is no cross-process or cross-node run lock with lease heartbeats, and
   running-state recovery after a crash is not persisted.
 
+## D-N12l corrections (abandoned run requeue and run ledger retention compaction)
+
+- **Surface.** `snapshot-schedule-run-ledger.ts` exports
+  `MIN_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS` (60000),
+  `MAX_SNAPSHOT_SCHEDULE_RUN_LEDGER_RETENTION_MS` (2592000000),
+  `SNAPSHOT_SCHEDULE_RUN_COMPACT_QUERY_KEYS` (`retentionMs`),
+  `parseSnapshotScheduleRunCompactQuery`, `SNAPSHOT_SCHEDULE_RUN_REQUEUE_STATUSES` (`requeued`,
+  `skipped`), the skip reason constants `SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_TRIGGER`,
+  `SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_CATCHUP`,
+  `SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_SCHEDULE_MISSING`,
+  `SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_SCHEDULE_PAUSED` and
+  `SNAPSHOT_SCHEDULE_RUN_REQUEUE_SKIP_ALREADY_SCHEDULED`, and the types
+  `SnapshotScheduleRunRequeueStatus`, `SnapshotScheduleRunRequeue`,
+  `SnapshotScheduleRunLedgerCompactOptions` and `SnapshotScheduleRunLedgerCompactionResult`.
+  `SNAPSHOT_SCHEDULE_RUN_LEDGER_OPTION_KEYS` gains `retentionMs` and
+  `parseSnapshotScheduleRunLedgerOptions` resolves it to `null` by default.
+  `storage-snapshot-schedules.ts` adds `SnapshotScheduleCatalog.requeueAbandonedRun`.
+  `storage-events.ts` adds `schedule.run_requeued` and `schedule.runs_compacted` (closed set 35).
+  New route: `POST /snapshots/schedules/runs/compact`;
+  `POST /snapshots/schedules/runs/recover` now returns `{ abandoned, requeued }`. All new symbols
+  are re-exported from `packages/node/src/index.ts`.
+- **Semantics and boundaries.** A retention window prunes settled records whose `finishedAt` (or
+  `abandonedAt` for abandoned runs) is at or before `now - retentionMs` on every ledger mutation
+  and on compaction; running records and records without a settlement instant are never expired;
+  age pruning is followed by capacity eviction; the ledger document schema stays 3. `compact`
+  accepts an optional `retentionMs` override, `nowMs` and a `tenant` scope: age pruning considers
+  only that tenant (`capacity` and the canonical rewrite stay document-wide), invalid overrides or
+  a non-finite clock answer 400 `E_VALIDATION_FAILED`, the stored document is rewritten only when
+  its canonical bytes differ (cleaning duplicate or malformed entries) and a missing document
+  reports `{ kept: 0, removed: [], rewritten: false }` without creating a file. Recovery requeues
+  an abandoned run only when its trigger is `schedule`, the schedule exists, is active, is not
+  under `misfirePolicy: "catchup"`, and its `nextRunAt` is due at or before the recovery instant;
+  the schedule's `nextRunAt` becomes the recovery instant clamped one millisecond past `lastRunAt`
+  without changing `lastRunAt`, `lastStatus` or `missedRunCount`, so a same-pass tick retries the
+  abandoned grid point on time with `scheduledFor` equal to the requeue instant instead of
+  recording a misfire. `catchup` triggers, `manual`/`retry`/`auto` triggers, missing or paused
+  schedules and schedules already scheduled ahead are reported as `skipped` with the named reason.
+  The compact route requires an empty body and only the `retentionMs` query parameter, prunes the
+  caller tenant's expired settled records, returns `{ compaction: { kept, removed, rewritten } }`
+  and records `schedule.runs_compacted` only when at least one record was removed. Workbench adds
+  both new event types to the activity filter.
+- **Tests.** `snapshot-schedule-run-ledger.test.ts` reports 23 tests (7 new: retention option
+  parsing, compact query parsing, retention boundaries on every mutation with running and undated
+  records protected, tenant-scoped compaction with canonical rewrite detection and capacity
+  shrink, in-memory compaction and missing-document handling, recovery requeue skip reasons over
+  HTTP, tick recovery requeue capturing in the same pass, compact route validation with the
+  activity event, and configured retention eviction on the next run mutation).
+  `storage-snapshot-schedules.test.ts` reports 41 tests (1 new: catalog requeue boundaries,
+  `lastRunAt` clamping, persistence reload and write-failure rollback).
+  `storage-events.test.ts` asserts the 35-type closed set and `workbench-storage-browser.test.ts`
+  asserts both new filter options. `npm run verify` exits 0 with **2080** tests (2079 pass, 1
+  `psql` skip, 0 fail), 195/195 files at or above 95 percent on all four dimensions (151 at 100
+  percent; `snapshot-schedule-run-ledger.ts` 100/100/100/99.7, `server.ts` 99.21/99.21/100/98.05,
+  `storage-snapshot-schedules.ts` 100/100/100/100), total lines 99.83 / statements 99.83 / functions
+  99.95 / branches 99.37 percent, lint 469 modules clean, layout gate 11 packages with zero
+  deviations and docs gate OK.
+
 ## D-N12k corrections (explicit cancellation of in-flight schedule captures)
 
 - **Surface.** `snapshot-schedule-run-ledger.ts` exports `SNAPSHOT_SCHEDULE_RUN_LEDGER_SCHEMA` (3),
