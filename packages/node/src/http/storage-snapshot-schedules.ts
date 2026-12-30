@@ -24,6 +24,11 @@ import {
 } from '../errors.ts';
 import { isSnapshotLocked } from './storage-snapshot-lock.ts';
 import { SNAPSHOT_ID_PATTERN, type SnapshotCatalog } from './storage-snapshots.ts';
+import {
+  parseSnapshotScheduleRunLeaseOptions,
+  type ResolvedSnapshotScheduleRunLeaseOptions,
+  type SnapshotScheduleRunLeaseOptions,
+} from './snapshot-schedule-runs.ts';
 
 /** Metadata file written under the data directory. */
 export const SNAPSHOT_SCHEDULES_FILE = 'snapshot-schedules.json';
@@ -688,6 +693,8 @@ export interface SnapshotSchedulesOptions {
   readonly autoTickMs?: number | null;
   /** Random source in `[0, 1)` for retry jitter; defaults to `Math.random`. */
   readonly random?: () => number;
+  /** Cross-process run lease settings for scheduled captures. */
+  readonly runLease?: SnapshotScheduleRunLeaseOptions;
 }
 
 /** Validated scheduling options with defaults resolved. */
@@ -695,6 +702,7 @@ export interface ResolvedSnapshotSchedulesOptions {
   readonly nowMs: () => number;
   readonly autoTickMs: number | null;
   readonly random: () => number;
+  readonly runLease: ResolvedSnapshotScheduleRunLeaseOptions;
 }
 
 /** Options accepted by `SnapshotScheduleCatalog`. */
@@ -1365,11 +1373,17 @@ export function parseSnapshotSchedulesOptions(value: unknown): ResolvedSnapshotS
       nowMs: () => Date.now(),
       autoTickMs: DEFAULT_SNAPSHOT_TICK_INTERVAL_MS,
       random: Math.random,
+      runLease: parseSnapshotScheduleRunLeaseOptions(undefined),
     });
   }
   if (!isPlainObject(value)) throw new ConfigError('snapshotSchedules', 'must be an object');
   for (const key of Object.keys(value)) {
-    if (key !== 'now' && key !== 'autoTickMs' && key !== 'random') {
+    if (
+      key !== 'now' &&
+      key !== 'autoTickMs' &&
+      key !== 'random' &&
+      key !== 'runLease'
+    ) {
       throw new ConfigError('snapshotSchedules', `option ${key} is not supported`);
     }
   }
@@ -1404,7 +1418,12 @@ export function parseSnapshotSchedulesOptions(value: unknown): ResolvedSnapshotS
     }
     autoTickMs = rawTick;
   }
-  return Object.freeze({ nowMs, autoTickMs, random });
+  return Object.freeze({
+    nowMs,
+    autoTickMs,
+    random,
+    runLease: parseSnapshotScheduleRunLeaseOptions(value['runLease']),
+  });
 }
 
 /**

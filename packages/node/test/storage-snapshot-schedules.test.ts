@@ -655,6 +655,18 @@ test('parseSnapshotSchedulesOptions resolves defaults and validates bounds', () 
     MAX_SNAPSHOT_TICK_INTERVAL_MS,
   );
   assert.equal(parseSnapshotSchedulesOptions({ autoTickMs: null }).autoTickMs, null);
+  const leased = parseSnapshotSchedulesOptions({
+    runLease: { leaseMs: 1200, heartbeatMs: 200, holderId: 'node-z' },
+  });
+  assert.deepEqual(leased.runLease, { leaseMs: 1200, heartbeatMs: 200, holderId: 'node-z' });
+  assert.equal(
+    parseSnapshotSchedulesOptions({ runLease: { leaseMs: 900 } }).runLease.heartbeatMs,
+    300,
+  );
+  expectConfigError(
+    () => parseSnapshotSchedulesOptions({ runLease: null }),
+    'snapshotSchedules.runLease',
+  );
   expectConfigError(() => parseSnapshotSchedulesOptions(null), 'snapshotSchedules');
   expectConfigError(() => parseSnapshotSchedulesOptions([]), 'snapshotSchedules');
   expectConfigError(() => parseSnapshotSchedulesOptions('fast'), 'snapshotSchedules');

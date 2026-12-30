@@ -1118,6 +1118,23 @@ export {
   type SnapshotSchedulesOptions,
 } from './http/storage-snapshot-schedules.ts';
 export {
+  SNAPSHOT_SCHEDULE_RUN_LEASE_DIRECTORY,
+  SNAPSHOT_SCHEDULE_RUN_LEASE_SUFFIX,
+  MIN_SNAPSHOT_SCHEDULE_RUN_LEASE_MS,
+  MAX_SNAPSHOT_SCHEDULE_RUN_LEASE_MS,
+  DEFAULT_SNAPSHOT_SCHEDULE_RUN_LEASE_MS,
+  SNAPSHOT_SCHEDULE_RUN_LEASE_OPTION_KEYS,
+  SnapshotScheduleRunLeaseStore,
+  defaultSnapshotScheduleRunHolderId,
+  parseSnapshotScheduleRunLeaseOptions,
+  snapshotScheduleRunLeaseFile,
+  type ResolvedSnapshotScheduleRunLeaseOptions,
+  type SnapshotScheduleRunLease,
+  type SnapshotScheduleRunLeaseOptions,
+  type SnapshotScheduleRunLeaseOutcome,
+  type SnapshotScheduleRunLeaseStoreOptions,
+} from './http/snapshot-schedule-runs.ts';
+export {
   SNAPSHOT_RESTORE_BODY_KEYS,
   assertSnapshotPitrTarget,
   describeSnapshotPitrFailure,

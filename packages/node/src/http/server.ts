@@ -106,6 +106,11 @@ import {
   type SnapshotSchedulesOptions,
 } from './storage-snapshot-schedules.ts';
 import {
+  SNAPSHOT_SCHEDULE_RUN_LEASE_DIRECTORY,
+  SnapshotScheduleRunLeaseStore,
+  type SnapshotScheduleRunLease,
+} from './snapshot-schedule-runs.ts';
+import {
   assertSnapshotPitrTarget,
   describeSnapshotPitrFailure,
   parseSnapshotRestoreBody,
@@ -1349,6 +1354,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     file: join(config.dataDir, SNAPSHOT_SCHEDULES_FILE),
     random: snapshotSchedules.random,
   });
+  const scheduleRunLeases = new SnapshotScheduleRunLeaseStore({
+    directory: join(config.dataDir, SNAPSHOT_SCHEDULE_RUN_LEASE_DIRECTORY),
+    holderId: snapshotSchedules.runLease.holderId,
+    leaseMs: snapshotSchedules.runLease.leaseMs,
+    heartbeatMs: snapshotSchedules.runLease.heartbeatMs,
+    now: snapshotNow,
+  });
   const approvalCatalog = new SnapshotApprovalCatalog({
     file: join(config.dataDir, SNAPSHOT_APPROVALS_FILE),
     nowMs: snapshotApprovals.nowMs,
@@ -1714,6 +1726,44 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     retryOf: string | null,
     scheduledForMs?: number,
   ): Promise<SnapshotScheduleRunResult | null> => {
+    const leaseOutcome = scheduleRunLeases.acquire(current.tenant, current.scheduleId);
+    if (!leaseOutcome.acquired) {
+      if (trigger === 'manual' || trigger === 'retry') {
+        throw new NovaError(
+          'E_SNAPSHOT_SCHEDULE_RUN_IN_PROGRESS',
+          `snapshot schedule ${current.scheduleId} is running on node ${leaseOutcome.holderId}`,
+          { holderId: leaseOutcome.holderId, remainingMs: leaseOutcome.remainingMs },
+        );
+      }
+      storageEvents.record({
+        type: 'schedule.run_skipped',
+        tenant: current.tenant,
+        subjectId: current.scheduleId,
+        summary: `Schedule ${current.scheduleId} ${trigger} run skipped; run lease is held by ${leaseOutcome.holderId} for another ${leaseOutcome.remainingMs} ms`,
+      });
+      return null;
+    }
+    try {
+      return await executeScheduleRun(
+        current,
+        nowMs,
+        trigger,
+        retryOf,
+        scheduledForMs,
+        leaseOutcome.lease,
+      );
+    } finally {
+      leaseOutcome.lease.release();
+    }
+  };
+  const executeScheduleRun = async (
+    current: SnapshotSchedule,
+    nowMs: number,
+    trigger: SnapshotScheduleJobTrigger,
+    retryOf: string | null,
+    scheduledForMs: number | undefined,
+    runLease: SnapshotScheduleRunLease,
+  ): Promise<SnapshotScheduleRunResult | null> => {
     const key = `${current.tenant}\0${current.scheduleId}`;
     const active = activeScheduleRuns.get(key);
     const decision = evaluateSnapshotScheduleConcurrency(
@@ -1780,6 +1830,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       } | null = null;
       let failure: SnapshotScheduleRunError | null = null;
       let replaced = false;
+      let leaseLost = false;
+      let discardedSnapshotId: string | null = null;
       try {
         const activeDeadlineSeconds = current.activeDeadlineSeconds;
         const captured = await captureSnapshot(
@@ -1797,6 +1849,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         );
         if (token.replaced) {
           replaced = true;
+        } else if (runLease.isLost()) {
+          leaseLost = true;
+          discardedSnapshotId = captured.snapshotId;
+          snapshotCatalog.tombstone(current.tenant, captured.snapshotId);
         } else {
           snapshotId = captured.snapshotId;
           retention = applySnapshotRetention(
@@ -1808,13 +1864,35 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           );
         }
       } catch (error) {
-        failure = describeSnapshotScheduleFailure(error);
+        if (runLease.isLost()) {
+          leaseLost = true;
+        } else {
+          failure = describeSnapshotScheduleFailure(error);
+        }
       }
       if (replaced) {
         if (trigger === 'manual' || trigger === 'retry') {
           throw new NovaError(
             'E_SNAPSHOT_SCHEDULE_RUN_REPLACED',
             `snapshot schedule ${current.scheduleId} run was replaced by a newer run`,
+          );
+        }
+        return null;
+      }
+      if (leaseLost) {
+        storageEvents.record({
+          type: 'schedule.run_skipped',
+          tenant: current.tenant,
+          subjectId: current.scheduleId,
+          summary:
+            discardedSnapshotId === null
+              ? `Schedule ${current.scheduleId} ${trigger} run lost its run lease before recording; result discarded`
+              : `Schedule ${current.scheduleId} ${trigger} run lost its run lease; discarded snapshot ${discardedSnapshotId}`,
+        });
+        if (trigger === 'manual' || trigger === 'retry') {
+          throw new NovaError(
+            'E_SNAPSHOT_SCHEDULE_STATE_FAILED',
+            `snapshot schedule ${current.scheduleId} run lost its run lease before recording`,
           );
         }
         return null;
@@ -1932,6 +2010,26 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   ): Promise<readonly SnapshotScheduleRunResult[]> => {
     const current = scheduleCatalog.get(schedule.tenant, schedule.scheduleId);
     if (current === null) return [];
+    const leaseOutcome = scheduleRunLeases.acquire(current.tenant, current.scheduleId);
+    if (!leaseOutcome.acquired) {
+      storageEvents.record({
+        type: 'schedule.run_skipped',
+        tenant: current.tenant,
+        subjectId: current.scheduleId,
+        summary: `Schedule ${current.scheduleId} tick skipped; run lease is held by ${leaseOutcome.holderId} for another ${leaseOutcome.remainingMs} ms`,
+      });
+      return [];
+    }
+    try {
+      return await runDueScheduleLocked(current, nowMs);
+    } finally {
+      leaseOutcome.lease.release();
+    }
+  };
+  const runDueScheduleLocked = async (
+    current: SnapshotSchedule,
+    nowMs: number,
+  ): Promise<readonly SnapshotScheduleRunResult[]> => {
     const dueAtMs = Date.parse(current.nextRunAt);
     const late = evaluateSnapshotScheduleStartingDeadline(
       current.startingDeadlineSeconds,
