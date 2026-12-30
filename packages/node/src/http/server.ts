@@ -271,6 +271,14 @@ import {
   type ClusterReplicationOptions,
 } from './cluster-replication.ts';
 import {
+  CLUSTER_REPLICATION_SYNC_FILE,
+  CLUSTER_REPLICATION_SYNC_TICK_QUERY_KEYS,
+  ClusterReplicationSync,
+  parseClusterReplicationSyncOptions,
+  parseClusterReplicationSyncTickQuery,
+  type ClusterReplicationSyncOptions,
+} from './cluster-replication-sync.ts';
+import {
   STORAGE_WRITE_LEDGER_FILE,
   STORAGE_WRITE_LEDGER_LIST_QUERY_KEYS,
   STORAGE_WRITE_LEDGER_HEAD_QUERY_KEYS,
@@ -1244,6 +1252,22 @@ export interface NovaServerOptions {
    */
   readonly clusterReplication?: ClusterReplicationOptions;
   /**
+   * Background synchronization of the cluster replication register served by
+   * `GET /cluster/replication/sync` and `POST /cluster/replication/sync/tick`.
+   * Each round pushes the local export to every configured peer in merge-sized
+   * chunks and then pulls the peer export into the local ledger. Peers may be
+   * limited to `push` or `pull`, and each peer keeps independent health with
+   * exponential backoff for failed rounds; a forced tick contacts peers still
+   * inside their backoff window. Optional `stateFile` overrides
+   * `cluster-replication-sync.json` under `dataDir`, `intervalMs` sets the
+   * background cadence (`null` disables scheduled rounds), `backoffBaseMs`,
+   * `backoffMaxMs` and `timeoutMs` tune retries and `fetch`/`now` inject the
+   * transport and clock. Requires `clusterReplication` (and therefore
+   * `clusterClock`); omit this option to disable the routes (they answer
+   * `404`).
+   */
+  readonly clusterReplicationSync?: ClusterReplicationSyncOptions;
+  /**
    * Cross-process conditional-write ledger for stored objects served by
    * `GET /storage/object-ledger`, `GET /storage/object-ledger/head` and
    * `POST /storage/object-ledger/commit`. Each committed write owns a
@@ -1583,6 +1607,27 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           capacity: clusterReplicationOptions.capacity,
           conflictCapacity: clusterReplicationOptions.conflictCapacity,
           ...(clusterReplicationOptions.now === null ? {} : { now: clusterReplicationOptions.now }),
+        });
+  const clusterReplicationSyncOptions = parseClusterReplicationSyncOptions(
+    options.clusterReplicationSync,
+  );
+  if (
+    clusterReplicationSyncOptions !== null &&
+    (clusterReplication === null || clusterClock === null)
+  ) {
+    throw new ConfigError('clusterReplicationSync', 'requires clusterReplication');
+  }
+  const clusterReplicationSync =
+    clusterReplicationSyncOptions === null ||
+    clusterReplication === null ||
+    clusterClock === null
+      ? null
+      : new ClusterReplicationSync({
+          ...clusterReplicationSyncOptions,
+          ledger: clusterReplication,
+          stateFile:
+            clusterReplicationSyncOptions.stateFile ??
+            join(config.dataDir, CLUSTER_REPLICATION_SYNC_FILE),
         });
   const fleetReplicator =
     storageFleetReplication === null
@@ -4805,6 +4850,28 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 200, results: ledger.resolutions(query), applied: engine.lsn };
   });
 
+  const requireClusterReplicationSync = (): ClusterReplicationSync => {
+    if (clusterReplicationSync === null) {
+      throw new NovaError('E_NOT_FOUND', 'cluster replication sync is not configured');
+    }
+    return clusterReplicationSync;
+  };
+
+  router.add('GET', '/cluster/replication/sync', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const sync = requireClusterReplicationSync();
+    return { status: 200, results: sync.status(), applied: engine.lsn };
+  });
+
+  router.add('POST', '/cluster/replication/sync/tick', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, CLUSTER_REPLICATION_SYNC_TICK_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const sync = requireClusterReplicationSync();
+    const options = parseClusterReplicationSyncTickQuery(ctx.url);
+    const round = await sync.syncOnce(options);
+    return { status: 200, results: round, applied: engine.lsn };
+  });
+
   const requireObjectWriteLedger = (): ObjectWriteLedger => {
     if (objectWriteLedger === null) {
       throw new NovaError('E_NOT_FOUND', 'storage write ledger is not configured');
@@ -7485,6 +7552,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       if (snapshotSchedulerTimer !== null) clearInterval(snapshotSchedulerTimer);
       if (approvalOutboxTimer !== null) clearInterval(approvalOutboxTimer);
       fleetReplicator?.dispose();
+      clusterReplicationSync?.dispose();
       storageEvents.close();
       extensionLifecycle?.close();
       extensionUpgrades?.close();

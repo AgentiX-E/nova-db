@@ -1132,3 +1132,103 @@ test('workbench replication panel lists conflicts and resolves them through the 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('workbench replication panel triggers peer sync and exposes sync health', async () => {
+  const dirA = mkdtempSync(join(tmpdir(), 'novadb-wb-sync-a-'));
+  const dirB = mkdtempSync(join(tmpdir(), 'novadb-wb-sync-b-'));
+  const baseMs = Date.parse('2026-12-31T00:00:00.000Z');
+  const fixedNow = (): number => baseMs;
+  const configB = parseUserConfig({
+    dataDir: dirB,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+  });
+  const serverB = createNovaServer(configB, {
+    clusterClock: { nodeId: 'node-b', now: fixedNow },
+    clusterReplication: { capacity: 8, now: () => baseMs + 20 },
+  });
+  const listenB = await serverB.listen();
+  const baseB = `http://${listenB.host}:${listenB.port}`;
+  const configA = parseUserConfig({
+    dataDir: dirA,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+  });
+  const serverA = createNovaServer(configA, {
+    clusterClock: { nodeId: 'node-a', now: fixedNow },
+    clusterReplication: { capacity: 8, now: () => baseMs + 20 },
+    clusterReplicationSync: {
+      peers: [{ peerId: 'node-b', baseUrl: baseB }],
+      intervalMs: null,
+      now: fixedNow,
+      timeoutMs: 1000,
+    },
+  });
+  const listenA = await serverA.listen();
+  const baseA = `http://${listenA.host}:${listenA.port}`;
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const remoteWrite = await fetch(`${baseB}/cluster/replication/records`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        target: 'bucket',
+        key: 'remote-obj',
+        sha256: 'd'.repeat(64),
+        size: 12,
+      }),
+    });
+    assert.equal(remoteWrite.status, 201);
+
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${baseA}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    await page.waitForSelector('#replication-status[data-state="ready"]');
+    const runAxe = await attachAxe(page);
+
+    assert.match(
+      (await page.locator('#replication-summary').textContent()) ?? '',
+      /0 record\(s\), 0 active conflict\(s\), 0 resolution\(s\)/,
+    );
+    assert.match(
+      (await page.locator('#replication-sync').textContent()) ?? '',
+      /Sync node-a: node-b healthy \(pulled 0, pushed 0, conflicts 0\); interval manual\./,
+    );
+    assert.equal(await page.locator('#replication-sync-now').isVisible(), true);
+
+    await page.click('#replication-sync-now');
+    await page.waitForSelector('#replication-sync-status:has-text("Sync completed.")');
+    assert.match(
+      (await page.locator('#replication-summary').textContent()) ?? '',
+      /1 record\(s\), 0 active conflict\(s\), 0 resolution\(s\)/,
+    );
+    assert.match(
+      (await page.locator('#replication-sync').textContent()) ?? '',
+      /Sync node-a: node-b healthy \(pulled 1, pushed 0, conflicts 0\); interval manual\./,
+    );
+    const rowText = (await page.locator('#replication-records-body tr').textContent()) ?? '';
+    assert.match(rowText, /bucketremote-objlive/);
+    assert.match(rowText, /node-b/);
+    const listed = await fetch(`${baseA}/cluster/replication/records?target=bucket`);
+    const listedBody = (await listed.json()) as {
+      results: { records: Record<string, unknown>[] };
+    };
+    assert.equal(listedBody.results.records[0]?.['origin'], 'node-b');
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await serverA.close();
+    await serverB.close();
+    rmSync(dirA, { recursive: true, force: true });
+    rmSync(dirB, { recursive: true, force: true });
+  }
+});

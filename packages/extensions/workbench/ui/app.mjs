@@ -3883,6 +3883,9 @@ const ledgerCommitSizeEl = document.querySelector('#ledger-commit-size');
 const ledgerCommitGenerationEl = document.querySelector('#ledger-commit-generation');
 const ledgerCommitCreateEl = document.querySelector('#ledger-commit-create');
 const replicationRefreshEl = document.querySelector('#replication-refresh');
+const replicationSyncNowEl = document.querySelector('#replication-sync-now');
+const replicationSyncEl = document.querySelector('#replication-sync');
+const replicationSyncStatusEl = document.querySelector('#replication-sync-status');
 const replicationStatusEl = document.querySelector('#replication-status');
 const replicationErrorEl = document.querySelector('#replication-error');
 const replicationSummaryEl = document.querySelector('#replication-summary');
@@ -4021,15 +4024,17 @@ async function loadReplication() {
   replicationStatusEl.dataset.state = 'loading';
   replicationStatusEl.textContent = 'Loading replication...';
   try {
-    const [recordsResponse, conflictsResponse, resolutionsResponse] = await Promise.all([
+    const [recordsResponse, conflictsResponse, resolutionsResponse, syncResponse] = await Promise.all([
       fetch('/cluster/replication/records?limit=50', { headers }),
       fetch('/cluster/replication/conflicts?limit=50', { headers }),
       fetch('/cluster/replication/resolutions?limit=50', { headers }),
+      fetch('/cluster/replication/sync', { headers }),
     ]);
-    const [recordsBody, conflictsBody, resolutionsBody] = await Promise.all([
+    const [recordsBody, conflictsBody, resolutionsBody, syncBody] = await Promise.all([
       readResponseBody(recordsResponse),
       readResponseBody(conflictsResponse),
       readResponseBody(resolutionsResponse),
+      readResponseBody(syncResponse),
     ]);
     if (sequence !== replicationLoadSequence) return;
     if (
@@ -4040,6 +4045,9 @@ async function loadReplication() {
       renderReplicationConflicts([]);
       renderReplicationResolutions([]);
       replicationSummaryEl.textContent = '';
+      replicationSyncNowEl.hidden = true;
+      replicationSyncStatusEl.textContent = '';
+      replicationSyncEl.textContent = 'Replication sync is not configured.';
       replicationStatusEl.dataset.state = 'idle';
       replicationStatusEl.textContent = 'Cluster replication is not configured.';
       return;
@@ -4071,6 +4079,7 @@ async function loadReplication() {
     renderReplicationRecords(records.records);
     renderReplicationConflicts(conflicts.conflicts);
     renderReplicationResolutions(resolutions.resolutions);
+    renderReplicationSync(syncResponse, syncBody);
     replicationSummaryEl.textContent = `Replication observed: ${records.total ?? 0} record(s), ${conflicts.total ?? 0} active conflict(s), ${resolutions.total ?? 0} resolution(s).`;
     replicationStatusEl.dataset.state = 'ready';
     replicationStatusEl.textContent = 'Replication loaded.';
@@ -4079,6 +4088,61 @@ async function loadReplication() {
     replicationStatusEl.textContent = 'Replication observation failed.';
     replicationErrorEl.hidden = false;
     replicationErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+function renderReplicationSync(response, body) {
+  if (response.ok) {
+    const status = body?.results ?? {};
+    const peers = Array.isArray(status.peers) ? status.peers : [];
+    const parts = peers.map((peer) => {
+      const name = String(peer.peerId ?? 'peer');
+      const health = String(peer.state ?? 'unknown');
+      return `${name} ${health} (pulled ${Number(peer.pulled ?? 0)}, pushed ${Number(peer.pushed ?? 0)}, conflicts ${Number(peer.conflicts ?? 0)})`;
+    });
+    const interval =
+      status.intervalMs === null || status.intervalMs === undefined
+        ? 'manual'
+        : `${status.intervalMs} ms`;
+    replicationSyncEl.textContent = `Sync ${String(status.nodeId ?? 'node')}: ${parts.length === 0 ? 'no peers' : parts.join('; ')}; interval ${interval}.`;
+    replicationSyncNowEl.hidden = false;
+    return;
+  }
+  if (
+    response.status === 404 &&
+    body?.detail === 'cluster replication sync is not configured'
+  ) {
+    replicationSyncEl.textContent = 'Replication sync is not configured.';
+    replicationSyncNowEl.hidden = true;
+    replicationSyncStatusEl.textContent = '';
+    return;
+  }
+  replicationSyncEl.textContent = `Replication sync status unavailable (HTTP ${response.status}).`;
+  replicationSyncNowEl.hidden = true;
+}
+
+async function triggerReplicationSync() {
+  replicationSyncStatusEl.textContent = 'Synchronizing...';
+  replicationSyncNowEl.disabled = true;
+  try {
+    const tenant = tenantEl.value.trim() || 'default';
+    const headers = { 'x-nova-tenant': tenant };
+    const response = await fetch('/cluster/replication/sync/tick', {
+      method: 'POST',
+      headers,
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) {
+      throw responseError(response, body, `replication sync failed with HTTP ${response.status}`);
+    }
+    await loadReplication();
+    replicationSyncStatusEl.textContent = 'Sync completed.';
+  } catch (error) {
+    replicationSyncStatusEl.textContent = 'Sync failed.';
+    replicationErrorEl.hidden = false;
+    replicationErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  } finally {
+    replicationSyncNowEl.disabled = false;
   }
 }
 
@@ -4553,6 +4617,9 @@ ledgerCommitFormEl.addEventListener('submit', (event) => {
 });
 replicationRefreshEl.addEventListener('click', () => {
   void loadReplication();
+});
+replicationSyncNowEl.addEventListener('click', () => {
+  void triggerReplicationSync();
 });
 replicationConflictsEl.addEventListener('click', (event) => {
   const target = event.target;
