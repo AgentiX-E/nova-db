@@ -288,6 +288,10 @@ import {
   WorkbenchOverviewSampler,
 } from './workbench-overview-history.ts';
 import {
+  WORKBENCH_OVERVIEW_HISTORY_VIEWS_FILE,
+  WorkbenchOverviewHistoryViewStore,
+} from './workbench-overview-history-views.ts';
+import {
   WORKBENCH_OVERVIEW_ALERT_RULES_FILE,
   WorkbenchOverviewAlertStore,
 } from './workbench-overview-alerts.ts';
@@ -3598,6 +3602,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       ? { filePath: join(config.dataDir, WORKBENCH_OVERVIEW_HISTORY_FILE) }
       : {}),
   });
+  const overviewHistoryViews = new WorkbenchOverviewHistoryViewStore({
+    filePath: join(config.dataDir, WORKBENCH_OVERVIEW_HISTORY_VIEWS_FILE),
+  });
   const overviewAlertStore = new WorkbenchOverviewAlertStore({
     filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_RULES_FILE),
   });
@@ -3921,6 +3928,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           dataDir: config.dataDir,
           overview: recordOverviewRead,
           overviewHistory: (query) => overviewHistory.query(query),
+          overviewHistoryViews: () => overviewHistoryViews.list(),
+          saveOverviewHistoryView: (name, body) => overviewHistoryViews.save(name, body, Date.now()),
+          removeOverviewHistoryView: (name) => overviewHistoryViews.remove(name),
           evaluateOverviewAlerts,
           overviewAlertSilences: (now) => overviewAlertSilences.list(now),
           addOverviewAlertSilence: (silence, now) => overviewAlertSilences.add(silence, now),

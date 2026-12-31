@@ -39,6 +39,10 @@ import {
   isWorkbenchOverviewAlertReceiverName,
 } from './overview-alert-routing.ts';
 import {
+  isWorkbenchOverviewHistoryViewName,
+  type WorkbenchOverviewHistoryView,
+} from './overview-history-views.ts';
+import {
   DEFAULT_WORKBENCH_OVERVIEW_ALERT_AUDIT_LIMIT,
   MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_EVENTS,
   type WorkbenchOverviewAlertAuditEvent,
@@ -241,6 +245,26 @@ export interface WorkbenchGatewayOptions {
    * history route answers `null`.
    */
   readonly overviewHistory?: (query: WorkbenchOverviewHistoryQuery) => WorkbenchOverviewHistory;
+  /**
+   * Optional host reader for saved overview history views. Without it
+   * `GET /workbench/overview/history/views` answers `null`.
+   */
+  readonly overviewHistoryViews?: () => readonly WorkbenchOverviewHistoryView[];
+  /**
+   * Optional host writer creating or replacing one named overview history
+   * view. Without it `PUT /workbench/overview/history/views/:name` answers 422
+   * `E_VIEW_BAD_INPUT`.
+   */
+  readonly saveOverviewHistoryView?: (
+    name: string,
+    body: unknown,
+  ) => WorkbenchOverviewHistoryView;
+  /**
+   * Optional host remover deleting one named overview history view. Without
+   * it `DELETE /workbench/overview/history/views/:name` answers 422
+   * `E_VIEW_BAD_INPUT`.
+   */
+  readonly removeOverviewHistoryView?: (name: string) => boolean;
   /**
    * Optional host reader for persisted overview alert rules. Without it the
    * alert report route answers `null`, mirroring the other overview sources.
@@ -634,6 +658,58 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             : await readClusterOverview(),
         applied: lsn(),
       }));
+      const readOverviewHistoryViews = options.overviewHistoryViews;
+      const saveOverviewHistoryView = options.saveOverviewHistoryView;
+      const removeOverviewHistoryView = options.removeOverviewHistoryView;
+      const requireHistoryViewName = (name: string): void => {
+        if (!isWorkbenchOverviewHistoryViewName(name)) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'name must be a non-empty string of at most 64 printable characters without surrounding whitespace',
+          );
+        }
+      };
+      host.add('GET', '/workbench/overview/history/views', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        return {
+          status: 200,
+          results: readOverviewHistoryViews === undefined ? null : { views: readOverviewHistoryViews() },
+          applied: lsn(),
+        };
+      });
+      host.add('PUT', '/workbench/overview/history/views/:name', (params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        if (saveOverviewHistoryView === undefined) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'overview history views are not writable on this node',
+          );
+        }
+        const name = params.name!;
+        requireHistoryViewName(name);
+        return {
+          status: 200,
+          results: { view: saveOverviewHistoryView(name, ctx.body) },
+          applied: lsn(),
+        };
+      });
+      host.add('DELETE', '/workbench/overview/history/views/:name', (params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        if (removeOverviewHistoryView === undefined) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'overview history views are not writable on this node',
+          );
+        }
+        const name = params.name!;
+        requireHistoryViewName(name);
+        if (!removeOverviewHistoryView(name)) {
+          throw new NovaError('E_VIEW_NOT_FOUND', `overview history view ${name} does not exist`, {
+            name,
+          });
+        }
+        return { status: 200, results: { removed: true, name }, applied: lsn() };
+      });
       const readOverviewHistory = options.overviewHistory;
       host.add('GET', '/workbench/overview/history', (_params, ctx) => {
         checkQueryKeys(ctx.url, new Set(['limit', 'since', 'until', 'step', 'aggregate']));

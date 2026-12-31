@@ -56,7 +56,12 @@
               <option value="avg">Average</option>
               <option value="min">Minimum</option>
               <option value="max">Maximum</option>
+              <option value="p50">50th percentile</option>
+              <option value="p95">95th percentile</option>
+              <option value="p99">99th percentile</option>
             </select>
+            <label for="overview-history-limit">Points</label>
+            <input id="overview-history-limit" name="historyLimit" type="number" min="1" max="500" step="1" value="60">
             <button id="overview-history-refresh" type="button">Refresh overview history</button>
             <button id="overview-history-reset-zoom" type="button" disabled>Reset zoom</button>
           </div>
@@ -73,6 +78,7 @@
                   <th scope="col">Samples</th>
                   <th scope="col">Requests</th>
                   <th scope="col">New requests</th>
+                  <th scope="col">Requests/s</th>
                   <th scope="col">Queries</th>
                   <th scope="col">Errors</th>
                   <th scope="col">Rows</th>
@@ -81,6 +87,34 @@
               </thead>
               <tbody id="overview-history-rows"></tbody>
             </table>
+          </div>
+          <div class="overview-history-views" aria-labelledby="overview-history-views-heading">
+            <h4 id="overview-history-views-heading">Saved views</h4>
+            <p class="lede">Save the current time range, bucket size, statistic and point limit as a named view, then apply or delete it later.</p>
+            <div class="overview-controls">
+              <label for="overview-history-view-name">View name</label>
+              <input id="overview-history-view-name" name="historyViewName" type="text" maxlength="64" placeholder="Peak request rate">
+              <button id="overview-history-view-save" type="button">Save current view</button>
+              <button id="overview-history-views-refresh" type="button">Refresh saved views</button>
+            </div>
+            <p id="overview-history-views-status" role="status" aria-live="polite" data-state="idle">Saved views not loaded.</p>
+            <div id="overview-history-views-error" role="alert" hidden></div>
+            <div class="table-scroll" tabindex="0">
+              <table>
+                <caption>Saved overview history views</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Name</th>
+                    <th scope="col">Range</th>
+                    <th scope="col">Bucket size</th>
+                    <th scope="col">Statistic</th>
+                    <th scope="col">Limit</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="overview-history-view-rows"></tbody>
+              </table>
+            </div>
           </div>
         </div>
         <div class="overview-alerts" aria-labelledby="overview-alerts-heading">

@@ -24,6 +24,13 @@ const overviewHistoryErrorEl = document.querySelector('#overview-history-error')
 const overviewHistoryChartEl = document.querySelector('#overview-history-chart');
 const overviewHistoryInspectorEl = document.querySelector('#overview-history-inspector');
 const overviewHistoryRowsEl = document.querySelector('#overview-history-rows');
+const overviewHistoryLimitEl = document.querySelector('#overview-history-limit');
+const overviewHistoryViewNameEl = document.querySelector('#overview-history-view-name');
+const overviewHistoryViewSaveEl = document.querySelector('#overview-history-view-save');
+const overviewHistoryViewsRefreshEl = document.querySelector('#overview-history-views-refresh');
+const overviewHistoryViewsStatusEl = document.querySelector('#overview-history-views-status');
+const overviewHistoryViewsErrorEl = document.querySelector('#overview-history-views-error');
+const overviewHistoryViewRowsEl = document.querySelector('#overview-history-view-rows');
 const overviewClusterFilterEl = document.querySelector('#overview-cluster-filter');
 const overviewClusterSortEl = document.querySelector('#overview-cluster-sort');
 const overviewClusterDirectionEl = document.querySelector('#overview-cluster-direction');
@@ -3972,7 +3979,39 @@ function historyRangeMs(value) {
   if (value === '5m') return 5 * 60 * 1000;
   if (value === '15m') return 15 * 60 * 1000;
   if (value === '60m') return 60 * 60 * 1000;
-  return null;
+  if (value === 'all' || value === null || value === undefined) return null;
+  const ms = Number(value);
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : null;
+}
+
+function historyLimitValue() {
+  const limit = Number(overviewHistoryLimitEl.value);
+  return Number.isSafeInteger(limit) && limit >= 1 && limit <= 500 ? limit : 60;
+}
+
+function historyRangeLabel(rangeMs) {
+  if (rangeMs === null) return 'All retained samples';
+  if (rangeMs % 60000 === 0) return `Last ${rangeMs / 60000} minute(s)`;
+  if (rangeMs % 1000 === 0) return `Last ${rangeMs / 1000} second(s)`;
+  return `Last ${rangeMs} ms`;
+}
+
+function historyStepLabel(step) {
+  if (step === null) return 'Raw samples';
+  if (step % 60000 === 0) return `${step / 60000} minute bucket(s)`;
+  if (step % 1000 === 0) return `${step / 1000} second bucket(s)`;
+  return `${step} ms bucket(s)`;
+}
+
+function setSelectValueWithOption(select, value, label) {
+  let option = Array.from(select.options).find((entry) => entry.value === value);
+  if (option === undefined) {
+    option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    select.append(option);
+  }
+  select.value = value;
 }
 
 function renderHistoryChart(points) {
@@ -4202,6 +4241,7 @@ function renderHistoryRows(points) {
       String(point.samples ?? 1),
       String(point.requests),
       String(point.deltas.requests),
+      String(point.rates?.requests ?? 0),
       String(point.queries),
       String(point.errors),
       String(point.rows),
@@ -4266,7 +4306,7 @@ async function loadOverviewHistory() {
   overviewHistoryStatusEl.dataset.state = 'loading';
   overviewHistoryStatusEl.textContent = 'Loading overview history...';
   try {
-    const params = new URLSearchParams({ limit: '60' });
+    const params = new URLSearchParams({ limit: String(historyLimitValue()) });
     if (!historyForceRaw && overviewHistoryStepEl.value !== 'raw') {
       params.set('step', overviewHistoryStepEl.value);
     }
@@ -4293,6 +4333,183 @@ async function loadOverviewHistory() {
     overviewHistoryErrorEl.hidden = false;
     overviewHistoryErrorEl.textContent = error instanceof Error ? error.message : String(error);
   }
+}
+
+let savedViewsCache = [];
+
+function renderSavedViews(payload) {
+  overviewHistoryViewsErrorEl.hidden = true;
+  overviewHistoryViewsErrorEl.textContent = '';
+  if (payload === null || typeof payload !== 'object') {
+    savedViewsCache = [];
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 6;
+    cell.textContent = 'Saved views are not available on this node.';
+    row.append(cell);
+    overviewHistoryViewRowsEl.replaceChildren(row);
+    overviewHistoryViewsStatusEl.dataset.state = 'idle';
+    overviewHistoryViewsStatusEl.textContent = 'Saved views are not available on this node.';
+    return;
+  }
+  const views = Array.isArray(payload.views) ? payload.views : [];
+  savedViewsCache = views;
+  if (views.length === 0) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 6;
+    cell.textContent = 'No saved views yet.';
+    row.append(cell);
+    overviewHistoryViewRowsEl.replaceChildren(row);
+  } else {
+    const rows = views.map((view) => {
+      const row = document.createElement('tr');
+      row.dataset.historyView = String(view.name);
+      const cells = [
+        String(view.name),
+        historyRangeLabel(view.rangeMs),
+        historyStepLabel(view.step),
+        String(view.aggregate),
+        String(view.limit),
+      ];
+      for (const text of cells) {
+        const cell = document.createElement('td');
+        cell.textContent = text;
+        row.append(cell);
+      }
+      const actions = document.createElement('td');
+      const applyButton = document.createElement('button');
+      applyButton.type = 'button';
+      applyButton.dataset.historyViewAction = 'apply';
+      applyButton.textContent = 'Apply';
+      applyButton.setAttribute('aria-label', `Apply saved view ${view.name}`);
+      const deleteButton = document.createElement('button');
+      deleteButton.type = 'button';
+      deleteButton.dataset.historyViewAction = 'delete';
+      deleteButton.textContent = 'Delete';
+      deleteButton.setAttribute('aria-label', `Delete saved view ${view.name}`);
+      actions.append(applyButton, ' ', deleteButton);
+      row.append(actions);
+      return row;
+    });
+    overviewHistoryViewRowsEl.replaceChildren(...rows);
+  }
+  overviewHistoryViewsStatusEl.dataset.state = 'ready';
+  overviewHistoryViewsStatusEl.textContent = `Saved views loaded: ${views.length} view(s).`;
+}
+
+async function loadSavedViews() {
+  overviewHistoryViewsErrorEl.hidden = true;
+  overviewHistoryViewsErrorEl.textContent = '';
+  overviewHistoryViewsStatusEl.dataset.state = 'loading';
+  overviewHistoryViewsStatusEl.textContent = 'Loading saved views...';
+  try {
+    const response = await fetch('/workbench/overview/history/views', {
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'saved views request failed');
+    renderSavedViews(body.results ?? null);
+  } catch (error) {
+    savedViewsCache = [];
+    overviewHistoryViewRowsEl.replaceChildren();
+    overviewHistoryViewsStatusEl.dataset.state = 'error';
+    overviewHistoryViewsStatusEl.textContent = 'Saved views could not be loaded.';
+    overviewHistoryViewsErrorEl.hidden = false;
+    overviewHistoryViewsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function saveCurrentView() {
+  overviewHistoryViewsErrorEl.hidden = true;
+  overviewHistoryViewsErrorEl.textContent = '';
+  const name = overviewHistoryViewNameEl.value.trim();
+  if (name === '') {
+    overviewHistoryViewsErrorEl.hidden = false;
+    overviewHistoryViewsErrorEl.textContent = 'View name is required.';
+    return;
+  }
+  const stepValue = overviewHistoryStepEl.value;
+  const payload = {
+    rangeMs: historyRangeMs(overviewHistoryRangeEl.value),
+    step: stepValue === 'raw' ? null : Number(stepValue),
+    aggregate: overviewHistoryAggregateEl.value,
+    limit: historyLimitValue(),
+  };
+  try {
+    const response = await fetch(
+      `/workbench/overview/history/views/${encodeURIComponent(name)}`,
+      {
+        method: 'PUT',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'saved view request failed');
+    overviewHistoryViewNameEl.value = '';
+    await loadSavedViews();
+  } catch (error) {
+    overviewHistoryViewsStatusEl.dataset.state = 'error';
+    overviewHistoryViewsStatusEl.textContent = 'Saved view could not be saved.';
+    overviewHistoryViewsErrorEl.hidden = false;
+    overviewHistoryViewsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function removeSavedView(name) {
+  overviewHistoryViewsErrorEl.hidden = true;
+  overviewHistoryViewsErrorEl.textContent = '';
+  try {
+    const response = await fetch(
+      `/workbench/overview/history/views/${encodeURIComponent(name)}`,
+      {
+        method: 'DELETE',
+        headers: { accept: 'application/json' },
+      },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'saved view delete failed');
+    await loadSavedViews();
+  } catch (error) {
+    overviewHistoryViewsStatusEl.dataset.state = 'error';
+    overviewHistoryViewsStatusEl.textContent = 'Saved view could not be deleted.';
+    overviewHistoryViewsErrorEl.hidden = false;
+    overviewHistoryViewsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+function applySavedView(view) {
+  setSelectValueWithOption(
+    overviewHistoryRangeEl,
+    view.rangeMs === null ? 'all' : String(view.rangeMs),
+    historyRangeLabel(view.rangeMs),
+  );
+  setSelectValueWithOption(
+    overviewHistoryStepEl,
+    view.step === null ? 'raw' : String(view.step),
+    historyStepLabel(view.step),
+  );
+  setSelectValueWithOption(overviewHistoryAggregateEl, String(view.aggregate), String(view.aggregate));
+  overviewHistoryLimitEl.value = String(view.limit);
+  historyWindow = null;
+  historyForceRaw = false;
+  historyDrilldown = false;
+  overviewHistoryResetZoomEl.disabled = true;
+  void loadOverviewHistory();
+}
+
+function handleSavedViewAction(event) {
+  const button =
+    event.target instanceof Element ? event.target.closest('button[data-history-view-action]') : null;
+  if (button === null) return;
+  const row = button.closest('tr[data-history-view]');
+  if (row === null) return;
+  const name = row.dataset.historyView ?? '';
+  const view = savedViewsCache.find((entry) => entry.name === name);
+  if (view === undefined) return;
+  if (button.dataset.historyViewAction === 'apply') applySavedView(view);
+  else if (button.dataset.historyViewAction === 'delete') void removeSavedView(name);
 }
 
 let alertReportCache = null;
@@ -5217,6 +5434,16 @@ overviewHistoryResetZoomEl.addEventListener('click', () => {
   overviewHistoryResetZoomEl.disabled = true;
   void loadOverviewHistory();
 });
+overviewHistoryLimitEl.addEventListener('change', () => {
+  void loadOverviewHistory();
+});
+overviewHistoryViewSaveEl.addEventListener('click', () => {
+  void saveCurrentView();
+});
+overviewHistoryViewsRefreshEl.addEventListener('click', () => {
+  void loadSavedViews();
+});
+overviewHistoryViewRowsEl.addEventListener('click', handleSavedViewAction);
 overviewAlertsRefreshEl.addEventListener('click', () => {
   void loadOverviewAlerts();
 });
@@ -6387,6 +6614,7 @@ loadManifest()
 
 renderStorageActivity();
 void loadOverview();
+void loadSavedViews();
 void loadOverviewAlerts();
 void loadReceivers();
 void loadSilences();

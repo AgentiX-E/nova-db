@@ -461,11 +461,50 @@ export const WORKBENCH_OVERVIEW_HISTORY_AGGREGATES = Object.freeze([
   'avg',
   'min',
   'max',
+  'p50',
+  'p95',
+  'p99',
 ] as const);
+
+/**
+ * Nearest-rank quantiles for the percentile bucket statistics. `p50` is the
+ * lower median for even sample counts and every percentile returns one of the
+ * observed sample values.
+ */
+export const WORKBENCH_OVERVIEW_HISTORY_PERCENTILES = Object.freeze({
+  p50: 0.5,
+  p95: 0.95,
+  p99: 0.99,
+} as const);
 
 /** Gauge statistic selected by `aggregate` for aggregated history buckets. */
 export type WorkbenchOverviewHistoryAggregate =
   (typeof WORKBENCH_OVERVIEW_HISTORY_AGGREGATES)[number];
+
+/**
+ * Nearest-rank percentile of a non-empty sample set: sort ascending and pick
+ * the value at `ceil(quantile * count) - 1`. An empty set yields `0`; a
+ * quantile outside `(0, 1]` raises `RangeError`.
+ */
+export function workbenchOverviewHistoryPercentile(
+  values: readonly number[],
+  quantile: number,
+): number {
+  if (!Number.isFinite(quantile) || quantile <= 0 || quantile > 1) {
+    throw new RangeError('quantile must be greater than 0 and at most 1');
+  }
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((left, right) => left - right);
+  const rank = Math.ceil(quantile * sorted.length) - 1;
+  return sorted[Math.min(sorted.length - 1, Math.max(0, rank))]!;
+}
+
+/** Non-negative per-second growth rates derived from the point deltas. */
+export interface WorkbenchOverviewHistoryRates {
+  readonly requests: number;
+  readonly queries: number;
+  readonly rows: number;
+}
 
 /** One timestamped overview observation retained by the host history store. */
 export interface WorkbenchOverviewSample {
@@ -500,6 +539,12 @@ export interface WorkbenchOverviewHistoryPoint {
     readonly queries: number;
     readonly rows: number;
   };
+  /**
+   * Per-second rates of the three counters over the interval since the
+   * previous returned point, rounded to two decimals. The first returned point
+   * and points whose predecessor shares the same timestamp report zero.
+   */
+  readonly rates: WorkbenchOverviewHistoryRates;
 }
 
 /** Frozen history document served by `GET /workbench/overview/history`. */
@@ -553,6 +598,7 @@ interface OverviewHistoryBucket {
   sum: Record<OverviewHistoryGauge, number>;
   min: Record<OverviewHistoryGauge, number>;
   max: Record<OverviewHistoryGauge, number>;
+  values: Record<OverviewHistoryGauge, number[]>;
 }
 
 function bucketGauge(
@@ -565,7 +611,40 @@ function bucketGauge(
   }
   if (aggregate === 'min') return bucket.min[gauge];
   if (aggregate === 'max') return bucket.max[gauge];
+  if (aggregate === 'p50' || aggregate === 'p95' || aggregate === 'p99') {
+    return workbenchOverviewHistoryPercentile(
+      bucket.values[gauge],
+      WORKBENCH_OVERVIEW_HISTORY_PERCENTILES[aggregate],
+    );
+  }
   return bucket.last[gauge];
+}
+
+function overviewHistoryRate(deltaValue: number, elapsedMs: number): number {
+  if (elapsedMs <= 0) return 0;
+  return Math.round((deltaValue / (elapsedMs / 1000)) * 100) / 100;
+}
+
+function withOverviewHistoryRates(
+  points: readonly WorkbenchOverviewHistoryPoint[],
+): WorkbenchOverviewHistoryPoint[] {
+  const rated: WorkbenchOverviewHistoryPoint[] = [];
+  let previousAt: number | null = null;
+  for (const point of points) {
+    const elapsedMs = previousAt === null ? 0 : point.at - previousAt;
+    rated.push(
+      Object.freeze({
+        ...point,
+        rates: Object.freeze({
+          requests: overviewHistoryRate(point.deltas.requests, elapsedMs),
+          queries: overviewHistoryRate(point.deltas.queries, elapsedMs),
+          rows: overviewHistoryRate(point.deltas.rows, elapsedMs),
+        }),
+      }),
+    );
+    previousAt = point.at;
+  }
+  return rated;
 }
 
 function finishBucket(
@@ -585,6 +664,7 @@ function finishBucket(
       queries: bucket.deltaQueries,
       rows: bucket.deltaRows,
     }),
+    rates: Object.freeze({ requests: 0, queries: 0, rows: 0 }),
   });
 }
 
@@ -604,10 +684,12 @@ function aggregateOverviewHistoryPoints(
       const sum = {} as Record<OverviewHistoryGauge, number>;
       const min = {} as Record<OverviewHistoryGauge, number>;
       const max = {} as Record<OverviewHistoryGauge, number>;
+      const values = {} as Record<OverviewHistoryGauge, number[]>;
       for (const gauge of OVERVIEW_HISTORY_GAUGES) {
         sum[gauge] = point[gauge];
         min[gauge] = point[gauge];
         max[gauge] = point[gauge];
+        values[gauge] = [point[gauge]];
       }
       bucket = {
         last: point,
@@ -618,6 +700,7 @@ function aggregateOverviewHistoryPoints(
         sum,
         min,
         max,
+        values,
       };
       continue;
     }
@@ -630,6 +713,7 @@ function aggregateOverviewHistoryPoints(
       bucket.sum[gauge] += point[gauge];
       bucket.min[gauge] = Math.min(bucket.min[gauge], point[gauge]);
       bucket.max[gauge] = Math.max(bucket.max[gauge], point[gauge]);
+      bucket.values[gauge].push(point[gauge]);
     }
   }
   if (bucket !== null) aggregated.push(finishBucket(bucket, aggregate));
@@ -688,6 +772,7 @@ export function summarizeWorkbenchOverviewHistory(
         queries: delta(overview.queries.total, previous === null ? null : previous.queries),
         rows: delta(overview.queries.rows, previous === null ? null : previous.rows),
       }),
+      rates: Object.freeze({ requests: 0, queries: 0, rows: 0 }),
     });
     points.push(point);
     previous = point;
@@ -700,6 +785,6 @@ export function summarizeWorkbenchOverviewHistory(
     matched: filtered.length,
     truncated: selected.length < input.total,
     query: Object.freeze({ limit, since, until, step, aggregate }),
-    points: Object.freeze(output),
+    points: Object.freeze(withOverviewHistoryRates(output)),
   });
 }

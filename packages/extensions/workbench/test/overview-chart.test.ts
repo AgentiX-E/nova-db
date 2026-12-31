@@ -18,6 +18,7 @@ function point(at: number): WorkbenchOverviewHistoryPoint {
     errors: 0,
     pendingApprovals: 0,
     deltas: { requests: 1, queries: 1, rows: 1 },
+    rates: { requests: 1, queries: 1, rows: 1 },
   };
 }
 

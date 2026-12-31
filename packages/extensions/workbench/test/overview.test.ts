@@ -10,6 +10,8 @@ import {
   summarizeWorkbenchClusterOverview,
   summarizeWorkbenchOverview,
   summarizeWorkbenchOverviewHistory,
+  workbenchOverviewHistoryPercentile,
+  WORKBENCH_OVERVIEW_HISTORY_PERCENTILES,
   type WorkbenchClusterOverview,
   type WorkbenchGatewayHost,
   type WorkbenchHttpReply,
@@ -566,6 +568,92 @@ test('summarizeWorkbenchOverviewHistory aggregates bucket gauges with avg, min a
   );
 });
 
+test('workbenchOverviewHistoryPercentile picks nearest-rank values and validates quantiles', () => {
+  assert.deepEqual(WORKBENCH_OVERVIEW_HISTORY_PERCENTILES, { p50: 0.5, p95: 0.95, p99: 0.99 });
+  assert.equal(workbenchOverviewHistoryPercentile([], 0.5), 0);
+  assert.equal(workbenchOverviewHistoryPercentile([7], 0.99), 7);
+  assert.equal(workbenchOverviewHistoryPercentile([10, 20, 30, 40], 0.5), 20);
+  assert.equal(workbenchOverviewHistoryPercentile([40, 10, 30, 20], 0.95), 40);
+  assert.equal(workbenchOverviewHistoryPercentile([40, 10, 30, 20], 0.99), 40);
+  assert.equal(workbenchOverviewHistoryPercentile([5, 1], 0.5), 1);
+  assert.equal(workbenchOverviewHistoryPercentile([5, 1], 1), 5);
+  for (const quantile of [0, -0.1, 1.01, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(
+      () => workbenchOverviewHistoryPercentile([1], quantile),
+      (error: unknown) => error instanceof RangeError,
+    );
+  }
+});
+
+test('summarizeWorkbenchOverviewHistory reports nearest-rank percentiles and per-second rates', () => {
+  const samples = [
+    sample(1000, 10, 5, 1),
+    sample(2000, 20, 7, 3, 1, 1),
+    sample(3000, 25, 9, 3, 1, 2),
+    sample(4500, 30, 12, 6, 2, 0),
+  ];
+  const raw = summarizeWorkbenchOverviewHistory({ samples, total: 4, dropped: 0 });
+  assert.deepEqual(
+    raw.points.map((point) => point.rates),
+    [
+      { requests: 0, queries: 0, rows: 0 },
+      { requests: 10, queries: 3, rows: 2 },
+      { requests: 5, queries: 2, rows: 0 },
+      { requests: 3.33, queries: 2.67, rows: 2 },
+    ],
+  );
+  for (const point of raw.points) {
+    assert.equal(Object.isFrozen(point.rates), true);
+  }
+
+  const sameTimestamp = summarizeWorkbenchOverviewHistory({
+    samples: [sample(1000, 1, 1, 1), sample(1000, 5, 5, 5)],
+    total: 2,
+    dropped: 0,
+  });
+  assert.deepEqual(sameTimestamp.points.map((point) => point.rates), [
+    { requests: 0, queries: 0, rows: 0 },
+    { requests: 0, queries: 0, rows: 0 },
+  ]);
+
+  const pctSamples = [
+    sample(1100, 10, 2, 1, 4, 0),
+    sample(1500, 20, 4, 3, 2, 1),
+    sample(1900, 30, 7, 5, 0, 2),
+    sample(2100, 40, 1, 1, 6, 2),
+  ];
+  const base = { samples: pctSamples, total: 4, dropped: 0, step: 1000 } as const;
+  const p50 = summarizeWorkbenchOverviewHistory({ ...base, aggregate: 'p50' });
+  assert.equal(p50.query.aggregate, 'p50');
+  assert.deepEqual(
+    p50.points.map((point) => [point.at, point.requests, point.queries, point.rows, point.errors, point.pendingApprovals]),
+    [
+      [1900, 20, 6, 3, 2, 1],
+      [2100, 40, 7, 1, 6, 2],
+    ],
+  );
+  assert.deepEqual(p50.points.map((point) => point.rates), [
+    { requests: 0, queries: 0, rows: 0 },
+    { requests: 50, queries: 0, rows: 0 },
+  ]);
+  const p95 = summarizeWorkbenchOverviewHistory({ ...base, aggregate: 'p95' });
+  assert.deepEqual(
+    p95.points.map((point) => [point.requests, point.queries, point.rows, point.errors, point.pendingApprovals]),
+    [
+      [30, 7, 5, 4, 2],
+      [40, 7, 1, 6, 2],
+    ],
+  );
+  const p99 = summarizeWorkbenchOverviewHistory({ ...base, aggregate: 'p99' });
+  assert.deepEqual(
+    p99.points.map((point) => [point.requests, point.queries, point.rows]),
+    [
+      [30, 7, 5],
+      [40, 7, 1],
+    ],
+  );
+});
+
 test('Workbench overview history route validates bounds and delegates to the history source', async () => {
   const absent = await routeReply({}, '/workbench/overview/history', '/workbench/overview/history');
   assert.equal(absent.reply.status, 200);
@@ -635,6 +723,17 @@ test('Workbench overview history route validates bounds and delegates to the his
   assert.equal(
     (averaged.reply as { results: WorkbenchOverviewHistory }).results.query.aggregate,
     'avg',
+  );
+
+  const percentile = await routeReply(
+    { overviewHistory: history },
+    '/workbench/overview/history',
+    '/workbench/overview/history?step=1000&aggregate=p99',
+  );
+  assert.deepEqual(queries[5], { limit: 60, since: null, until: null, step: 1000, aggregate: 'p99' });
+  assert.equal(
+    (percentile.reply as { results: WorkbenchOverviewHistory }).results.query.aggregate,
+    'p99',
   );
 
   for (const [url, code] of [

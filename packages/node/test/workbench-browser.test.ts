@@ -1372,11 +1372,96 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
       ).document.querySelector('#overview-history-chart');
       return node !== null && node.dataset?.aggregate === 'last';
     });
+    assert.equal(await page.locator('#overview-history-aggregate option').count(), 7);
+    const firstHistoryCells = await page
+      .locator('#overview-history-rows tr')
+      .first()
+      .locator('td')
+      .allTextContents();
+    assert.equal(firstHistoryCells.length, 9);
+    assert.match(firstHistoryCells[4] ?? '', /^\d+(\.\d+)?$/);
+
+    await page.selectOption('#overview-history-step', '10000');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-status');
+      return node !== null && (node.textContent ?? '').includes('point(s) from');
+    });
+    await page.selectOption('#overview-history-aggregate', 'p95');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { dataset?: Record<string, string> } | null } }
+      ).document.querySelector('#overview-history-chart');
+      return node !== null && node.dataset?.aggregate === 'p95';
+    });
+    await page.fill('#overview-history-view-name', 'Peak 95');
+    await page.click('#overview-history-view-save');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-views-status');
+      return node !== null && (node.textContent ?? '') === 'Saved views loaded: 1 view(s).';
+    });
+    assert.equal(await page.locator('#overview-history-view-rows tr').count(), 1);
+    const savedViewText = (await page.locator('#overview-history-view-rows tr').textContent()) ?? '';
+    assert.match(savedViewText, /Peak 95/);
+    assert.match(savedViewText, /10 second bucket\(s\)/);
+    assert.match(savedViewText, /p95/);
+    assert.equal(await page.locator('#overview-history-view-name').inputValue(), '');
+
+    await page.selectOption('#overview-history-step', 'raw');
+    await page.selectOption('#overview-history-aggregate', 'last');
+    await page.fill('#overview-history-limit', '30');
+    await page.click('#overview-history-view-rows button[data-history-view-action="apply"]');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { dataset?: Record<string, string> } | null } }
+      ).document.querySelector('#overview-history-chart');
+      return node !== null && node.dataset?.aggregate === 'p95';
+    });
+    assert.equal(await page.locator('#overview-history-step').inputValue(), '10000');
+    assert.equal(await page.locator('#overview-history-limit').inputValue(), '60');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-status');
+      return node !== null && (node.textContent ?? '').includes('point(s) from');
+    });
+
+    await page.click('#overview-history-view-rows button[data-history-view-action="delete"]');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-views-status');
+      return node !== null && (node.textContent ?? '') === 'Saved views loaded: 0 view(s).';
+    });
+    assert.equal(
+      await page.locator('#overview-history-view-rows tr').textContent(),
+      'No saved views yet.',
+    );
+    await page.selectOption('#overview-history-step', 'raw');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-status');
+      return node !== null && (node.textContent ?? '').includes('recorded sample');
+    });
+    await page.selectOption('#overview-history-aggregate', 'last');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { dataset?: Record<string, string> } | null } }
+      ).document.querySelector('#overview-history-chart');
+      return node !== null && node.dataset?.aggregate === 'last';
+    });
 
     const beforeZoom = await page.locator('#overview-history-rows tr').count();
-    await page.mouse.move(chartBox.x + chartBox.width * 0.1, chartBox.y + chartBox.height * 0.5);
+    await page.locator('#overview-history-chart svg').scrollIntoViewIfNeeded();
+    const zoomBox = await page.locator('#overview-history-chart svg').boundingBox();
+    assert.ok(zoomBox !== null);
+    await page.mouse.move(zoomBox.x + zoomBox.width * 0.1, zoomBox.y + zoomBox.height * 0.5);
     await page.mouse.down();
-    await page.mouse.move(chartBox.x + chartBox.width * 0.5, chartBox.y + chartBox.height * 0.5, {
+    await page.mouse.move(zoomBox.x + zoomBox.width * 0.5, zoomBox.y + zoomBox.height * 0.5, {
       steps: 4,
     });
     await page.mouse.up();
