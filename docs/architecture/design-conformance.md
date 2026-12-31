@@ -15995,6 +15995,67 @@ document faces over committed ontology records, with an `ontology` startup block
   alert model exposes no dynamic labels. No new npm dependency, no linking, no
   API key and no evaluation logic were introduced.
 
+## D-N13q corrections (delivery scheduler, retry jitter and Slack receivers)
+
+- **Scheduler model.** `packages/extensions/workbench/src/overview-alert-scheduler.ts`
+  defines `MIN_WORKBENCH_OVERVIEW_ALERT_SCHEDULER_INTERVAL_MS` (10),
+  `MAX_WORKBENCH_OVERVIEW_ALERT_SCHEDULER_INTERVAL_MS` (3600000),
+  `DEFAULT_WORKBENCH_OVERVIEW_ALERT_SCHEDULER_INTERVAL_MS` (5000),
+  `DEFAULT_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS` (0) and
+  `MAX_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS` (60000).
+  `workbenchOverviewAlertJitterMs(key, jitterMs)` hashes the key with FNV-1a
+  over UTF-16 code units and returns `hash % (jitterMs + 1)` (or `0` when
+  jitter is disabled). `workbenchOverviewAlertRetryDelayMs` rejects invalid
+  attempts, base delay, maximum delay below the base and invalid jitter or
+  empty keys with 422 `E_VIEW_BAD_INPUT`, then returns
+  `min(min(baseDelayMs * 2 ** (attempts - 1), maxDelayMs) + jitter, maxDelayMs)`.
+- **Chat delivery format.** `packages/extensions/workbench/src/overview-alert-chat.ts`
+  closes `WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMATS` to `json` and `slack`
+  (default `json`, guarded by `isWorkbenchOverviewAlertReceiverFormat`) and
+  bounds Slack text at `MAX_WORKBENCH_OVERVIEW_ALERT_SLACK_TEXT_LENGTH` (4000).
+  `formatWorkbenchOverviewAlertSlackNotification` renders
+  `*[EVENT]* rule | severity | metric comparator threshold (value N)`;
+  `formatWorkbenchOverviewAlertSlackBatch` renders a
+  `*[EVENT]* N alert(s) in group key` heading followed by one
+  `- FIRING`/`- RESOLVED` summary line per alert. Both escape `&`, `<` and
+  `>` and truncate overlong text with a trailing `...`.
+- **Outbox configuration and rendering.** Receivers accept `retryJitterMs`
+  (0..60000, default 0) and `format` (`json` or `slack`, default `json`) on
+  both the legacy single-webhook shape and grouped receivers; invalid values
+  are rejected with exact `ConfigError` paths. Retry scheduling calls
+  `workbenchOverviewAlertRetryDelayMs` with key `${deliveryId}:${attempts}`
+  and the receiver's jitter ceiling (0 for unconfigured receivers). `slack`
+  receivers render a `{ text }` body once when single entries and group
+  batches are created, so signatures cover the rendered bytes and persisted
+  entries replay verbatim; all other receivers keep the canonical JSON body.
+- **Background scheduler.** `packages/node/src/http/workbench-overview-alert-scheduler.ts`
+  validates `overviewAlertDeliveryIntervalMs` (10..3600000) and exports
+  `WorkbenchOverviewAlertScheduler`: an unref'd fixed-interval timer that skips
+  ticks while an asynchronous tick is pending (`ticks` and `skippedTicks`
+  counters), swallows synchronous throws and promise rejections, and makes
+  `start()`/`stop()` idempotent. `server.ts` rejects
+  `overviewAlertDeliveryIntervalMs` without `overviewAlertNotify` at startup,
+  starts the scheduler to flush due groups, repeats and pending retries, and
+  stops it on server close.
+- **UI.** The Workbench deliveries panel lede mentions Slack-compatible chat
+  receivers, jittered backoff and the optional background delivery timer.
+- **Tests and verification.** New `packages/extensions/workbench/test/overview-alert-chat.test.ts`
+  (4 tests), `packages/extensions/workbench/test/overview-alert-scheduler.test.ts`
+  (5 tests), `packages/node/test/workbench-overview-alert-scheduler.test.ts`
+  (6 tests including a real HTTP server retried only by the background
+  scheduler) and `packages/node/test/workbench-overview-alert-slack.test.ts`
+  (3 tests including signed single and grouped Slack deliveries over real
+  HTTP). Existing outbox receiver assertions include `retryJitterMs` and
+  `format`. `npm run verify` exits 0 with **2350** tests (2349 pass, one `psql` skip), **227/227** files at or above 95 percent on all four dimensions (**180** at 100 percent; `overview-alert-chat.ts`, `overview-alert-scheduler.ts`, `workbench-overview-alert-outbox.ts` and `workbench-overview-alert-scheduler.ts` at 100/100/100/100, `server.ts` at **99.32/99.32/100/97.94**), total statements **99.85** percent, branches **99.37** percent, functions **99.96** percent, lines **99.85** percent, `lint: 540 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations` and `release-gate: 11 packages checked, 0 violations, total tarball 1632419 bytes`.
+- **Honest remaining.** There is still no SMTP email or PagerDuty transport,
+  no receiver or silence management API/UI, no silence ownership or RBAC, no
+  key rotation, no cross-node alerting and no leader election for the
+  scheduler (every replica schedules its own outbox, and jitter is derived
+  from the local delivery id and attempt rather than a node identity). Group
+  and delivery state remains node-local, alert labels remain limited to the
+  four rule-derived labels and no new npm dependency, linking, API key or
+  evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
