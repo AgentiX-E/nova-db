@@ -34,7 +34,9 @@ const overviewAlertIdEl = document.querySelector('#overview-alert-id');
 const overviewAlertMetricEl = document.querySelector('#overview-alert-metric');
 const overviewAlertComparatorEl = document.querySelector('#overview-alert-comparator');
 const overviewAlertThresholdEl = document.querySelector('#overview-alert-threshold');
+const overviewAlertForEl = document.querySelector('#overview-alert-for');
 const overviewAlertSeverityEl = document.querySelector('#overview-alert-severity');
+const overviewAlertHistoryRowsEl = document.querySelector('#overview-alert-history-rows');
 const storageRefreshEl = document.querySelector('#storage-refresh');
 const storageStatusEl = document.querySelector('#storage-status');
 const storageErrorEl = document.querySelector('#storage-error');
@@ -4069,13 +4071,59 @@ function alertRuleFromReport(alert) {
     comparator: alert.comparator,
     threshold: alert.threshold,
     severity: alert.severity,
+    for: Number.isInteger(alert.for) ? alert.for : 0,
   };
+}
+
+function alertStateLabel(state) {
+  if (state === 'firing') return 'Firing';
+  if (state === 'pending') return 'Pending';
+  return 'Ok';
+}
+
+function alertStateAttribute(state) {
+  if (state === 'firing') return 'firing';
+  if (state === 'pending') return 'pending';
+  return 'ok';
+}
+
+function renderAlertHistory(history) {
+  const transitions = Array.isArray(history) ? [...history].reverse() : [];
+  if (transitions.length === 0) {
+    const emptyRow = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 5;
+    cell.textContent = 'No alert transitions recorded yet.';
+    emptyRow.append(cell);
+    overviewAlertHistoryRowsEl.replaceChildren(emptyRow);
+    return;
+  }
+  const rows = transitions.map((transition) => {
+    const row = document.createElement('tr');
+    row.dataset.alertTransitionRule = String(transition.ruleId);
+    row.dataset.alertTransitionTo = String(transition.to);
+    const cells = [
+      new Date(transition.at).toISOString(),
+      String(transition.ruleId),
+      `${String(transition.from)} -> ${String(transition.to)}`,
+      String(transition.value),
+      String(transition.severity),
+    ];
+    for (const text of cells) {
+      const cell = document.createElement('td');
+      cell.textContent = text;
+      row.append(cell);
+    }
+    return row;
+  });
+  overviewAlertHistoryRowsEl.replaceChildren(...rows);
 }
 
 function renderAlerts(report) {
   if (report === null || typeof report !== 'object') {
     alertReportCache = null;
     overviewAlertRowsEl.replaceChildren();
+    overviewAlertHistoryRowsEl.replaceChildren();
     overviewAlertsStatusEl.dataset.state = 'idle';
     overviewAlertsStatusEl.textContent = 'Overview alerts are not available on this node.';
     return;
@@ -4083,20 +4131,22 @@ function renderAlerts(report) {
   alertReportCache = report;
   const alerts = Array.isArray(report.alerts) ? report.alerts : [];
   const rows = alerts.map((alert) => {
+    const state = alertStateAttribute(alert.state);
     const row = document.createElement('tr');
-    row.dataset.alertState = alert.firing ? 'firing' : 'ok';
+    row.dataset.alertState = state;
     const cells = [
       alert.id,
       alert.metric,
       `${alert.comparator} ${alert.threshold}`,
+      String(alert.for),
       alert.severity,
       String(alert.value),
-      alert.firing ? 'Firing' : 'Ok',
+      alertStateLabel(alert.state),
     ];
     for (let index = 0; index < cells.length; index += 1) {
       const cell = document.createElement('td');
       cell.textContent = cells[index];
-      if (index === 5) cell.dataset.alertCell = 'state';
+      if (index === 6) cell.dataset.alertCell = 'state';
       row.append(cell);
     }
     const action = document.createElement('td');
@@ -4110,8 +4160,9 @@ function renderAlerts(report) {
     return row;
   });
   overviewAlertRowsEl.replaceChildren(...rows);
+  renderAlertHistory(report.history);
   overviewAlertsStatusEl.dataset.state = 'ready';
-  overviewAlertsStatusEl.textContent = `Overview alerts loaded: ${report.firing} of ${report.rules} rule(s) firing.`;
+  overviewAlertsStatusEl.textContent = `Overview alerts loaded: ${report.firing} of ${report.rules} rule(s) firing, ${report.pending ?? 0} pending, ${Array.isArray(report.history) ? report.history.length : 0} transition(s) recorded.`;
 }
 
 async function loadOverviewAlerts() {
@@ -4129,6 +4180,7 @@ async function loadOverviewAlerts() {
   } catch (error) {
     alertReportCache = null;
     overviewAlertRowsEl.replaceChildren();
+    overviewAlertHistoryRowsEl.replaceChildren();
     overviewAlertsStatusEl.dataset.state = 'error';
     overviewAlertsStatusEl.textContent = 'Overview alerts could not be loaded.';
     overviewAlertsErrorEl.hidden = false;
@@ -4168,6 +4220,8 @@ async function addAlertRule(event) {
       : [];
   const thresholdText = overviewAlertThresholdEl.value.trim();
   const threshold = thresholdText === '' ? null : Number(thresholdText);
+  const forText = overviewAlertForEl.value.trim();
+  const sustained = forText === '' ? 0 : Number(forText);
   await saveAlerts([
     ...existing,
     {
@@ -4175,6 +4229,7 @@ async function addAlertRule(event) {
       metric: overviewAlertMetricEl.value,
       comparator: overviewAlertComparatorEl.value,
       threshold,
+      for: sustained,
       severity: overviewAlertSeverityEl.value,
     },
   ]);

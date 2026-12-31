@@ -23,6 +23,7 @@ import {
 import {
   evaluateWorkbenchOverviewAlerts,
   parseWorkbenchOverviewAlertRules,
+  type WorkbenchOverviewAlertReport,
   type WorkbenchOverviewAlertRule,
 } from './overview-alerts.ts';
 import { WorkbenchService, type WorkbenchActionExecutionRequest } from './service.ts';
@@ -229,6 +230,12 @@ export interface WorkbenchGatewayOptions {
    * it `PUT /workbench/overview/alerts` answers 422 `E_VIEW_BAD_INPUT`.
    */
   readonly saveOverviewAlertRules?: (rules: readonly WorkbenchOverviewAlertRule[]) => void;
+  /**
+   * Optional host evaluator advancing stateful alert rules against the latest
+   * overview. When provided it answers `GET /workbench/overview/alerts`
+   * directly; otherwise the gateway falls back to a stateless evaluation.
+   */
+  readonly evaluateOverviewAlerts?: () => WorkbenchOverviewAlertReport | null;
 }
 
 export interface WorkbenchGateway {
@@ -425,17 +432,20 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       });
 
       const readOverviewAlertRules = options.overviewAlertRules;
+      const evaluateOverviewAlerts = options.evaluateOverviewAlerts;
       host.add('GET', '/workbench/overview/alerts', (_params, ctx) => {
         checkQueryKeys(ctx.url, NO_QUERY_KEYS);
         const source = options.overview;
         const results =
-          source === undefined || readOverviewAlertRules === undefined
-            ? null
-            : evaluateWorkbenchOverviewAlerts(
-                readOverviewAlertRules(),
-                summarizeWorkbenchOverview(source()),
-                Date.now(),
-              );
+          evaluateOverviewAlerts !== undefined
+            ? evaluateOverviewAlerts()
+            : source === undefined || readOverviewAlertRules === undefined
+              ? null
+              : evaluateWorkbenchOverviewAlerts(
+                  readOverviewAlertRules(),
+                  summarizeWorkbenchOverview(source()),
+                  Date.now(),
+                );
         return { status: 200, results, applied: lsn() };
       });
       host.add('PUT', '/workbench/overview/alerts', (_params, ctx) => {

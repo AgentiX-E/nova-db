@@ -14,6 +14,10 @@ import {
   WORKBENCH_OVERVIEW_ALERT_RULES_SCHEMA,
   WorkbenchOverviewAlertStore,
 } from '../src/http/workbench-overview-alerts.ts';
+import {
+  WORKBENCH_OVERVIEW_ALERT_STATE_FILE,
+  WORKBENCH_OVERVIEW_ALERT_STATE_SCHEMA,
+} from '../src/http/workbench-overview-alert-state.ts';
 
 const RULES: readonly WorkbenchOverviewAlertRule[] = parseWorkbenchOverviewAlertRules({
   rules: [
@@ -246,6 +250,205 @@ test('workbench overview alerts route evaluates, persists and survives a server 
       assert.equal(cleared.results.firing, 0);
     } finally {
       await second.server.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function startWorkbenchServer(dir: string, sampleIntervalMs = 0) {
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+    ...(sampleIntervalMs === 0
+      ? {}
+      : { workbench: { overview: { sampleIntervalMs, maxSamples: 16, persistence: true } } }),
+  });
+  const server = createNovaServer(config);
+  const listen = await server.listen();
+  return { server, base: `http://${listen.host}:${listen.port}` };
+}
+
+async function putRules(base: string, rules: unknown[]): Promise<Response> {
+  return await fetch(`${base}/workbench/overview/alerts`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ rules }),
+  });
+}
+
+type AlertReportBody = {
+  results: {
+    rules: number;
+    firing: number;
+    pending: number;
+    alerts: {
+      id: string;
+      state: string;
+      since: number | null;
+      firing: boolean;
+      for: number;
+    }[];
+    history: { at: number; ruleId: string; from: string; to: string; value: number }[];
+  };
+};
+
+test('workbench overview alerts honor sustained duration, persist transitions and sample in background', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-alert-lifecycle-http-'));
+  try {
+    const first = await startWorkbenchServer(dir);
+    try {
+      const put = await putRules(first.base, [
+        {
+          id: 'slow',
+          metric: 'requests.total',
+          comparator: 'gte',
+          threshold: 0,
+          for: 60,
+        },
+      ]);
+      assert.equal(put.status, 200);
+
+      const initialResponse = await fetch(`${first.base}/workbench/overview/alerts`);
+      const initial = (await initialResponse.json()) as AlertReportBody;
+      assert.equal(initial.results.rules, 1);
+      assert.equal(initial.results.firing, 0);
+      assert.equal(initial.results.pending, 1);
+      assert.equal(initial.results.alerts[0]?.state, 'pending');
+      assert.equal(initial.results.alerts[0]?.firing, false);
+      assert.equal(initial.results.alerts[0]?.for, 60);
+      assert.equal(typeof initial.results.alerts[0]?.since, 'number');
+      assert.deepEqual(
+        initial.results.history.map((entry) => [entry.ruleId, entry.from, entry.to]),
+        [['slow', 'inactive', 'pending']],
+      );
+
+      let fired: AlertReportBody | null = null;
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        await delay(20);
+        const response = await fetch(`${first.base}/workbench/overview/alerts`);
+        const body = (await response.json()) as AlertReportBody;
+        if (body.results.firing === 1) {
+          fired = body;
+          break;
+        }
+      }
+      assert.ok(fired !== null, 'expected the sustained alert to fire');
+      assert.equal(fired.results.pending, 0);
+      assert.equal(fired.results.alerts[0]?.state, 'firing');
+      assert.equal(fired.results.alerts[0]?.since !== null, true);
+      assert.deepEqual(
+        fired.results.history.map((entry) => [entry.ruleId, entry.from, entry.to]),
+        [
+          ['slow', 'inactive', 'pending'],
+          ['slow', 'pending', 'firing'],
+        ],
+      );
+
+      const statePath = join(dir, WORKBENCH_OVERVIEW_ALERT_STATE_FILE);
+      assert.equal(existsSync(statePath), true);
+      const persisted = JSON.parse(readFileSync(statePath, 'utf8')) as {
+        schema: number;
+        rules: { id: string; state: string; since: number; condition: string }[];
+        history: unknown[];
+      };
+      assert.equal(persisted.schema, WORKBENCH_OVERVIEW_ALERT_STATE_SCHEMA);
+      assert.equal(persisted.rules[0]?.id, 'slow');
+      assert.equal(persisted.rules[0]?.state, 'firing');
+      assert.equal(persisted.rules[0]?.condition, 'requests.total|gte|0|60');
+      assert.equal(persisted.history.length, 2);
+    } finally {
+      await first.server.close();
+    }
+
+    const second = await startWorkbenchServer(dir);
+    try {
+      const restoredResponse = await fetch(`${second.base}/workbench/overview/alerts`);
+      const restored = (await restoredResponse.json()) as AlertReportBody;
+      assert.equal(restored.results.firing, 1);
+      assert.equal(restored.results.alerts[0]?.state, 'firing');
+      assert.equal(
+        restored.results.history.length,
+        2,
+      );
+      const restoredSince = restored.results.alerts[0]?.since;
+
+      const changed = await putRules(second.base, [
+        {
+          id: 'slow',
+          metric: 'requests.total',
+          comparator: 'gte',
+          threshold: 0,
+          for: 10,
+        },
+      ]);
+      assert.equal(changed.status, 200);
+      const afterChangeResponse = await fetch(`${second.base}/workbench/overview/alerts`);
+      const afterChange = (await afterChangeResponse.json()) as AlertReportBody;
+      assert.equal(afterChange.results.pending, 1);
+      assert.equal(afterChange.results.firing, 0);
+      assert.equal(afterChange.results.alerts[0]?.state, 'pending');
+      assert.notEqual(afterChange.results.alerts[0]?.since, restoredSince);
+
+      const cleared = await putRules(second.base, []);
+      assert.equal(cleared.status, 200);
+      const clearedResponse = await fetch(`${second.base}/workbench/overview/alerts`);
+      const clearedBody = (await clearedResponse.json()) as AlertReportBody;
+      assert.equal(clearedBody.results.rules, 0);
+      assert.equal(clearedBody.results.pending, 0);
+      assert.equal(clearedBody.results.history.length, 3);
+    } finally {
+      await second.server.close();
+    }
+
+    const sampledDir = mkdtempSync(join(tmpdir(), 'novadb-alert-sampled-http-'));
+    try {
+      const sampled = await startWorkbenchServer(sampledDir, 20);
+      try {
+        const put = await putRules(sampled.base, [
+          {
+            id: 'fast',
+            metric: 'requests.total',
+            comparator: 'gte',
+            threshold: 0,
+          },
+        ]);
+        assert.equal(put.status, 200);
+        const statePath = join(sampledDir, WORKBENCH_OVERVIEW_ALERT_STATE_FILE);
+        let backgroundFired = false;
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline) {
+          await delay(25);
+          if (!existsSync(statePath)) continue;
+          try {
+            const document = JSON.parse(readFileSync(statePath, 'utf8')) as {
+              rules: { id: string; state: string }[];
+            };
+            if (document.rules.some((entry) => entry.id === 'fast' && entry.state === 'firing')) {
+              backgroundFired = true;
+              break;
+            }
+          } catch {
+            // The atomic rename can be observed between reads; retry until the deadline.
+          }
+        }
+        assert.equal(backgroundFired, true);
+        const response = await fetch(`${sampled.base}/workbench/overview/alerts`);
+        const body = (await response.json()) as AlertReportBody;
+        assert.equal(body.results.firing, 1);
+        assert.equal(body.results.alerts[0]?.state, 'firing');
+      } finally {
+        await sampled.server.close();
+      }
+    } finally {
+      rmSync(sampledDir, { recursive: true, force: true });
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -292,6 +292,10 @@ import {
   WorkbenchOverviewAlertStore,
 } from './workbench-overview-alerts.ts';
 import {
+  WORKBENCH_OVERVIEW_ALERT_STATE_FILE,
+  WorkbenchOverviewAlertStateStore,
+} from './workbench-overview-alert-state.ts';
+import {
   CLUSTER_REPLICATION_METRICS_QUERY_KEYS,
   collectClusterReplicationMetrics,
   formatClusterReplicationMetricsPrometheus,
@@ -364,6 +368,7 @@ import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-pl
 import {
   createWorkbenchGateway,
   summarizeWorkbenchOverview,
+  WorkbenchOverviewAlertTracker,
   type WorkbenchAssetLoader,
   type WorkbenchExtensionLifecycleAction,
   type WorkbenchExtensionLifecycleControl,
@@ -3467,16 +3472,36 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const overviewAlertStore = new WorkbenchOverviewAlertStore({
     filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_RULES_FILE),
   });
+  const overviewAlertStateStore = new WorkbenchOverviewAlertStateStore({
+    filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_STATE_FILE),
+  });
   const recordOverviewRead = (): GlobalMetricsSnapshot => {
     const snapshot = collectMetricsSnapshot();
     overviewHistory.record(summarizeWorkbenchOverview(snapshot));
     return snapshot;
   };
+  const restoredOverviewAlertState = overviewAlertStateStore.load();
+  const overviewAlertTracker = new WorkbenchOverviewAlertTracker(
+    restoredOverviewAlertState ?? undefined,
+  );
+  const persistOverviewAlertState = (): void => {
+    overviewAlertStateStore.save(overviewAlertTracker.exportState());
+  };
+  const evaluateOverviewAlerts = () => {
+    const report = overviewAlertTracker.evaluate(
+      overviewAlertStore.list(),
+      summarizeWorkbenchOverview(recordOverviewRead()),
+      Date.now(),
+    );
+    persistOverviewAlertState();
+    return report;
+  };
   let overviewSampler: WorkbenchOverviewSampler | null = null;
   if (config.extensions.workbench && config.workbench.overview.sampleIntervalMs > 0) {
     overviewSampler = new WorkbenchOverviewSampler({
       sample: () => {
-        recordOverviewRead();
+        if (overviewAlertStore.size > 0) evaluateOverviewAlerts();
+        else recordOverviewRead();
       },
       intervalMs: config.workbench.overview.sampleIntervalMs,
     });
@@ -3489,9 +3514,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           dataDir: config.dataDir,
           overview: recordOverviewRead,
           overviewHistory: (query) => overviewHistory.query(query),
-          overviewAlertRules: () => overviewAlertStore.list(),
+          evaluateOverviewAlerts,
           saveOverviewAlertRules: (rules) => {
             overviewAlertStore.replace(rules);
+            overviewAlertTracker.reconcile(rules);
+            persistOverviewAlertState();
           },
           clusterOverview: () =>
             collectWorkbenchClusterOverview({

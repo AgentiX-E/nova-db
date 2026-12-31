@@ -1338,13 +1338,18 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     await page.waitForSelector('#overview-alerts-status[data-state="ready"]');
     assert.equal(
       await page.locator('#overview-alerts-status').textContent(),
-      'Overview alerts loaded: 0 of 0 rule(s) firing.',
+      'Overview alerts loaded: 0 of 0 rule(s) firing, 0 pending, 0 transition(s) recorded.',
+    );
+    assert.equal(
+      await page.locator('#overview-alert-history-rows tr').textContent(),
+      'No alert transitions recorded yet.',
     );
     await page.fill('#overview-alert-id', 'demo-errors');
     await page.selectOption('#overview-alert-metric', 'requests.total');
     await page.selectOption('#overview-alert-comparator', 'gte');
     await page.fill('#overview-alert-threshold', '0');
     await page.selectOption('#overview-alert-severity', 'critical');
+    await page.fill('#overview-alert-for', '0');
     await page.click('#overview-alert-form button[type="submit"]');
     await page.waitForFunction(() => {
       const node = (
@@ -1354,7 +1359,7 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     });
     assert.equal(
       await page.locator('#overview-alerts-status').textContent(),
-      'Overview alerts loaded: 1 of 1 rule(s) firing.',
+      'Overview alerts loaded: 1 of 1 rule(s) firing, 0 pending, 1 transition(s) recorded.',
     );
     assert.equal(await page.locator('#overview-alert-rows tr').count(), 1);
     assert.equal(await page.locator('#overview-alert-rows tr[data-alert-state="firing"]').count(), 1);
@@ -1364,11 +1369,58 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     assert.match(alertRow, /gte 0/);
     assert.match(alertRow, /critical/);
     assert.match(alertRow, /Firing/);
+    assert.equal(await page.locator('#overview-alert-history-rows tr').count(), 1);
+    const transitionRow = (await page.locator('#overview-alert-history-rows tr').textContent()) ?? '';
+    assert.match(transitionRow, /demo-errors/);
+    assert.match(transitionRow, /inactive -> firing/);
     assert.equal(
       await page.locator('#overview-alert-rows button[data-overview-alert-remove="demo-errors"]').count(),
       1,
     );
     await page.click('#overview-alert-rows button[data-overview-alert-remove="demo-errors"]');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-alerts-status');
+      return node !== null && (node.textContent ?? '').includes('0 of 0 rule');
+    });
+    assert.equal(await page.locator('#overview-alert-rows tr').count(), 0);
+
+    await page.fill('#overview-alert-id', 'slow-errors');
+    await page.selectOption('#overview-alert-metric', 'requests.total');
+    await page.selectOption('#overview-alert-comparator', 'gte');
+    await page.fill('#overview-alert-threshold', '0');
+    await page.fill('#overview-alert-for', '40');
+    await page.click('#overview-alert-form button[type="submit"]');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-alerts-status');
+      return node !== null && (node.textContent ?? '').includes('1 pending');
+    });
+    assert.equal(
+      await page.locator('#overview-alerts-status').textContent(),
+      'Overview alerts loaded: 0 of 1 rule(s) firing, 1 pending, 2 transition(s) recorded.',
+    );
+    assert.equal(await page.locator('#overview-alert-rows tr[data-alert-state="pending"]').count(), 1);
+    assert.match((await page.locator('#overview-alert-rows tr').textContent()) ?? '', /Pending/);
+    await page.waitForTimeout(80);
+    await page.click('#overview-alerts-refresh');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-alerts-status');
+      return node !== null && (node.textContent ?? '').includes('1 of 1 rule(s) firing, 0 pending');
+    });
+    assert.equal(
+      await page.locator('#overview-alerts-status').textContent(),
+      'Overview alerts loaded: 1 of 1 rule(s) firing, 0 pending, 3 transition(s) recorded.',
+    );
+    assert.equal(await page.locator('#overview-alert-rows tr[data-alert-state="firing"]').count(), 1);
+    const latestTransition = (await page.locator('#overview-alert-history-rows tr').first().textContent()) ?? '';
+    assert.match(latestTransition, /slow-errors/);
+    assert.match(latestTransition, /pending -> firing/);
+    await page.click('#overview-alert-rows button[data-overview-alert-remove="slow-errors"]');
     await page.waitForFunction(() => {
       const node = (
         globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }

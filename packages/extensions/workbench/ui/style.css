@@ -765,3 +765,8 @@ th[data-column] {
 .overview-alerts tr[data-alert-state="ok"] td[data-alert-cell="state"] {
   color: #1a7f37;
 }
+
+.overview-alerts tr[data-alert-state="pending"] td[data-alert-cell="state"] {
+  color: #9a6700;
+  font-weight: 600;
+}

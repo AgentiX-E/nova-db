@@ -76,7 +76,7 @@
         </div>
         <div class="overview-alerts" aria-labelledby="overview-alerts-heading">
           <h3 id="overview-alerts-heading">Overview alerts</h3>
-          <p class="lede">Threshold rules are evaluated against the latest overview and stored on this node. Add or remove a rule to change what fires.</p>
+          <p class="lede">Threshold rules are evaluated against the latest overview and stored on this node. A rule with a sustained duration stays pending until its condition holds for that long, then fires; transitions are recorded below.</p>
           <button id="overview-alerts-refresh" type="button">Refresh overview alerts</button>
           <p id="overview-alerts-status" role="status" aria-live="polite" data-state="idle">Overview alerts not loaded.</p>
           <div id="overview-alerts-error" role="alert" hidden></div>
@@ -114,6 +114,10 @@
               <input id="overview-alert-threshold" name="threshold" type="number" min="0" step="1" value="0" required>
             </div>
             <div class="field">
+              <label for="overview-alert-for">For (ms)</label>
+              <input id="overview-alert-for" name="for" type="number" min="0" max="86400000" step="1" value="0" required>
+            </div>
+            <div class="field">
               <label for="overview-alert-severity">Severity</label>
               <select id="overview-alert-severity" name="severity">
                 <option value="warning">warning</option>
@@ -130,6 +134,7 @@
                   <th scope="col">Rule</th>
                   <th scope="col">Metric</th>
                   <th scope="col">Condition</th>
+                  <th scope="col">For</th>
                   <th scope="col">Severity</th>
                   <th scope="col">Value</th>
                   <th scope="col">State</th>
@@ -137,6 +142,21 @@
                 </tr>
               </thead>
               <tbody id="overview-alert-rows"></tbody>
+            </table>
+          </div>
+          <div class="table-scroll" tabindex="0">
+            <table>
+              <caption>Recent alert transitions</caption>
+              <thead>
+                <tr>
+                  <th scope="col">At</th>
+                  <th scope="col">Rule</th>
+                  <th scope="col">Transition</th>
+                  <th scope="col">Value</th>
+                  <th scope="col">Severity</th>
+                </tr>
+              </thead>
+              <tbody id="overview-alert-history-rows"></tbody>
             </table>
           </div>
         </div>
