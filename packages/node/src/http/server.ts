@@ -306,6 +306,10 @@ import {
   type WorkbenchOverviewAlertNotifyInput,
 } from './workbench-overview-alert-outbox.ts';
 import {
+  WorkbenchOverviewAlertScheduler,
+  parseWorkbenchOverviewAlertDeliveryIntervalMs,
+} from './workbench-overview-alert-scheduler.ts';
+import {
   CLUSTER_REPLICATION_METRICS_QUERY_KEYS,
   collectClusterReplicationMetrics,
   formatClusterReplicationMetricsPrometheus,
@@ -1385,9 +1389,17 @@ export interface NovaServerOptions {
    * retries, exponential backoff, dead-letter replay and optional per-receiver
    * bearer token or HMAC-SHA256 signing. Inhibitions suppress firing events
    * while a source rule is firing, and receivers with a repeat interval
-   * re-notify sustained firing rules.
+   * re-notify sustained firing rules. Receivers may request a `slack`
+   * delivery format for chat-compatible `{ text }` payloads and a retry jitter
+   * ceiling to spread retry bursts.
    */
   readonly overviewAlertNotify?: WorkbenchOverviewAlertNotifyInput;
+  /**
+   * Optional interval in milliseconds for a background delivery scheduler
+   * that flushes due alert batches, repeats and retries without waiting for an
+   * overview read. Requires `overviewAlertNotify`; an integer in 10..3600000.
+   */
+  readonly overviewAlertDeliveryIntervalMs?: number;
   /** Optional tuning for the monitor metrics-index snapshot store. */
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
@@ -1636,6 +1648,19 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const snapshotRunLedger = parseSnapshotScheduleRunLedgerOptions(
     options.snapshotScheduleRunLedger,
   );
+  const overviewAlertDeliveryIntervalMs =
+    options.overviewAlertDeliveryIntervalMs === undefined
+      ? null
+      : parseWorkbenchOverviewAlertDeliveryIntervalMs(options.overviewAlertDeliveryIntervalMs);
+  if (
+    overviewAlertDeliveryIntervalMs !== null &&
+    options.overviewAlertNotify === undefined
+  ) {
+    throw new ConfigError(
+      'overviewAlertDeliveryIntervalMs',
+      'requires overviewAlertNotify to be configured',
+    );
+  }
   const scheduleRunLeaseDirectory = join(config.dataDir, SNAPSHOT_SCHEDULE_RUN_LEASE_DIRECTORY);
   const storageFleetReplication = parseStorageFleetReplicationOptions(
     options.storageFleetReplication,
@@ -3560,6 +3585,15 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       },
     });
   };
+  let overviewAlertScheduler: WorkbenchOverviewAlertScheduler | null = null;
+  if (overviewAlertNotify !== null && overviewAlertDeliveryIntervalMs !== null) {
+    const notify = overviewAlertNotify;
+    overviewAlertScheduler = new WorkbenchOverviewAlertScheduler({
+      intervalMs: overviewAlertDeliveryIntervalMs,
+      tick: () => flushOverviewAlertOutbox(notify),
+    });
+    overviewAlertScheduler.start();
+  }
   const evaluateOverviewAlerts = () => {
     const now = Date.now();
     const rules = overviewAlertStore.list();
@@ -8004,6 +8038,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       if (snapshotSchedulerTimer !== null) clearInterval(snapshotSchedulerTimer);
       if (approvalOutboxTimer !== null) clearInterval(approvalOutboxTimer);
       overviewSampler?.stop();
+      overviewAlertScheduler?.stop();
       fleetReplicator?.dispose();
       clusterReplicationSync?.dispose();
       clusterReplicationDirectory?.dispose();

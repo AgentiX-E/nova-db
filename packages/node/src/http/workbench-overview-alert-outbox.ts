@@ -11,11 +11,17 @@
  * explicitly; successful deliveries become `delivered`.
  *
  * Receivers carry their own URL, optional credentials, timeout, attempt budget,
- * base delay and repeat interval. Entries remember their receiver name so a
- * restored ledger keeps routing after a restart; deliveries whose receiver is
- * no longer configured keep retrying with an explanatory error until they are
- * dead-lettered. Routes, inhibitions and repeat decisions are made by the
- * composition root from the pure routing helpers.
+ * base delay, retry jitter ceiling, delivery format and repeat interval.
+ * Entries remember their receiver name so a restored ledger keeps routing
+ * after a restart; deliveries whose receiver is no longer configured keep
+ * retrying with an explanatory error until they are dead-lettered. Routes,
+ * inhibitions and repeat decisions are made by the composition root from the
+ * pure routing helpers. Retry delays grow exponentially with a deterministic
+ * jitter offset derived from the delivery id and attempt number, so replicas
+ * sharing one receiver spread their retry bursts without making schedules
+ * unpredictable. Receivers with format `slack` receive a `{ text }` chat
+ * message rendered once when the entry is created; every other receiver keeps
+ * the canonical JSON payload.
  *
  * Grouped targets buffer alerts per group key (receiver plus selected label
  * values): a new group waits `groupWaitMs`, later alerts wait at least
@@ -43,6 +49,8 @@ import { dirname } from 'node:path';
 import {
   DEFAULT_WORKBENCH_OVERVIEW_ALERT_GROUPING,
   DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER,
+  DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMAT,
+  DEFAULT_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS,
   MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_ALERTS,
   MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_INTERVAL_MS,
   MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_WAIT_MS,
@@ -52,6 +60,7 @@ import {
   MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVER_NAME_LENGTH,
   MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVERS,
   MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS,
+  MAX_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS,
   MAX_WORKBENCH_OVERVIEW_ALERT_ROUTE_DEPTH,
   MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES,
   WORKBENCH_OVERVIEW_ALERT_COMPARATORS,
@@ -59,16 +68,21 @@ import {
   WORKBENCH_OVERVIEW_ALERT_INHIBITION_EQUAL_LABELS,
   WORKBENCH_OVERVIEW_ALERT_METRICS,
   WORKBENCH_OVERVIEW_ALERT_NOTIFICATION_EVENTS,
+  WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMATS,
   WORKBENCH_OVERVIEW_ALERT_SEVERITIES,
   buildWorkbenchOverviewAlertGroupBatch,
+  formatWorkbenchOverviewAlertSlackBatch,
+  formatWorkbenchOverviewAlertSlackNotification,
   isWorkbenchOverviewAlertGroupByLabel,
   isWorkbenchOverviewAlertId,
   isWorkbenchOverviewAlertInhibitionEqualLabel,
   isWorkbenchOverviewAlertMatcher,
+  isWorkbenchOverviewAlertReceiverFormat,
   isWorkbenchOverviewAlertReceiverName,
   workbenchOverviewAlertGroupKey,
   workbenchOverviewAlertGroupLabels,
   workbenchOverviewAlertLabels,
+  workbenchOverviewAlertRetryDelayMs,
   type WorkbenchOverviewAlertDeliveryTarget,
   type WorkbenchOverviewAlertGroupByLabel,
   type WorkbenchOverviewAlertGroupingSettings,
@@ -77,6 +91,7 @@ import {
   type WorkbenchOverviewAlertMatcher,
   type WorkbenchOverviewAlertNotification,
   type WorkbenchOverviewAlertNotificationEvent,
+  type WorkbenchOverviewAlertReceiverFormat,
   type WorkbenchOverviewAlertRoute,
   type WorkbenchOverviewAlertSeverity,
 } from '@agentix-e/novadb-extension-workbench';
@@ -235,6 +250,8 @@ const NOTIFY_KEYS: ReadonlySet<string> = new Set([
   'timeoutMs',
   'maxAttempts',
   'baseDelayMs',
+  'retryJitterMs',
+  'format',
   'groupBy',
   'groupWaitMs',
   'groupIntervalMs',
@@ -257,7 +274,9 @@ const RECEIVER_KEYS: ReadonlySet<string> = new Set([
   'timeoutMs',
   'maxAttempts',
   'baseDelayMs',
+  'retryJitterMs',
   'repeatIntervalMs',
+  'format',
 ]);
 const ROUTE_KEYS: ReadonlySet<string> = new Set([
   'receiver',
@@ -301,6 +320,8 @@ export interface WorkbenchOverviewAlertWebhookOptions {
   readonly timeoutMs?: number;
   readonly maxAttempts?: number;
   readonly baseDelayMs?: number;
+  readonly retryJitterMs?: number;
+  readonly format?: WorkbenchOverviewAlertReceiverFormat;
   readonly groupBy?: readonly WorkbenchOverviewAlertGroupByLabel[];
   readonly groupWaitMs?: number;
   readonly groupIntervalMs?: number;
@@ -316,6 +337,8 @@ export interface WorkbenchOverviewAlertReceiverOptions {
   readonly timeoutMs?: number;
   readonly maxAttempts?: number;
   readonly baseDelayMs?: number;
+  readonly retryJitterMs?: number;
+  readonly format?: WorkbenchOverviewAlertReceiverFormat;
   readonly repeatIntervalMs?: number;
 }
 
@@ -379,6 +402,8 @@ export interface WorkbenchOverviewAlertReceiver {
   readonly timeoutMs: number;
   readonly maxAttempts: number;
   readonly baseDelayMs: number;
+  readonly retryJitterMs: number;
+  readonly format: WorkbenchOverviewAlertReceiverFormat;
   readonly repeatIntervalMs: number;
 }
 
@@ -615,6 +640,20 @@ function parseRootGrouping(
   });
 }
 
+function parseReceiverFormat(
+  value: unknown,
+  path: string,
+): WorkbenchOverviewAlertReceiverFormat {
+  if (value === undefined) return DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMAT;
+  if (!isWorkbenchOverviewAlertReceiverFormat(value)) {
+    throw new ConfigError(
+      path,
+      `must be one of ${WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMATS.join(', ')}`,
+    );
+  }
+  return value;
+}
+
 function parseReceiver(value: unknown, index: number): WorkbenchOverviewAlertReceiver {
   const base = `overviewAlertNotify.receivers[${index}]`;
   if (!isPlainObject(value)) {
@@ -658,6 +697,14 @@ function parseReceiver(value: unknown, index: number): WorkbenchOverviewAlertRec
       MIN_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
       MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
     ),
+    retryJitterMs: parseBoundedInteger(
+      value['retryJitterMs'],
+      `${base}.retryJitterMs`,
+      DEFAULT_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS,
+      0,
+      MAX_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS,
+    ),
+    format: parseReceiverFormat(value['format'], `${base}.format`),
     repeatIntervalMs: parseBoundedInteger(
       value['repeatIntervalMs'],
       `${base}.repeatIntervalMs`,
@@ -1071,6 +1118,14 @@ export function parseWorkbenchOverviewAlertNotifyOptions(
       MIN_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
       MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
     ),
+    retryJitterMs: parseBoundedInteger(
+      value['retryJitterMs'],
+      'overviewAlertNotify.retryJitterMs',
+      DEFAULT_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS,
+      0,
+      MAX_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS,
+    ),
+    format: parseReceiverFormat(value['format'], 'overviewAlertNotify.format'),
     repeatIntervalMs: 0,
   });
   return Object.freeze({
@@ -1553,6 +1608,10 @@ export class WorkbenchOverviewAlertOutbox {
   ): WorkbenchOverviewAlertDeliveryEntry {
     this.#sequence += 1;
     const deliveryId = `d${this.#sequence}`;
+    const body =
+      receiver.format === 'slack'
+        ? JSON.stringify({ text: formatWorkbenchOverviewAlertSlackNotification(notification) })
+        : JSON.stringify({ deliveryId, ...notification });
     return Object.freeze({
       deliveryId,
       ruleId: notification.ruleId,
@@ -1560,7 +1619,7 @@ export class WorkbenchOverviewAlertOutbox {
       state: suppressedBy === null ? 'pending' : 'suppressed',
       attempts: 0,
       maxAttempts: receiver.maxAttempts,
-      body: JSON.stringify({ deliveryId, ...notification }),
+      body,
       createdAt: at,
       nextAttemptAt: suppressedBy === null ? at : null,
       lastAttemptAt: null,
@@ -1589,6 +1648,10 @@ export class WorkbenchOverviewAlertOutbox {
       alerts,
       at,
     );
+    const body =
+      receiver.format === 'slack'
+        ? JSON.stringify({ text: formatWorkbenchOverviewAlertSlackBatch(batch) })
+        : JSON.stringify({ deliveryId, ...batch });
     return Object.freeze({
       deliveryId,
       ruleId: null,
@@ -1596,7 +1659,7 @@ export class WorkbenchOverviewAlertOutbox {
       state: 'pending',
       attempts: 0,
       maxAttempts: receiver.maxAttempts,
-      body: JSON.stringify({ deliveryId, ...batch }),
+      body,
       createdAt: at,
       nextAttemptAt: at,
       lastAttemptAt: null,
@@ -1964,14 +2027,19 @@ export class WorkbenchOverviewAlertOutbox {
         });
       } else {
         const receiver = this.#receivers.get(entry.receiver);
-        const baseDelayMs =
-          receiver === undefined
-            ? DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS
-            : receiver.baseDelayMs;
-        const delay = Math.min(
-          baseDelayMs * 2 ** (attempts - 1),
-          MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_RETRY_DELAY_MS,
-        );
+        const delay = workbenchOverviewAlertRetryDelayMs({
+          attempts,
+          baseDelayMs:
+            receiver === undefined
+              ? DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS
+              : receiver.baseDelayMs,
+          maxDelayMs: MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_RETRY_DELAY_MS,
+          jitterMs:
+            receiver === undefined
+              ? DEFAULT_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS
+              : receiver.retryJitterMs,
+          key: `${entry.deliveryId}:${attempts}`,
+        });
         updated = Object.freeze({
           ...entry,
           state: 'pending',
