@@ -45,6 +45,7 @@ test('receiver formats are a closed set defaulting to json', () => {
     'slack',
     'pagerduty',
     'opsgenie',
+    'email',
   ]);
   assert.equal(Object.isFrozen(WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMATS), true);
   assert.equal(DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMAT, 'json');
@@ -52,7 +53,8 @@ test('receiver formats are a closed set defaulting to json', () => {
   assert.equal(isWorkbenchOverviewAlertReceiverFormat('slack'), true);
   assert.equal(isWorkbenchOverviewAlertReceiverFormat('pagerduty'), true);
   assert.equal(isWorkbenchOverviewAlertReceiverFormat('opsgenie'), true);
-  for (const candidate of ['email', 'SLACK', 'PagerDuty', '', null, undefined, 5, {}]) {
+  assert.equal(isWorkbenchOverviewAlertReceiverFormat('email'), true);
+  for (const candidate of ['teams', 'SLACK', 'PagerDuty', '', null, undefined, 5, {}]) {
     assert.equal(isWorkbenchOverviewAlertReceiverFormat(candidate), false, String(candidate));
   }
 });

@@ -1401,8 +1401,10 @@ export interface NovaServerOptions {
    * bearer token or HMAC-SHA256 signing. Inhibitions suppress firing events
    * while a source rule is firing, and receivers with a repeat interval
    * re-notify sustained firing rules. Receivers may request a `slack`
-   * delivery format for chat-compatible `{ text }` payloads and a retry jitter
-   * ceiling to spread retry bursts.
+   * delivery format for chat-compatible `{ text }` payloads, `pagerduty` or
+   * `opsgenie` on-call formats keyed by the receiver token, or `email` for
+   * plain-text SMTP mail configured through the receiver `email` object, and
+   * a retry jitter ceiling to spread retry bursts.
    */
   readonly overviewAlertNotify?: WorkbenchOverviewAlertNotifyInput;
   /**

@@ -2049,7 +2049,7 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
     );
     assert.deepEqual(
       await page.locator('#overview-receiver-format option').allTextContents(),
-      ['json', 'slack', 'pagerduty', 'opsgenie'],
+      ['json', 'slack', 'pagerduty', 'opsgenie', 'email'],
     );
     await page.fill('#overview-receiver-name', 'pager');
     await page.fill('#overview-receiver-url', webhookUrl);
@@ -2072,9 +2072,52 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
     const receiversText = (await page.locator('.overview-alert-receivers').textContent()) ?? '';
     assert.equal(receiversText.includes('ui-bearer-token'), false);
     assert.equal(receiversText.includes('ui-hmac-secret'), false);
+    await page.fill('#overview-receiver-name', 'mailer');
+    await page.selectOption('#overview-receiver-format', 'email');
+    const toggled = await page.evaluate(() => {
+      const web = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { hidden: boolean } | null } }
+      ).document.querySelector('#overview-receiver-web-fields');
+      const email = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { hidden: boolean } | null } }
+      ).document.querySelector('#overview-receiver-email-fields');
+      return [web?.hidden ?? null, email?.hidden ?? null];
+    });
+    assert.deepEqual(toggled, [true, false]);
+    await page.fill('#overview-receiver-email-host', '127.0.0.1');
+    await page.fill('#overview-receiver-email-port', '2525');
+    await page.selectOption('#overview-receiver-email-security', 'none');
+    await page.fill('#overview-receiver-email-from', 'nova@example.test');
+    await page.fill('#overview-receiver-email-to', 'ops@example.test');
+    await page.fill('#overview-receiver-email-username', 'mailer');
+    await page.fill('#overview-receiver-email-password', 'ui-smtp-secret');
+    await page.fill('#overview-receiver-email-subject-prefix', '[NovaDB] ');
+    await page.fill('#overview-receiver-email-helo', 'novadb.example.test');
+    await page.click('#overview-receiver-form button[type="submit"]');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receivers-status');
+      return node !== null && (node.textContent ?? '').includes('3 receiver(s)');
+    });
+    const mailerRow = (await page.locator('#overview-receiver-rows tr[data-receiver-name="mailer"]').textContent()) ?? '';
+    assert.match(mailerRow, /mailer/);
+    assert.match(mailerRow, /smtp:\/\/127\.0\.0\.1:2525/);
+    assert.match(mailerRow, /email/);
+    assert.match(mailerRow, /SMTP auth/);
+    const emailPanelText = (await page.locator('.overview-alert-receivers').textContent()) ?? '';
+    assert.equal(emailPanelText.includes('ui-smtp-secret'), false);
+    assert.equal(emailPanelText.includes('ops@example.test'), false);
+    await page.click('#overview-receiver-rows button[data-overview-receiver-remove="mailer"]');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receivers-status');
+      return node !== null && (node.textContent ?? '').includes('2 receiver(s)');
+    });
     await page.fill('#overview-receiver-name', 'oncall');
-    await page.fill('#overview-receiver-url', webhookUrl);
     await page.selectOption('#overview-receiver-format', 'pagerduty');
+    await page.fill('#overview-receiver-url', webhookUrl);
     await page.fill('#overview-receiver-token', 'ui-routing-key');
     await page.click('#overview-receiver-form button[type="submit"]');
     await page.waitForFunction(() => {

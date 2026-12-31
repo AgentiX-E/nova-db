@@ -170,7 +170,7 @@
           </div>
           <div class="overview-alert-receivers" aria-labelledby="overview-alert-receivers-heading">
             <h4 id="overview-alert-receivers-heading">Alert receivers</h4>
-            <p class="lede">Configured notification receivers with secrets exposed only as authentication and signing flags. Endpoints omit credentials, query strings and fragments, and counts summarize the route tree, inhibitions and root grouping. Formats are json, slack, pagerduty and opsgenie; pagerduty receivers use the token as routing key and opsgenie receivers use it as GenieKey. Adding, replacing or removing a receiver takes effect for the next delivery and persists under the data directory; receivers still referenced by the static route tree cannot be removed.</p>
+            <p class="lede">Configured notification receivers with secrets exposed only as authentication and signing flags. Endpoints omit credentials, query strings and fragments, and counts summarize the route tree, inhibitions and root grouping. Formats are json, slack, pagerduty, opsgenie and email; pagerduty receivers use the token as routing key and opsgenie receivers use it as GenieKey, while email receivers deliver plain-text SMTP mail from the configured host, security mode, sender and recipients. Adding, replacing or removing a receiver takes effect for the next delivery and persists under the data directory; receivers still referenced by the static route tree cannot be removed.</p>
             <button id="overview-receivers-refresh" type="button">Refresh alert receivers</button>
             <p id="overview-receivers-status" role="status" aria-live="polite" data-state="idle">Alert receivers not loaded.</p>
             <div id="overview-receivers-error" role="alert" hidden></div>
@@ -202,25 +202,74 @@
                 <input id="overview-receiver-name" name="name" type="text" placeholder="pager" required>
               </div>
               <div class="field">
-                <label for="overview-receiver-url">Endpoint URL</label>
-                <input id="overview-receiver-url" name="url" type="url" placeholder="https://hooks.example.test/alerts" required>
-              </div>
-              <div class="field">
                 <label for="overview-receiver-format">Format</label>
                 <select id="overview-receiver-format" name="format">
                   <option value="json">json</option>
                   <option value="slack">slack</option>
                   <option value="pagerduty">pagerduty</option>
                   <option value="opsgenie">opsgenie</option>
+                  <option value="email">email</option>
                 </select>
               </div>
-              <div class="field">
-                <label for="overview-receiver-token">Token (optional; routing key for pagerduty, GenieKey for opsgenie)</label>
-                <input id="overview-receiver-token" name="token" type="password" autocomplete="off">
+              <div id="overview-receiver-web-fields" class="field-group">
+                <div class="field">
+                  <label for="overview-receiver-url">Endpoint URL</label>
+                  <input id="overview-receiver-url" name="url" type="url" placeholder="https://hooks.example.test/alerts" required>
+                </div>
+                <div class="field">
+                  <label for="overview-receiver-token">Token (optional; routing key for pagerduty, GenieKey for opsgenie)</label>
+                  <input id="overview-receiver-token" name="token" type="password" autocomplete="off">
+                </div>
+                <div class="field">
+                  <label for="overview-receiver-secret">HMAC secret (optional)</label>
+                  <input id="overview-receiver-secret" name="secret" type="password" autocomplete="off">
+                </div>
               </div>
-              <div class="field">
-                <label for="overview-receiver-secret">HMAC secret (optional)</label>
-                <input id="overview-receiver-secret" name="secret" type="password" autocomplete="off">
+              <div id="overview-receiver-email-fields" class="field-group" hidden>
+                <div class="field">
+                  <label for="overview-receiver-email-host">SMTP host</label>
+                  <input id="overview-receiver-email-host" name="emailHost" type="text" placeholder="mail.example.test" autocomplete="off">
+                </div>
+                <div class="field">
+                  <label for="overview-receiver-email-port">SMTP port (optional; defaults by security)</label>
+                  <input id="overview-receiver-email-port" name="emailPort" type="number" min="1" max="65535" step="1" placeholder="587">
+                </div>
+                <div class="field">
+                  <label for="overview-receiver-email-security">SMTP security</label>
+                  <select id="overview-receiver-email-security" name="emailSecurity">
+                    <option value="starttls">starttls</option>
+                    <option value="none">none</option>
+                    <option value="tls">tls</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="overview-receiver-email-from">From address</label>
+                  <input id="overview-receiver-email-from" name="emailFrom" type="text" placeholder="novadb@example.test" autocomplete="off">
+                </div>
+                <div class="field">
+                  <label for="overview-receiver-email-to">To addresses (comma separated)</label>
+                  <input id="overview-receiver-email-to" name="emailTo" type="text" placeholder="ops@example.test" autocomplete="off">
+                </div>
+                <div class="field">
+                  <label for="overview-receiver-email-username">SMTP username (optional; requires password)</label>
+                  <input id="overview-receiver-email-username" name="emailUsername" type="text" autocomplete="off">
+                </div>
+                <div class="field">
+                  <label for="overview-receiver-email-password">SMTP password (optional; requires username)</label>
+                  <input id="overview-receiver-email-password" name="emailPassword" type="password" autocomplete="off">
+                </div>
+                <div class="field">
+                  <label for="overview-receiver-email-ca">CA bundle PEM (optional)</label>
+                  <input id="overview-receiver-email-ca" name="emailCa" type="text" autocomplete="off">
+                </div>
+                <div class="field">
+                  <label for="overview-receiver-email-subject-prefix">Subject prefix (optional)</label>
+                  <input id="overview-receiver-email-subject-prefix" name="emailSubjectPrefix" type="text" placeholder="[NovaDB] ">
+                </div>
+                <div class="field">
+                  <label for="overview-receiver-email-helo">EHLO domain (optional; default localhost)</label>
+                  <input id="overview-receiver-email-helo" name="emailHelo" type="text" placeholder="localhost" autocomplete="off">
+                </div>
               </div>
               <div class="field">
                 <label for="overview-receiver-timeout">Timeout (ms)</label>

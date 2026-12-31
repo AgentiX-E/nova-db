@@ -161,7 +161,7 @@ test('receiver format and retry jitter options are validated', () => {
     [{ url: 'http://127.0.0.1:9/hook', retryJitterMs: 1.5 }, 'overviewAlertNotify.retryJitterMs'],
     [{ url: 'http://127.0.0.1:9/hook', retryJitterMs: '10' }, 'overviewAlertNotify.retryJitterMs'],
     [
-      { receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook', format: 'email' }] },
+      { receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook', format: 'teams' }] },
       'overviewAlertNotify.receivers[0].format',
     ],
     [

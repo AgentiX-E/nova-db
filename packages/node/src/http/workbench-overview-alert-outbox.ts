@@ -27,8 +27,12 @@
  * never send an Authorization header; receivers with format `opsgenie` send
  * Alerts API create payloads with an `Authorization: GenieKey <token>` header
  * for firing and mixed deliveries and POST the close body to
- * `<url>/<alias>/close?identifierType=alias` for resolved deliveries; every
- * other receiver keeps the canonical JSON payload.
+ * `<url>/<alias>/close?identifierType=alias` for resolved deliveries;
+ * receivers with format `email` carry an `email` SMTP settings object instead
+ * of a URL and send one plain-text message per entry through the built-in
+ * SMTP client (success records status 250, failures record the SMTP error
+ * without credentials); every other receiver keeps the canonical JSON
+ * payload.
  *
  * Grouped targets buffer alerts per group key (receiver plus selected label
  * values): a new group waits `groupWaitMs`, later alerts wait at least
@@ -78,6 +82,8 @@ import {
   WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMATS,
   WORKBENCH_OVERVIEW_ALERT_SEVERITIES,
   buildWorkbenchOverviewAlertGroupBatch,
+  formatWorkbenchOverviewAlertEmailBatch,
+  formatWorkbenchOverviewAlertEmailNotification,
   formatWorkbenchOverviewAlertOpsgenieBatch,
   formatWorkbenchOverviewAlertOpsgenieNotification,
   formatWorkbenchOverviewAlertPagerDutyBatch,
@@ -112,6 +118,11 @@ import {
 } from '@agentix-e/novadb-extension-workbench';
 import { isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError } from '../errors.ts';
+import { sendSmtpMessage, type SmtpSecurity } from './smtp-client.ts';
+import {
+  parseWorkbenchOverviewAlertEmailReceiver,
+  type WorkbenchOverviewAlertEmailReceiver,
+} from './workbench-overview-alert-email.ts';
 
 /** Metadata file written under the data directory. */
 export const WORKBENCH_OVERVIEW_ALERT_OUTBOX_FILE = 'workbench-overview-alert-outbox.json';
@@ -284,6 +295,7 @@ const NOTIFY_GROUP_KEYS: ReadonlySet<string> = new Set([
 const RECEIVER_KEYS: ReadonlySet<string> = new Set([
   'name',
   'url',
+  'email',
   'token',
   'secret',
   'timeoutMs',
@@ -343,10 +355,27 @@ export interface WorkbenchOverviewAlertWebhookOptions {
   readonly repeatIntervalMs?: number | null;
 }
 
+/** SMTP settings accepted for a receiver with format `email`. */
+export interface WorkbenchOverviewAlertEmailOptions {
+  readonly host: string;
+  readonly port?: number;
+  readonly security?: SmtpSecurity;
+  readonly from: string;
+  readonly to: string | readonly string[];
+  readonly username?: string;
+  readonly password?: string;
+  readonly ca?: string;
+  readonly subjectPrefix?: string;
+  readonly heloDomain?: string;
+}
+
 /** Receiver entry accepted in the grouped configuration. */
 export interface WorkbenchOverviewAlertReceiverOptions {
   readonly name: string;
-  readonly url: string;
+  /** Destination URL of web receivers; omitted by email receivers. */
+  readonly url?: string;
+  /** SMTP settings of email receivers; forbidden for web receivers. */
+  readonly email?: WorkbenchOverviewAlertEmailOptions;
   readonly token?: string;
   readonly secret?: string;
   readonly timeoutMs?: number;
@@ -411,9 +440,12 @@ export type WorkbenchOverviewAlertNotifyInput =
 /** Validated, frozen receiver configuration. */
 export interface WorkbenchOverviewAlertReceiver {
   readonly name: string;
-  readonly url: string;
+  /** Destination URL of web receivers, or `null` for email receivers. */
+  readonly url: string | null;
   readonly token: string | null;
   readonly secret: string | null;
+  /** SMTP settings of email receivers, or `null` for web receivers. */
+  readonly email: WorkbenchOverviewAlertEmailReceiver | null;
   readonly timeoutMs: number;
   readonly maxAttempts: number;
   readonly baseDelayMs: number;
@@ -671,13 +703,15 @@ function parseReceiverFormat(
 
 /**
  * Validate one receiver configuration object or management request body.
- * Accepts exactly the receiver keys (`name`, `url`, optional `token`,
+ * Accepts exactly the receiver keys (`name`, `url`, `email`, optional `token`,
  * `secret`, `timeoutMs`, `maxAttempts`, `baseDelayMs`, `retryJitterMs`,
  * `format` and `repeatIntervalMs`) and rejects unknown keys, non-HTTP(S)
  * URLs with embedded credentials, empty or whitespace credentials, invalid
  * receiver names and out-of-range budgets with `ConfigError` naming `path`.
  * Receivers with format `pagerduty` or `opsgenie` require a `token` (the
- * PagerDuty routing key or the Opsgenie GenieKey). The returned receiver is
+ * PagerDuty routing key or the Opsgenie GenieKey); receivers with format
+ * `email` require `email` SMTP settings and forbid `url`, `token` and
+ * `secret`, while other formats forbid `email`. The returned receiver is
  * frozen.
  */
 export function parseWorkbenchOverviewAlertReceiver(
@@ -700,6 +734,65 @@ export function parseWorkbenchOverviewAlertReceiver(
     );
   }
   const format = parseReceiverFormat(value['format'], `${path}.format`);
+  if (format === 'email') {
+    for (const unsupported of ['url', 'token', 'secret']) {
+      if (value[unsupported] !== undefined) {
+        throw new ConfigError(
+          `${path}.${unsupported}`,
+          'must be omitted for email receivers; configure the email object instead',
+        );
+      }
+    }
+    if (value['email'] === undefined) {
+      throw new ConfigError(`${path}.email`, 'must be set for email receivers');
+    }
+    return Object.freeze({
+      name,
+      url: null,
+      token: null,
+      secret: null,
+      email: parseWorkbenchOverviewAlertEmailReceiver(value['email'], `${path}.email`),
+      timeoutMs: parseBoundedInteger(
+        value['timeoutMs'],
+        `${path}.timeoutMs`,
+        DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
+        MIN_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
+        MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
+      ),
+      maxAttempts: parseBoundedInteger(
+        value['maxAttempts'],
+        `${path}.maxAttempts`,
+        DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
+        1,
+        MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
+      ),
+      baseDelayMs: parseBoundedInteger(
+        value['baseDelayMs'],
+        `${path}.baseDelayMs`,
+        DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
+        MIN_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
+        MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
+      ),
+      retryJitterMs: parseBoundedInteger(
+        value['retryJitterMs'],
+        `${path}.retryJitterMs`,
+        DEFAULT_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS,
+        0,
+        MAX_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS,
+      ),
+      format,
+      repeatIntervalMs: parseBoundedInteger(
+        value['repeatIntervalMs'],
+        `${path}.repeatIntervalMs`,
+        0,
+        0,
+        MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS,
+      ),
+    });
+  }
+  if (value['email'] !== undefined) {
+    throw new ConfigError(`${path}.email`, 'is only supported for email receivers');
+  }
   const token = parseCredential(value['token'], `${path}.token`);
   if ((format === 'pagerduty' || format === 'opsgenie') && token === null) {
     throw new ConfigError(`${path}.token`, `must be set for ${format} receivers`);
@@ -709,6 +802,7 @@ export function parseWorkbenchOverviewAlertReceiver(
     url: parseNotifyUrl(value['url'], `${path}.url`),
     token,
     secret: parseCredential(value['secret'], `${path}.secret`),
+    email: null,
     timeoutMs: parseBoundedInteger(
       value['timeoutMs'],
       `${path}.timeoutMs`,
@@ -1129,6 +1223,12 @@ export function parseWorkbenchOverviewAlertNotifyOptions(
       throw new ConfigError('overviewAlertNotify', `option ${key} is not supported`);
     }
   }
+  if (value['format'] === 'email') {
+    throw new ConfigError(
+      'overviewAlertNotify.format',
+      'email receivers require the grouped receivers shape',
+    );
+  }
   const receiver = parseWorkbenchOverviewAlertReceiver(
     {
       name: DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER,
@@ -1542,6 +1642,11 @@ interface DeliveryOutcome {
   readonly error: string | null;
 }
 
+function deliveryFailureMessage(cause: unknown, fallback: string): string {
+  const message = cause instanceof Error ? cause.message : String(cause);
+  return message.length === 0 ? fallback : message;
+}
+
 function singleDeliveryBody(
   deliveryId: string,
   notification: WorkbenchOverviewAlertNotification,
@@ -1555,6 +1660,11 @@ function singleDeliveryBody(
   }
   if (receiver.format === 'slack') {
     return JSON.stringify({ text: formatWorkbenchOverviewAlertSlackNotification(notification) });
+  }
+  if (receiver.format === 'email') {
+    return JSON.stringify(
+      formatWorkbenchOverviewAlertEmailNotification(notification, receiver.email!.subjectPrefix),
+    );
   }
   return JSON.stringify({ deliveryId, ...notification });
 }
@@ -1572,6 +1682,11 @@ function batchDeliveryBody(
   }
   if (receiver.format === 'slack') {
     return JSON.stringify({ text: formatWorkbenchOverviewAlertSlackBatch(batch) });
+  }
+  if (receiver.format === 'email') {
+    return JSON.stringify(
+      formatWorkbenchOverviewAlertEmailBatch(batch, receiver.email!.subjectPrefix),
+    );
   }
   return JSON.stringify({ deliveryId, ...batch });
 }
@@ -2108,6 +2223,48 @@ export class WorkbenchOverviewAlertOutbox {
     }
   }
 
+  async #deliverEmail(
+    receiver: WorkbenchOverviewAlertReceiver,
+    entry: WorkbenchOverviewAlertDeliveryEntry,
+  ): Promise<DeliveryOutcome> {
+    const email = receiver.email!;
+    let message: { readonly subject?: unknown; readonly text?: unknown };
+    try {
+      message = JSON.parse(entry.body) as { readonly subject?: unknown; readonly text?: unknown };
+    } catch {
+      return { ok: false, status: null, error: 'email delivery body is malformed' };
+    }
+    if (typeof message.subject !== 'string' || typeof message.text !== 'string') {
+      return { ok: false, status: null, error: 'email delivery body is malformed' };
+    }
+    try {
+      await sendSmtpMessage(
+        {
+          host: email.host,
+          port: email.port,
+          from: email.from,
+          to: email.to,
+          security: email.security,
+          timeoutMs: receiver.timeoutMs,
+          heloDomain: email.heloDomain,
+          ...(email.username === null
+            ? {}
+            : { username: email.username, password: email.password! }),
+          ...(email.ca === null ? {} : { ca: email.ca }),
+        },
+        { subject: message.subject, text: message.text },
+      );
+      return { ok: true, status: 250, error: null };
+    } catch (cause) {
+      const error = deliveryFailureMessage(cause, 'email delivery failed');
+      return {
+        ok: false,
+        status: null,
+        error: error.slice(0, MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_ERROR_LENGTH),
+      };
+    }
+  }
+
   async #deliver(entry: WorkbenchOverviewAlertDeliveryEntry): Promise<DeliveryOutcome> {
     const receiver = this.#receivers.get(entry.receiver);
     if (receiver === undefined) {
@@ -2116,6 +2273,9 @@ export class WorkbenchOverviewAlertOutbox {
         status: null,
         error: `receiver ${entry.receiver} is not configured`,
       };
+    }
+    if (receiver.format === 'email') {
+      return this.#deliverEmail(receiver, entry);
     }
     const headers: Record<string, string> = {
       'content-type': 'application/json',
@@ -2135,13 +2295,13 @@ export class WorkbenchOverviewAlertOutbox {
     const url =
       receiver.format === 'opsgenie' && entry.event === 'resolved'
         ? workbenchOverviewAlertOpsgenieDeliveryUrl(
-            receiver.url,
+            receiver.url!,
             entry.ruleId !== null
               ? workbenchOverviewAlertOpsgenieRuleAlias(entry.ruleId)
               : workbenchOverviewAlertOpsgenieGroupAlias(entry.groupKey!),
             true,
           )
-        : receiver.url;
+        : receiver.url!;
     try {
       const response = await this.#fetch(url, {
         method: 'POST',
@@ -2160,8 +2320,7 @@ export class WorkbenchOverviewAlertOutbox {
           : `webhook responded ${response.status}: ${detail}`;
       return { ok: false, status: response.status, error: error.slice(0, MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_ERROR_LENGTH) };
     } catch (cause) {
-      const message = cause instanceof Error ? cause.message : String(cause);
-      const error = message.length === 0 ? 'webhook delivery failed' : message;
+      const error = deliveryFailureMessage(cause, 'webhook delivery failed');
       return { ok: false, status: null, error: error.slice(0, MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_ERROR_LENGTH) };
     }
   }

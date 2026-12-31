@@ -1,7 +1,8 @@
 /**
  * Workbench overview alert delivery formats: canonical JSON webhooks,
  * Slack-compatible chat messages, PagerDuty Events API v2 events and Opsgenie
- * Alerts API alerts and closes.
+ * Alerts API alerts and closes. Email receivers render plain-text messages
+ * through `overview-alert-email.ts`.
  *
  * Everything in this module is pure. JSON receivers keep the canonical
  * single-alert and group-batch payloads; Slack-compatible receivers get a
@@ -29,6 +30,7 @@ export const WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMATS = Object.freeze([
   'slack',
   'pagerduty',
   'opsgenie',
+  'email',
 ] as const);
 
 /** One recognised receiver delivery format. */

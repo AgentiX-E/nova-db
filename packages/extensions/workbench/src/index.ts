@@ -20,6 +20,7 @@ export * from './overview-alert-matchers.ts';
 export * from './overview-alert-routing.ts';
 export * from './overview-alert-grouping.ts';
 export * from './overview-alert-chat.ts';
+export * from './overview-alert-email.ts';
 export * from './overview-alert-scheduler.ts';
 export * from './overview-alert-management.ts';
 export * from './redact.ts';

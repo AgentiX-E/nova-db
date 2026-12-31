@@ -55,6 +55,18 @@ const overviewReceiverAttemptsEl = document.querySelector('#overview-receiver-at
 const overviewReceiverBaseDelayEl = document.querySelector('#overview-receiver-base-delay');
 const overviewReceiverJitterEl = document.querySelector('#overview-receiver-jitter');
 const overviewReceiverRepeatEl = document.querySelector('#overview-receiver-repeat');
+const overviewReceiverWebFieldsEl = document.querySelector('#overview-receiver-web-fields');
+const overviewReceiverEmailFieldsEl = document.querySelector('#overview-receiver-email-fields');
+const overviewReceiverEmailHostEl = document.querySelector('#overview-receiver-email-host');
+const overviewReceiverEmailPortEl = document.querySelector('#overview-receiver-email-port');
+const overviewReceiverEmailSecurityEl = document.querySelector('#overview-receiver-email-security');
+const overviewReceiverEmailFromEl = document.querySelector('#overview-receiver-email-from');
+const overviewReceiverEmailToEl = document.querySelector('#overview-receiver-email-to');
+const overviewReceiverEmailUsernameEl = document.querySelector('#overview-receiver-email-username');
+const overviewReceiverEmailPasswordEl = document.querySelector('#overview-receiver-email-password');
+const overviewReceiverEmailCaEl = document.querySelector('#overview-receiver-email-ca');
+const overviewReceiverEmailSubjectPrefixEl = document.querySelector('#overview-receiver-email-subject-prefix');
+const overviewReceiverEmailHeloEl = document.querySelector('#overview-receiver-email-helo');
 const overviewSilencesRefreshEl = document.querySelector('#overview-silences-refresh');
 const overviewSilencesStatusEl = document.querySelector('#overview-silences-status');
 const overviewSilencesErrorEl = document.querySelector('#overview-silences-error');
@@ -4493,7 +4505,9 @@ function renderReceivers(payload) {
           ? 'Routing key'
           : receiver.format === 'opsgenie'
             ? 'GenieKey'
-            : 'Bearer token'
+            : receiver.format === 'email'
+              ? 'SMTP auth'
+              : 'Bearer token'
         : 'None';
       const cells = [
         receiver.name,
@@ -4559,6 +4573,13 @@ function optionalReceiverNumber(element, field, payload) {
   payload[field] = value;
 }
 
+function syncReceiverFormatFields() {
+  const isEmail = overviewReceiverFormatEl.value === 'email';
+  overviewReceiverWebFieldsEl.hidden = isEmail;
+  overviewReceiverEmailFieldsEl.hidden = !isEmail;
+  overviewReceiverUrlEl.required = !isEmail;
+}
+
 async function addReceiver(event) {
   event.preventDefault();
   overviewReceiversErrorEl.hidden = true;
@@ -4566,15 +4587,40 @@ async function addReceiver(event) {
   overviewReceiversStatusEl.dataset.state = 'saving';
   overviewReceiversStatusEl.textContent = 'Creating alert receiver...';
   try {
+    const format = overviewReceiverFormatEl.value;
     const payload = {
       name: overviewReceiverNameEl.value.trim(),
-      url: overviewReceiverUrlEl.value.trim(),
-      format: overviewReceiverFormatEl.value,
+      format,
     };
-    const token = overviewReceiverTokenEl.value.trim();
-    if (token !== '') payload.token = token;
-    const secret = overviewReceiverSecretEl.value.trim();
-    if (secret !== '') payload.secret = secret;
+    if (format === 'email') {
+      const email = {
+        host: overviewReceiverEmailHostEl.value.trim(),
+        security: overviewReceiverEmailSecurityEl.value,
+        from: overviewReceiverEmailFromEl.value.trim(),
+        to: overviewReceiverEmailToEl.value
+          .split(',')
+          .map((entry) => entry.trim())
+          .filter((entry) => entry !== ''),
+      };
+      optionalReceiverNumber(overviewReceiverEmailPortEl, 'port', email);
+      const username = overviewReceiverEmailUsernameEl.value.trim();
+      if (username !== '') email.username = username;
+      const password = overviewReceiverEmailPasswordEl.value.trim();
+      if (password !== '') email.password = password;
+      const ca = overviewReceiverEmailCaEl.value.trim();
+      if (ca !== '') email.ca = ca;
+      const subjectPrefix = overviewReceiverEmailSubjectPrefixEl.value.trim();
+      if (subjectPrefix !== '') email.subjectPrefix = subjectPrefix;
+      const heloDomain = overviewReceiverEmailHeloEl.value.trim();
+      if (heloDomain !== '') email.heloDomain = heloDomain;
+      payload.email = email;
+    } else {
+      payload.url = overviewReceiverUrlEl.value.trim();
+      const token = overviewReceiverTokenEl.value.trim();
+      if (token !== '') payload.token = token;
+      const secret = overviewReceiverSecretEl.value.trim();
+      if (secret !== '') payload.secret = secret;
+    }
     optionalReceiverNumber(overviewReceiverTimeoutEl, 'timeoutMs', payload);
     optionalReceiverNumber(overviewReceiverAttemptsEl, 'maxAttempts', payload);
     optionalReceiverNumber(overviewReceiverBaseDelayEl, 'baseDelayMs', payload);
@@ -4591,6 +4637,16 @@ async function addReceiver(event) {
     overviewReceiverUrlEl.value = '';
     overviewReceiverTokenEl.value = '';
     overviewReceiverSecretEl.value = '';
+    overviewReceiverEmailHostEl.value = '';
+    overviewReceiverEmailPortEl.value = '';
+    overviewReceiverEmailSecurityEl.value = 'starttls';
+    overviewReceiverEmailFromEl.value = '';
+    overviewReceiverEmailToEl.value = '';
+    overviewReceiverEmailUsernameEl.value = '';
+    overviewReceiverEmailPasswordEl.value = '';
+    overviewReceiverEmailCaEl.value = '';
+    overviewReceiverEmailSubjectPrefixEl.value = '';
+    overviewReceiverEmailHeloEl.value = '';
     await loadReceivers();
   } catch (error) {
     overviewReceiversStatusEl.dataset.state = 'error';
@@ -5050,6 +5106,8 @@ overviewAlertRowsEl.addEventListener('click', removeAlertRule);
 overviewReceiversRefreshEl.addEventListener('click', () => {
   void loadReceivers();
 });
+overviewReceiverFormatEl.addEventListener('change', syncReceiverFormatFields);
+syncReceiverFormatFields();
 overviewReceiverFormEl.addEventListener('submit', addReceiver);
 overviewReceiverRowsEl.addEventListener('click', removeReceiver);
 overviewSilencesRefreshEl.addEventListener('click', () => {

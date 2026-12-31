@@ -24,10 +24,18 @@ export const MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_ROLES = 8;
 /** Maximum length of one role name allowed to mutate alert silences. */
 export const MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_ROLE_LENGTH = 64;
 
+/** SMTP facts of an email receiver exposed to management views. */
+export interface WorkbenchOverviewAlertEmailDetails {
+  readonly host: string;
+  readonly port: number;
+  readonly username: string | null;
+}
+
 /** Validated receiver settings from which a management view is derived. */
 export interface WorkbenchOverviewAlertReceiverDetails {
   readonly name: string;
-  readonly url: string;
+  readonly url: string | null;
+  readonly email?: WorkbenchOverviewAlertEmailDetails | null;
   readonly token: string | null;
   readonly secret: string | null;
   readonly timeoutMs: number;
@@ -96,16 +104,23 @@ export function sanitizeWorkbenchOverviewAlertEndpoint(url: string): string {
 export function buildWorkbenchOverviewAlertReceiverView(
   receiver: WorkbenchOverviewAlertReceiverDetails,
 ): WorkbenchOverviewAlertReceiverView {
+  const email = receiver.email ?? null;
+  const endpoint =
+    email !== null
+      ? `smtp://${email.host}:${email.port}`
+      : receiver.url === null
+        ? ''
+        : sanitizeWorkbenchOverviewAlertEndpoint(receiver.url);
   return Object.freeze({
     name: receiver.name,
-    endpoint: sanitizeWorkbenchOverviewAlertEndpoint(receiver.url),
+    endpoint,
     format: receiver.format,
     timeoutMs: receiver.timeoutMs,
     maxAttempts: receiver.maxAttempts,
     baseDelayMs: receiver.baseDelayMs,
     retryJitterMs: receiver.retryJitterMs,
     repeatIntervalMs: receiver.repeatIntervalMs,
-    authenticated: receiver.token !== null,
+    authenticated: receiver.token !== null || (email !== null && email.username !== null),
     signed: receiver.secret !== null,
   });
 }

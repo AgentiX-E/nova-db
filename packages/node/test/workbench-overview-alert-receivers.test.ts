@@ -82,6 +82,7 @@ test('parseWorkbenchOverviewAlertReceiver validates receiver bodies and applies 
     url: 'https://hooks.example.test/a',
     token: null,
     secret: null,
+    email: null,
     timeoutMs: 5000,
     maxAttempts: 5,
     baseDelayMs: 1000,

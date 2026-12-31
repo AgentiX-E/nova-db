@@ -836,3 +836,12 @@ th[data-column] {
   color: #57606a;
   font-weight: 600;
 }
+
+.field-group {
+  display: grid;
+  gap: 16px;
+}
+
+.field-group[hidden] {
+  display: none;
+}

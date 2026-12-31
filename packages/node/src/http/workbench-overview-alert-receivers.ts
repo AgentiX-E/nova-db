@@ -43,9 +43,28 @@ export interface WorkbenchOverviewAlertReceiverStoreOptions {
 }
 
 function serializeReceiver(receiver: WorkbenchOverviewAlertReceiver): Record<string, unknown> {
+  const email =
+    receiver.email === null
+      ? null
+      : {
+          host: receiver.email.host,
+          port: receiver.email.port,
+          security: receiver.email.security,
+          from: receiver.email.from,
+          to: receiver.email.to,
+          ...(receiver.email.username === null
+            ? {}
+            : { username: receiver.email.username, password: receiver.email.password }),
+          ...(receiver.email.ca === null ? {} : { ca: receiver.email.ca }),
+          ...(receiver.email.subjectPrefix === null
+            ? {}
+            : { subjectPrefix: receiver.email.subjectPrefix }),
+          heloDomain: receiver.email.heloDomain,
+        };
   return {
     name: receiver.name,
-    url: receiver.url,
+    ...(receiver.url === null ? {} : { url: receiver.url }),
+    ...(email === null ? {} : { email }),
     ...(receiver.token === null ? {} : { token: receiver.token }),
     ...(receiver.secret === null ? {} : { secret: receiver.secret }),
     timeoutMs: receiver.timeoutMs,
@@ -126,7 +145,7 @@ export class WorkbenchOverviewAlertReceiverStore {
       } catch {
         // A write that failed before creating the temporary file leaves nothing to remove.
       }
-      const message = cause instanceof Error ? cause.message : String(cause);
+      const message = (cause as Error).message;
       throw new NovaError(
         'E_WORKBENCH_STATE_PERSIST_FAILED',
         `failed to persist alert receivers: ${message}`,
