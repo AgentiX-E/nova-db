@@ -15231,6 +15231,63 @@ document faces over committed ontology records, with an `ontology` startup block
   and each node's counters are read independently. No new npm dependency, no linking and no
   API key was introduced; product code contains no evaluation logic.
 
+## D-N13f corrections (Workbench overview history and cluster node table controls)
+
+- **History projection.** `packages/extensions/workbench/src/overview.ts` adds
+  `DEFAULT_WORKBENCH_OVERVIEW_HISTORY_LIMIT` (60), `MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT` (500),
+  `WorkbenchOverviewSample`, `WorkbenchOverviewHistoryQuery`, `WorkbenchOverviewHistoryPoint`,
+  `WorkbenchOverviewHistory`, `WorkbenchOverviewHistoryInput` and
+  `summarizeWorkbenchOverviewHistory`. The projection filters retained samples by inclusive
+  `since`/`until` epoch-millisecond bounds, keeps the most recent `limit` samples, reports
+  recorded `total`, evicted `dropped`, time-filtered `matched` and `truncated`, and emits each
+  point with cumulative requests, queries, rows, errors and pending approvals plus deltas
+  clamped at zero so a restarted node's reset counters never produce negative growth. Every
+  returned object is frozen.
+- **Route and bounds.** `WorkbenchGatewayOptions.overviewHistory` feeds
+  `GET /workbench/overview/history`. The route accepts only `limit`, `since` and `until`,
+  validates `limit` as an integer in 1..500 (default 60) and bounds as non-negative safe
+  integers, rejects `since > until`, rejects unknown query keys and returns
+  `{ status: 200, results: null, applied }` without a source. `E_VIEW_BAD_INPUT` maps to 422
+  and `E_VALIDATION_FAILED` to 400 through the existing error envelope.
+- **Recording.** New `packages/node/src/http/workbench-overview-history.ts` provides
+  `WorkbenchOverviewHistoryStore`, a bounded in-memory ring (default 120 samples, 1..1000,
+  injectable clock, frozen samples) that records one sample on every local
+  `/workbench/overview` read and on the local capture of `/workbench/overview/cluster`.
+  It schedules no timer and persists nothing; `query()` re-validates `limit` for direct
+  callers. `server.ts` creates one store per server and wires `overview`,
+  `overviewHistory` and the cluster collector through it.
+- **Page.** `ui/index.html`, `ui/app.mjs` and `ui/style.css` add an Overview history area
+  with a time-range selector (all retained, 5, 15 or 60 minutes anchored at the newest
+  sample), a refresh button, status and error lines, an inline SVG polyline chart of new
+  requests and new rows with a max-delta legend and a table of the latest 20 samples. The
+  cluster node table adds a node/status filter, sort by configured order, node name, latency
+  or requests with ascending/descending direction and missing latency always last, and a
+  `Showing X of Y node(s).` status. Scrollable table wrappers carry `tabindex="0"` so they
+  stay keyboard accessible; the chart container has no redundant ARIA label.
+- **Tests and verification.** `packages/extensions/workbench/test/overview.test.ts` adds 2
+  tests (10 total) for the history projection and route. New
+  `packages/node/test/workbench-overview-history.test.ts` adds 3 tests: ring capacity,
+  eviction, clock injection and validation errors; and a real HTTP test that records three
+  samples around a real SPARQL query and a cluster read, verifies counters and deltas,
+  filters by `limit`, `since` and `until`, and asserts 422/400 error envelopes. The existing
+  two-node Chromium/axe test extends to cluster filter and sort assertions, history refresh,
+  SVG polylines, sample rows, range switching, zero axe violations and the 420 px viewport
+  width check. `npm run verify` exits 0 with **2212** tests (2211 pass, one `psql` skip, zero
+  fail), **214/214** files at or above 95 percent on all four dimensions (**167** at 100
+  percent; `overview.ts`, `gateway.ts` and `workbench-overview-history.ts` at
+  100/100/100/100, `server.ts` at 99.3/99.3/100/98.01), total lines 99.84 percent,
+  statements 99.84 percent, functions 99.96 percent, branches 99.36 percent,
+  `lint: 510 modules clean`, `layout-gate: 11 documented packages checked, 0 known
+  deviations` and `release-gate: 11 packages checked, 0 violations`.
+- **Honest remaining.** History is in-memory and resets on restart; samples are recorded
+  only when a node's overview is read rather than by a background sampler, so the series is
+  observation-driven and deltas describe change between samples rather than a per-second
+  rate. The page renders at most 20 table rows, filters the time range client-side using the
+  newest sample as anchor, and offers no chart zoom, hover tooltips, drill-down, persisted
+  dashboards or alert thresholds. Cluster node sorting applies to the point-in-time snapshot
+  only. No new npm dependency, no linking and no API key was introduced; product code
+  contains no evaluation logic.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
