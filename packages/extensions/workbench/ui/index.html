@@ -33,7 +33,7 @@
         <ul id="overview-cards" class="overview-grid" aria-label="System metrics summary"></ul>
         <div class="overview-history" aria-labelledby="overview-history-heading">
           <h3 id="overview-history-heading">Overview history</h3>
-          <p class="lede">Timestamped samples of this node, recorded whenever the overview is read. Deltas show how fast requests, queries and rows grow between samples.</p>
+          <p class="lede">Timestamped samples of this node, recorded when the overview is read or by the background sampler. Deltas show how fast requests, queries and rows grow between samples; aggregation folds nearby samples into fixed buckets.</p>
           <div class="overview-controls">
             <label for="overview-history-range">Time range</label>
             <select id="overview-history-range">
@@ -41,6 +41,14 @@
               <option value="5m">Last 5 minutes</option>
               <option value="15m">Last 15 minutes</option>
               <option value="60m">Last 60 minutes</option>
+            </select>
+            <label for="overview-history-step">Aggregation</label>
+            <select id="overview-history-step">
+              <option value="raw">Raw samples</option>
+              <option value="10000">10 second buckets</option>
+              <option value="30000">30 second buckets</option>
+              <option value="60000">1 minute buckets</option>
+              <option value="300000">5 minute buckets</option>
             </select>
             <button id="overview-history-refresh" type="button">Refresh overview history</button>
           </div>
@@ -53,6 +61,7 @@
               <thead>
                 <tr>
                   <th scope="col">Sampled at</th>
+                  <th scope="col">Samples</th>
                   <th scope="col">Requests</th>
                   <th scope="col">New requests</th>
                   <th scope="col">Queries</th>

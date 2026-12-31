@@ -258,12 +258,23 @@ export interface WorkbenchCopyConfig {
   readonly catalogs: Readonly<Record<string, Readonly<Record<string, string>>>>;
 }
 
+/** Periodic sampling, retention and durability of Workbench overview history. */
+export interface WorkbenchOverviewConfig {
+  /** Sampling interval in milliseconds; `0` disables background sampling. */
+  readonly sampleIntervalMs: number;
+  /** Maximum retained overview history samples. */
+  readonly maxSamples: number;
+  /** Persist retained samples under `dataDir` so history survives restarts. */
+  readonly persistence: boolean;
+}
+
 /** Workbench session-layer configuration (links, transports, audit, copy, renderers). */
 export interface WorkbenchConfig {
   readonly link: WorkbenchLinkConfig;
   readonly transports: WorkbenchTransportConfig;
   readonly audit: WorkbenchAuditConfig;
   readonly persistence: WorkbenchPersistenceConfig;
+  readonly overview: WorkbenchOverviewConfig;
   readonly copy: WorkbenchCopyConfig;
   readonly supportedMajors: readonly number[];
   readonly allowThirdPartyRenderers: boolean;

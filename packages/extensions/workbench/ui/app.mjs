@@ -15,6 +15,7 @@ const overviewClusterErrorEl = document.querySelector('#overview-cluster-error')
 const overviewClusterCardsEl = document.querySelector('#overview-cluster-cards');
 const overviewClusterNodesEl = document.querySelector('#overview-cluster-nodes');
 const overviewHistoryRangeEl = document.querySelector('#overview-history-range');
+const overviewHistoryStepEl = document.querySelector('#overview-history-step');
 const overviewHistoryRefreshEl = document.querySelector('#overview-history-refresh');
 const overviewHistoryStatusEl = document.querySelector('#overview-history-status');
 const overviewHistoryErrorEl = document.querySelector('#overview-history-error');
@@ -3977,6 +3978,7 @@ function renderHistoryRows(points) {
     const row = document.createElement('tr');
     const cells = [
       new Date(point.at).toISOString(),
+      String(point.samples ?? 1),
       String(point.requests),
       String(point.deltas.requests),
       String(point.queries),
@@ -4014,8 +4016,12 @@ function renderHistory(history) {
       : points.filter((point) => point.at >= anchor - rangeMs);
   renderHistoryChart(visible);
   renderHistoryRows(visible);
+  const aggregated = history.query !== null && typeof history.query === 'object' && history.query.step !== null && history.query.step !== undefined;
+  const visibleSamples = visible.reduce((sum, point) => sum + (point.samples ?? 1), 0);
   overviewHistoryStatusEl.dataset.state = 'ready';
-  overviewHistoryStatusEl.textContent = `Overview history loaded: ${visible.length} of ${history.total} recorded sample(s) shown, ${history.dropped} evicted.`;
+  overviewHistoryStatusEl.textContent = aggregated
+    ? `Overview history loaded: ${visible.length} point(s) from ${visibleSamples} sample(s), ${history.dropped} evicted.`
+    : `Overview history loaded: ${visible.length} of ${history.total} recorded sample(s) shown, ${history.dropped} evicted.`;
 }
 
 async function loadOverviewHistory() {
@@ -4024,7 +4030,9 @@ async function loadOverviewHistory() {
   overviewHistoryStatusEl.dataset.state = 'loading';
   overviewHistoryStatusEl.textContent = 'Loading overview history...';
   try {
-    const response = await fetch('/workbench/overview/history?limit=60', {
+    const params = new URLSearchParams({ limit: '60' });
+    if (overviewHistoryStepEl.value !== 'raw') params.set('step', overviewHistoryStepEl.value);
+    const response = await fetch(`/workbench/overview/history?${params.toString()}`, {
       headers: { accept: 'application/json' },
     });
     const body = await readResponseBody(response);
@@ -4140,6 +4148,9 @@ overviewHistoryRefreshEl.addEventListener('click', () => {
 });
 overviewHistoryRangeEl.addEventListener('change', () => {
   if (historyCache !== null) renderHistory(historyCache);
+});
+overviewHistoryStepEl.addEventListener('change', () => {
+  void loadOverviewHistory();
 });
 for (const control of [
   overviewClusterFilterEl,

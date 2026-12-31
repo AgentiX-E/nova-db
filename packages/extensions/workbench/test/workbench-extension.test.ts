@@ -47,6 +47,7 @@ function workbenchConfig(): WorkbenchConfig {
     transports: { offered: [], accept: [], require: [], mode: 'strict' },
     audit: { enabled: true },
     persistence: { enabled: false },
+    overview: { sampleIntervalMs: 0, maxSamples: 120, persistence: false },
     copy: { availableLocales: ['en'], defaultLocale: 'en', fallbackLocale: null, catalogs: {} },
     supportedMajors: [1],
     allowThirdPartyRenderers: false,

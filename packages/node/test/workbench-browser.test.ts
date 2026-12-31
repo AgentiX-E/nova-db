@@ -1310,6 +1310,30 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     await page.selectOption('#overview-history-range', '5m');
     assert.equal(await page.locator('#overview-history-rows tr').count(), Number(historyMatch[1]));
     await page.selectOption('#overview-history-range', 'all');
+    await page.selectOption('#overview-history-step', '10000');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-status');
+      return node !== null && (node.textContent ?? '').includes('point(s) from');
+    });
+    const aggregatedStatus = (await page.locator('#overview-history-status').textContent()) ?? '';
+    const aggregatedMatch = /^Overview history loaded: (\d+) point\(s\) from (\d+) sample\(s\), 0 evicted\.$/.exec(
+      aggregatedStatus,
+    );
+    assert.ok(aggregatedMatch !== null, aggregatedStatus);
+    assert.equal(Number(aggregatedMatch[2]), Number(historyMatch[1]));
+    assert.equal(
+      await page.locator('#overview-history-rows tr').count(),
+      Number(aggregatedMatch[1]),
+    );
+    await page.selectOption('#overview-history-step', 'raw');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-status');
+      return node !== null && (node.textContent ?? '').includes('recorded sample');
+    });
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {

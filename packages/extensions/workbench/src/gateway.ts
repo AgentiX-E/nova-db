@@ -12,6 +12,8 @@ import {
 import {
   DEFAULT_WORKBENCH_OVERVIEW_HISTORY_LIMIT,
   MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT,
+  MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
+  MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
   summarizeWorkbenchOverview,
   type WorkbenchClusterOverview,
   type WorkbenchOverviewHistory,
@@ -374,7 +376,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       }));
       const readOverviewHistory = options.overviewHistory;
       host.add('GET', '/workbench/overview/history', (_params, ctx) => {
-        checkQueryKeys(ctx.url, new Set(['limit', 'since', 'until']));
+        checkQueryKeys(ctx.url, new Set(['limit', 'since', 'until', 'step']));
         const limit = parseBoundedInt(
           ctx.url,
           'limit',
@@ -384,6 +386,16 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         );
         const since = parseOptionalEpoch(ctx.url, 'since');
         const until = parseOptionalEpoch(ctx.url, 'until');
+        const step =
+          ctx.url.searchParams.get('step') === null
+            ? null
+            : parseBoundedInt(
+                ctx.url,
+                'step',
+                MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
+                MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
+                MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
+              );
         if (since !== null && until !== null && since > until) {
           throw new NovaError('E_VIEW_BAD_INPUT', 'since must not be greater than until');
         }
@@ -392,7 +404,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           results:
             readOverviewHistory === undefined
               ? null
-              : readOverviewHistory({ limit, since, until }),
+              : readOverviewHistory({ limit, since, until, step }),
           applied: lsn(),
         };
       });

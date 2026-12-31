@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -12,8 +12,13 @@ import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer } from '../src/http/server.ts';
 import {
   DEFAULT_WORKBENCH_OVERVIEW_HISTORY_SAMPLES,
+  DEFAULT_WORKBENCH_OVERVIEW_SAMPLE_INTERVAL_MS,
   MAX_WORKBENCH_OVERVIEW_HISTORY_SAMPLES,
+  MAX_WORKBENCH_OVERVIEW_SAMPLE_INTERVAL_MS,
+  MIN_WORKBENCH_OVERVIEW_SAMPLE_INTERVAL_MS,
+  WORKBENCH_OVERVIEW_HISTORY_FILE,
   WorkbenchOverviewHistoryStore,
+  WorkbenchOverviewSampler,
 } from '../src/http/workbench-overview-history.ts';
 
 const EMPTY_METRICS: WorkbenchOverviewMetrics = {
@@ -63,7 +68,7 @@ test('WorkbenchOverviewHistoryStore records bounded samples with injected timest
   assert.equal(summary.truncated, true);
   assert.deepEqual(summary.points.map((point) => point.at), [2000, 3000]);
   assert.deepEqual(summary.points.map((point) => point.deltas.requests), [0, 3]);
-  assert.deepEqual(summary.query, { limit: 60, since: null, until: null });
+  assert.deepEqual(summary.query, { limit: 60, since: null, until: null, step: null });
 
   const limited = store.query({ limit: 1, since: 2000, until: 3000 });
   assert.equal(limited.points.length, 1);
@@ -95,6 +100,12 @@ test('WorkbenchOverviewHistoryStore validates its capacity and query bounds', ()
   for (const limit of [0, -1, 1.5, MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT + 1]) {
     assert.throws(
       () => defaults.query({ limit }),
+      (error: unknown) => error instanceof RangeError,
+    );
+  }
+  for (const step of [0, -1, 1.5, 86_400_001]) {
+    assert.throws(
+      () => defaults.query({ step }),
       (error: unknown) => error instanceof RangeError,
     );
   }
@@ -164,7 +175,7 @@ test('workbench overview history route records local reads and filters by bound'
     assert.equal(history.dropped, 0);
     assert.equal(history.matched, 3);
     assert.equal(history.truncated, false);
-    assert.deepEqual(history.query, { limit: 60, since: null, until: null });
+    assert.deepEqual(history.query, { limit: 60, since: null, until: null, step: null });
     assert.equal(history.points.length, 3);
     const times = history.points.map((point) => point.at);
     assert.equal(times.every((at) => Number.isSafeInteger(at) && at > 0), true);
@@ -180,7 +191,7 @@ test('workbench overview history route records local reads and filters by bound'
     assert.equal(limited.results.points.length, 1);
     assert.equal(limited.results.matched, 3);
     assert.equal(limited.results.truncated, true);
-    assert.deepEqual(limited.results.query, { limit: 1, since: null, until: null });
+    assert.deepEqual(limited.results.query, { limit: 1, since: null, until: null, step: null });
 
     const sinceFuture = times[2]! + 1;
     const emptyRangeResponse = await fetch(
@@ -201,6 +212,7 @@ test('workbench overview history route records local reads and filters by bound'
       ['/workbench/overview/history?limit=501', 'E_VIEW_BAD_INPUT', 422],
       ['/workbench/overview/history?since=abc', 'E_VIEW_BAD_INPUT', 422],
       ['/workbench/overview/history?since=200&until=100', 'E_VIEW_BAD_INPUT', 422],
+      ['/workbench/overview/history?step=0', 'E_VIEW_BAD_INPUT', 422],
       ['/workbench/overview/history?foo=1', 'E_VALIDATION_FAILED', 400],
     ] as const) {
       const response = await fetch(`${base}${path}`);
@@ -211,5 +223,244 @@ test('workbench overview history route records local reads and filters by bound'
   } finally {
     await server.close();
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+
+function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const started = Date.now();
+    const check = (): void => {
+      if (predicate()) {
+        resolve();
+        return;
+      }
+      if (Date.now() - started >= timeoutMs) {
+        reject(new Error('condition was not met in time'));
+        return;
+      }
+      setTimeout(check, 5);
+    };
+    check();
+  });
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+test('WorkbenchOverviewHistoryStore persists a bounded document and restores it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-overview-persist-'));
+  const filePath = join(dir, 'nested', WORKBENCH_OVERVIEW_HISTORY_FILE);
+  let clock = 1000;
+  try {
+    const store = new WorkbenchOverviewHistoryStore({
+      maxSamples: 2,
+      now: () => clock,
+      filePath,
+    });
+    store.record(overview(1));
+    clock = 2000;
+    store.record(overview(3, 2));
+    clock = 3000;
+    store.record(overview(6, 5));
+    assert.equal(store.size, 2);
+    assert.equal(store.dropped, 1);
+    assert.equal(existsSync(filePath), true);
+    assert.deepEqual(readdirSync(join(dir, 'nested')), [WORKBENCH_OVERVIEW_HISTORY_FILE]);
+    const stored = JSON.parse(readFileSync(filePath, 'utf8')) as {
+      schema: number;
+      total: number;
+      dropped: number;
+      samples: { at: number }[];
+    };
+    assert.equal(stored.schema, 1);
+    assert.equal(stored.total, 3);
+    assert.equal(stored.dropped, 1);
+    assert.deepEqual(stored.samples.map((sample) => sample.at), [2000, 3000]);
+
+    const restored = new WorkbenchOverviewHistoryStore({ maxSamples: 5, filePath });
+    assert.equal(restored.size, 2);
+    assert.equal(restored.dropped, 1);
+    const summary = restored.query();
+    assert.equal(summary.total, 3);
+    assert.equal(summary.dropped, 1);
+    assert.equal(summary.matched, 2);
+    assert.deepEqual(summary.points.map((point) => [point.at, point.requests]), [
+      [2000, 3],
+      [3000, 6],
+    ]);
+    const stepped = restored.query({ step: 5000 });
+    assert.equal(stepped.points.length, 1);
+    assert.equal(stepped.points[0]?.samples, 2);
+    assert.deepEqual(stepped.points[0]?.deltas, { requests: 3, queries: 3, rows: 3 });
+
+    const trimmed = new WorkbenchOverviewHistoryStore({ maxSamples: 1, filePath });
+    assert.equal(trimmed.size, 1);
+    assert.equal(trimmed.dropped, 2);
+    const trimmedSummary = trimmed.query();
+    assert.equal(trimmedSummary.total, 3);
+    assert.equal(trimmedSummary.dropped, 2);
+    assert.deepEqual(trimmedSummary.points.map((point) => point.at), [3000]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkbenchOverviewHistoryStore ignores malformed persisted documents and tolerates write failures', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-overview-malformed-'));
+  const filePath = join(dir, WORKBENCH_OVERVIEW_HISTORY_FILE);
+  const validOverview = overview(1);
+  const base = { schema: 1, total: 1, dropped: 0, samples: [{ at: 1000, overview: validOverview }] };
+  const malformed: unknown[] = [
+    'not-json',
+    [],
+    { ...base, schema: 2 },
+    { schema: 1, total: -1, dropped: 0, samples: [] },
+    { schema: 1, total: 1, dropped: -1, samples: [] },
+    { schema: 1, total: 1, dropped: 0, samples: 'not-array' },
+    { schema: 1, total: 1, dropped: 0, samples: [{ at: 1000, overview: validOverview }, { at: 2000, overview: validOverview }] },
+    { schema: 1, total: 5, dropped: 0, samples: [{ at: 1000, overview: validOverview }] },
+    { ...base, samples: [null] },
+    { ...base, samples: [{ at: -1, overview: validOverview }] },
+    { ...base, samples: [{ at: 1.5, overview: validOverview }] },
+    { ...base, samples: [{ at: '1000', overview: validOverview }] },
+    { schema: 1, total: 2, dropped: 0, samples: [{ at: 2000, overview: validOverview }, { at: 1000, overview: validOverview }] },
+    { ...base, samples: [{ at: 1000, overview: { invalid: true } }] },
+  ];
+  try {
+    for (const document of malformed) {
+      writeFileSync(filePath, typeof document === 'string' ? document : JSON.stringify(document));
+      const store = new WorkbenchOverviewHistoryStore({ filePath });
+      assert.equal(store.size, 0);
+      assert.equal(store.query().total, 0);
+      assert.deepEqual(store.query().points, []);
+    }
+    writeFileSync(filePath, JSON.stringify(base));
+    const loaded = new WorkbenchOverviewHistoryStore({ filePath });
+    assert.equal(loaded.size, 1);
+    assert.equal(loaded.query().total, 1);
+
+    const blocked = join(dir, 'blocked');
+    writeFileSync(blocked, 'not a directory');
+    const store = new WorkbenchOverviewHistoryStore({
+      filePath: join(blocked, WORKBENCH_OVERVIEW_HISTORY_FILE),
+    });
+    const sample = store.record(validOverview);
+    assert.equal(sample.at > 0, true);
+    assert.equal(store.size, 1);
+    assert.equal(store.query().total, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkbenchOverviewSampler samples on a fixed interval, swallows errors and is idempotent', async () => {
+  assert.equal(DEFAULT_WORKBENCH_OVERVIEW_SAMPLE_INTERVAL_MS, 30000);
+  assert.equal(MIN_WORKBENCH_OVERVIEW_SAMPLE_INTERVAL_MS, 10);
+  assert.equal(MAX_WORKBENCH_OVERVIEW_SAMPLE_INTERVAL_MS, 3600000);
+  for (const intervalMs of [0, 9, 1.5, Number.NaN, 3600001]) {
+    assert.throws(
+      () => new WorkbenchOverviewSampler({ sample: () => {}, intervalMs }),
+      (error: unknown) => error instanceof RangeError,
+    );
+  }
+  let calls = 0;
+  const sampler = new WorkbenchOverviewSampler({
+    intervalMs: 15,
+    sample: () => {
+      calls += 1;
+      if (calls === 1) throw new Error('sample failed');
+    },
+  });
+  assert.equal(sampler.intervalMs, 15);
+  assert.equal(sampler.running, false);
+  sampler.stop();
+  assert.equal(sampler.running, false);
+  try {
+    sampler.start();
+    sampler.start();
+    assert.equal(sampler.running, true);
+    await waitFor(() => calls >= 3);
+    sampler.stop();
+    sampler.stop();
+    assert.equal(sampler.running, false);
+    const stoppedAt = calls;
+    await delay(60);
+    assert.equal(calls, stoppedAt);
+  } finally {
+    sampler.stop();
+  }
+});
+
+test('workbench overview history is sampled in the background and survives a server restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-overview-restart-'));
+  const startServer = async (sampleIntervalMs: number) => {
+    const config = parseUserConfig({
+      dataDir: dir,
+      listen: { host: '127.0.0.1', port: 0 },
+      storage: { fsync: false },
+      workbench: { overview: { sampleIntervalMs, maxSamples: 8, persistence: true } },
+    });
+    const server = createNovaServer(config);
+    const listen = await server.listen();
+    return { server, base: `http://${listen.host}:${listen.port}` };
+  };
+  try {
+    const first = await startServer(15);
+    let total = 0;
+    try {
+      const deadline = Date.now() + 5000;
+      while (total < 2 && Date.now() < deadline) {
+        const response = await fetch(`${first.base}/workbench/overview/history`);
+        const body = (await response.json()) as { results: { total: number } };
+        total = body.results.total;
+        if (total < 2) await delay(15);
+      }
+      assert.equal(total >= 2, true);
+      const steppedResponse = await fetch(
+        `${first.base}/workbench/overview/history?limit=500&step=50`,
+      );
+      assert.equal(steppedResponse.status, 200);
+      const stepped = (await steppedResponse.json()) as {
+        results: { query: { step: number }; matched: number; points: { samples: number }[] };
+      };
+      assert.equal(stepped.results.query.step, 50);
+      const folded = stepped.results.points.reduce((sum, point) => sum + point.samples, 0);
+      assert.equal(folded, stepped.results.matched);
+      const invalid = await fetch(`${first.base}/workbench/overview/history?step=0`);
+      assert.equal(invalid.status, 422);
+      await invalid.text();
+    } finally {
+      await first.server.close();
+    }
+    const filePath = join(dir, WORKBENCH_OVERVIEW_HISTORY_FILE);
+    assert.equal(existsSync(filePath), true);
+    const stored = JSON.parse(readFileSync(filePath, 'utf8')) as {
+      total: number;
+      dropped: number;
+      samples: { at: number }[];
+    };
+    assert.equal(stored.samples.length, Math.min(stored.total, 8));
+    assert.equal(stored.dropped + stored.samples.length, stored.total);
+
+    const second = await startServer(0);
+    try {
+      const response = await fetch(`${second.base}/workbench/overview/history?limit=500`);
+      assert.equal(response.status, 200);
+      const body = (await response.json()) as {
+        results: { total: number; dropped: number; points: { at: number }[] };
+      };
+      assert.equal(body.results.total, stored.total);
+      assert.equal(body.results.dropped, stored.dropped);
+      assert.deepEqual(
+        body.results.points.map((point) => point.at),
+        stored.samples.map((sample) => sample.at),
+      );
+    } finally {
+      await second.server.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

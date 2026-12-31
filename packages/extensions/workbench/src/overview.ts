@@ -449,6 +449,12 @@ export const DEFAULT_WORKBENCH_OVERVIEW_HISTORY_LIMIT = 60;
 /** Maximum number of history samples one request may return. */
 export const MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT = 500;
 
+/** Minimum aggregation bucket width accepted by the history route. */
+export const MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS = 1;
+
+/** Maximum aggregation bucket width accepted by the history route. */
+export const MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS = 86_400_000;
+
 /** One timestamped overview observation retained by the host history store. */
 export interface WorkbenchOverviewSample {
   readonly at: number;
@@ -460,11 +466,15 @@ export interface WorkbenchOverviewHistoryQuery {
   readonly limit?: number;
   readonly since?: number | null;
   readonly until?: number | null;
+  /** Optional bucket width in milliseconds used to aggregate points. */
+  readonly step?: number | null;
 }
 
 /** One point of the bounded overview history series. */
 export interface WorkbenchOverviewHistoryPoint {
   readonly at: number;
+  /** Number of retained samples folded into this point. */
+  readonly samples: number;
   readonly requests: number;
   readonly queries: number;
   readonly rows: number;
@@ -492,6 +502,7 @@ export interface WorkbenchOverviewHistory {
     readonly limit: number;
     readonly since: number | null;
     readonly until: number | null;
+    readonly step: number | null;
   };
   readonly points: readonly WorkbenchOverviewHistoryPoint[];
 }
@@ -508,6 +519,62 @@ function delta(current: number, previous: number | null): number {
   return current >= previous ? current - previous : 0;
 }
 
+interface OverviewHistoryBucket {
+  last: WorkbenchOverviewHistoryPoint;
+  samples: number;
+  requests: number;
+  queries: number;
+  rows: number;
+}
+
+function finishBucket(bucket: OverviewHistoryBucket): WorkbenchOverviewHistoryPoint {
+  return Object.freeze({
+    at: bucket.last.at,
+    samples: bucket.samples,
+    requests: bucket.last.requests,
+    queries: bucket.last.queries,
+    rows: bucket.last.rows,
+    errors: bucket.last.errors,
+    pendingApprovals: bucket.last.pendingApprovals,
+    deltas: Object.freeze({
+      requests: bucket.requests,
+      queries: bucket.queries,
+      rows: bucket.rows,
+    }),
+  });
+}
+
+function aggregateOverviewHistoryPoints(
+  points: readonly WorkbenchOverviewHistoryPoint[],
+  step: number,
+): WorkbenchOverviewHistoryPoint[] {
+  const aggregated: WorkbenchOverviewHistoryPoint[] = [];
+  let bucketKey: number | null = null;
+  let bucket: OverviewHistoryBucket | null = null;
+  for (const point of points) {
+    const key = Math.floor(point.at / step);
+    if (bucket === null || key !== bucketKey) {
+      if (bucket !== null) aggregated.push(finishBucket(bucket));
+      bucketKey = key;
+      bucket = {
+        last: point,
+        samples: 1,
+        requests: point.deltas.requests,
+        queries: point.deltas.queries,
+        rows: point.deltas.rows,
+      };
+      continue;
+    }
+    bucket.last = point;
+    bucket.samples += 1;
+    bucket.requests += point.deltas.requests;
+    bucket.queries += point.deltas.queries;
+    bucket.rows += point.deltas.rows;
+  }
+  if (bucket !== null) aggregated.push(finishBucket(bucket));
+  return aggregated;
+}
+
 /**
  * Summarize retained overview samples into a bounded, frozen series. Samples
  * outside the inclusive `since`/`until` bounds are excluded before the most
@@ -521,6 +588,17 @@ export function summarizeWorkbenchOverviewHistory(
   const limit = input.limit ?? DEFAULT_WORKBENCH_OVERVIEW_HISTORY_LIMIT;
   const since = input.since ?? null;
   const until = input.until ?? null;
+  const step = input.step ?? null;
+  if (
+    step !== null &&
+    (!Number.isSafeInteger(step) ||
+      step < MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS ||
+      step > MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS)
+  ) {
+    throw new RangeError(
+      `step must be an integer between ${MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS} and ${MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS}`,
+    );
+  }
   const filtered = input.samples.filter(
     (sample) =>
       (since === null || sample.at >= since) && (until === null || sample.at <= until),
@@ -532,6 +610,7 @@ export function summarizeWorkbenchOverviewHistory(
     const overview = sample.overview;
     const point: WorkbenchOverviewHistoryPoint = Object.freeze({
       at: sample.at,
+      samples: 1,
       requests: overview.requests.total,
       queries: overview.queries.total,
       rows: overview.queries.rows,
@@ -546,12 +625,13 @@ export function summarizeWorkbenchOverviewHistory(
     points.push(point);
     previous = point;
   }
+  const output = step === null ? points : aggregateOverviewHistoryPoints(points, step);
   return Object.freeze({
     total: input.total,
     dropped: input.dropped,
     matched: filtered.length,
-    truncated: points.length < input.total,
-    query: Object.freeze({ limit, since, until }),
-    points: Object.freeze(points),
+    truncated: selected.length < input.total,
+    query: Object.freeze({ limit, since, until, step }),
+    points: Object.freeze(output),
   });
 }

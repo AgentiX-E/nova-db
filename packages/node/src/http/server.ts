@@ -282,7 +282,11 @@ import {
 } from './cluster-replication-sync.ts';
 import { ClusterReplicationPeerDirectory } from './cluster-replication-peers.ts';
 import { collectWorkbenchClusterOverview } from './workbench-cluster-overview.ts';
-import { WorkbenchOverviewHistoryStore } from './workbench-overview-history.ts';
+import {
+  WORKBENCH_OVERVIEW_HISTORY_FILE,
+  WorkbenchOverviewHistoryStore,
+  WorkbenchOverviewSampler,
+} from './workbench-overview-history.ts';
 import {
   CLUSTER_REPLICATION_METRICS_QUERY_KEYS,
   collectClusterReplicationMetrics,
@@ -3450,12 +3454,27 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         extensionLifecycle === null ? null : collectExtensionMetrics(extensionLifecycle),
       runProgress: runProgress === null ? null : runProgress.metrics(),
     });
-  const overviewHistory = new WorkbenchOverviewHistoryStore();
+  const overviewHistory = new WorkbenchOverviewHistoryStore({
+    maxSamples: config.workbench.overview.maxSamples,
+    ...(config.workbench.overview.persistence
+      ? { filePath: join(config.dataDir, WORKBENCH_OVERVIEW_HISTORY_FILE) }
+      : {}),
+  });
   const recordOverviewRead = (): GlobalMetricsSnapshot => {
     const snapshot = collectMetricsSnapshot();
     overviewHistory.record(summarizeWorkbenchOverview(snapshot));
     return snapshot;
   };
+  let overviewSampler: WorkbenchOverviewSampler | null = null;
+  if (config.extensions.workbench && config.workbench.overview.sampleIntervalMs > 0) {
+    overviewSampler = new WorkbenchOverviewSampler({
+      sample: () => {
+        recordOverviewRead();
+      },
+      intervalMs: config.workbench.overview.sampleIntervalMs,
+    });
+    overviewSampler.start();
+  }
   const workbenchGateway =
     config.extensions.workbench
       ? createWorkbenchGateway({
@@ -7775,6 +7794,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     closing = (async (): Promise<void> => {
       if (snapshotSchedulerTimer !== null) clearInterval(snapshotSchedulerTimer);
       if (approvalOutboxTimer !== null) clearInterval(approvalOutboxTimer);
+      overviewSampler?.stop();
       fleetReplicator?.dispose();
       clusterReplicationSync?.dispose();
       clusterReplicationDirectory?.dispose();

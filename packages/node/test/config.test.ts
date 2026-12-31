@@ -685,6 +685,7 @@ test('parseUserConfig applies Workbench session defaults and validates the block
     transports: { offered: ['sse', 'long-poll'], accept: [], require: ['transport.resume'], mode: 'strict' },
     audit: { enabled: false },
     persistence: { enabled: true },
+    overview: { sampleIntervalMs: 30000, maxSamples: 120, persistence: true },
     copy: { availableLocales: ['zh-CN'], defaultLocale: 'zh-CN', fallbackLocale: null, catalogs: {} },
     supportedMajors: [1],
     allowThirdPartyRenderers: false,
@@ -720,6 +721,7 @@ test('parseUserConfig applies Workbench session defaults and validates the block
       },
       audit: { enabled: true },
       persistence: { enabled: false },
+      overview: { sampleIntervalMs: 5000, maxSamples: 32, persistence: false },
       copy: {
         availableLocales: ['en-US', 'zh-CN'],
         defaultLocale: 'en-US',
@@ -751,6 +753,7 @@ test('parseUserConfig applies Workbench session defaults and validates the block
     },
     audit: { enabled: true },
     persistence: { enabled: false },
+    overview: { sampleIntervalMs: 5000, maxSamples: 32, persistence: false },
     copy: {
       availableLocales: ['en-US', 'zh-CN'],
       defaultLocale: 'en-US',
@@ -828,6 +831,16 @@ test('parseUserConfig applies Workbench session defaults and validates the block
     [{ rendererDefaultPriority: -1 }, 'workbench.rendererDefaultPriority: must be in [0, 10000]'],
     [{ rendererDefaultPriority: 1.5 }, 'workbench.rendererDefaultPriority: must be an integer'],
     [{ actionForwarding: 'yes' }, 'workbench.actionForwarding: must be a boolean'],
+    [{ overview: 'x' }, 'workbench.overview: must be an object'],
+    [{ overview: { extra: 1 } }, 'workbench.overview.extra: unknown configuration key'],
+    [{ overview: { sampleIntervalMs: 9 } }, 'workbench.overview.sampleIntervalMs: must be 0 or an integer in [10, 3600000]'],
+    [{ overview: { sampleIntervalMs: 3600001 } }, 'workbench.overview.sampleIntervalMs: must be 0 or an integer in [10, 3600000]'],
+    [{ overview: { sampleIntervalMs: 1.5 } }, 'workbench.overview.sampleIntervalMs: must be 0 or an integer in [10, 3600000]'],
+    [{ overview: { sampleIntervalMs: '5000' } }, 'workbench.overview.sampleIntervalMs: must be 0 or an integer in [10, 3600000]'],
+    [{ overview: { maxSamples: 0 } }, 'workbench.overview.maxSamples: must be in [1, 1000]'],
+    [{ overview: { maxSamples: 1001 } }, 'workbench.overview.maxSamples: must be in [1, 1000]'],
+    [{ overview: { maxSamples: 1.5 } }, 'workbench.overview.maxSamples: must be an integer'],
+    [{ overview: { persistence: 'yes' } }, 'workbench.overview.persistence: must be a boolean'],
   ];
   for (const [workbench, message] of cases) {
     assert.throws(() => parseUserConfig({ ...base, workbench }), { message });

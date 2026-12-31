@@ -78,6 +78,7 @@ export type {
   WorkbenchConfig,
   WorkbenchCopyConfig,
   WorkbenchLinkConfig,
+  WorkbenchOverviewConfig,
   WorkbenchPersistenceConfig,
   WorkbenchTransportConfig,
 } from './core/config.ts';

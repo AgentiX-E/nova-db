@@ -36,6 +36,7 @@ import type {
   UserConfig,
   WorkbenchConfig,
   WorkbenchCopyConfig,
+  WorkbenchOverviewConfig,
   WorkbenchPersistenceConfig,
   ExtensionsConfig,
 } from '@agentix-e/novadb-specs';
@@ -66,6 +67,13 @@ import {
   MIN_STORAGE_EVENT_PRUNE_INTERVAL_MS,
   MIN_STORAGE_EVENT_STREAM_QUEUE_MAX_BYTES,
 } from './http/storage-events.ts';
+import {
+  DEFAULT_WORKBENCH_OVERVIEW_HISTORY_SAMPLES,
+  MAX_WORKBENCH_OVERVIEW_HISTORY_SAMPLES,
+  MIN_WORKBENCH_OVERVIEW_SAMPLE_INTERVAL_MS,
+  MAX_WORKBENCH_OVERVIEW_SAMPLE_INTERVAL_MS,
+  DEFAULT_WORKBENCH_OVERVIEW_SAMPLE_INTERVAL_MS,
+} from './http/workbench-overview-history.ts';
 
 const TOP_LEVEL_KEYS = new Set([
   'dataDir',
@@ -169,6 +177,7 @@ const WORKBENCH_KEYS = new Set([
   'transports',
   'audit',
   'persistence',
+  'overview',
   'copy',
   'supportedMajors',
   'allowThirdPartyRenderers',
@@ -180,6 +189,7 @@ const WORKBENCH_LINK_CHANNEL_KEYS = new Set(['channel', 'type']);
 const WORKBENCH_TRANSPORT_KEYS = new Set(['offered', 'accept', 'require', 'mode']);
 const WORKBENCH_AUDIT_KEYS = new Set(['enabled']);
 const WORKBENCH_PERSISTENCE_KEYS = new Set(['enabled']);
+const WORKBENCH_OVERVIEW_KEYS = new Set(['sampleIntervalMs', 'maxSamples', 'persistence']);
 const WORKBENCH_COPY_KEYS = new Set(['availableLocales', 'defaultLocale', 'fallbackLocale', 'catalogs']);
 const LINK_CHANNEL_NAME = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+$/;
 const LINK_CHANNEL_TYPES: readonly string[] = ['id', 'ids', 'filter', 'scalar'];
@@ -1513,6 +1523,44 @@ function parseWorkbench(value: unknown): WorkbenchConfig {
     throw new ConfigError('workbench.persistence.enabled', 'must be a boolean');
   }
   const persistence: WorkbenchPersistenceConfig = Object.freeze({ enabled: persistenceEnabled });
+  const overviewRaw =
+    raw.overview === undefined
+      ? {}
+      : expectObject(raw.overview, 'workbench.overview', WORKBENCH_OVERVIEW_KEYS);
+  const sampleIntervalRaw = overviewRaw.sampleIntervalMs;
+  let sampleIntervalMs = DEFAULT_WORKBENCH_OVERVIEW_SAMPLE_INTERVAL_MS;
+  if (sampleIntervalRaw !== undefined) {
+    if (
+      typeof sampleIntervalRaw !== 'number' ||
+      !Number.isSafeInteger(sampleIntervalRaw) ||
+      (sampleIntervalRaw !== 0 &&
+        (sampleIntervalRaw < MIN_WORKBENCH_OVERVIEW_SAMPLE_INTERVAL_MS ||
+          sampleIntervalRaw > MAX_WORKBENCH_OVERVIEW_SAMPLE_INTERVAL_MS))
+    ) {
+      throw new ConfigError(
+        'workbench.overview.sampleIntervalMs',
+        `must be 0 or an integer in [${MIN_WORKBENCH_OVERVIEW_SAMPLE_INTERVAL_MS}, ${MAX_WORKBENCH_OVERVIEW_SAMPLE_INTERVAL_MS}]`,
+      );
+    }
+    sampleIntervalMs = sampleIntervalRaw;
+  }
+  const overviewPersistence = overviewRaw.persistence ?? true;
+  if (typeof overviewPersistence !== 'boolean') {
+    throw new ConfigError('workbench.overview.persistence', 'must be a boolean');
+  }
+  const overview: WorkbenchOverviewConfig = Object.freeze({
+    sampleIntervalMs,
+    maxSamples:
+      overviewRaw.maxSamples === undefined
+        ? DEFAULT_WORKBENCH_OVERVIEW_HISTORY_SAMPLES
+        : expectInteger(
+            overviewRaw.maxSamples,
+            'workbench.overview.maxSamples',
+            1,
+            MAX_WORKBENCH_OVERVIEW_HISTORY_SAMPLES,
+          ),
+    persistence: overviewPersistence,
+  });
   const copy = parseCopy(raw.copy);
   const supportedMajors = parseSupportedMajors(raw.supportedMajors);
   const allowThirdPartyRenderers = raw.allowThirdPartyRenderers ?? false;
@@ -1532,6 +1580,7 @@ function parseWorkbench(value: unknown): WorkbenchConfig {
     transports: Object.freeze({ offered, accept, require: required, mode: mode as 'strict' | 'degrade' }),
     audit: Object.freeze({ enabled }),
     persistence,
+    overview,
     copy,
     supportedMajors,
     allowThirdPartyRenderers,
