@@ -74,6 +74,72 @@
             </table>
           </div>
         </div>
+        <div class="overview-alerts" aria-labelledby="overview-alerts-heading">
+          <h3 id="overview-alerts-heading">Overview alerts</h3>
+          <p class="lede">Threshold rules are evaluated against the latest overview and stored on this node. Add or remove a rule to change what fires.</p>
+          <button id="overview-alerts-refresh" type="button">Refresh overview alerts</button>
+          <p id="overview-alerts-status" role="status" aria-live="polite" data-state="idle">Overview alerts not loaded.</p>
+          <div id="overview-alerts-error" role="alert" hidden></div>
+          <form id="overview-alert-form" class="extensions-action-form" aria-labelledby="overview-alert-form-heading" novalidate>
+            <h4 id="overview-alert-form-heading">Add alert rule</h4>
+            <div class="field">
+              <label for="overview-alert-id">Rule ID</label>
+              <input id="overview-alert-id" name="id" type="text" value="error-burst" required>
+            </div>
+            <div class="field">
+              <label for="overview-alert-metric">Metric</label>
+              <select id="overview-alert-metric" name="metric">
+                <option value="requests.total">requests.total</option>
+                <option value="queries.total">queries.total</option>
+                <option value="queries.errors">queries.errors</option>
+                <option value="approvals.pending">approvals.pending</option>
+                <option value="replication.conflicts">replication.conflicts</option>
+                <option value="replication.syncDown">replication.syncDown</option>
+                <option value="runs.failed">runs.failed</option>
+                <option value="storage.droppedFrames">storage.droppedFrames</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="overview-alert-comparator">Comparator</label>
+              <select id="overview-alert-comparator" name="comparator">
+                <option value="gt">greater than</option>
+                <option value="gte">greater than or equal</option>
+                <option value="lt">less than</option>
+                <option value="lte">less than or equal</option>
+                <option value="eq">equal to</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="overview-alert-threshold">Threshold</label>
+              <input id="overview-alert-threshold" name="threshold" type="number" min="0" step="1" value="0" required>
+            </div>
+            <div class="field">
+              <label for="overview-alert-severity">Severity</label>
+              <select id="overview-alert-severity" name="severity">
+                <option value="warning">warning</option>
+                <option value="critical">critical</option>
+              </select>
+            </div>
+            <button type="submit">Add alert rule</button>
+          </form>
+          <div class="table-scroll" tabindex="0">
+            <table>
+              <caption>Overview alert rules</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Rule</th>
+                  <th scope="col">Metric</th>
+                  <th scope="col">Condition</th>
+                  <th scope="col">Severity</th>
+                  <th scope="col">Value</th>
+                  <th scope="col">State</th>
+                  <th scope="col">Action</th>
+                </tr>
+              </thead>
+              <tbody id="overview-alert-rows"></tbody>
+            </table>
+          </div>
+        </div>
         <div class="overview-cluster" aria-labelledby="overview-cluster-heading">
           <h3 id="overview-cluster-heading">Cluster overview</h3>
           <p class="lede">Sum node-local counters across configured replication peers and show per-node health without hiding failures.</p>

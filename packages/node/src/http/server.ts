@@ -288,6 +288,10 @@ import {
   WorkbenchOverviewSampler,
 } from './workbench-overview-history.ts';
 import {
+  WORKBENCH_OVERVIEW_ALERT_RULES_FILE,
+  WorkbenchOverviewAlertStore,
+} from './workbench-overview-alerts.ts';
+import {
   CLUSTER_REPLICATION_METRICS_QUERY_KEYS,
   collectClusterReplicationMetrics,
   formatClusterReplicationMetricsPrometheus,
@@ -3460,6 +3464,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       ? { filePath: join(config.dataDir, WORKBENCH_OVERVIEW_HISTORY_FILE) }
       : {}),
   });
+  const overviewAlertStore = new WorkbenchOverviewAlertStore({
+    filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_RULES_FILE),
+  });
   const recordOverviewRead = (): GlobalMetricsSnapshot => {
     const snapshot = collectMetricsSnapshot();
     overviewHistory.record(summarizeWorkbenchOverview(snapshot));
@@ -3482,6 +3489,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           dataDir: config.dataDir,
           overview: recordOverviewRead,
           overviewHistory: (query) => overviewHistory.query(query),
+          overviewAlertRules: () => overviewAlertStore.list(),
+          saveOverviewAlertRules: (rules) => {
+            overviewAlertStore.replace(rules);
+          },
           clusterOverview: () =>
             collectWorkbenchClusterOverview({
               nodeId: clusterReplication?.nodeId ?? null,

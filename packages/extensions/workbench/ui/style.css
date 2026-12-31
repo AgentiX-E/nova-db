@@ -737,3 +737,31 @@ th[data-column] {
 .overview-controls input {
   max-width: 100%;
 }
+
+.overview-alerts {
+  margin-top: 32px;
+}
+
+.overview-alerts h3 {
+  margin: 0 0 4px;
+  font-size: 1.1rem;
+}
+
+.overview-alerts h4 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.overview-alerts .table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.overview-alerts tr[data-alert-state="firing"] td[data-alert-cell="state"] {
+  color: #b42318;
+  font-weight: 600;
+}
+
+.overview-alerts tr[data-alert-state="ok"] td[data-alert-cell="state"] {
+  color: #1a7f37;
+}

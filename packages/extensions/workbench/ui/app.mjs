@@ -25,6 +25,16 @@ const overviewClusterFilterEl = document.querySelector('#overview-cluster-filter
 const overviewClusterSortEl = document.querySelector('#overview-cluster-sort');
 const overviewClusterDirectionEl = document.querySelector('#overview-cluster-direction');
 const overviewClusterFilterStatusEl = document.querySelector('#overview-cluster-filter-status');
+const overviewAlertsRefreshEl = document.querySelector('#overview-alerts-refresh');
+const overviewAlertsStatusEl = document.querySelector('#overview-alerts-status');
+const overviewAlertsErrorEl = document.querySelector('#overview-alerts-error');
+const overviewAlertRowsEl = document.querySelector('#overview-alert-rows');
+const overviewAlertFormEl = document.querySelector('#overview-alert-form');
+const overviewAlertIdEl = document.querySelector('#overview-alert-id');
+const overviewAlertMetricEl = document.querySelector('#overview-alert-metric');
+const overviewAlertComparatorEl = document.querySelector('#overview-alert-comparator');
+const overviewAlertThresholdEl = document.querySelector('#overview-alert-threshold');
+const overviewAlertSeverityEl = document.querySelector('#overview-alert-severity');
 const storageRefreshEl = document.querySelector('#storage-refresh');
 const storageStatusEl = document.querySelector('#storage-status');
 const storageErrorEl = document.querySelector('#storage-error');
@@ -4050,6 +4060,144 @@ async function loadOverviewHistory() {
   }
 }
 
+let alertReportCache = null;
+
+function alertRuleFromReport(alert) {
+  return {
+    id: alert.id,
+    metric: alert.metric,
+    comparator: alert.comparator,
+    threshold: alert.threshold,
+    severity: alert.severity,
+  };
+}
+
+function renderAlerts(report) {
+  if (report === null || typeof report !== 'object') {
+    alertReportCache = null;
+    overviewAlertRowsEl.replaceChildren();
+    overviewAlertsStatusEl.dataset.state = 'idle';
+    overviewAlertsStatusEl.textContent = 'Overview alerts are not available on this node.';
+    return;
+  }
+  alertReportCache = report;
+  const alerts = Array.isArray(report.alerts) ? report.alerts : [];
+  const rows = alerts.map((alert) => {
+    const row = document.createElement('tr');
+    row.dataset.alertState = alert.firing ? 'firing' : 'ok';
+    const cells = [
+      alert.id,
+      alert.metric,
+      `${alert.comparator} ${alert.threshold}`,
+      alert.severity,
+      String(alert.value),
+      alert.firing ? 'Firing' : 'Ok',
+    ];
+    for (let index = 0; index < cells.length; index += 1) {
+      const cell = document.createElement('td');
+      cell.textContent = cells[index];
+      if (index === 5) cell.dataset.alertCell = 'state';
+      row.append(cell);
+    }
+    const action = document.createElement('td');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = 'Remove';
+    button.dataset.overviewAlertRemove = alert.id;
+    button.setAttribute('aria-label', `Remove alert rule ${alert.id}`);
+    action.append(button);
+    row.append(action);
+    return row;
+  });
+  overviewAlertRowsEl.replaceChildren(...rows);
+  overviewAlertsStatusEl.dataset.state = 'ready';
+  overviewAlertsStatusEl.textContent = `Overview alerts loaded: ${report.firing} of ${report.rules} rule(s) firing.`;
+}
+
+async function loadOverviewAlerts() {
+  overviewAlertsErrorEl.hidden = true;
+  overviewAlertsErrorEl.textContent = '';
+  overviewAlertsStatusEl.dataset.state = 'loading';
+  overviewAlertsStatusEl.textContent = 'Loading overview alerts...';
+  try {
+    const response = await fetch('/workbench/overview/alerts', {
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview alert request failed');
+    renderAlerts(body.results ?? null);
+  } catch (error) {
+    alertReportCache = null;
+    overviewAlertRowsEl.replaceChildren();
+    overviewAlertsStatusEl.dataset.state = 'error';
+    overviewAlertsStatusEl.textContent = 'Overview alerts could not be loaded.';
+    overviewAlertsErrorEl.hidden = false;
+    overviewAlertsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function saveAlerts(rules) {
+  overviewAlertsErrorEl.hidden = true;
+  overviewAlertsErrorEl.textContent = '';
+  overviewAlertsStatusEl.dataset.state = 'saving';
+  overviewAlertsStatusEl.textContent = 'Saving overview alert rules...';
+  try {
+    const response = await fetch('/workbench/overview/alerts', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ rules }),
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview alert update failed');
+    await loadOverviewAlerts();
+  } catch (error) {
+    overviewAlertsStatusEl.dataset.state = 'error';
+    overviewAlertsStatusEl.textContent = 'Overview alert rules could not be updated.';
+    overviewAlertsErrorEl.hidden = false;
+    overviewAlertsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function addAlertRule(event) {
+  event.preventDefault();
+  const existing =
+    alertReportCache !== null &&
+    typeof alertReportCache === 'object' &&
+    Array.isArray(alertReportCache.alerts)
+      ? alertReportCache.alerts.map(alertRuleFromReport)
+      : [];
+  const thresholdText = overviewAlertThresholdEl.value.trim();
+  const threshold = thresholdText === '' ? null : Number(thresholdText);
+  await saveAlerts([
+    ...existing,
+    {
+      id: overviewAlertIdEl.value.trim(),
+      metric: overviewAlertMetricEl.value,
+      comparator: overviewAlertComparatorEl.value,
+      threshold,
+      severity: overviewAlertSeverityEl.value,
+    },
+  ]);
+}
+
+function removeAlertRule(event) {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const ruleId = target.dataset.overviewAlertRemove;
+  if (ruleId === undefined) return;
+  if (
+    alertReportCache === null ||
+    typeof alertReportCache !== 'object' ||
+    !Array.isArray(alertReportCache.alerts)
+  ) {
+    return;
+  }
+  const remaining = alertReportCache.alerts
+    .filter((alert) => alert.id !== ruleId)
+    .map(alertRuleFromReport);
+  void saveAlerts(remaining);
+}
+
 async function loadClusterOverview() {
   overviewClusterErrorEl.hidden = true;
   overviewClusterErrorEl.textContent = '';
@@ -4152,6 +4300,11 @@ overviewHistoryRangeEl.addEventListener('change', () => {
 overviewHistoryStepEl.addEventListener('change', () => {
   void loadOverviewHistory();
 });
+overviewAlertsRefreshEl.addEventListener('click', () => {
+  void loadOverviewAlerts();
+});
+overviewAlertFormEl.addEventListener('submit', addAlertRule);
+overviewAlertRowsEl.addEventListener('click', removeAlertRule);
 for (const control of [
   overviewClusterFilterEl,
   overviewClusterSortEl,
@@ -5299,6 +5452,7 @@ loadManifest()
 
 renderStorageActivity();
 void loadOverview();
+void loadOverviewAlerts();
 void loadStorage();
 void loadStorageActivityMetrics();
 void loadExtensions();

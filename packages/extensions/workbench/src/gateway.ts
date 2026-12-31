@@ -20,6 +20,11 @@ import {
   type WorkbenchOverviewHistoryQuery,
   type WorkbenchOverviewMetrics,
 } from './overview.ts';
+import {
+  evaluateWorkbenchOverviewAlerts,
+  parseWorkbenchOverviewAlertRules,
+  type WorkbenchOverviewAlertRule,
+} from './overview-alerts.ts';
 import { WorkbenchService, type WorkbenchActionExecutionRequest } from './service.ts';
 import { WORKBENCH_STATE_FILENAME } from './state.ts';
 import { EXTENSION_REPLAY_STORE_FILENAME, ExtensionReplayStore } from './replay-store.ts';
@@ -214,6 +219,16 @@ export interface WorkbenchGatewayOptions {
    * history route answers `null`.
    */
   readonly overviewHistory?: (query: WorkbenchOverviewHistoryQuery) => WorkbenchOverviewHistory;
+  /**
+   * Optional host reader for persisted overview alert rules. Without it the
+   * alert report route answers `null`, mirroring the other overview sources.
+   */
+  readonly overviewAlertRules?: () => readonly WorkbenchOverviewAlertRule[];
+  /**
+   * Optional host writer replacing the persisted overview alert rules. Without
+   * it `PUT /workbench/overview/alerts` answers 422 `E_VIEW_BAD_INPUT`.
+   */
+  readonly saveOverviewAlertRules?: (rules: readonly WorkbenchOverviewAlertRule[]) => void;
 }
 
 export interface WorkbenchGateway {
@@ -407,6 +422,34 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
               : readOverviewHistory({ limit, since, until, step }),
           applied: lsn(),
         };
+      });
+
+      const readOverviewAlertRules = options.overviewAlertRules;
+      host.add('GET', '/workbench/overview/alerts', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        const source = options.overview;
+        const results =
+          source === undefined || readOverviewAlertRules === undefined
+            ? null
+            : evaluateWorkbenchOverviewAlerts(
+                readOverviewAlertRules(),
+                summarizeWorkbenchOverview(source()),
+                Date.now(),
+              );
+        return { status: 200, results, applied: lsn() };
+      });
+      host.add('PUT', '/workbench/overview/alerts', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        const saveOverviewAlertRules = options.saveOverviewAlertRules;
+        if (saveOverviewAlertRules === undefined) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'overview alert rules are not writable on this node',
+          );
+        }
+        const rules = parseWorkbenchOverviewAlertRules(ctx.body);
+        saveOverviewAlertRules(rules);
+        return { status: 200, results: { rules, count: rules.length }, applied: lsn() };
       });
 
       const readExtensionObservation = (): WorkbenchExtensionObservation | null =>
