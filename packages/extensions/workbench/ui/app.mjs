@@ -4615,7 +4615,7 @@ function renderDeliveries(payload) {
   if (entries.length === 0) {
     const emptyRow = document.createElement('tr');
     const cell = document.createElement('td');
-    cell.colSpan = 9;
+    cell.colSpan = 10;
     cell.textContent = 'No alert deliveries recorded yet.';
     emptyRow.append(cell);
     overviewDeliveryRowsEl.replaceChildren(emptyRow);
@@ -4628,10 +4628,15 @@ function renderDeliveries(payload) {
         entry.state === 'suppressed' && typeof entry.suppressedBy === 'string'
           ? ` (${entry.suppressedBy})`
           : '';
+      const group =
+        typeof entry.groupKey === 'string'
+          ? `${entry.groupKey} x${entry.alertCount}`
+          : '-';
       const cells = [
         entry.deliveryId,
-        entry.ruleId,
+        entry.ruleId ?? 'group',
         entry.receiver ?? 'default',
+        group,
         entry.event,
         `${entry.state}${suppression}`,
         `${entry.attempts}/${entry.maxAttempts}`,
@@ -4641,7 +4646,7 @@ function renderDeliveries(payload) {
       for (let index = 0; index < cells.length; index += 1) {
         const cell = document.createElement('td');
         cell.textContent = cells[index];
-        if (index === 4) cell.dataset.deliveryCell = 'state';
+        if (index === 5) cell.dataset.deliveryCell = 'state';
         row.append(cell);
       }
       const action = document.createElement('td');

@@ -288,7 +288,7 @@ export type WorkbenchOverviewAlertOutboxFilter =
 /** One alert delivery entry as exposed by the Workbench route. */
 export interface WorkbenchOverviewAlertDeliveryView {
   readonly deliveryId: string;
-  readonly ruleId: string;
+  readonly ruleId: string | null;
   readonly event: string;
   readonly state: string;
   readonly attempts: number;
@@ -302,6 +302,8 @@ export interface WorkbenchOverviewAlertDeliveryView {
   readonly deliveredAt: number | null;
   readonly receiver: string;
   readonly suppressedBy: string | null;
+  readonly groupKey: string | null;
+  readonly alertCount: number;
 }
 
 /** Delivery ledger page returned by the Workbench route. */

@@ -14,6 +14,12 @@ import {
   type WorkbenchOverviewAlertLabels,
   type WorkbenchOverviewAlertMatcher,
 } from './overview-alert-matchers.ts';
+import {
+  DEFAULT_WORKBENCH_OVERVIEW_ALERT_GROUPING,
+  type WorkbenchOverviewAlertDeliveryTarget,
+  type WorkbenchOverviewAlertGroupByLabel,
+  type WorkbenchOverviewAlertGroupingSettings,
+} from './overview-alert-grouping.ts';
 import type {
   WorkbenchOverviewAlertNotification,
   WorkbenchOverviewAlertNotificationEvent,
@@ -68,6 +74,14 @@ export interface WorkbenchOverviewAlertRoute {
   readonly continue: boolean;
   /** Child routes evaluated before this node's own receiver is used. */
   readonly children: readonly WorkbenchOverviewAlertRoute[];
+  /** Labels grouping alerts for this node; overrides the inherited setting. */
+  readonly groupBy?: readonly WorkbenchOverviewAlertGroupByLabel[];
+  /** Wait before the first batch of this node's groups; overrides the inherited setting. */
+  readonly groupWaitMs?: number;
+  /** Minimum delay between batches of this node's groups; overrides the inherited setting. */
+  readonly groupIntervalMs?: number;
+  /** Repeat delay of this node's groups; overrides the inherited setting or receiver default. */
+  readonly repeatIntervalMs?: number;
 }
 
 /** Labels whose values must agree between an inhibiting source and its target. */
@@ -121,19 +135,58 @@ function routeMatches(
   return matchesWorkbenchOverviewAlertMatchers(route.matchers, labels);
 }
 
+function resolveRouteGrouping(
+  route: WorkbenchOverviewAlertRoute,
+  inherited: WorkbenchOverviewAlertGroupingSettings,
+): WorkbenchOverviewAlertGroupingSettings {
+  return Object.freeze({
+    groupBy: route.groupBy !== undefined ? route.groupBy : inherited.groupBy,
+    groupWaitMs: route.groupWaitMs !== undefined ? route.groupWaitMs : inherited.groupWaitMs,
+    groupIntervalMs:
+      route.groupIntervalMs !== undefined ? route.groupIntervalMs : inherited.groupIntervalMs,
+    repeatIntervalMs:
+      route.repeatIntervalMs !== undefined ? route.repeatIntervalMs : inherited.repeatIntervalMs,
+  });
+}
+
+function pushTarget(
+  selected: WorkbenchOverviewAlertDeliveryTarget[],
+  receiver: string,
+  grouping: WorkbenchOverviewAlertGroupingSettings,
+): void {
+  if (selected.some((target) => target.receiver === receiver)) return;
+  selected.push(
+    Object.freeze({
+      receiver,
+      groupBy: Object.freeze([...grouping.groupBy]),
+      groupWaitMs: grouping.groupWaitMs,
+      groupIntervalMs: grouping.groupIntervalMs,
+      repeatIntervalMs: grouping.repeatIntervalMs,
+    }),
+  );
+}
+
 function selectFromRoutes(
   routes: readonly WorkbenchOverviewAlertRoute[],
   receiverNames: readonly string[],
   labels: WorkbenchOverviewAlertLabels,
-  selected: string[],
+  selected: WorkbenchOverviewAlertDeliveryTarget[],
+  inherited: WorkbenchOverviewAlertGroupingSettings,
 ): boolean {
   let anyMatched = false;
   for (const route of routes) {
     if (!routeMatches(route, labels)) continue;
-    const childMatched = selectFromRoutes(route.children, receiverNames, labels, selected);
+    const grouping = resolveRouteGrouping(route, inherited);
+    const childMatched = selectFromRoutes(
+      route.children,
+      receiverNames,
+      labels,
+      selected,
+      grouping,
+    );
     let matched = childMatched;
     if (!childMatched && route.receiver !== null && receiverNames.includes(route.receiver)) {
-      if (!selected.includes(route.receiver)) selected.push(route.receiver);
+      pushTarget(selected, route.receiver, grouping);
       matched = true;
     }
     if (!matched) continue;
@@ -159,19 +212,37 @@ function selectFromRoutes(
  * When nothing matches (or every match was ignored) the `default` receiver is
  * used, and an unmatched event without a `default` receiver yields no receivers.
  */
+export function selectWorkbenchOverviewAlertDeliveryTargets(
+  receiverNames: readonly string[],
+  routes: readonly WorkbenchOverviewAlertRoute[],
+  labels: WorkbenchOverviewAlertLabels,
+  defaults: WorkbenchOverviewAlertGroupingSettings = DEFAULT_WORKBENCH_OVERVIEW_ALERT_GROUPING,
+): readonly WorkbenchOverviewAlertDeliveryTarget[] {
+  if (routes.length === 0) {
+    const broadcast: WorkbenchOverviewAlertDeliveryTarget[] = [];
+    for (const receiver of receiverNames) pushTarget(broadcast, receiver, defaults);
+    return Object.freeze(broadcast);
+  }
+  const selected: WorkbenchOverviewAlertDeliveryTarget[] = [];
+  selectFromRoutes(routes, receiverNames, labels, selected, defaults);
+  if (selected.length > 0) return Object.freeze(selected);
+  const fallback: WorkbenchOverviewAlertDeliveryTarget[] = [];
+  if (receiverNames.includes(DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER)) {
+    pushTarget(fallback, DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER, defaults);
+  }
+  return Object.freeze(fallback);
+}
+
+/** Receiver names of {@link selectWorkbenchOverviewAlertDeliveryTargets}. */
 export function selectWorkbenchOverviewAlertReceivers(
   receiverNames: readonly string[],
   routes: readonly WorkbenchOverviewAlertRoute[],
   labels: WorkbenchOverviewAlertLabels,
 ): readonly string[] {
-  if (routes.length === 0) return Object.freeze([...receiverNames]);
-  const selected: string[] = [];
-  selectFromRoutes(routes, receiverNames, labels, selected);
-  if (selected.length > 0) return Object.freeze(selected);
   return Object.freeze(
-    receiverNames.includes(DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER)
-      ? [DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER]
-      : [],
+    selectWorkbenchOverviewAlertDeliveryTargets(receiverNames, routes, labels).map(
+      (target) => target.receiver,
+    ),
   );
 }
 

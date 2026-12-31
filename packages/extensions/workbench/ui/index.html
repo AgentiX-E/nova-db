@@ -217,7 +217,7 @@
           </div>
           <div class="overview-alert-deliveries" aria-labelledby="overview-alert-deliveries-heading">
             <h4 id="overview-alert-deliveries-heading">Alert notifications</h4>
-            <p class="lede">Firing and resolved alerts are delivered to the configured webhook with retries, dead-letter replay and optional signing. Deliveries are listed newest first.</p>
+            <p class="lede">Firing and resolved alerts are delivered to the configured webhook with retries, dead-letter replay and optional signing. Grouped routes batch alerts per group key into one delivery. Deliveries are listed newest first.</p>
             <button id="overview-deliveries-refresh" type="button">Refresh alert deliveries</button>
             <p id="overview-deliveries-status" role="status" aria-live="polite" data-state="idle">Alert deliveries not loaded.</p>
             <div id="overview-deliveries-error" role="alert" hidden></div>
@@ -229,6 +229,7 @@
                     <th scope="col">Delivery</th>
                     <th scope="col">Rule</th>
                     <th scope="col">Receiver</th>
+                    <th scope="col">Group</th>
                     <th scope="col">Event</th>
                     <th scope="col">State</th>
                     <th scope="col">Attempts</th>

@@ -18,6 +18,7 @@ export * from './overview-chart.ts';
 export * from './overview-alert-notifications.ts';
 export * from './overview-alert-matchers.ts';
 export * from './overview-alert-routing.ts';
+export * from './overview-alert-grouping.ts';
 export * from './redact.ts';
 export * from './registry.ts';
 export * from './replay-store.ts';

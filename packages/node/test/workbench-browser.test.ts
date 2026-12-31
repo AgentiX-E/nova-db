@@ -1884,6 +1884,8 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
         { name: 'default', url: webhookUrl, maxAttempts: 1, baseDelayMs: 20, timeoutMs: 800 },
       ],
       inhibitions: [{ sourceRuleId: 'source-down', targetRuleId: 'target-errors' }],
+      groupBy: ['alertname'],
+      groupWaitMs: 0,
     },
   });
   const { host, port } = await server.listen();
@@ -1950,6 +1952,7 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
       'Delivery',
       'Rule',
       'Receiver',
+      'Group',
       'Event',
       'State',
       'Attempts',
@@ -1961,13 +1964,14 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
     assert.equal(await rows.count(), 2);
     const firstRow = (await rows.nth(0).textContent()) ?? '';
     assert.match(firstRow, /d2/);
-    assert.match(firstRow, /target-errors/);
-    assert.match(firstRow, /default/);
-    assert.match(firstRow, /suppressed \(inhibition\)/);
+    assert.match(firstRow, /group/);
+    assert.match(firstRow, /default\|alertname=source-down x1/);
+    assert.match(firstRow, /delivered/);
     const secondRow = (await rows.nth(1).textContent()) ?? '';
     assert.match(secondRow, /d1/);
-    assert.match(secondRow, /source-down/);
-    assert.match(secondRow, /delivered/);
+    assert.match(secondRow, /target-errors/);
+    assert.match(secondRow, /default/);
+    assert.match(secondRow, /suppressed \(inhibition\)/);
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {

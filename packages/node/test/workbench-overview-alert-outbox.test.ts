@@ -25,6 +25,7 @@ import {
   DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
   DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
   DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
+  MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_BODY_LENGTH,
   MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_ENTRIES,
   WORKBENCH_OVERVIEW_ALERT_DELIVERY_HEADER,
   WORKBENCH_OVERVIEW_ALERT_EVENT_HEADER,
@@ -137,6 +138,12 @@ test('parseWorkbenchOverviewAlertNotifyOptions validates endpoint, credentials a
     ],
     routes: [],
     inhibitions: [],
+    grouping: {
+      groupBy: [],
+      groupWaitMs: 0,
+      groupIntervalMs: 0,
+      repeatIntervalMs: null,
+    },
   });
   assert.equal(Object.isFrozen(defaults.receivers), true);
   assert.equal(Object.isFrozen(defaults.receivers[0]), true);
@@ -166,6 +173,12 @@ test('parseWorkbenchOverviewAlertNotifyOptions validates endpoint, credentials a
     ],
     routes: [],
     inhibitions: [],
+    grouping: {
+      groupBy: [],
+      groupWaitMs: 0,
+      groupIntervalMs: 0,
+      repeatIntervalMs: null,
+    },
   });
 
   const rejected: [unknown, string][] = [
@@ -234,6 +247,8 @@ test('WorkbenchOverviewAlertOutbox enqueues, lists, counts and restores deliveri
       deliveredAt: null,
       receiver: 'default',
       suppressedBy: null,
+      groupKey: null,
+      alertCount: 1,
     });
 
     now = 1010;
@@ -372,7 +387,7 @@ test('WorkbenchOverviewAlertOutbox ignores malformed documents', () => {
     withEntry({ attempts: '0' }),
     withEntry({ attempts: 2 }),
     withEntry({ body: '' }),
-    withEntry({ body: 'x'.repeat(4097) }),
+    withEntry({ body: 'x'.repeat(MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_BODY_LENGTH + 1) }),
     withEntry({ body: 5 }),
     withEntry({ createdAt: -1 }),
     withEntry({ createdAt: 1.5 }),

@@ -17,21 +17,36 @@
  * dead-lettered. Routes, inhibitions and repeat decisions are made by the
  * composition root from the pure routing helpers.
  *
- * The outbox is one atomically replaced schema 2 document (`0600`) under
- * `dataDir`, guarded by an insertion sequence and bounded entry cap. Schema 1
- * documents (single webhook, no receiver or suppression reason) still load and
- * are rewritten as schema 2 on the next save. A malformed or unreadable
- * document loads as an empty outbox instead of failing startup. Bodies are
- * rendered once and replayed verbatim so a receiver can deduplicate on the
- * `x-nova-alert-delivery` header, and an optional receiver secret signs the
- * exact body with HMAC-SHA256. Tokens and secrets never appear in entries,
- * errors or logs.
+ * Grouped targets buffer alerts per group key (receiver plus selected label
+ * values): a new group waits `groupWaitMs`, later alerts wait at least
+ * `groupIntervalMs` after the previous batch, and quiet groups repeat their
+ * active firing alerts every `repeatIntervalMs`. When a buffered group or a
+ * repeat becomes due, one batch delivery is recorded with the batch event
+ * summarised as `firing`, `resolved` or `mixed` and every alert in the body.
+ * Suppressed transitions are recorded as suppressed single deliveries and
+ * still update the group's active alerts; suppressed repeats are omitted and
+ * advance the repeat clock.
+ *
+ * The outbox is one atomically replaced schema 3 document (`0600`) under
+ * `dataDir`, guarded by an insertion sequence, a bounded entry cap and a
+ * bounded group cap. Schema 1 and schema 2 documents (without groups, batch
+ * keys or receivers) still load and are rewritten as schema 3 on the next
+ * save. A malformed or unreadable document loads as an empty outbox instead of
+ * failing startup. Bodies are rendered once and replayed verbatim so a
+ * receiver can deduplicate on the `x-nova-alert-delivery` header, and an
+ * optional receiver secret signs the exact body with HMAC-SHA256. Tokens and
+ * secrets never appear in entries, errors or logs.
  */
 import { createHmac, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
+  DEFAULT_WORKBENCH_OVERVIEW_ALERT_GROUPING,
   DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER,
+  MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_ALERTS,
+  MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_INTERVAL_MS,
+  MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_WAIT_MS,
+  MAX_WORKBENCH_OVERVIEW_ALERT_GROUPS,
   MAX_WORKBENCH_OVERVIEW_ALERT_INHIBITIONS,
   MAX_WORKBENCH_OVERVIEW_ALERT_MATCHERS,
   MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVER_NAME_LENGTH,
@@ -39,13 +54,24 @@ import {
   MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS,
   MAX_WORKBENCH_OVERVIEW_ALERT_ROUTE_DEPTH,
   MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES,
+  WORKBENCH_OVERVIEW_ALERT_COMPARATORS,
+  WORKBENCH_OVERVIEW_ALERT_GROUP_BY_LABELS,
   WORKBENCH_OVERVIEW_ALERT_INHIBITION_EQUAL_LABELS,
+  WORKBENCH_OVERVIEW_ALERT_METRICS,
   WORKBENCH_OVERVIEW_ALERT_NOTIFICATION_EVENTS,
   WORKBENCH_OVERVIEW_ALERT_SEVERITIES,
+  buildWorkbenchOverviewAlertGroupBatch,
+  isWorkbenchOverviewAlertGroupByLabel,
   isWorkbenchOverviewAlertId,
   isWorkbenchOverviewAlertInhibitionEqualLabel,
   isWorkbenchOverviewAlertMatcher,
   isWorkbenchOverviewAlertReceiverName,
+  workbenchOverviewAlertGroupKey,
+  workbenchOverviewAlertGroupLabels,
+  workbenchOverviewAlertLabels,
+  type WorkbenchOverviewAlertDeliveryTarget,
+  type WorkbenchOverviewAlertGroupByLabel,
+  type WorkbenchOverviewAlertGroupingSettings,
   type WorkbenchOverviewAlertInhibition,
   type WorkbenchOverviewAlertInhibitionEqualLabel,
   type WorkbenchOverviewAlertMatcher,
@@ -61,13 +87,23 @@ import { ConfigError, NovaError } from '../errors.ts';
 export const WORKBENCH_OVERVIEW_ALERT_OUTBOX_FILE = 'workbench-overview-alert-outbox.json';
 
 /** Schema version written to the outbox document. */
-export const WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA = 2;
+export const WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA = 3;
 
 /** Earlier schema accepted on load and rewritten as the current schema. */
 export const WORKBENCH_OVERVIEW_ALERT_OUTBOX_LEGACY_SCHEMA = 1;
 
+/** Schema 2 adds receivers and suppression reasons to schema 1 entries. */
+export const WORKBENCH_OVERVIEW_ALERT_OUTBOX_LEGACY_SCHEMA_V2 = 2;
+
 /** Upper bound on delivery entries kept in one outbox. */
 export const MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_ENTRIES = 128;
+
+/** Events a delivery entry can announce (`mixed` summarises grouped batches). */
+export const WORKBENCH_OVERVIEW_ALERT_DELIVERY_EVENTS = Object.freeze([
+  'firing',
+  'resolved',
+  'mixed',
+] as const);
 
 /** Delivery states stored in the outbox. */
 export const WORKBENCH_OVERVIEW_ALERT_DELIVERY_STATES = Object.freeze([
@@ -129,7 +165,10 @@ export const WORKBENCH_OVERVIEW_ALERT_EVENT_HEADER = 'x-nova-alert-event';
 export const WORKBENCH_OVERVIEW_ALERT_SIGNATURE_HEADER = 'x-nova-alert-signature';
 
 /** Largest stored body accepted when loading a document. */
-export const MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_BODY_LENGTH = 4_096;
+export const MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_BODY_LENGTH = 32_768;
+
+/** Largest group key length accepted when loading a document. */
+const MAX_GROUP_KEY_LENGTH = 256;
 
 /** Largest stored error message accepted when loading a document. */
 export const MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_ERROR_LENGTH = 512;
@@ -155,7 +194,40 @@ const ENTRY_KEYS_V2: ReadonlySet<string> = new Set([
   'receiver',
   'suppressedBy',
 ]);
+const ENTRY_KEYS_V3: ReadonlySet<string> = new Set([
+  ...ENTRY_KEYS_V2,
+  'groupKey',
+  'alertCount',
+]);
 const DOCUMENT_KEYS: ReadonlySet<string> = new Set(['schema', 'sequence', 'entries']);
+const DOCUMENT_KEYS_V3: ReadonlySet<string> = new Set([
+  'schema',
+  'sequence',
+  'entries',
+  'groups',
+]);
+const GROUP_KEYS: ReadonlySet<string> = new Set([
+  'groupKey',
+  'receiver',
+  'groupLabels',
+  'alerts',
+  'active',
+  'lastSentAt',
+  'nextDispatchAt',
+  'repeatIntervalMs',
+  'updatedAt',
+]);
+const NOTIFICATION_KEYS: ReadonlySet<string> = new Set([
+  'event',
+  'ruleId',
+  'metric',
+  'comparator',
+  'threshold',
+  'severity',
+  'value',
+  'at',
+  'firing',
+]);
 const NOTIFY_KEYS: ReadonlySet<string> = new Set([
   'url',
   'token',
@@ -163,8 +235,20 @@ const NOTIFY_KEYS: ReadonlySet<string> = new Set([
   'timeoutMs',
   'maxAttempts',
   'baseDelayMs',
+  'groupBy',
+  'groupWaitMs',
+  'groupIntervalMs',
+  'repeatIntervalMs',
 ]);
-const NOTIFY_GROUP_KEYS: ReadonlySet<string> = new Set(['receivers', 'routes', 'inhibitions']);
+const NOTIFY_GROUP_KEYS: ReadonlySet<string> = new Set([
+  'receivers',
+  'routes',
+  'inhibitions',
+  'groupBy',
+  'groupWaitMs',
+  'groupIntervalMs',
+  'repeatIntervalMs',
+]);
 const RECEIVER_KEYS: ReadonlySet<string> = new Set([
   'name',
   'url',
@@ -182,6 +266,10 @@ const ROUTE_KEYS: ReadonlySet<string> = new Set([
   'matchers',
   'continue',
   'children',
+  'groupBy',
+  'groupWaitMs',
+  'groupIntervalMs',
+  'repeatIntervalMs',
 ]);
 const INHIBITION_KEYS: ReadonlySet<string> = new Set([
   'sourceRuleId',
@@ -213,6 +301,10 @@ export interface WorkbenchOverviewAlertWebhookOptions {
   readonly timeoutMs?: number;
   readonly maxAttempts?: number;
   readonly baseDelayMs?: number;
+  readonly groupBy?: readonly WorkbenchOverviewAlertGroupByLabel[];
+  readonly groupWaitMs?: number;
+  readonly groupIntervalMs?: number;
+  readonly repeatIntervalMs?: number | null;
 }
 
 /** Receiver entry accepted in the grouped configuration. */
@@ -239,6 +331,10 @@ export interface WorkbenchOverviewAlertRouteOptions {
   readonly matchers?: readonly WorkbenchOverviewAlertMatcher[];
   readonly continue?: boolean;
   readonly children?: readonly WorkbenchOverviewAlertRouteOptions[];
+  readonly groupBy?: readonly WorkbenchOverviewAlertGroupByLabel[];
+  readonly groupWaitMs?: number;
+  readonly groupIntervalMs?: number;
+  readonly repeatIntervalMs?: number;
 }
 
 /**
@@ -254,11 +350,19 @@ export interface WorkbenchOverviewAlertInhibitionOptions {
   readonly equalLabels?: readonly WorkbenchOverviewAlertInhibitionEqualLabel[];
 }
 
-/** Grouped receiver, route and inhibition configuration. */
+/**
+ * Grouped receiver, route and inhibition configuration. The optional top-level
+ * grouping fields provide defaults for every receiver and are overridden per
+ * route; grouping is disabled unless `groupBy` selects at least one label.
+ */
 export interface WorkbenchOverviewAlertNotifyOptions {
   readonly receivers: readonly WorkbenchOverviewAlertReceiverOptions[];
   readonly routes?: readonly WorkbenchOverviewAlertRouteOptions[];
   readonly inhibitions?: readonly WorkbenchOverviewAlertInhibitionOptions[];
+  readonly groupBy?: readonly WorkbenchOverviewAlertGroupByLabel[];
+  readonly groupWaitMs?: number;
+  readonly groupIntervalMs?: number;
+  readonly repeatIntervalMs?: number | null;
 }
 
 /** Configuration shape accepted by the `overviewAlertNotify` server option. */
@@ -283,13 +387,20 @@ export interface ResolvedWorkbenchOverviewAlertNotifyOptions {
   readonly receivers: readonly WorkbenchOverviewAlertReceiver[];
   readonly routes: readonly WorkbenchOverviewAlertRoute[];
   readonly inhibitions: readonly WorkbenchOverviewAlertInhibition[];
+  readonly grouping: WorkbenchOverviewAlertGroupingSettings;
 }
+
+/** Event recorded on one delivery entry (group batches may be `mixed`). */
+export type WorkbenchOverviewAlertDeliveryEvent =
+  | WorkbenchOverviewAlertNotificationEvent
+  | 'mixed';
 
 /** Persisted outbox delivery entry. */
 export interface WorkbenchOverviewAlertDeliveryEntry {
   readonly deliveryId: string;
-  readonly ruleId: string;
-  readonly event: WorkbenchOverviewAlertNotificationEvent;
+  /** Rule of a single-event delivery, or `null` for a grouped batch. */
+  readonly ruleId: string | null;
+  readonly event: WorkbenchOverviewAlertDeliveryEvent;
   readonly state: WorkbenchOverviewAlertDeliveryState;
   readonly attempts: number;
   readonly maxAttempts: number;
@@ -302,6 +413,44 @@ export interface WorkbenchOverviewAlertDeliveryEntry {
   readonly deliveredAt: number | null;
   readonly receiver: string;
   readonly suppressedBy: WorkbenchOverviewAlertSuppressionReason | null;
+  /** Group key of a grouped batch delivery, or `null` for a single event. */
+  readonly groupKey: string | null;
+  /** Number of alerts carried by the delivery (1 for single events). */
+  readonly alertCount: number;
+}
+
+/** Durable buffered state of one alert group. */
+export interface WorkbenchOverviewAlertGroup {
+  readonly groupKey: string;
+  readonly receiver: string;
+  readonly groupLabels: Readonly<Record<string, string>>;
+  /** Alerts buffered for the next batch, in arrival order. */
+  readonly alerts: readonly WorkbenchOverviewAlertNotification[];
+  /** Latest firing notification per active rule, ordered by first activation. */
+  readonly active: readonly WorkbenchOverviewAlertNotification[];
+  readonly lastSentAt: number | null;
+  /** Time the buffered alerts become due, or `null` while the buffer is empty. */
+  readonly nextDispatchAt: number | null;
+  readonly repeatIntervalMs: number;
+  readonly updatedAt: number;
+}
+
+/** Options accepted by `flush`. */
+export interface WorkbenchOverviewAlertFlushOptions {
+  /**
+   * Re-evaluate suppression for each active alert of a repeated group batch.
+   * A non-null reason omits the alert from the repeat batch; when every active
+   * alert is suppressed no delivery is recorded and the repeat clock advances.
+   */
+  readonly suppressGroupRepeat?: (
+    notification: WorkbenchOverviewAlertNotification,
+  ) => WorkbenchOverviewAlertSuppressionReason | null;
+}
+
+/** Result of recording one alert transition into a group. */
+export interface WorkbenchOverviewAlertGroupedOutcome {
+  readonly group: WorkbenchOverviewAlertGroup;
+  readonly entry: WorkbenchOverviewAlertDeliveryEntry | null;
 }
 
 /** Delivery counts per state. */
@@ -374,6 +523,96 @@ function parseNotifyUrl(value: unknown, path: string): string {
     throw new ConfigError(path, 'must not embed credentials');
   }
   return value as string;
+}
+
+function parseGroupBy(value: unknown, path: string): readonly WorkbenchOverviewAlertGroupByLabel[] {
+  if (!Array.isArray(value)) {
+    throw new ConfigError(path, 'must be an array of label names');
+  }
+  if (value.length > WORKBENCH_OVERVIEW_ALERT_GROUP_BY_LABELS.length) {
+    throw new ConfigError(
+      path,
+      `must contain at most ${WORKBENCH_OVERVIEW_ALERT_GROUP_BY_LABELS.length} labels`,
+    );
+  }
+  const seen = new Set<string>();
+  const labels: WorkbenchOverviewAlertGroupByLabel[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const label = value[index];
+    if (!isWorkbenchOverviewAlertGroupByLabel(label)) {
+      throw new ConfigError(
+        `${path}[${index}]`,
+        `must be one of ${WORKBENCH_OVERVIEW_ALERT_GROUP_BY_LABELS.join(', ')}`,
+      );
+    }
+    if (seen.has(label)) {
+      throw new ConfigError(`${path}[${index}]`, 'duplicates an earlier label');
+    }
+    seen.add(label);
+    labels.push(label);
+  }
+  labels.sort();
+  return Object.freeze(labels);
+}
+
+function parseOptionalBoundedInteger(
+  value: unknown,
+  path: string,
+  min: number,
+  max: number,
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new ConfigError(path, `must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function parseRootGrouping(
+  value: Record<string, unknown>,
+): WorkbenchOverviewAlertGroupingSettings {
+  const groupByRaw = value['groupBy'];
+  const groupBy =
+    groupByRaw === undefined
+      ? DEFAULT_WORKBENCH_OVERVIEW_ALERT_GROUPING.groupBy
+      : parseGroupBy(groupByRaw, 'overviewAlertNotify.groupBy');
+  const groupWaitMs = parseBoundedInteger(
+    value['groupWaitMs'],
+    'overviewAlertNotify.groupWaitMs',
+    DEFAULT_WORKBENCH_OVERVIEW_ALERT_GROUPING.groupWaitMs,
+    0,
+    MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_WAIT_MS,
+  );
+  const groupIntervalMs = parseBoundedInteger(
+    value['groupIntervalMs'],
+    'overviewAlertNotify.groupIntervalMs',
+    DEFAULT_WORKBENCH_OVERVIEW_ALERT_GROUPING.groupIntervalMs,
+    0,
+    MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_INTERVAL_MS,
+  );
+  const repeatRaw = value['repeatIntervalMs'];
+  let repeatIntervalMs: number | null;
+  if (repeatRaw === undefined || repeatRaw === null) {
+    repeatIntervalMs = null;
+  } else if (
+    typeof repeatRaw === 'number' &&
+    Number.isSafeInteger(repeatRaw) &&
+    repeatRaw >= 0 &&
+    repeatRaw <= MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS
+  ) {
+    repeatIntervalMs = repeatRaw;
+  } else {
+    throw new ConfigError(
+      'overviewAlertNotify.repeatIntervalMs',
+      `must be null or an integer between 0 and ${MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS}`,
+    );
+  }
+  return Object.freeze({
+    groupBy,
+    groupWaitMs,
+    groupIntervalMs,
+    repeatIntervalMs,
+  });
 }
 
 function parseReceiver(value: unknown, index: number): WorkbenchOverviewAlertReceiver {
@@ -468,7 +707,13 @@ function routeIdentity(route: WorkbenchOverviewAlertRoute): string {
     .map((matcher) => `${matcher.label}${matcher.operator}${matcher.value}`)
     .join('&&');
   const childKey = route.children.map(routeIdentity).join(',');
-  return `${route.receiver ?? ''}\u0000${route.ruleId ?? ''}\u0000${route.severity ?? ''}\u0000${matcherKey}\u0000${route.continue ? '1' : '0'}\u0000[${childKey}]`;
+  const groupingKey = [
+    route.groupBy === undefined ? '' : route.groupBy.join('&'),
+    route.groupWaitMs === undefined ? '' : String(route.groupWaitMs),
+    route.groupIntervalMs === undefined ? '' : String(route.groupIntervalMs),
+    route.repeatIntervalMs === undefined ? '' : String(route.repeatIntervalMs),
+  ].join('\u0000');
+  return `${route.receiver ?? ''}\u0000${route.ruleId ?? ''}\u0000${route.severity ?? ''}\u0000${matcherKey}\u0000${route.continue ? '1' : '0'}\u0000${groupingKey}\u0000[${childKey}]`;
 }
 
 function parseRoute(
@@ -553,6 +798,27 @@ function parseRoute(
       'must reference a configured receiver or define child routes',
     );
   }
+  const groupBy = value['groupBy'] === undefined
+    ? undefined
+    : parseGroupBy(value['groupBy'], `${path}.groupBy`);
+  const groupWaitMs = parseOptionalBoundedInteger(
+    value['groupWaitMs'],
+    `${path}.groupWaitMs`,
+    0,
+    MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_WAIT_MS,
+  );
+  const groupIntervalMs = parseOptionalBoundedInteger(
+    value['groupIntervalMs'],
+    `${path}.groupIntervalMs`,
+    0,
+    MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_INTERVAL_MS,
+  );
+  const repeatIntervalMs = parseOptionalBoundedInteger(
+    value['repeatIntervalMs'],
+    `${path}.repeatIntervalMs`,
+    0,
+    MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS,
+  );
   return Object.freeze({
     receiver,
     ruleId: ruleIdRaw as string | null,
@@ -560,6 +826,10 @@ function parseRoute(
     matchers,
     continue: continueRaw === true,
     children: Object.freeze(children),
+    ...(groupBy === undefined ? {} : { groupBy }),
+    ...(groupWaitMs === undefined ? {} : { groupWaitMs }),
+    ...(groupIntervalMs === undefined ? {} : { groupIntervalMs }),
+    ...(repeatIntervalMs === undefined ? {} : { repeatIntervalMs }),
   });
 }
 
@@ -749,6 +1019,7 @@ function parseGroupedNotifyOptions(
     receivers: Object.freeze(receivers),
     routes: Object.freeze(routes),
     inhibitions: Object.freeze(inhibitions),
+    grouping: parseRootGrouping(value),
   });
 }
 
@@ -806,6 +1077,7 @@ export function parseWorkbenchOverviewAlertNotifyOptions(
     receivers: Object.freeze([receiver]),
     routes: Object.freeze([]),
     inhibitions: Object.freeze([]),
+    grouping: parseRootGrouping(value),
   });
 }
 
@@ -814,21 +1086,164 @@ function nullableBoundedInteger(value: unknown, min: number, max: number): value
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
 }
 
+function isControlFreeString(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    !/[\u0000-\u001f\u007f]/.test(value)
+  );
+}
+
+function decodeNotification(value: unknown): WorkbenchOverviewAlertNotification | null {
+  if (!isPlainObject(value)) return null;
+  for (const key of Object.keys(value)) {
+    if (!NOTIFICATION_KEYS.has(key)) return null;
+  }
+  const event = value['event'];
+  if (
+    !(WORKBENCH_OVERVIEW_ALERT_NOTIFICATION_EVENTS as readonly unknown[]).includes(event)
+  ) {
+    return null;
+  }
+  const ruleId = value['ruleId'];
+  if (!isWorkbenchOverviewAlertId(ruleId)) return null;
+  const metric = value['metric'];
+  if (!(WORKBENCH_OVERVIEW_ALERT_METRICS as readonly unknown[]).includes(metric)) return null;
+  const comparator = value['comparator'];
+  if (!(WORKBENCH_OVERVIEW_ALERT_COMPARATORS as readonly unknown[]).includes(comparator)) {
+    return null;
+  }
+  const threshold = value['threshold'];
+  if (typeof threshold !== 'number' || !Number.isFinite(threshold)) return null;
+  const severity = value['severity'];
+  if (!(WORKBENCH_OVERVIEW_ALERT_SEVERITIES as readonly unknown[]).includes(severity)) {
+    return null;
+  }
+  const alertValue = value['value'];
+  if (typeof alertValue !== 'number' || !Number.isFinite(alertValue)) return null;
+  const at = value['at'];
+  if (!isNonNegativeInteger(at)) return null;
+  const firing = value['firing'];
+  if (typeof firing !== 'boolean' || firing !== (event === 'firing')) return null;
+  return Object.freeze({
+    event: event as WorkbenchOverviewAlertNotificationEvent,
+    ruleId,
+    metric: metric as WorkbenchOverviewAlertNotification['metric'],
+    comparator: comparator as WorkbenchOverviewAlertNotification['comparator'],
+    threshold,
+    severity: severity as WorkbenchOverviewAlertNotification['severity'],
+    value: alertValue,
+    at,
+    firing,
+  });
+}
+
+function decodeGroupLabels(value: unknown): Readonly<Record<string, string>> | null {
+  if (!isPlainObject(value)) return null;
+  const keys = Object.keys(value);
+  if (keys.length === 0 || keys.length > WORKBENCH_OVERVIEW_ALERT_GROUP_BY_LABELS.length) {
+    return null;
+  }
+  const labels: Record<string, string> = {};
+  for (const key of keys) {
+    if (!isWorkbenchOverviewAlertGroupByLabel(key)) return null;
+    const labelValue = value[key];
+    if (
+      typeof labelValue !== 'string' ||
+      labelValue.length === 0 ||
+      labelValue.length > 128 ||
+      /[\u0000-\u001f\u007f]/.test(labelValue)
+    ) {
+      return null;
+    }
+    labels[key] = labelValue;
+  }
+  return Object.freeze(labels);
+}
+
+function decodeGroup(value: unknown): WorkbenchOverviewAlertGroup | null {
+  if (!isPlainObject(value)) return null;
+  for (const key of Object.keys(value)) {
+    if (!GROUP_KEYS.has(key)) return null;
+  }
+  const receiver = value['receiver'];
+  if (!isWorkbenchOverviewAlertReceiverName(receiver)) return null;
+  const groupLabels = decodeGroupLabels(value['groupLabels']);
+  if (groupLabels === null) return null;
+  const groupKey = value['groupKey'];
+  if (typeof groupKey !== 'string' || groupKey !== workbenchOverviewAlertGroupKey(receiver, groupLabels)) {
+    return null;
+  }
+  const rawAlerts = value['alerts'];
+  if (!Array.isArray(rawAlerts) || rawAlerts.length > MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_ALERTS) {
+    return null;
+  }
+  const alerts: WorkbenchOverviewAlertNotification[] = [];
+  for (const raw of rawAlerts) {
+    const alert = decodeNotification(raw);
+    if (alert === null) return null;
+    alerts.push(alert);
+  }
+  const rawActive = value['active'];
+  if (!Array.isArray(rawActive) || rawActive.length > MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_ALERTS) {
+    return null;
+  }
+  const active: WorkbenchOverviewAlertNotification[] = [];
+  const activeRules = new Set<string>();
+  for (const raw of rawActive) {
+    const alert = decodeNotification(raw);
+    if (alert === null || alert.event !== 'firing') return null;
+    if (activeRules.has(alert.ruleId)) return null;
+    activeRules.add(alert.ruleId);
+    active.push(alert);
+  }
+  const lastSentAt = value['lastSentAt'];
+  if (!nullableBoundedInteger(lastSentAt, 0, Number.MAX_SAFE_INTEGER)) return null;
+  const nextDispatchAt = value['nextDispatchAt'];
+  if (!nullableBoundedInteger(nextDispatchAt, 0, Number.MAX_SAFE_INTEGER)) return null;
+  if ((alerts.length === 0) !== (nextDispatchAt === null)) return null;
+  const repeatIntervalMs = value['repeatIntervalMs'];
+  if (
+    typeof repeatIntervalMs !== 'number' ||
+    !Number.isSafeInteger(repeatIntervalMs) ||
+    repeatIntervalMs < 0 ||
+    repeatIntervalMs > MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS
+  ) {
+    return null;
+  }
+  const updatedAt = value['updatedAt'];
+  if (!isNonNegativeInteger(updatedAt)) return null;
+  return Object.freeze({
+    groupKey,
+    receiver,
+    groupLabels,
+    alerts: Object.freeze(alerts),
+    active: Object.freeze(active),
+    lastSentAt,
+    nextDispatchAt,
+    repeatIntervalMs,
+    updatedAt,
+  });
+}
+
 function decodeEntry(
   value: unknown,
   schema: number,
 ): WorkbenchOverviewAlertDeliveryEntry | null {
   if (!isPlainObject(value)) return null;
-  const allowedKeys = schema === WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA ? ENTRY_KEYS_V2 : ENTRY_KEYS_V1;
+  const allowedKeys =
+    schema === WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA
+      ? ENTRY_KEYS_V3
+      : schema === WORKBENCH_OVERVIEW_ALERT_OUTBOX_LEGACY_SCHEMA_V2
+        ? ENTRY_KEYS_V2
+        : ENTRY_KEYS_V1;
   for (const key of Object.keys(value)) {
     if (!allowedKeys.has(key)) return null;
   }
   const deliveryId = value['deliveryId'];
   if (typeof deliveryId !== 'string' || !DELIVERY_ID_PATTERN.test(deliveryId)) return null;
-  const ruleId = value['ruleId'];
-  if (!isWorkbenchOverviewAlertId(ruleId)) return null;
-  const event = value['event'];
-  if (!(WORKBENCH_OVERVIEW_ALERT_NOTIFICATION_EVENTS as readonly unknown[]).includes(event)) {
+  const rawEvent = value['event'];
+  if (!(WORKBENCH_OVERVIEW_ALERT_DELIVERY_EVENTS as readonly unknown[]).includes(rawEvent)) {
     return null;
   }
   const state = value['state'];
@@ -875,6 +1290,10 @@ function decodeEntry(
   if (!nullableBoundedInteger(deliveredAt, 0, Number.MAX_SAFE_INTEGER)) return null;
   let receiver: string;
   let suppressedBy: WorkbenchOverviewAlertSuppressionReason | null;
+  let ruleId: string | null;
+  let event: WorkbenchOverviewAlertDeliveryEvent;
+  let groupKey: string | null;
+  let alertCount: number;
   if (schema === WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA) {
     const rawReceiver = value['receiver'];
     if (!isWorkbenchOverviewAlertReceiverName(rawReceiver)) return null;
@@ -887,9 +1306,70 @@ function decodeEntry(
       return null;
     }
     suppressedBy = rawSuppressedBy as WorkbenchOverviewAlertSuppressionReason | null;
+    const rawGroupKey = value['groupKey'];
+    const rawAlertCount = value['alertCount'];
+    if (rawGroupKey === null) {
+      if (!isWorkbenchOverviewAlertId(value['ruleId'])) return null;
+      ruleId = value['ruleId'];
+      if (
+        !(WORKBENCH_OVERVIEW_ALERT_NOTIFICATION_EVENTS as readonly unknown[]).includes(rawEvent)
+      ) {
+        return null;
+      }
+      event = rawEvent as WorkbenchOverviewAlertNotificationEvent;
+      if (rawAlertCount !== 1) return null;
+      alertCount = 1;
+      groupKey = null;
+    } else {
+      if (
+        typeof rawGroupKey !== 'string' ||
+        rawGroupKey.length === 0 ||
+        rawGroupKey.length > MAX_GROUP_KEY_LENGTH ||
+        !isControlFreeString(rawGroupKey)
+      ) {
+        return null;
+      }
+      if (value['ruleId'] !== null) return null;
+      ruleId = null;
+      event = rawEvent as WorkbenchOverviewAlertDeliveryEvent;
+      if (
+        typeof rawAlertCount !== 'number' ||
+        !Number.isSafeInteger(rawAlertCount) ||
+        rawAlertCount < 1 ||
+        rawAlertCount > MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_ALERTS
+      ) {
+        return null;
+      }
+      alertCount = rawAlertCount;
+      groupKey = rawGroupKey;
+    }
   } else {
-    receiver = DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER;
-    suppressedBy = state === 'suppressed' ? 'silence' : null;
+    if (
+      !isWorkbenchOverviewAlertId(value['ruleId']) ||
+      !(WORKBENCH_OVERVIEW_ALERT_NOTIFICATION_EVENTS as readonly unknown[]).includes(rawEvent)
+    ) {
+      return null;
+    }
+    ruleId = value['ruleId'];
+    event = rawEvent as WorkbenchOverviewAlertNotificationEvent;
+    groupKey = null;
+    alertCount = 1;
+    if (schema === WORKBENCH_OVERVIEW_ALERT_OUTBOX_LEGACY_SCHEMA_V2) {
+      const rawReceiver = value['receiver'];
+      if (!isWorkbenchOverviewAlertReceiverName(rawReceiver)) return null;
+      receiver = rawReceiver;
+      const rawSuppressedBy = value['suppressedBy'];
+      if (
+        rawSuppressedBy !== null &&
+        !(WORKBENCH_OVERVIEW_ALERT_SUPPRESSION_REASONS as readonly unknown[]).includes(rawSuppressedBy)
+      ) {
+        return null;
+      }
+      suppressedBy = rawSuppressedBy as WorkbenchOverviewAlertSuppressionReason | null;
+    } else {
+      receiver = DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER;
+      suppressedBy = state === 'suppressed' ? 'silence' : null;
+    }
   }
   if (state === 'pending') {
     if (attempts >= maxAttempts || nextAttemptAt === null || deliveredAt !== null || suppressedBy !== null) {
@@ -914,7 +1394,7 @@ function decodeEntry(
   return Object.freeze({
     deliveryId,
     ruleId,
-    event: event as WorkbenchOverviewAlertNotificationEvent,
+    event,
     state: state as WorkbenchOverviewAlertDeliveryState,
     attempts,
     maxAttempts,
@@ -927,25 +1407,31 @@ function decodeEntry(
     deliveredAt,
     receiver,
     suppressedBy,
+    groupKey,
+    alertCount,
   });
 }
 
 interface DecodedOutboxDocument {
   readonly sequence: number;
   readonly entries: readonly WorkbenchOverviewAlertDeliveryEntry[];
+  readonly groups: readonly WorkbenchOverviewAlertGroup[];
 }
 
 function decodeDocument(value: unknown): DecodedOutboxDocument | null {
   if (!isPlainObject(value)) return null;
-  for (const key of Object.keys(value)) {
-    if (!DOCUMENT_KEYS.has(key)) return null;
-  }
   const schema = value['schema'];
   if (
     schema !== WORKBENCH_OVERVIEW_ALERT_OUTBOX_LEGACY_SCHEMA &&
+    schema !== WORKBENCH_OVERVIEW_ALERT_OUTBOX_LEGACY_SCHEMA_V2 &&
     schema !== WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA
   ) {
     return null;
+  }
+  const allowedKeys =
+    schema === WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA ? DOCUMENT_KEYS_V3 : DOCUMENT_KEYS;
+  for (const key of Object.keys(value)) {
+    if (!allowedKeys.has(key)) return null;
   }
   const sequence = value['sequence'];
   if (!isNonNegativeInteger(sequence)) return null;
@@ -962,7 +1448,22 @@ function decodeDocument(value: unknown): DecodedOutboxDocument | null {
     previous = numericId;
     entries.push(entry);
   }
-  return { sequence, entries: Object.freeze(entries) };
+  const groups: WorkbenchOverviewAlertGroup[] = [];
+  if (schema === WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA) {
+    const rawGroups = value['groups'];
+    if (!Array.isArray(rawGroups) || rawGroups.length > MAX_WORKBENCH_OVERVIEW_ALERT_GROUPS) {
+      return null;
+    }
+    const groupKeys = new Set<string>();
+    for (const raw of rawGroups) {
+      const group = decodeGroup(raw);
+      if (group === null) return null;
+      if (groupKeys.has(group.groupKey)) return null;
+      groupKeys.add(group.groupKey);
+      groups.push(group);
+    }
+  }
+  return { sequence, entries: Object.freeze(entries), groups: Object.freeze(groups) };
 }
 
 interface DeliveryOutcome {
@@ -978,6 +1479,7 @@ export class WorkbenchOverviewAlertOutbox {
   readonly #fetch: typeof fetch;
   readonly #now: () => number;
   #entries: WorkbenchOverviewAlertDeliveryEntry[] = [];
+  #groups: WorkbenchOverviewAlertGroup[] = [];
   #sequence = 0;
   #chain: Promise<void> = Promise.resolve();
 
@@ -1009,6 +1511,7 @@ export class WorkbenchOverviewAlertOutbox {
     if (document === null) return;
     this.#sequence = document.sequence;
     this.#entries = [...document.entries];
+    this.#groups = [...document.groups];
   }
 
   #save(): void {
@@ -1017,6 +1520,7 @@ export class WorkbenchOverviewAlertOutbox {
       schema: WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA,
       sequence: this.#sequence,
       entries: this.#entries,
+      groups: this.#groups,
     })}\n`;
     const temporary = `${this.#filePath}.${process.pid}.${randomUUID()}.tmp`;
     try {
@@ -1030,6 +1534,111 @@ export class WorkbenchOverviewAlertOutbox {
         // A write that failed before creating the temporary file leaves nothing to remove.
       }
     }
+  }
+
+  #pushEntry(entry: WorkbenchOverviewAlertDeliveryEntry): void {
+    while (this.#entries.length >= MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_ENTRIES) {
+      const index = this.#entries.findIndex((candidate) => candidate.state !== 'pending');
+      this.#entries.splice(index === -1 ? 0 : index, 1);
+    }
+    this.#entries.push(entry);
+  }
+
+  #createSingleEntry(
+    notification: WorkbenchOverviewAlertNotification,
+    receiverName: string,
+    receiver: WorkbenchOverviewAlertReceiver,
+    at: number,
+    suppressedBy: WorkbenchOverviewAlertSuppressionReason | null,
+  ): WorkbenchOverviewAlertDeliveryEntry {
+    this.#sequence += 1;
+    const deliveryId = `d${this.#sequence}`;
+    return Object.freeze({
+      deliveryId,
+      ruleId: notification.ruleId,
+      event: notification.event,
+      state: suppressedBy === null ? 'pending' : 'suppressed',
+      attempts: 0,
+      maxAttempts: receiver.maxAttempts,
+      body: JSON.stringify({ deliveryId, ...notification }),
+      createdAt: at,
+      nextAttemptAt: suppressedBy === null ? at : null,
+      lastAttemptAt: null,
+      lastStatus: null,
+      lastError: null,
+      deliveredAt: null,
+      receiver: receiverName,
+      suppressedBy,
+      groupKey: null,
+      alertCount: 1,
+    });
+  }
+
+  #createBatchEntry(
+    group: WorkbenchOverviewAlertGroup,
+    alerts: readonly WorkbenchOverviewAlertNotification[],
+    at: number,
+    receiver: WorkbenchOverviewAlertReceiver,
+  ): WorkbenchOverviewAlertDeliveryEntry {
+    this.#sequence += 1;
+    const deliveryId = `d${this.#sequence}`;
+    const batch = buildWorkbenchOverviewAlertGroupBatch(
+      group.groupKey,
+      group.receiver,
+      group.groupLabels,
+      alerts,
+      at,
+    );
+    return Object.freeze({
+      deliveryId,
+      ruleId: null,
+      event: batch.event,
+      state: 'pending',
+      attempts: 0,
+      maxAttempts: receiver.maxAttempts,
+      body: JSON.stringify({ deliveryId, ...batch }),
+      createdAt: at,
+      nextAttemptAt: at,
+      lastAttemptAt: null,
+      lastStatus: null,
+      lastError: null,
+      deliveredAt: null,
+      receiver: group.receiver,
+      suppressedBy: null,
+      groupKey: group.groupKey,
+      alertCount: alerts.length,
+    });
+  }
+
+  #updateActive(
+    active: readonly WorkbenchOverviewAlertNotification[],
+    notifications: readonly WorkbenchOverviewAlertNotification[],
+  ): readonly WorkbenchOverviewAlertNotification[] {
+    const next = [...active];
+    for (const notification of notifications) {
+      const index = next.findIndex((candidate) => candidate.ruleId === notification.ruleId);
+      if (notification.firing) {
+        if (index === -1) next.push(notification);
+        else next[index] = notification;
+      } else if (index !== -1) {
+        next.splice(index, 1);
+      }
+    }
+    return Object.freeze(next);
+  }
+
+  #storeGroup(index: number, group: WorkbenchOverviewAlertGroup): void {
+    if (index === -1) this.#groups.push(group);
+    else this.#groups[index] = group;
+  }
+
+  #evictOldestGroup(): void {
+    if (this.#groups.length < MAX_WORKBENCH_OVERVIEW_ALERT_GROUPS) return;
+    let oldest = 0;
+    for (let cursor = 1; cursor < this.#groups.length; cursor += 1) {
+      if (this.#groups[cursor]!.updatedAt < this.#groups[oldest]!.updatedAt) oldest = cursor;
+    }
+    this.#groups.splice(oldest, 1);
   }
 
   /**
@@ -1055,8 +1664,6 @@ export class WorkbenchOverviewAlertOutbox {
       throw new NovaError('E_VIEW_BAD_INPUT', `alert receiver ${receiverName} is not configured`);
     }
     const createdAt = this.#now();
-    this.#sequence += 1;
-    const deliveryId = `d${this.#sequence}`;
     const silenced = options.silenced === true;
     const inhibited = options.inhibited === true;
     const suppressedBy: WorkbenchOverviewAlertSuppressionReason | null = silenced
@@ -1064,30 +1671,136 @@ export class WorkbenchOverviewAlertOutbox {
       : inhibited
         ? 'inhibition'
         : null;
-    const entry: WorkbenchOverviewAlertDeliveryEntry = Object.freeze({
-      deliveryId,
-      ruleId: notification.ruleId,
-      event: notification.event,
-      state: suppressedBy === null ? 'pending' : 'suppressed',
-      attempts: 0,
-      maxAttempts: receiver.maxAttempts,
-      body: JSON.stringify({ deliveryId, ...notification }),
+    const entry = this.#createSingleEntry(
+      notification,
+      receiverName,
+      receiver,
       createdAt,
-      nextAttemptAt: suppressedBy === null ? createdAt : null,
-      lastAttemptAt: null,
-      lastStatus: null,
-      lastError: null,
-      deliveredAt: null,
-      receiver: receiverName,
       suppressedBy,
-    });
-    while (this.#entries.length >= MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_ENTRIES) {
-      const index = this.#entries.findIndex((candidate) => candidate.state !== 'pending');
-      this.#entries.splice(index === -1 ? 0 : index, 1);
-    }
-    this.#entries.push(entry);
+    );
+    this.#pushEntry(entry);
     this.#save();
     return entry;
+  }
+
+  /**
+   * Record one alert transition for a grouped target. The alert joins the
+   * group identified by `target.receiver` and the selected label values, or
+   * creates the group (evicting the least recently updated group once
+   * {@link MAX_WORKBENCH_OVERVIEW_ALERT_GROUPS} groups exist). A newly created
+   * group dispatches after `groupWaitMs`; later alerts into a previously sent
+   * group dispatch no sooner than `groupIntervalMs` after the last send.
+   * Suppressed transitions are recorded as suppressed single deliveries, still
+   * update the group's active firing alerts and seed the repeat clock of a
+   * group that has never sent. When the alert buffer reaches
+   * {@link MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_ALERTS} buffered alerts they are
+   * dispatched immediately as a pending batch. Requires a configured receiver
+   * and a non-empty `groupBy`; otherwise rejects with 422 `E_VIEW_BAD_INPUT`.
+   */
+  recordGrouped(
+    notification: WorkbenchOverviewAlertNotification,
+    target: WorkbenchOverviewAlertDeliveryTarget,
+    options: {
+      readonly at?: number;
+      readonly silenced?: boolean;
+      readonly inhibited?: boolean;
+    } = {},
+  ): WorkbenchOverviewAlertGroupedOutcome {
+    const receiver = this.#receivers.get(target.receiver);
+    if (receiver === undefined) {
+      throw new NovaError(
+        'E_VIEW_BAD_INPUT',
+        `alert receiver ${target.receiver} is not configured`,
+      );
+    }
+    if (target.groupBy.length === 0) {
+      throw new NovaError(
+        'E_VIEW_BAD_INPUT',
+        'grouped alert delivery requires at least one group label',
+      );
+    }
+    const at = options.at ?? this.#now();
+    const labels = workbenchOverviewAlertLabels(notification);
+    const groupLabels = workbenchOverviewAlertGroupLabels(target.groupBy, labels);
+    const groupKey = workbenchOverviewAlertGroupKey(target.receiver, groupLabels);
+    const repeatIntervalMs = target.repeatIntervalMs ?? receiver.repeatIntervalMs;
+    let index = this.#groups.findIndex((group) => group.groupKey === groupKey);
+    let existing = index === -1 ? undefined : this.#groups[index]!;
+    if (existing === undefined) {
+      this.#evictOldestGroup();
+      existing = Object.freeze({
+        groupKey,
+        receiver: target.receiver,
+        groupLabels,
+        alerts: Object.freeze([]),
+        active: Object.freeze([]),
+        lastSentAt: null,
+        nextDispatchAt: null,
+        repeatIntervalMs,
+        updatedAt: at,
+      });
+      index = -1;
+    }
+    const silenced = options.silenced === true;
+    const inhibited = options.inhibited === true;
+    const suppressedBy: WorkbenchOverviewAlertSuppressionReason | null = silenced
+      ? 'silence'
+      : inhibited
+        ? 'inhibition'
+        : null;
+    if (suppressedBy !== null) {
+      const entry = this.#createSingleEntry(
+        notification,
+        target.receiver,
+        receiver,
+        at,
+        suppressedBy,
+      );
+      this.#pushEntry(entry);
+      const active = this.#updateActive(existing.active, [notification]);
+      const lastSentAt =
+        existing.lastSentAt === null && notification.firing ? at : existing.lastSentAt;
+      const group = Object.freeze({
+        ...existing,
+        active,
+        lastSentAt,
+        repeatIntervalMs,
+        updatedAt: at,
+      });
+      this.#storeGroup(index, group);
+      this.#save();
+      return Object.freeze({ group, entry });
+    }
+    let alerts = [...existing.alerts];
+    let active = existing.active;
+    let lastSentAt = existing.lastSentAt;
+    let nextDispatchAt = existing.nextDispatchAt;
+    let entry: WorkbenchOverviewAlertDeliveryEntry | null = null;
+    if (alerts.length >= MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_ALERTS) {
+      entry = this.#createBatchEntry(existing, alerts, at, receiver);
+      this.#pushEntry(entry);
+      active = this.#updateActive(active, alerts);
+      alerts = [];
+      lastSentAt = at;
+      nextDispatchAt = null;
+    }
+    if (alerts.length === 0) {
+      nextDispatchAt =
+        lastSentAt === null ? at + target.groupWaitMs : Math.max(at, lastSentAt + target.groupIntervalMs);
+    }
+    alerts.push(notification);
+    const group = Object.freeze({
+      ...existing,
+      alerts: Object.freeze(alerts),
+      active,
+      nextDispatchAt,
+      lastSentAt,
+      repeatIntervalMs,
+      updatedAt: at,
+    });
+    this.#storeGroup(index, group);
+    this.#save();
+    return Object.freeze({ group, entry });
   }
 
   /** Frozen entries in insertion order, optionally filtered by state. */
@@ -1099,6 +1812,11 @@ export class WorkbenchOverviewAlertOutbox {
         ? [...this.#entries]
         : this.#entries.filter((entry) => entry.state === state),
     );
+  }
+
+  /** Frozen buffered alert groups in creation order. */
+  listGroups(): readonly WorkbenchOverviewAlertGroup[] {
+    return Object.freeze([...this.#groups]);
   }
 
   /** Delivery counts per state. */
@@ -1136,11 +1854,12 @@ export class WorkbenchOverviewAlertOutbox {
   }
 
   /**
-   * Attempt every pending entry whose `nextAttemptAt` has passed. Calls are
-   * serialized so overlapping flushes never deliver the same entry twice.
+   * Dispatch every group whose buffer or repeat is due, then attempt every
+   * pending entry whose `nextAttemptAt` has passed. Calls are serialized so
+   * overlapping flushes never deliver the same entry twice.
    */
-  flush(): Promise<void> {
-    const run = this.#chain.then(() => this.#flushDue());
+  flush(options: WorkbenchOverviewAlertFlushOptions = {}): Promise<void> {
+    const run = this.#chain.then(() => this.#flushDue(options));
     this.#chain = run.then(
       () => undefined,
       () => undefined,
@@ -1148,8 +1867,64 @@ export class WorkbenchOverviewAlertOutbox {
     return run;
   }
 
-  async #flushDue(): Promise<void> {
+  #dispatchDueGroups(now: number, options: WorkbenchOverviewAlertFlushOptions): void {
+    let changed = false;
+    for (let index = 0; index < this.#groups.length; index += 1) {
+      const group = this.#groups[index]!;
+      const receiver = this.#receivers.get(group.receiver);
+      if (receiver === undefined) continue;
+      if (
+        group.alerts.length > 0 &&
+        group.nextDispatchAt !== null &&
+        group.nextDispatchAt <= now
+      ) {
+        const entry = this.#createBatchEntry(group, group.alerts, now, receiver);
+        this.#pushEntry(entry);
+        const active = this.#updateActive(group.active, group.alerts);
+        this.#groups[index] = Object.freeze({
+          ...group,
+          alerts: Object.freeze([]),
+          active,
+          lastSentAt: now,
+          nextDispatchAt: null,
+          updatedAt: now,
+        });
+        changed = true;
+        continue;
+      }
+      if (
+        group.alerts.length === 0 &&
+        group.active.length > 0 &&
+        group.lastSentAt !== null &&
+        group.repeatIntervalMs > 0 &&
+        group.lastSentAt + group.repeatIntervalMs <= now
+      ) {
+        const suppress = options.suppressGroupRepeat;
+        const deliverable: WorkbenchOverviewAlertNotification[] = [];
+        for (const alert of group.active) {
+          const reason = suppress === undefined ? null : suppress(alert);
+          if (reason === null) {
+            deliverable.push(Object.freeze({ ...alert, event: 'firing', firing: true, at: now }));
+          }
+        }
+        if (deliverable.length > 0) {
+          const entry = this.#createBatchEntry(group, deliverable, now, receiver);
+          this.#pushEntry(entry);
+        }
+        this.#groups[index] = Object.freeze({
+          ...group,
+          lastSentAt: now,
+          updatedAt: now,
+        });
+        changed = true;
+      }
+    }
+    if (changed) this.#save();
+  }
+
+  async #flushDue(options: WorkbenchOverviewAlertFlushOptions): Promise<void> {
     const now = this.#now();
+    this.#dispatchDueGroups(now, options);
     const due = this.#entries.filter(
       (entry) =>
         entry.state === 'pending' &&
