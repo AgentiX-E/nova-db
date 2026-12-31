@@ -16334,6 +16334,55 @@ document faces over committed ontology records, with an `ontology` startup block
   node-local, alert labels remain limited to the four rule-derived labels, and
   no new npm dependency, linking, API key or evaluation logic was introduced.
 
+## D-N13v corrections (receiver audit trail and signing-secret rotation)
+
+- **Audit model.** `packages/extensions/workbench/src/overview-alert-audit.ts` exports
+  `WORKBENCH_OVERVIEW_ALERT_AUDIT_ACTIONS`, `WORKBENCH_OVERVIEW_ALERT_AUDIT_RECEIVER_FIELDS`,
+  `MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_EVENTS` (200),
+  `DEFAULT_WORKBENCH_OVERVIEW_ALERT_AUDIT_LIMIT` (50),
+  `MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_ACTOR_LENGTH` (128), the rotation window bounds
+  (60000 / 86400000 / 604800000 ms), `parseWorkbenchOverviewAlertAuditEvent`,
+  `parseWorkbenchOverviewAlertAuditEvents`, `parseWorkbenchOverviewAlertSecretRotationWindowMs`
+  and `workbenchOverviewAlertReceiverChangedFields`. `expiresAt` is required exactly for
+  `receiver.secret-rotated` events.
+- **Persisted audit trail.** `packages/node/src/http/workbench-overview-alert-audit.ts`
+  persists `workbench-overview-alert-audit.json` (schema 1, `0600`, atomic replace) with
+  `WorkbenchOverviewAlertAuditStore`: `record(input, now)` assigns the next sequence, stamps
+  the ISO timestamp and trims to 200 events; `list(limit)` returns most recent first with a
+  `RangeError` outside 1..200; malformed, unreadable or inconsistent documents (wrong schema,
+  non-contiguous sequences, sequence mismatch) load empty; best-effort writes swallow fs errors.
+- **Rotation table.** `packages/node/src/http/workbench-overview-alert-rotations.ts` persists
+  `workbench-overview-alert-rotations.json` (schema 1, `0600`) with
+  `WorkbenchOverviewAlertSecretRotationStore` (`list(now)`, `set(rotation, now)`,
+  `remove(receiver, now)`); expired entries are pruned and rewritten on read or mutation,
+  malformed documents load empty and invalid entries raise 422 `E_VIEW_BAD_INPUT`.
+- **Receiver store.** `WorkbenchOverviewAlertReceiverStore.replaceSecret(name, secret)`
+  re-validates the serialized receiver through `parseWorkbenchOverviewAlertReceiver` and
+  persists it; invalid secrets raise 422, failed writes raise 500
+  `E_WORKBENCH_STATE_PERSIST_FAILED` and leave memory unchanged.
+- **Outbox dual signature.** `packages/node/src/http/workbench-overview-alert-outbox.ts`
+  exports `WORKBENCH_OVERVIEW_ALERT_SIGNATURE_PREVIOUS_HEADER`
+  (`x-nova-alert-signature-previous`), `WorkbenchOverviewAlertSecretRotation` and
+  `updateSecretRotations(rotations)`; `#deliver` adds the previous-signature header only when
+  the receiver has a signing secret and `rotation.expiresAt > now()`.
+- **Server, routes and UI.** The composition root records created/replaced/deleted/rotated
+  events with the acting principal, diffs sanitized field names on replace, clears rotations on
+  `PUT`/`DELETE`, and implements `POST /workbench/overview/alerts/receivers/:name/rotate-secret`
+  (one-time `whsec_` secret, `expiresAt`, optional `windowMs`, 422/404 semantics) plus
+  `GET /workbench/overview/alerts/audit?limit=`. `gateway.ts` forwards the acting principal to
+  create/replace/remove writers and enforces receiver write roles on rotation and alert read
+  roles on the audit listing. The UI adds the `Rotate secret` button, the one-time secret notice
+  and the `Receiver audit trail` table without rendering credential values.
+- **Tests and verification.** __SUMMARY__
+- **Honest remaining.** There is still no inbound acknowledgement or external audit sink
+  (events stay in the node-local `0600` document), rotation covers only the HMAC signing secret
+  (bearer tokens and SMTP passwords still change through a full receiver replace), no
+  cross-node receiver synchronization, alert history aggregation, delivery history merge or
+  scheduler leader election exists; emails are plain text only (no HTML or attachments), no live
+  SMTP relay or provider credentials were used (tests run against a local SMTP server), group
+  and delivery state stays node-local, alert labels remain limited to the four rule-derived
+  labels, and no new npm dependency, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
