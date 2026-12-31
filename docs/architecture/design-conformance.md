@@ -16472,6 +16472,50 @@ document faces over committed ontology records, with an `ontology` startup block
   text only and no live SMTP relay or provider credentials were used. No new npm dependency,
   linking, API key or evaluation logic was introduced.
 
+## D-N13z corrections (saved view ownership, visibility, role permissions and view audit)
+
+- **Model.** `packages/extensions/workbench/src/overview-history-views.ts` adds `owner`
+  (default `''`) and `visibility` (`shared` default, `private`) to saved views with strict
+  parsing (422 `E_VIEW_BAD_INPUT` on over-length owners, surrounding whitespace, control
+  characters, unknown visibilities or private views without an owner),
+  `parseWorkbenchOverviewHistoryViewSave` (optional `visibility`, `null` when omitted so
+  overwrites keep the existing visibility, never accepts `owner`),
+  `parseWorkbenchOverviewHistoryViewScope` (`all` default, `shared`, `mine`),
+  `isWorkbenchOverviewHistoryViewVisibleTo` and `filterWorkbenchOverviewHistoryViews`.
+  `packages/extensions/workbench/src/overview-history-view-audit.ts` (new) adds the
+  `view.saved`/`view.removed` actions, strict event parsing (500-event bound),
+  `parseWorkbenchOverviewHistoryViewAuditQuery` (`limit` 1..200 default 50, exclusive
+  `before` cursor) and `filterWorkbenchOverviewHistoryViewAuditEvents` returning frozen
+  `events`, `total` and `nextBefore`.
+- **Store, route and server.** `packages/node/src/http/workbench-overview-history-views.ts`
+  accepts an acting principal on save/remove (private views require an actor and belong to
+  it; another principal's private view cannot be overwritten or removed; shared views keep
+  their owner and cannot be taken private by another principal; a missing visibility keeps
+  the existing one) and `packages/node/src/http/workbench-overview-history-view-audit.ts`
+  (new) persists a bounded 500-event `0600` schema 1 document with best-effort writes and
+  corrupt-document tolerance. `GET /workbench/overview/history/views` accepts `scope`
+  (400 unknown keys, 422 malformed scope) and filters to visible views;
+  `GET /workbench/overview/history/views/audit` accepts `limit` and `before` (400/422, or
+  `results: null` without a host hook); `PUT`/`DELETE` enforce ownership and
+  `overviewHistoryViewRoles` and forward the acting principal; `server.ts` wires the roles
+  option, the audit store and records one audit event per successful save or removal.
+- **UI.** The Saved views panel adds a Visibility select, a Show scope select
+  (`all`/`shared`/`mine`), Visibility and Owner table columns, and a View audit table with
+  `Refresh view audit`, status `View audit loaded: N of M event(s).` and the empty state
+  `No saved view changes recorded yet.`.
+- **Tests and verification.** `npm run verify` passes with typecheck, `lint: 573 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`, `release-gate: 11 packages checked, 0 violations, total tarball 1682414 bytes`, 2459 tests (2458 passed, 1 skipped, 0 failed) and per-file coverage of 241 source files with none below 95% and 194 at 100% in every dimension (overall 99.85% statements, 99.39% branches, 99.96% functions, 99.85% lines); `overview-history-views.ts`, `overview-history-view-audit.ts`, `workbench-overview-history-views.ts`, `workbench-overview-history-view-audit.ts` and the Workbench gateway report 100% in all four dimensions and `server.ts` reports 99.34/98.06/100/99.34.
+- **Honest remaining.** Saved views remain node-local (20 views per node, one document),
+  have no cross-node synchronization, sharing across tenants or export, and the view audit
+  trail is a node-local 500-event document without external audit sink, time/actor filters or
+  older-than-cursor export; there is still no inbound delivery acknowledgement, external
+  audit sink for alerts, bearer token or SMTP password rotation, cross-node receiver
+  synchronization, alert history aggregation, delivery history merge or scheduler leader
+  election; streaming percentile sketches (t-digest/DDSketch), history cursor pagination for
+  the overview samples, plain-text-only emails and no live SMTP relay or provider credentials
+  remain; the fixed DeepSeek competitor comparison, E statistical enhancements and the final
+  release-gate rerun are still pending and npm publication remains paused by request. No new
+  npm dependency, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
