@@ -1380,17 +1380,32 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     assert.ok(firstCursor !== null && /^\d+$/.test(firstCursor));
     let olderLoads = 0;
     while (!(await page.locator('#overview-history-older').isDisabled()) && olderLoads < 40) {
-      const previous = await page.locator('#overview-history-older').getAttribute('data-next-before');
+      const previous = (await page.locator('#overview-history-older').getAttribute('data-next-before')) ?? '';
       await page.click('#overview-history-older');
       await page.waitForFunction(
         (before: string) => {
-          const node = (
-            globalThis as unknown as { document: { querySelector: (query: string) => { dataset?: Record<string, string> } | null } }
-          ).document.querySelector('#overview-history-older');
-          return node !== null && (node.dataset?.nextBefore ?? '') !== before;
+          const scope = globalThis as unknown as {
+            document: {
+              querySelector: (query: string) => {
+                dataset?: Record<string, string>;
+                disabled?: boolean;
+              } | null;
+            };
+          };
+          const button = scope.document.querySelector('#overview-history-older');
+          const status = scope.document.querySelector('#overview-history-status');
+          if (button === null) return false;
+          if ((button.dataset?.nextBefore ?? '') !== before) return true;
+          return status !== null && status.dataset?.state === 'error';
         },
-        previous ?? '',
+        previous,
       );
+      if (
+        (await page.locator('#overview-history-status').getAttribute('data-state')) === 'error'
+      ) {
+        const message = await page.locator('#overview-history-error').textContent();
+        throw new Error(`load older failed: ${message ?? ''}`);
+      }
       olderLoads += 1;
     }
     assert.equal(olderLoads, retainedSamples - 1);

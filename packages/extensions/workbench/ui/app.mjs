@@ -4364,7 +4364,10 @@ function renderHistory(history) {
   renderClusterHistoryNodes([]);
 }
 
+let historyRequestSeq = 0;
+
 async function loadOverviewHistory() {
+  const requestId = ++historyRequestSeq;
   overviewHistoryErrorEl.hidden = true;
   overviewHistoryErrorEl.textContent = '';
   overviewHistoryStatusEl.dataset.state = 'loading';
@@ -4389,10 +4392,12 @@ async function loadOverviewHistory() {
       headers: { accept: 'application/json' },
     });
     const body = await readResponseBody(response);
+    if (requestId !== historyRequestSeq) return;
     if (!response.ok) throw responseError(response, body, 'overview history request failed');
     historyCache = body.results ?? null;
     renderHistory(historyCache);
   } catch (error) {
+    if (requestId !== historyRequestSeq) return;
     historyCache = null;
     overviewHistoryChartEl.replaceChildren();
     overviewHistoryRowsEl.replaceChildren();
@@ -4411,6 +4416,8 @@ async function loadOlderHistory() {
   const nextBefore =
     typeof historyCache.nextBefore === 'number' ? historyCache.nextBefore : null;
   if (nextBefore === null || overviewHistoryScopeEl.value !== 'local') return;
+  const requestId = ++historyRequestSeq;
+  overviewHistoryOlderEl.disabled = true;
   overviewHistoryErrorEl.hidden = true;
   overviewHistoryErrorEl.textContent = '';
   overviewHistoryStatusEl.dataset.state = 'loading';
@@ -4434,6 +4441,7 @@ async function loadOlderHistory() {
       headers: { accept: 'application/json' },
     });
     const body = await readResponseBody(response);
+    if (requestId !== historyRequestSeq) return;
     if (!response.ok) throw responseError(response, body, 'overview history request failed');
     const older = body.results;
     if (older === null || typeof older !== 'object') {
@@ -4455,7 +4463,9 @@ async function loadOlderHistory() {
     overviewHistoryRangeEl.value = 'all';
     renderHistory(historyCache);
   } catch (error) {
+    if (requestId !== historyRequestSeq) return;
     overviewHistoryOlderEl.disabled = true;
+    overviewHistoryOlderEl.dataset.nextBefore = '';
     overviewHistoryStatusEl.dataset.state = 'error';
     overviewHistoryStatusEl.textContent = 'Older overview samples could not be loaded.';
     overviewHistoryErrorEl.hidden = false;
