@@ -15288,6 +15288,85 @@ document faces over committed ontology records, with an `ontology` startup block
   only. No new npm dependency, no linking and no API key was introduced; product code
   contains no evaluation logic.
 
+## D-N13g corrections (periodic overview sampling, durable history and downsampled queries)
+
+- **History contract.** `packages/extensions/workbench/src/overview.ts` adds
+  `MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS` (1) and
+  `MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS` (86,400,000). `WorkbenchOverviewHistoryQuery`
+  accepts an optional `step`; every `WorkbenchOverviewHistoryPoint` now carries `samples`
+  (1 for raw points, the folded count for buckets); and `WorkbenchOverviewHistory.query`
+  echoes the normalised `step` alongside `limit`, `since` and `until`. After inclusive time
+  filtering and keeping the newest `limit` samples, `summarizeWorkbenchOverviewHistory`
+  groups points by `floor(at / step)` when `step` is set: a bucket keeps the last member's
+  timestamp and cumulative counters, sums the members' clamped deltas and counts folded
+  samples. `truncated` is computed from selected raw samples versus recorded total, so
+  collapsing samples into buckets is never reported as truncation. Invalid steps throw a
+  `RangeError` in the projection and `GET /workbench/overview/history` rejects `step`
+  values outside 1..86,400,000, non-integers and malformed text with 422 `E_VIEW_BAD_INPUT`.
+- **Sampling and configuration.** `parser` adds a `workbench.overview` block with
+  `sampleIntervalMs` (default 30,000; `0` disables background sampling; otherwise
+  10..3,600,000), `maxSamples` (default 120; 1..1000) and `persistence` (default `true`).
+  `packages/node/src/http/workbench-overview-history.ts` exports `WorkbenchOverviewSampler`,
+  an unref'd fixed-interval timer with idempotent `start()`/`stop()` whose callback failure
+  is swallowed so one failed capture never stops later ticks. `server.ts` creates the
+  sampler only when the Workbench extension is enabled and the interval is non-zero, uses
+  the same `recordOverviewRead` path as request-triggered samples and stops the timer on
+  close.
+- **Durable ring.** `WorkbenchOverviewHistoryStore` accepts an optional `filePath` and
+  writes the bounded ring after every record as schema 1 JSON
+  (`{ schema, total, dropped, samples }`) to `workbench-overview-history.json` under
+  `dataDir` through a `0600` temporary sibling and rename; failed writes are swallowed and
+  leave the previous document untouched. On construction it reads the file if present and
+  validates schema, counters, `dropped + samples.length === total`, non-negative monotonic
+  timestamps and every overview through `parseWorkbenchOverview`; a missing, unreadable,
+  malformed or inconsistent document loads as empty, and a document larger than the
+  configured ring keeps its newest samples while recomputing dropped accounting from the
+  stored total. The store schedules no timer itself and remains one writer per data
+  directory, matching the other single-process Workbench stores.
+- **Page.** The Overview history area adds an Aggregation selector (raw samples, 10 second,
+  30 second, 1 minute and 5 minute buckets) that reloads the route with `step`, a Samples
+  column in the sample table and a bucket-aware status line; raw mode keeps the existing
+  `X of Y recorded sample(s) shown` status. The existing time-range selector continues to
+  filter returned points client-side using the newest point as anchor.
+- **Tests and verification.** `packages/extensions/workbench/test/overview.test.ts` adds
+  an aggregation test (11 total) covering bucket boundaries, last cumulative values, summed
+  clamped deltas, sample counts, limit-before-aggregation truncation, empty input, frozen
+  objects and rejected steps, plus route forwarding/echo and four additional 422 cases.
+  `packages/node/test/workbench-overview-history.test.ts` grows from 3 to 7 tests: a
+  persistence round-trip with nested directory creation, restoration, aggregation and
+  capacity trimming without temporary leftovers; a fourteen-document malformed matrix plus
+  a blocked-parent write failure that still records in memory; sampler validation, real
+  timer ticks, swallowed errors, idempotent start/stop and silence after stop; and a real
+  HTTP test where a 15 ms background sampler records without an overview read, `step`
+  aggregation preserves total folded samples, `step=0` answers 422, the document survives
+  `close()`, and a second server on the same data directory restores identical totals,
+  evictions and timestamps with sampling disabled. `packages/node/test/config.test.ts`
+  updates the Workbench defaults and rejects unknown overview keys, out-of-range or
+  non-integer intervals, invalid sample caps and non-boolean persistence. The existing
+  two-node Chromium/axe test switches to 10 second aggregation, asserts the bucketed
+  status and row count, switches back to raw and keeps zero axe violations. `npm run
+  verify` exits 0 with **2217** tests (2216 pass, one `psql` skip, zero fail), **214/214**
+  files at or above 95 percent on all four dimensions (**167** at 100 percent;
+  `overview.ts`, `gateway.ts`, `config.ts` and `workbench-overview-history.ts` at
+  100/100/100/100, `server.ts` at 99.3/99.3/100/97.96), total lines 99.84 percent,
+  statements 99.84 percent, functions 99.96 percent, branches 99.36 percent,
+  `lint: 510 modules clean`, `layout-gate: 11 documented packages checked, 0 known
+  deviations` and `release-gate: 11 packages checked, 0 violations, total tarball 1581389
+  bytes`.
+- **Honest remaining.** History remains node-local: there is no merged cross-node history
+  route and peers are still queried only for point-in-time cluster overviews. Retention is
+  a sample count rather than a time window, persisted history is one unbounded-by-age file
+  per node without compaction or disk budget, and a second process pointed at the same data
+  directory would race on the file because there is no cross-process lock. Buckets are
+  anchored at the Unix epoch rather than at the query window start and expose only the last
+  cumulative value plus summed deltas; average, min, max, percentile and per-second rate
+  functions are not available. Sampling pauses while the node is down, a failing background
+  capture is deliberately silent instead of incrementing a failure metric, the time-range
+  selector still filters the already-fetched/aggregated points on the client, and the chart
+  still has no hover tooltip, zoom, brush selection, drill-down, saved views or alert
+  thresholds. No new npm dependency, no linking and no API key was introduced; product code
+  contains no evaluation logic.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
