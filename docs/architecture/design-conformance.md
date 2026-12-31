@@ -16114,6 +16114,89 @@ document faces over committed ontology records, with an `ontology` startup block
   node-local, alert labels remain limited to the four rule-derived labels and no new
   npm dependency, linking, API key or evaluation logic was introduced.
 
+## D-N13s corrections (runtime receiver management, silence edits and read roles)
+
+- **Silence update model.** `packages/extensions/workbench/src/overview-alert-notifications.ts`
+  adds `parseWorkbenchOverviewAlertSilenceUpdate(value, existing)` and
+  `isWorkbenchOverviewAlertSilenceOwnedBy(silence, principal)`. Updates accept
+  only a non-empty object of `ruleId`, `matchers`, `startsAt`, `endsAt` and
+  `reason`; identity fields (`id`, `createdAt`, `createdBy`) and unknown keys
+  are rejected with 422 `E_VIEW_BAD_INPUT`; the merged silence passes the
+  complete silence validation again. Ownership requires a non-empty principal
+  equal to `createdBy`, so legacy silences with an empty creator are never owned.
+- **Receiver references and store.** `packages/extensions/workbench/src/overview-alert-management.ts`
+  exports `isWorkbenchOverviewAlertReceiverReferenced(routes, receiver)`, which
+  walks nested route trees. New
+  `packages/node/src/http/workbench-overview-alert-receivers.ts` adds
+  `WorkbenchOverviewAlertReceiverStore` with `list`, `create`, `replace` and
+  `remove` over an atomically replaced `0600` schema 1 document
+  (`workbench-overview-alert-receivers.json`). Missing or malformed documents
+  fall back to the startup baselines without partial loading; duplicates answer
+  409 `E_VIEW_ALREADY_EXISTS`; a full inventory (16) or invalid body answers
+  422 `E_VIEW_BAD_INPUT`; persisted `null` credentials are omitted from the
+  document; failed writes leave memory unchanged and raise 500
+  `E_WORKBENCH_STATE_PERSIST_FAILED`.
+- **Outbox and silences.** `workbench-overview-alert-outbox.ts` exports
+  `parseWorkbenchOverviewAlertReceiver` and adds `updateReceivers(receivers)`
+  so later enqueue and delivery use the refreshed receivers; pending entries for
+  a removed receiver stay in the ledger and fail until that receiver returns.
+  `workbench-overview-alert-silences.ts` adds `update(silence, now)` (prune,
+  replace by identifier, save; `null` for missing or expired silences).
+  `workbench-overview-alert-silence-roles.ts` generalizes validation into
+  `parseWorkbenchOverviewAlertRoles(value, option)` (1..8 distinct role names of
+  at most 64 characters matching `^[A-Za-z0-9][A-Za-z0-9._:@-]*$`), keeping
+  `parseWorkbenchOverviewAlertSilenceRoles` as a wrapper.
+- **Gateway routes and roles.** `gateway.ts` adds `overviewAlertReadRoles`,
+  `overviewAlertReceiverRoles`, `overviewAlertSilenceOwnerActions`,
+  `updateOverviewAlertSilence`, `createOverviewAlertReceiver`,
+  `replaceOverviewAlertReceiver` and `removeOverviewAlertReceiver`; reads of
+  alerts, silences, receivers and the outbox plus dead-delivery replay require a
+  read role when configured; silence `PATCH`/`DELETE` resolve the target first
+  and exempt its creator when owner actions are enabled, otherwise requiring a
+  silence role; `PATCH /workbench/overview/alerts/silences/:silenceId` answers
+  200 `{ silence, silences, count }`, `POST /receivers` answers 201
+  `{ receiver, management }`, `PUT /receivers/:name` answers 200
+  `{ receiver, management }` or 404, and `DELETE /receivers/:name` answers 200
+  `{ removed: true, name, management }`. All new routes reject query parameters
+  and inactive hosts with 422 `E_VIEW_BAD_INPUT`.
+- **Server wiring.** `server.ts` parses `overviewAlertSilenceOwnerActions`
+  (boolean, default `false`) and `overviewAlertReadRoles`/`overviewAlertReceiverRoles`
+  at startup with `ConfigError`, builds the receiver store from `dataDir`,
+  refreshes the notify endpoint and outbox receivers on each write, rejects
+  removal of a routed receiver with 409 `E_VIEW_REFERENCED`, and derives the
+  management view from the live endpoint.
+- **UI.** The Workbench adds an Add alert receiver form (name, URL, format,
+  token, secret as password inputs, timeout, attempts, base delay, jitter,
+  repeat interval), a Remove button in the receiver Action column and an Extend
+  button on silence rows that extends `endsAt` by 3,600,000 ms.
+- **Tests and verification.** New
+  `packages/node/test/workbench-overview-alert-receivers.test.ts` (6 tests) and
+  `packages/node/test/workbench-overview-alert-receivers-http.test.ts` (4 real
+  HTTP tests), 6 new tests in
+  `packages/extensions/workbench/test/overview-alert-notifications.test.ts`
+  (17 total), one new test each in `overview-alert-management.test.ts` and
+  `workbench-overview-alert-silences.test.ts`, plus browser assertions for
+  receiver creation, credential masking, removal and silence extension.
+  `npm run verify` exits 0 with **2378** tests (2377 pass, one `psql` skip),
+  **230/230** files at or above 95 percent on all four dimensions (**182** at
+  100 percent; workbench `gateway.ts`, `overview-alert-management.ts`,
+  `overview-alert-notifications.ts`, `workbench-overview-alert-outbox.ts`,
+  `workbench-overview-alert-silence-roles.ts` and
+  `workbench-overview-alert-silences.ts` at 100/100/100/100, new
+  `workbench-overview-alert-receivers.ts` at **100/100/100/98.5**, `server.ts`
+  at **99.33/99.33/100/97.97**), total statements **99.85** percent, branches
+  **99.37** percent, functions **99.96** percent, lines **99.85** percent,
+  `lint: 547 modules clean`, `layout-gate: 11 documented packages checked, 0
+  known deviations` and `release-gate: 11 packages checked, 0 violations, total
+  tarball 1643138 bytes`.
+- **Honest remaining.** There is still no SMTP email, PagerDuty or Opsgenie
+  transport, no credential or signing-key rotation, no cross-node receiver
+  synchronization, alert history aggregation, delivery history merge or
+  scheduler leader election, and no external audit stream for receiver changes.
+  Group and delivery state remains node-local, alert labels remain limited to
+  the four rule-derived labels and no new npm dependency, linking, API key or
+  evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
