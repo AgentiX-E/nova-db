@@ -45,20 +45,8 @@ async function waitForLine(read: () => string, pattern: RegExp): Promise<RegExpE
   throw new Error('timed out waiting for cluster CLI output');
 }
 
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address() as AddressInfo;
-      server.close(() => resolve(address.port));
-    });
-  });
-}
-
 test('cluster CLI starts a real node, gates with bearer auth and shuts down cleanly', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-cluster-cli-'));
-  const raftPort = await freePort();
   const proc = spawnClusterCli(
     [
       '--node-id',
@@ -66,7 +54,7 @@ test('cluster CLI starts a real node, gates with bearer auth and shuts down clea
       '--data-dir',
       dir,
       '--raft-port',
-      String(raftPort),
+      '0',
       '--http-port',
       '0',
       '--groups',
@@ -90,7 +78,7 @@ test('cluster CLI starts a real node, gates with bearer auth and shuts down clea
       /novadb-cluster listening on (http:\/\/[^:\s]+:\d+) raft port (\d+)/,
     );
     const base = match[1] as string;
-    assert.equal(Number(match[2]), raftPort);
+    assert.equal(Number(match[2]) > 0, true);
     const unauthorized = await fetch(`${base}/capabilities`);
     assert.equal(unauthorized.status, 401);
     const authorized = await fetch(`${base}/capabilities`, {
@@ -185,14 +173,13 @@ test('cluster CLI rejects bad arguments and reports an HTTP listen failure', asy
     await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', () => resolve()));
     const occupied = (blocker.address() as AddressInfo).port;
     try {
-      const raftPort = await freePort();
       const listenFailure = spawnClusterCli([
         '--node-id',
         'c1',
         '--data-dir',
         dir,
         '--raft-port',
-        String(raftPort),
+        '0',
         '--http-port',
         String(occupied),
       ]);

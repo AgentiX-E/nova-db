@@ -125,7 +125,7 @@ function main(): void {
   let tls: ClusterTlsConfig | undefined;
   let httpTls: ClusterHttpTlsConfig | undefined;
   try {
-    const raftPort = integerFlag(flagValue(argv, '--raft-port'), '--raft-port', 1, 65535) ?? 7100;
+    const raftPort = integerFlag(flagValue(argv, '--raft-port'), '--raft-port', 0, 65535) ?? 7100;
     const httpPort = integerFlag(flagValue(argv, '--http-port'), '--http-port', 0, 65535) ?? 8080;
     const groups = integerFlag(flagValue(argv, '--groups'), '--groups', 1, 1024) ?? 1;
     const authToken = process.env.NOVADB_CLUSTER_AUTH_TOKEN;
