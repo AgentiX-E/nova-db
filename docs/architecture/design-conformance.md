@@ -15436,6 +15436,69 @@ document faces over committed ontology records, with an `ontology` startup block
   dependency, no linking and no API key was introduced; product code contains no
   evaluation logic.
 
+## D-N13i corrections (overview alert lifecycle, sustained duration and transition history)
+
+- **Rule contract.** `overview-alerts.ts` adds `WORKBENCH_OVERVIEW_ALERT_STATES`
+  (`inactive`, `pending`, `firing`), `MAX_WORKBENCH_OVERVIEW_ALERT_FOR_MS` (86,400,000)
+  and `MAX_WORKBENCH_OVERVIEW_ALERT_HISTORY` (100). Every rule accepts optional `for`
+  (integer `0..86400000`, omitted defaults to `0`, explicit `null`, fractional,
+  negative, non-numeric or out-of-range values answer 422 `E_VIEW_BAD_INPUT`).
+  Alert evaluations add `for`, `state` and `since`; reports add `pending` and a frozen
+  `history`. Stateless `evaluateWorkbenchOverviewAlerts` fires a true condition when
+  `for` is zero and reports `pending` otherwise, returning no history.
+- **State machine.** `WorkbenchOverviewAlertTracker` keeps active `pending`/`firing`
+  state and the condition signature (`metric|comparator|threshold|for`) per rule,
+  advances `pending -> firing` once `now - since >= for`, resolves to `inactive`
+  when the condition clears, records immutable transitions `{ at, ruleId, from, to,
+  value, severity }` in a 100-entry ring, and never duplicates a transition while a
+  state holds. `reconcile` and evaluation drop state for removed rules or changed
+  condition signatures without recording a transition; severity changes keep state.
+  `exportState`/`restore` round-trip frozen snapshots through
+  `parseWorkbenchOverviewAlertTrackerSnapshot`, which validates the 32-rule and
+  100-transition ceilings, unique identifiers, persisted states `pending`/`firing`,
+  condition signatures and transition fields.
+- **Persistence and routes.** `packages/node/src/http/workbench-overview-alert-state.ts`
+  exports `WorkbenchOverviewAlertStateStore` for schema 1
+  `{ schema, rules, history }` documents named `workbench-overview-alert-state.json`
+  under `dataDir`: `load` returns `null` for absent, unreadable, malformed or
+  inconsistent files; `save` writes through a `0600` temporary sibling plus rename,
+  skips identical consecutive payloads and swallows failures without leaving a temp
+  file. `server.ts` restores the tracker on startup, evaluates the tracker against
+  the live overview and persists after each `GET /workbench/overview/alerts` and each
+  background sample when rules exist, reconciles on `PUT`, and falls back to
+  history-only sampling when no rules are configured. The gateway adds the optional
+  `evaluateOverviewAlerts` host callback while preserving the stateless fallback.
+- **Page.** The Overview alerts panel adds a For (ms) input, a For column, Pending
+  styling, a Recent alert transitions table (newest first, 100 retained) and the
+  status line `Overview alerts loaded: X of Y rule(s) firing, P pending, T
+  transition(s) recorded.`. Editing still resends every rule including `for`, so
+  removing one rule preserves the others' sustained durations.
+- **Tests and verification.** `overview-alerts.test.ts` grows to 10 tests,
+  `workbench-overview-alerts.test.ts` to 6 (including real timers, restart recovery
+  and background sampling), and new `workbench-overview-alert-state.test.ts` adds
+  3 real-filesystem tests. The two-node Chromium/axe test adds a sustained rule and
+  asserts Pending, then Firing and transition rows, with zero axe violations.
+  `npm run verify` exits 0 with **2236** tests (2235 pass, one `psql` skip, zero
+  fail), **217/217** files at or above 95 percent on all four dimensions (**170** at
+  100 percent; `overview-alerts.ts`, `workbench-overview-alert-state.ts`,
+  `workbench-overview-alerts.ts`, `overview.ts`, `gateway.ts`, `config.ts` and
+  `workbench-overview-history.ts` at 100/100/100/100, `server.ts` at
+  99.3/99.3/100/97.97), total lines 99.84 percent, statements 99.84 percent,
+  functions 99.96 percent, branches 99.36 percent, `lint: 516 modules clean`,
+  `layout-gate: 11 documented packages checked, 0 known deviations` and
+  `release-gate: 11 packages checked, 0 violations, total tarball 1591121 bytes`.
+- **Honest remaining.** Alert evaluation is still pull-driven by reads and the
+  periodic overview sampler; there is no dedicated evaluator interval, no
+  notification or webhook delivery, no retry outbox, no silence/snooze, no
+  cooldown and no cross-node or cluster-scoped alerting. History is a bounded
+  in-memory ring persisted with active state, not an audit log; transitions for
+  removed or re-conditioned rules are not synthesized, and rule deletion drops
+  pending/firing state silently. Multiple processes sharing one `dataDir` still
+  have no cross-process lock, malformed persisted documents reset to empty rather
+  than quarantined, and thresholds remain non-negative integers over the eight
+  closed metrics. No new npm dependency, no linking and no API key was introduced;
+  product code contains no evaluation logic.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
