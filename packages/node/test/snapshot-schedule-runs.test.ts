@@ -180,26 +180,38 @@ test('a run lease serialises stores per schedule, shares local claims and fences
 test('a heartbeat renews a short run lease until release', async () => {
   const root = mkdtempSync(join(tmpdir(), 'novadb-run-lease-heartbeat-'));
   const directory = join(root, SNAPSHOT_SCHEDULE_RUN_LEASE_DIRECTORY);
+  const file = snapshotScheduleRunLeaseFile(directory, 'default', 'c1');
+  const readExpiresAt = (): number => {
+    try {
+      const document = JSON.parse(readFileSync(file, 'utf8')) as {
+        holder: { expiresAt: number } | null;
+      };
+      return document.holder?.expiresAt ?? 0;
+    } catch {
+      return 0;
+    }
+  };
   try {
+    // The lease is short enough to prove real heartbeats yet long enough that
+    // a loaded CI scheduler pausing the event loop cannot expire it.
     const holder = new SnapshotScheduleRunLeaseStore({
       directory,
       holderId: 'node-a',
-      leaseMs: 300,
+      leaseMs: 1_200,
       heartbeatMs: 20,
     });
     const peer = new SnapshotScheduleRunLeaseStore({
       directory,
       holderId: 'node-b',
-      leaseMs: 300,
+      leaseMs: 1_200,
       heartbeatMs: 20,
     });
     const outcome = holder.acquire('default', 'c1');
     assert.equal(outcome.acquired, true);
     if (!outcome.acquired) return;
     const initialExpiresAt = outcome.lease.expiresAt;
-    await sleep(400);
+    await waitFor(() => readExpiresAt() > initialExpiresAt + 200, 3_000);
     assert.equal(outcome.lease.isLost(), false);
-    const file = snapshotScheduleRunLeaseFile(directory, 'default', 'c1');
     const document = JSON.parse(readFileSync(file, 'utf8')) as {
       holder: { id: string; expiresAt: number };
     };
