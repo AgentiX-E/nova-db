@@ -13198,6 +13198,102 @@ document faces over committed ontology records, with an `ontology` startup block
   lines 99.83 / statements 99.83 / functions 99.96 / branches 99.33 percent, lint 475 modules clean,
   layout gate 11 packages with zero deviations and docs gate OK.
 
+## D-N13a corrections (replication byte counters and exchange latency histograms; per-seed directory backoff; query and extension metrics)
+
+- **Surface.** New `packages/node/src/http/prometheus.ts` exports
+  `escapePrometheusLabelValue` and new `packages/node/src/http/duration-histogram.ts`
+  exports `DEFAULT_DURATION_BUCKETS_SECONDS` (5 ms through 10 s),
+  `DurationHistogramSnapshot` and `DurationHistogram`.
+  `packages/node/src/http/request-metrics.ts` now builds on the shared
+  histogram and escaping. `packages/node/src/http/cluster-replication-sync.ts`
+  adds required `bytes` to `ClusterReplicationSyncDirectionResult`,
+  `pulledBytes` and `pushedBytes` to `ClusterReplicationSyncPeerStatus` and
+  the runtime state, exports `CLUSTER_REPLICATION_EXCHANGE_DURATION_BUCKETS_SECONDS`,
+  `ClusterReplicationExchangeDirection` and `ClusterReplicationExchangeDuration`,
+  and adds `exchangeDurations()`. `packages/node/src/http/cluster-replication-peers.ts`
+  exports `ClusterReplicationDirectorySeedStatus` and
+  `ClusterReplicationPeerDirectoryRefreshOptions`, adds `seeds` to
+  `ClusterReplicationPeerDirectoryStatus`, and changes `refresh(options)` to
+  accept `force`. `packages/node/src/http/cluster-replication-metrics.ts` adds
+  `exchanges` to `ClusterReplicationSyncMetrics` and `seeds` to
+  `ClusterReplicationDirectoryMetrics`, plus the Prometheus series
+  `novadb_cluster_replication_sync_peer_pulled_bytes{peer,mode}`,
+  `novadb_cluster_replication_sync_peer_pushed_bytes{peer,mode}`,
+  `novadb_cluster_replication_sync_exchange_duration_seconds` (histogram with
+  `peer,mode,direction` labels) and
+  `novadb_cluster_replication_directory_seed_consecutive_failures{peer}`,
+  `_seed_skipped{peer}` and `_seed_next_attempt_timestamp_seconds{peer}`.
+  New `packages/node/src/http/query-metrics.ts` exports
+  `QUERY_DURATION_BUCKETS_SECONDS`, `QUERY_OUTCOMES`, `QueryCount`,
+  `QueryDuration`, `QueryRows`, `QueryMetricsSnapshot`, `EMPTY_QUERY_METRICS`,
+  `QueryMetrics` and `formatQueryMetricsPrometheus`. New
+  `packages/node/src/http/extension-metrics.ts` exports
+  `ExtensionSlotMetric`, `ExtensionMetricsSnapshot`, `ExtensionMetricsSource`,
+  `collectExtensionMetrics` and `formatExtensionMetricsPrometheus`.
+  `packages/node/src/http/metrics.ts` adds `queries` and `extensions` to the
+  global snapshot and Prometheus document; `server.ts` records `POST /queries`
+  and SPARQL query execution and collects extension metrics when lifecycle
+  state is configured. Workbench appends `; seeds <peer> ok|failing (N)` and
+  `[skipped]` to directory lines.
+- **Byte and exchange semantics.** A push counts the UTF-8 bytes of every
+  `{peerId,records}` merge request body it sends; a pull counts the response
+  body text bytes of each `/changes` page, of `/export` (including the `410`
+  reconciliation export) and of a `404` fallback export. Bytes already read
+  are retained when a pull fails to parse. Counters accumulate per peer in
+  memory and persist with the rest of the peer state; a loaded state file
+  accepts only non-negative safe integers and otherwise keeps the counter at zero.
+  Every pull and push HTTP exchange records one observation from the same
+  monotonic clock pair through `try/finally`, so failed exchanges are timed
+  too; the Prometheus histogram is emitted only for peers with at least one
+  exchange, ordered as configured, `pull` before `push`. Exchange histograms
+  live in memory and start empty after a restart while byte counters persist.
+- **Per-seed backoff semantics.** Explicit `refresh()` defaults to
+  `force: true` and contacts every configured seed; background timer rounds
+  pass `force: false` and skip seeds whose `nextAttemptAt` is still in the
+  future, marking them `skipped: true` without issuing a request. A failed
+  seed increments `consecutiveFailures` and sets
+  `nextAttemptAt = now + min(interval * 2^failures, maxBackoffMs)` when a
+  refresh interval is configured; a successful seed clears its streak and
+  deadline. A round that skips every seed returns the current status without
+  changing `refreshedAt`, `sources` or round-level `consecutiveFailures`.
+  A forced refresh that arrives while a non-forced round is in flight waits
+  for that round and starts one forced round; a forced round coalesces both
+  forced and non-forced callers.
+- **Query and extension semantics.** `QueryMetrics.observe(lang, outcome,
+  durationMs, rows)` counts every observed query, records one duration sample
+  per language regardless of outcome and adds rows only for `ok`. `server.ts`
+  takes the language from a string `lang` field that is one of `QUERY_LANGS`
+  and maps anything else (including malformed bodies) to `unknown`, times
+  execution with `process.hrtime.bigint()`, records `error` and rethrows on
+  failure, and does not count SPARQL updates. `GET /metrics` always emits the
+  query family headers and adds the extension section only when extension
+  lifecycle state is configured; extension gauges expose slot state (value
+  1, version `""` when absent), installed version count, busy flag, eleven
+  approval counters by `state`, and the next pending approval deadline
+  (floored to whole seconds, `0` when none). Workbench shows `ok` or `failing`
+  from each seed's `consecutiveFailures`.
+- **Tests.** New `duration-histogram.test.ts` adds 2 tests and new
+  `query-metrics.test.ts` adds 2 tests. `cluster-replication-peers.test.ts`
+  adds 2 tests (16 total) and extends existing jitter/staleness tests;
+  `cluster-replication-sync-changes.test.ts` adds 1 test (16 total);
+  `cluster-replication-sync.test.ts`, `cluster-replication-metrics.test.ts`,
+  `metrics.test.ts` (2 new tests) and `workbench-browser.test.ts` assert the
+  new fields, series and sections. `npm run verify` exits 0 with 2192 tests
+  (2191 pass, 1 `psql` skip, 0 fail), 211/211 files at or above 95 percent on
+  all four dimensions (164 at 100 percent), total lines 99.84, statements
+  99.84, functions 99.96, branches 99.36, `lint: 502 modules clean` and
+  `layout-gate: 11 documented packages checked, 0 known deviations`.
+- **Honest remaining.** Replication exchange histograms are in-memory only and
+  byte counters count JSON body bytes without transport framing or headers.
+  Per-seed backoff still has no jitter and a skipped seed keeps serving its
+  last listing indefinitely. Query metrics are in-process without tenancy
+  labels, route breakdowns, a row-count histogram or storage/flush stages, and
+  they measure end-to-end handler time rather than engine-only time.
+  Extension metrics cover lifecycle slots and approvals but not the release
+  registry, freeze windows or the monitor extension, and the unified
+  `/metrics` document still has no authentication beyond request handling,
+  no exemplars and no OpenMetrics negotiation.
+
 ## D-N12z corrections (directory jitter, failure backoff and staleness; byte and target metrics; HTTP request histograms)
 
 - **Surface.** `packages/node/src/http/cluster-replication-peers.ts` adds
