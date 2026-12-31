@@ -16516,6 +16516,39 @@ document faces over committed ontology records, with an `ontology` startup block
   release-gate rerun are still pending and npm publication remains paused by request. No new
   npm dependency, linking, API key or evaluation logic was introduced.
 
+## D-N14a corrections (overview history cursor pagination)
+
+- **Model.** `packages/extensions/workbench/src/overview.ts` adds `before?: number | null`
+  to `WorkbenchOverviewHistoryQuery`, `nextBefore: number | null` extended after
+  `truncated` and `query.before` to `WorkbenchOverviewHistory`; `summarizeWorkbenchOverviewHistory`
+  validates `before` (non-negative safe integer, `RangeError` otherwise), filters samples
+  with `at < before` after `since`/`until` and before keeping the newest `limit` samples,
+  sets `nextBefore` to the oldest returned sample timestamp when older eligible samples
+  exist and otherwise `null`, and keeps `matched` equal to the `since`/`until` matches.
+  `summarizeWorkbenchClusterHistory` applies the same cursor to the merged timeline and adds
+  `summary.nextBefore`; `parseWorkbenchOverviewHistory` accepts documents with or without
+  `nextBefore`/`query.before` and rejects a `nextBefore` on an empty series or newer than
+  the first returned point.
+- **Route, store and UI.** The gateway history query parser adds `before` (400 unknown
+  parameters, 422 malformed values) for both the local and cluster routes;
+  `packages/node/src/http/workbench-overview-history.ts` validates store queries and
+  forwards `before`. The Workbench UI adds `#overview-history-older` (`Load older samples`,
+  disabled unless a local `nextBefore` exists, `data-next-before` attribute) and
+  `loadOlderHistory`, which requests the older page with the active query, prepends the
+  older points, clears the zoom window and once more reports the full retained series.
+- **Tests and verification.** `npm run verify` passes with typecheck, `lint: 573 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`, `release-gate: 11 packages checked, 0 violations, total tarball 1683551 bytes`, 2463 tests (2462 passed, 1 skipped, 0 failed) and per-file coverage of 241 source files with none below 95% and 194 at 100% in every dimension (overall 99.85% statements, 99.39% branches, 99.96% functions, 99.85% lines); `overview.ts`, the Workbench gateway, `workbench-overview-history.ts` and `workbench-cluster-history.ts` report 100% in all four dimensions and `server.ts` reports 99.34/98.06/100/99.34.
+- **Honest remaining.** Overview history remains a bounded node ring (120 samples by default,
+  at most 1000) without streaming percentile sketches (t-digest/DDSketch), range deletion or
+  a server-side export; the cluster scope has no `Load older` action in the UI and peers are
+  still fetched without the cursor. Saved views remain node-local without cross-node
+  synchronization, tenant isolation, export or read auditing; alerts still lack inbound
+  delivery acknowledgement, external audit sink, bearer token or SMTP password rotation,
+  cross-node receiver synchronization, alert history aggregation and scheduler leader
+  election; plain-text-only emails, the fixed DeepSeek competitor comparison, E statistical
+  enhancements and the final release-gate rerun remain pending and npm publication stays
+  paused by request. No new npm dependency, linking, API key or evaluation logic was
+  introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
