@@ -671,3 +671,16 @@ th[data-column] {
   color: #374151;
   overflow-wrap: anywhere;
 }
+
+.overview-cluster {
+  margin-top: 32px;
+}
+
+.overview-cluster h3 {
+  margin: 0 0 4px;
+  font-size: 1.1rem;
+}
+
+.overview-cluster .table-scroll {
+  overflow-x: auto;
+}

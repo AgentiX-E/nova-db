@@ -1233,6 +1233,28 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
       results: { records: Record<string, unknown>[] };
     };
     assert.equal(listedBody.results.records[0]?.['origin'], 'node-b');
+
+    assert.equal(
+      await page.locator('#overview-cluster-status').textContent(),
+      'Cluster overview not loaded.',
+    );
+    assert.equal(await page.locator('#overview-cluster-cards li').count(), 0);
+    await page.click('#overview-cluster-refresh');
+    await page.waitForSelector('#overview-cluster-status[data-state="ready"]');
+    assert.equal(
+      await page.locator('#overview-cluster-status').textContent(),
+      'Cluster overview loaded: 2 of 2 node(s) reachable.',
+    );
+    assert.equal(await page.locator('#overview-cluster-cards li').count(), 6);
+    assert.match(
+      (await page.locator('li[data-overview-cluster-card="fleet"]').textContent()) ?? '',
+      /Fleet2 of 2 node\(s\) reachable\./,
+    );
+    assert.equal(await page.locator('#overview-cluster-nodes tr').count(), 2);
+    const clusterRows = await page.locator('#overview-cluster-nodes tr').allTextContents();
+    assert.match(clusterRows[0] ?? '', /node-a \(this node\)Local/);
+    assert.match(clusterRows[1] ?? '', /node-bReachable/);
+    assert.match(clusterRows[1] ?? '', /request\(s\).*query request\(s\).*/);
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {

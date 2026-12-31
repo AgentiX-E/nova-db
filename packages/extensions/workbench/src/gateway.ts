@@ -9,7 +9,11 @@ import {
   type WorkbenchExtensionLifecycleAction,
   type WorkbenchExtensionLifecycleControl,
 } from './extension-lifecycle.ts';
-import { summarizeWorkbenchOverview, type WorkbenchOverviewMetrics } from './overview.ts';
+import {
+  summarizeWorkbenchOverview,
+  type WorkbenchClusterOverview,
+  type WorkbenchOverviewMetrics,
+} from './overview.ts';
 import { WorkbenchService, type WorkbenchActionExecutionRequest } from './service.ts';
 import { WORKBENCH_STATE_FILENAME } from './state.ts';
 import { EXTENSION_REPLAY_STORE_FILENAME, ExtensionReplayStore } from './replay-store.ts';
@@ -192,6 +196,12 @@ export interface WorkbenchGatewayOptions {
    * snapshot through this structural source.
    */
   readonly overview?: () => WorkbenchOverviewMetrics;
+  /**
+   * Optional host collector for the cluster-scoped overview. The composition
+   * root fans out to configured replication peers and returns a bounded
+   * observation; without it the cluster route answers `null`.
+   */
+  readonly clusterOverview?: () => Promise<WorkbenchClusterOverview> | WorkbenchClusterOverview;
 }
 
 export interface WorkbenchGateway {
@@ -341,6 +351,15 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       host.add('GET', '/workbench/overview', () => ({
         status: 200,
         results: readOverview === undefined ? null : summarizeWorkbenchOverview(readOverview()),
+        applied: lsn(),
+      }));
+      const readClusterOverview = options.clusterOverview;
+      host.add('GET', '/workbench/overview/cluster', async () => ({
+        status: 200,
+        results:
+          readClusterOverview === undefined
+            ? null
+            : await readClusterOverview(),
         applied: lsn(),
       }));
 

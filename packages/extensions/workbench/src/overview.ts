@@ -221,3 +221,224 @@ export function summarizeWorkbenchOverview(input: WorkbenchOverviewMetrics): Wor
     }),
   });
 }
+
+/** One configured replication peer as observed by the cluster overview. */
+export interface WorkbenchClusterPeerOverview {
+  readonly peerId: string;
+  readonly ok: boolean;
+  readonly overview: WorkbenchOverview | null;
+  readonly error: string | null;
+  readonly latencyMs: number;
+}
+
+/** Aggregated node-local counters across the local node and reachable peers. */
+export interface WorkbenchClusterSummary {
+  readonly nodes: number;
+  readonly reachable: number;
+  readonly requests: number;
+  readonly queries: {
+    readonly total: number;
+    readonly ok: number;
+    readonly error: number;
+    readonly rows: number;
+  };
+  readonly extensions: {
+    readonly slots: number;
+    readonly approvalsTotal: number;
+    readonly approvalsPending: number;
+  };
+  readonly storage: {
+    readonly activeStreams: number;
+    readonly openedStreams: number;
+    readonly droppedFrames: number;
+  };
+  readonly runs: {
+    readonly running: number;
+    readonly succeeded: number;
+    readonly failed: number;
+    readonly cancelled: number;
+    readonly events: number;
+  };
+}
+
+/** Cluster-scoped Workbench overview served by `GET /workbench/overview/cluster`. */
+export interface WorkbenchClusterOverview {
+  readonly scope: 'cluster';
+  readonly nodeId: string | null;
+  readonly local: WorkbenchOverview;
+  readonly peers: readonly WorkbenchClusterPeerOverview[];
+  readonly summary: WorkbenchClusterSummary;
+}
+
+function isOverviewRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function overviewRecord(value: unknown): Record<string, unknown> {
+  if (!isOverviewRecord(value)) throw new TypeError('expected object');
+  return value;
+}
+
+function overviewBoolean(value: unknown): boolean {
+  if (typeof value !== 'boolean') throw new TypeError('expected boolean');
+  return value;
+}
+
+function overviewCount(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new TypeError('expected non-negative integer');
+  }
+  return value;
+}
+
+function overviewNullableString(value: unknown): string | null {
+  if (value !== null && typeof value !== 'string') {
+    throw new TypeError('expected string or null');
+  }
+  return value;
+}
+
+/**
+ * Validate and copy one untrusted overview document received from a peer.
+ * Extra fields are ignored so mixed-version peers can add fields; malformed or
+ * missing required fields return `null` instead of fabricating counters.
+ */
+export function parseWorkbenchOverview(value: unknown): WorkbenchOverview | null {
+  try {
+    const root = overviewRecord(value);
+    const replication = overviewRecord(root['replication']);
+    const sync = overviewRecord(replication['sync']);
+    const directory = overviewRecord(replication['directory']);
+    const requests = overviewRecord(root['requests']);
+    const queries = overviewRecord(root['queries']);
+    const extensions = overviewRecord(root['extensions']);
+    const storage = overviewRecord(root['storage']);
+    const runs = overviewRecord(root['runs']);
+    return Object.freeze({
+      replication: Object.freeze({
+        configured: overviewBoolean(replication['configured']),
+        nodeId: overviewNullableString(replication['nodeId']),
+        records: overviewCount(replication['records']),
+        bytes: overviewCount(replication['bytes']),
+        conflicts: overviewCount(replication['conflicts']),
+        sync: Object.freeze({
+          configured: overviewBoolean(sync['configured']),
+          peers: overviewCount(sync['peers']),
+          healthy: overviewCount(sync['healthy']),
+          degraded: overviewCount(sync['degraded']),
+          down: overviewCount(sync['down']),
+        }),
+        directory: Object.freeze({
+          configured: overviewBoolean(directory['configured']),
+          seeds: overviewCount(directory['seeds']),
+          discovered: overviewCount(directory['discovered']),
+          stale: overviewBoolean(directory['stale']),
+        }),
+      }),
+      requests: Object.freeze({
+        total: overviewCount(requests['total']),
+        routes: overviewCount(requests['routes']),
+      }),
+      queries: Object.freeze({
+        total: overviewCount(queries['total']),
+        ok: overviewCount(queries['ok']),
+        error: overviewCount(queries['error']),
+        rows: overviewCount(queries['rows']),
+      }),
+      extensions: Object.freeze({
+        configured: overviewBoolean(extensions['configured']),
+        slots: overviewCount(extensions['slots']),
+        approvalsTotal: overviewCount(extensions['approvalsTotal']),
+        approvalsPending: overviewCount(extensions['approvalsPending']),
+      }),
+      storage: Object.freeze({
+        activeStreams: overviewCount(storage['activeStreams']),
+        openedStreams: overviewCount(storage['openedStreams']),
+        droppedFrames: overviewCount(storage['droppedFrames']),
+      }),
+      runs: Object.freeze({
+        configured: overviewBoolean(runs['configured']),
+        running: overviewCount(runs['running']),
+        succeeded: overviewCount(runs['succeeded']),
+        failed: overviewCount(runs['failed']),
+        cancelled: overviewCount(runs['cancelled']),
+        events: overviewCount(runs['events']),
+      }),
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Combine the local overview with peer observations. Only peers that answered
+ * with a valid overview contribute counters; failed peers remain in the result
+ * with their error and are excluded from the aggregate. Replication register
+ * counters stay per-node because synchronized registers duplicate entries.
+ */
+export function summarizeWorkbenchClusterOverview(
+  local: WorkbenchOverview,
+  nodeId: string | null,
+  peers: readonly WorkbenchClusterPeerOverview[],
+): WorkbenchClusterOverview {
+  let reachable = 1;
+  let requests = local.requests.total;
+  const queries = {
+    total: local.queries.total,
+    ok: local.queries.ok,
+    error: local.queries.error,
+    rows: local.queries.rows,
+  };
+  const extensions = {
+    slots: local.extensions.slots,
+    approvalsTotal: local.extensions.approvalsTotal,
+    approvalsPending: local.extensions.approvalsPending,
+  };
+  const storage = {
+    activeStreams: local.storage.activeStreams,
+    openedStreams: local.storage.openedStreams,
+    droppedFrames: local.storage.droppedFrames,
+  };
+  const runs = {
+    running: local.runs.running,
+    succeeded: local.runs.succeeded,
+    failed: local.runs.failed,
+    cancelled: local.runs.cancelled,
+    events: local.runs.events,
+  };
+  for (const peer of peers) {
+    if (!peer.ok || peer.overview === null) continue;
+    reachable += 1;
+    requests += peer.overview.requests.total;
+    queries.total += peer.overview.queries.total;
+    queries.ok += peer.overview.queries.ok;
+    queries.error += peer.overview.queries.error;
+    queries.rows += peer.overview.queries.rows;
+    extensions.slots += peer.overview.extensions.slots;
+    extensions.approvalsTotal += peer.overview.extensions.approvalsTotal;
+    extensions.approvalsPending += peer.overview.extensions.approvalsPending;
+    storage.activeStreams += peer.overview.storage.activeStreams;
+    storage.openedStreams += peer.overview.storage.openedStreams;
+    storage.droppedFrames += peer.overview.storage.droppedFrames;
+    runs.running += peer.overview.runs.running;
+    runs.succeeded += peer.overview.runs.succeeded;
+    runs.failed += peer.overview.runs.failed;
+    runs.cancelled += peer.overview.runs.cancelled;
+    runs.events += peer.overview.runs.events;
+  }
+  return Object.freeze({
+    scope: 'cluster',
+    nodeId,
+    local,
+    peers: Object.freeze([...peers]),
+    summary: Object.freeze({
+      nodes: 1 + peers.length,
+      reachable,
+      requests,
+      queries: Object.freeze(queries),
+      extensions: Object.freeze(extensions),
+      storage: Object.freeze(storage),
+      runs: Object.freeze(runs),
+    }),
+  });
+}

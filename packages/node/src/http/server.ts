@@ -281,6 +281,7 @@ import {
   type ClusterReplicationSyncOptions,
 } from './cluster-replication-sync.ts';
 import { ClusterReplicationPeerDirectory } from './cluster-replication-peers.ts';
+import { collectWorkbenchClusterOverview } from './workbench-cluster-overview.ts';
 import {
   CLUSTER_REPLICATION_METRICS_QUERY_KEYS,
   collectClusterReplicationMetrics,
@@ -353,6 +354,7 @@ import {
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
   createWorkbenchGateway,
+  summarizeWorkbenchOverview,
   type WorkbenchAssetLoader,
   type WorkbenchExtensionLifecycleAction,
   type WorkbenchExtensionLifecycleControl,
@@ -3453,6 +3455,19 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           workbench: config.workbench,
           dataDir: config.dataDir,
           overview: collectMetricsSnapshot,
+          clusterOverview: () =>
+            collectWorkbenchClusterOverview({
+              nodeId: clusterReplication?.nodeId ?? null,
+              local: summarizeWorkbenchOverview(collectMetricsSnapshot()),
+              peers: clusterReplicationSyncOptions?.peers ?? [],
+              timeoutMs: clusterReplicationSyncOptions?.timeoutMs ?? 5000,
+              ...(clusterReplicationSyncOptions?.fetch === undefined
+                ? {}
+                : { fetch: clusterReplicationSyncOptions.fetch }),
+              ...(clusterReplicationSyncOptions?.now === undefined
+                ? {}
+                : { now: clusterReplicationSyncOptions.now }),
+            }),
           extensionObservation: () =>
             observeExtensionLifecycle({ lifecycle: extensionLifecycle, upgrades: extensionUpgrades }),
           extensionAuditPage: (query) =>

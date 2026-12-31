@@ -9,6 +9,11 @@ const overviewRefreshEl = document.querySelector('#overview-refresh');
 const overviewStatusEl = document.querySelector('#overview-status');
 const overviewErrorEl = document.querySelector('#overview-error');
 const overviewCardsEl = document.querySelector('#overview-cards');
+const overviewClusterRefreshEl = document.querySelector('#overview-cluster-refresh');
+const overviewClusterStatusEl = document.querySelector('#overview-cluster-status');
+const overviewClusterErrorEl = document.querySelector('#overview-cluster-error');
+const overviewClusterCardsEl = document.querySelector('#overview-cluster-cards');
+const overviewClusterNodesEl = document.querySelector('#overview-cluster-nodes');
 const storageRefreshEl = document.querySelector('#storage-refresh');
 const storageStatusEl = document.querySelector('#storage-status');
 const storageErrorEl = document.querySelector('#storage-error');
@@ -3660,10 +3665,10 @@ function toggleExtensionLive() {
 }
 
 
-function overviewCard(cardId, title, lines) {
+function overviewCard(cardId, title, lines, dataKey = 'overviewCard') {
   const item = document.createElement('li');
   item.className = 'overview-card';
-  item.dataset.overviewCard = cardId;
+  item.dataset[dataKey] = cardId;
   const heading = document.createElement('h3');
   heading.textContent = title;
   item.append(heading);
@@ -3733,6 +3738,128 @@ function renderOverview(summary) {
   overviewStatusEl.textContent = 'Overview loaded.';
 }
 
+function clusterNodeSummary(overview) {
+  const replication = overview.replication.configured
+    ? `${overview.replication.records} record(s)`
+    : 'replication not configured';
+  return `${overview.requests.total} request(s), ${overview.queries.total} query request(s), ${replication}.`;
+}
+
+function clusterNodeRow(nodeLabel, status, latency, summary) {
+  const row = document.createElement('tr');
+  const nodeCell = document.createElement('th');
+  nodeCell.scope = 'row';
+  nodeCell.textContent = nodeLabel;
+  const cells = [status, latency, summary].map((text) => {
+    const cell = document.createElement('td');
+    cell.textContent = text;
+    return cell;
+  });
+  row.append(nodeCell, ...cells);
+  return row;
+}
+
+function renderClusterOverview(cluster) {
+  if (cluster === null || typeof cluster !== 'object') {
+    overviewClusterCardsEl.replaceChildren();
+    overviewClusterNodesEl.replaceChildren();
+    overviewClusterStatusEl.dataset.state = 'idle';
+    overviewClusterStatusEl.textContent = 'Cluster overview is not configured on this node.';
+    return;
+  }
+  const summary = cluster.summary;
+  const cards = [
+    overviewCard(
+      'fleet',
+      'Fleet',
+      [`${summary.reachable} of ${summary.nodes} node(s) reachable.`],
+      'overviewClusterCard',
+    ),
+    overviewCard(
+      'requests',
+      'HTTP requests',
+      [`${summary.requests} request(s) across reachable nodes.`],
+      'overviewClusterCard',
+    ),
+    overviewCard(
+      'queries',
+      'Queries',
+      [
+        `${summary.queries.total} query request(s): ${summary.queries.ok} ok, ${summary.queries.error} error, ${summary.queries.rows} row(s).`,
+      ],
+      'overviewClusterCard',
+    ),
+    overviewCard(
+      'extensions',
+      'Extensions',
+      [
+        `${summary.extensions.slots} slot(s), ${summary.extensions.approvalsPending} pending of ${summary.extensions.approvalsTotal} approval(s).`,
+      ],
+      'overviewClusterCard',
+    ),
+    overviewCard(
+      'storage',
+      'Storage events',
+      [
+        `${summary.storage.activeStreams} active stream(s), ${summary.storage.openedStreams} opened, ${summary.storage.droppedFrames} dropped frame(s).`,
+      ],
+      'overviewClusterCard',
+    ),
+    overviewCard(
+      'runs',
+      'Run progress',
+      [
+        `${summary.runs.running} running, ${summary.runs.succeeded} succeeded, ${summary.runs.failed} failed, ${summary.runs.cancelled} cancelled, ${summary.runs.events} event(s).`,
+      ],
+      'overviewClusterCard',
+    ),
+  ];
+  const rows = [
+    clusterNodeRow(
+      `${cluster.nodeId ?? 'local'} (this node)`,
+      'Local',
+      '-',
+      clusterNodeSummary(cluster.local),
+    ),
+    ...cluster.peers.map((peer) =>
+      clusterNodeRow(
+        peer.peerId,
+        peer.ok ? 'Reachable' : `Unreachable: ${peer.error ?? 'unknown error'}`,
+        `${peer.latencyMs} ms`,
+        peer.ok && peer.overview !== null
+          ? clusterNodeSummary(peer.overview)
+          : 'No counters counted.',
+      ),
+    ),
+  ];
+  overviewClusterCardsEl.replaceChildren(...cards);
+  overviewClusterNodesEl.replaceChildren(...rows);
+  overviewClusterStatusEl.dataset.state = 'ready';
+  overviewClusterStatusEl.textContent = `Cluster overview loaded: ${summary.reachable} of ${summary.nodes} node(s) reachable.`;
+}
+
+async function loadClusterOverview() {
+  overviewClusterErrorEl.hidden = true;
+  overviewClusterErrorEl.textContent = '';
+  overviewClusterStatusEl.dataset.state = 'loading';
+  overviewClusterStatusEl.textContent = 'Loading cluster overview...';
+  try {
+    const response = await fetch('/workbench/overview/cluster', {
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'cluster overview request failed');
+    renderClusterOverview(body.results ?? null);
+  } catch (error) {
+    overviewClusterCardsEl.replaceChildren();
+    overviewClusterNodesEl.replaceChildren();
+    overviewClusterStatusEl.dataset.state = 'error';
+    overviewClusterStatusEl.textContent = 'Cluster overview could not be loaded.';
+    overviewClusterErrorEl.hidden = false;
+    overviewClusterErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
 async function loadOverview() {
   overviewErrorEl.hidden = true;
   overviewErrorEl.textContent = '';
@@ -3800,6 +3927,9 @@ viewFormEl.addEventListener('submit', runView);
 extensionsRefreshEl.addEventListener('click', loadExtensions);
 overviewRefreshEl.addEventListener('click', () => {
   void loadOverview();
+});
+overviewClusterRefreshEl.addEventListener('click', () => {
+  void loadClusterOverview();
 });
 storageRefreshEl.addEventListener('click', () => {
   void loadStorage();

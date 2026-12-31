@@ -6,7 +6,10 @@ import { join } from 'node:path';
 import type { WorkbenchConfig } from '@agentix-e/novadb-specs';
 import {
   createWorkbenchGateway,
+  parseWorkbenchOverview,
+  summarizeWorkbenchClusterOverview,
   summarizeWorkbenchOverview,
+  type WorkbenchClusterOverview,
   type WorkbenchGatewayHost,
   type WorkbenchHttpReply,
   type WorkbenchOverviewMetrics,
@@ -149,7 +152,10 @@ test('summarizeWorkbenchOverview reports missing synchronizer and fresh director
 });
 
 async function routeReply(
-  options: { readonly overview?: () => WorkbenchOverviewMetrics },
+  options: {
+    readonly overview?: () => WorkbenchOverviewMetrics;
+    readonly clusterOverview?: () => Promise<WorkbenchClusterOverview> | WorkbenchClusterOverview;
+  },
   pattern: string,
 ): Promise<{ reply: WorkbenchHttpReply; applied: number }> {
   const dataDir = mkdtempSync(join(tmpdir(), 'novadb-wb-overview-'));
@@ -158,6 +164,7 @@ async function routeReply(
       workbench: workbenchConfig(),
       dataDir,
       ...(options.overview === undefined ? {} : { overview: options.overview }),
+      ...(options.clusterOverview === undefined ? {} : { clusterOverview: options.clusterOverview }),
     });
     const routes: {
       pattern: string;
@@ -191,4 +198,132 @@ test('Workbench overview route projects the injected metrics source', async () =
   const { reply } = await routeReply({ overview: () => EMPTY_INPUT }, '/workbench/overview');
   assert.equal(reply.status, 200);
   assert.deepEqual((reply as { results: unknown }).results, summarizeWorkbenchOverview(EMPTY_INPUT));
+});
+
+test('parseWorkbenchOverview round-trips a frozen overview and rejects malformed documents', () => {
+  const input: WorkbenchOverviewMetrics = {
+    replication: {
+      nodeId: 'node-a',
+      replication: { records: 2, bytes: 30, conflicts: 1 },
+      sync: { peers: [{ state: 'healthy' }, { state: 'degraded' }] },
+      directory: { configured: 1, discovered: 2, stale: false },
+    },
+    storageEvents: { activeStreams: 1, openedStreams: 4, droppedFrames: 2 },
+    http: { requests: [{ route: '/queries', count: 3 }] },
+    queries: { requests: [{ outcome: 'ok', count: 4 }], rows: [{ rows: 5 }] },
+    extensions: { slots: [{ slotId: 'a' }], approvals: { total: 2, pending: 1 } },
+    runProgress: { runs: { running: 1, succeeded: 2, failed: 0, cancelled: 1 }, events: 7 },
+  };
+  const summary = summarizeWorkbenchOverview(input);
+  const parsed = parseWorkbenchOverview(JSON.parse(JSON.stringify(summary)) as unknown);
+  assert.deepEqual(parsed, summary);
+  assert.equal(parsed === null ? false : Object.isFrozen(parsed), true);
+  assert.equal(parsed === null ? false : Object.isFrozen(parsed.replication), true);
+  assert.equal(parsed === null ? false : Object.isFrozen(parsed.replication.sync), true);
+  assert.equal(parsed === null ? false : Object.isFrozen(parsed.replication.directory), true);
+  assert.equal(parsed === null ? false : Object.isFrozen(parsed.requests), true);
+  assert.equal(parsed === null ? false : Object.isFrozen(parsed.queries), true);
+  assert.equal(parsed === null ? false : Object.isFrozen(parsed.extensions), true);
+  assert.equal(parsed === null ? false : Object.isFrozen(parsed.storage), true);
+  assert.equal(parsed === null ? false : Object.isFrozen(parsed.runs), true);
+
+  const parsedEmpty = parseWorkbenchOverview(JSON.parse(JSON.stringify(summarizeWorkbenchOverview(EMPTY_INPUT))) as unknown);
+  assert.deepEqual(parsedEmpty, summarizeWorkbenchOverview(EMPTY_INPUT));
+
+  for (const candidate of [null, [], 'overview', 42]) {
+    assert.equal(parseWorkbenchOverview(candidate), null);
+  }
+  for (const candidate of [
+    { ...summary, replication: null },
+    { ...summary, replication: { ...summary.replication, configured: 'yes' } },
+    { ...summary, replication: { ...summary.replication, nodeId: 9 } },
+    { ...summary, replication: { ...summary.replication, records: -1 } },
+    { ...summary, replication: { ...summary.replication, bytes: 1.5 } },
+    { ...summary, replication: { ...summary.replication, sync: [] } },
+    { ...summary, replication: { ...summary.replication, sync: { ...summary.replication.sync, peers: '2' } } },
+    { ...summary, replication: { ...summary.replication, directory: null } },
+    { ...summary, requests: { total: 1, routes: 1.5 } },
+    { ...summary, queries: { total: 1, ok: 0, error: 0, rows: '5' } },
+    { ...summary, extensions: { ...summary.extensions, approvalsPending: true } },
+    { ...summary, storage: { ...summary.storage, droppedFrames: -1 } },
+    { ...summary, runs: { ...summary.runs, configured: 1 } },
+  ]) {
+    assert.equal(parseWorkbenchOverview(candidate), null);
+  }
+});
+
+test('summarizeWorkbenchClusterOverview sums reachable node-local counters and preserves failures', () => {
+  const local = summarizeWorkbenchOverview({
+    ...EMPTY_INPUT,
+    replication: {
+      nodeId: 'node-a',
+      replication: { records: 2, bytes: 20, conflicts: 0 },
+      sync: { peers: [{ state: 'healthy' }] },
+      directory: null,
+    },
+    http: { requests: [{ route: '/queries', count: 2 }] },
+    queries: { requests: [{ outcome: 'ok', count: 2 }], rows: [{ rows: 3 }] },
+    storageEvents: { activeStreams: 1, openedStreams: 2, droppedFrames: 0 },
+    extensions: { slots: [{ slotId: 'a' }], approvals: { total: 1, pending: 1 } },
+    runProgress: { runs: { running: 1, succeeded: 1, failed: 0, cancelled: 0 }, events: 2 },
+  });
+  const peerOk = summarizeWorkbenchOverview({
+    ...EMPTY_INPUT,
+    http: { requests: [{ route: '/queries', count: 4 }, { route: '/metrics', count: 1 }] },
+    queries: {
+      requests: [{ outcome: 'ok', count: 5 }, { outcome: 'error', count: 1 }],
+      rows: [{ rows: 7 }],
+    },
+    storageEvents: { activeStreams: 2, openedStreams: 3, droppedFrames: 1 },
+    extensions: { slots: [{ slotId: 'a' }, { slotId: 'b' }], approvals: { total: 2, pending: 0 } },
+    runProgress: { runs: { running: 0, succeeded: 2, failed: 1, cancelled: 2 }, events: 5 },
+  });
+  const peers = [
+    { peerId: 'node-b', ok: true, overview: peerOk, error: null, latencyMs: 4 },
+    { peerId: 'node-c', ok: false, overview: null, error: 'HTTP 503', latencyMs: 8 },
+    { peerId: 'node-d', ok: true, overview: null, error: null, latencyMs: 2 },
+  ];
+  const cluster = summarizeWorkbenchClusterOverview(local, 'node-a', peers);
+  assert.equal(cluster.scope, 'cluster');
+  assert.equal(cluster.nodeId, 'node-a');
+  assert.equal(cluster.local, local);
+  assert.deepEqual(cluster.peers, peers);
+  assert.deepEqual(cluster.summary, {
+    nodes: 4,
+    reachable: 2,
+    requests: 7,
+    queries: { total: 8, ok: 7, error: 1, rows: 10 },
+    extensions: { slots: 3, approvalsTotal: 3, approvalsPending: 1 },
+    storage: { activeStreams: 3, openedStreams: 5, droppedFrames: 1 },
+    runs: { running: 1, succeeded: 3, failed: 1, cancelled: 2, events: 7 },
+  });
+  assert.equal(Object.isFrozen(cluster), true);
+  assert.equal(Object.isFrozen(cluster.peers), true);
+  assert.equal(Object.isFrozen(cluster.summary), true);
+  assert.equal(Object.isFrozen(cluster.summary.queries), true);
+  assert.equal(Object.isFrozen(cluster.summary.extensions), true);
+  assert.equal(Object.isFrozen(cluster.summary.storage), true);
+  assert.equal(Object.isFrozen(cluster.summary.runs), true);
+
+  const single = summarizeWorkbenchClusterOverview(local, null, []);
+  assert.equal(single.nodeId, null);
+  assert.equal(single.summary.nodes, 1);
+  assert.equal(single.summary.reachable, 1);
+  assert.equal(single.summary.requests, 2);
+  assert.deepEqual(single.peers, []);
+});
+
+test('Workbench cluster overview route returns null without a source and awaits an injected source', async () => {
+  const absent = await routeReply({}, '/workbench/overview/cluster');
+  assert.equal(absent.reply.status, 200);
+  assert.deepEqual(absent.reply, { status: 200, results: null, applied: 7 });
+
+  const local = summarizeWorkbenchOverview(EMPTY_INPUT);
+  const expected = summarizeWorkbenchClusterOverview(local, 'node-a', []);
+  const present = await routeReply(
+    { clusterOverview: async () => expected },
+    '/workbench/overview/cluster',
+  );
+  assert.equal(present.reply.status, 200);
+  assert.deepEqual((present.reply as { results: unknown }).results, expected);
 });

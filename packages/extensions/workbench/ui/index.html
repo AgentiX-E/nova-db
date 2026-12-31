@@ -31,6 +31,28 @@
         <p id="overview-status" role="status" aria-live="polite" data-state="idle">Overview not loaded.</p>
         <div id="overview-error" role="alert" hidden></div>
         <ul id="overview-cards" class="overview-grid" aria-label="System metrics summary"></ul>
+        <div class="overview-cluster" aria-labelledby="overview-cluster-heading">
+          <h3 id="overview-cluster-heading">Cluster overview</h3>
+          <p class="lede">Sum node-local counters across configured replication peers and show per-node health without hiding failures.</p>
+          <button id="overview-cluster-refresh" type="button">Refresh cluster overview</button>
+          <p id="overview-cluster-status" role="status" aria-live="polite" data-state="idle">Cluster overview not loaded.</p>
+          <div id="overview-cluster-error" role="alert" hidden></div>
+          <ul id="overview-cluster-cards" class="overview-grid" aria-label="Cluster metrics summary"></ul>
+          <div class="table-scroll">
+            <table>
+              <caption>Configured peers and this node</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Node</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Latency</th>
+                  <th scope="col">Node-local counters</th>
+                </tr>
+              </thead>
+              <tbody id="overview-cluster-nodes"></tbody>
+            </table>
+          </div>
+        </div>
       </section>
       <form id="workbench-form" novalidate>
         <div class="field">
