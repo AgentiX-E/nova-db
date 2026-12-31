@@ -1023,3 +1023,143 @@ test('workbench overview alert repeat re-notifies a sustained firing rule after 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('workbench overview alert routes continue to later routes only when continue is true', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-alert-continue-http-'));
+  const opsHook = await startWebhook(() => ({ status: 202, body: 'ops accepted' }));
+  const pagerHook = await startWebhook(() => ({ status: 200, body: 'pager accepted' }));
+  const defaultHook = await startWebhook(() => ({ status: 200, body: 'default accepted' }));
+  const server = await startServer(dir, {
+    overviewAlertNotify: {
+      receivers: [
+        { name: 'default', url: defaultHook.url, maxAttempts: 1, baseDelayMs: 20, timeoutMs: 800 },
+        { name: 'ops', url: opsHook.url, maxAttempts: 1, baseDelayMs: 20, timeoutMs: 800 },
+        { name: 'pager', url: pagerHook.url, maxAttempts: 1, baseDelayMs: 20, timeoutMs: 800 },
+      ],
+      routes: [
+        { receiver: 'ops', severity: 'critical', continue: true },
+        { receiver: 'pager', severity: 'critical' },
+        { receiver: 'ops', severity: 'warning' },
+      ],
+    },
+  });
+  try {
+    const put = await jsonRequest(server.base, 'PUT', '/workbench/overview/alerts', {
+      rules: [
+        {
+          id: 'crit-rule',
+          metric: 'requests.total',
+          comparator: 'gte',
+          threshold: 0,
+          severity: 'critical',
+        },
+        {
+          id: 'warn-rule',
+          metric: 'requests.total',
+          comparator: 'gte',
+          threshold: 0,
+          severity: 'warning',
+        },
+      ],
+    });
+    assert.equal(put.status, 200);
+    const evaluation = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts');
+    assert.equal((evaluation.body.results as { firing: number }).firing, 2);
+
+    const outbox = await waitFor('continued deliveries settled', async () => {
+      const response = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts/outbox');
+      const body = response.body.results as OutboxBody;
+      return body.counts.delivered === 3 ? body : null;
+    });
+    assert.deepEqual(
+      outbox.entries.map((entry) => [entry.ruleId, entry.receiver, entry.suppressedBy]),
+      [
+        ['crit-rule', 'ops', null],
+        ['crit-rule', 'pager', null],
+        ['warn-rule', 'ops', null],
+      ],
+    );
+    assert.equal(opsHook.requests.length, 2);
+    assert.equal(pagerHook.requests.length, 1);
+    assert.equal(JSON.parse(pagerHook.requests[0]!.body).ruleId, 'crit-rule');
+    assert.equal(defaultHook.requests.length, 0);
+  } finally {
+    await server.server.close();
+    await defaultHook.close();
+    await pagerHook.close();
+    await opsHook.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workbench overview alert label-matcher inhibitions suppress warnings sharing the same metric', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-alert-matcher-inhibit-http-'));
+  const webhook = await startWebhook(() => ({ status: 200, body: 'ok' }));
+  const server = await startServer(dir, {
+    overviewAlertNotify: {
+      receivers: [
+        { name: 'default', url: webhook.url, maxAttempts: 1, baseDelayMs: 20, timeoutMs: 800 },
+      ],
+      inhibitions: [
+        {
+          sourceMatchers: [{ label: 'severity', operator: '=', value: 'critical' }],
+          targetMatchers: [{ label: 'severity', operator: '=', value: 'warning' }],
+          equalLabels: ['metric'],
+        },
+      ],
+    },
+  });
+  try {
+    const put = await jsonRequest(server.base, 'PUT', '/workbench/overview/alerts', {
+      rules: [
+        {
+          id: 'crit-errors',
+          metric: 'queries.errors',
+          comparator: 'gte',
+          threshold: 0,
+          severity: 'critical',
+        },
+        {
+          id: 'warn-errors',
+          metric: 'queries.errors',
+          comparator: 'gte',
+          threshold: 0,
+          severity: 'warning',
+        },
+        {
+          id: 'warn-requests',
+          metric: 'requests.total',
+          comparator: 'gte',
+          threshold: 0,
+          severity: 'warning',
+        },
+      ],
+    });
+    assert.equal(put.status, 200);
+    const evaluation = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts');
+    assert.equal((evaluation.body.results as { firing: number }).firing, 3);
+
+    const outbox = await waitFor('matcher inhibition outbox', async () => {
+      const response = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts/outbox');
+      const body = response.body.results as OutboxBody;
+      return body.counts.delivered === 2 && body.counts.suppressed === 1 ? body : null;
+    });
+    assert.deepEqual(
+      outbox.entries.map((entry) => [entry.ruleId, entry.state, entry.suppressedBy]),
+      [
+        ['crit-errors', 'delivered', null],
+        ['warn-errors', 'suppressed', 'inhibition'],
+        ['warn-requests', 'delivered', null],
+      ],
+    );
+    assert.equal(webhook.requests.length, 2);
+    assert.deepEqual(
+      webhook.requests.map((request) => JSON.parse(request.body).ruleId).sort(),
+      ['crit-errors', 'warn-requests'],
+    );
+  } finally {
+    await server.server.close();
+    await webhook.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -3551,9 +3551,16 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       const receiverByName = new Map(
         endpoint.receivers.map((receiver) => [receiver.name, receiver]),
       );
-      const firingRuleIds = new Set(
-        report.alerts.filter((alert) => alert.state === 'firing').map((alert) => alert.id),
-      );
+      const firingLabels = report.alerts
+        .filter((alert) => alert.state === 'firing')
+        .map((alert) =>
+          workbenchOverviewAlertLabels({
+            ruleId: alert.id,
+            metric: alert.metric,
+            comparator: alert.comparator,
+            severity: alert.severity,
+          }),
+        );
       const enqueue = (
         notification: WorkbenchOverviewAlertNotification,
         receiverName: string,
@@ -3568,9 +3575,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           ),
           inhibited: isWorkbenchOverviewAlertInhibited(
             endpoint.inhibitions,
-            notification.ruleId,
+            workbenchOverviewAlertLabels(notification),
             notification.event,
-            firingRuleIds,
+            firingLabels,
           ),
         });
       };

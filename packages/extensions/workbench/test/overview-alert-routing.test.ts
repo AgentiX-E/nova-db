@@ -12,8 +12,11 @@ import {
   isWorkbenchOverviewAlertReceiverName,
   selectWorkbenchOverviewAlertReceivers,
   workbenchOverviewAlertLabels,
+  type WorkbenchOverviewAlertComparator,
+  type WorkbenchOverviewAlertInhibition,
   type WorkbenchOverviewAlertLabels,
   type WorkbenchOverviewAlertMatcher,
+  type WorkbenchOverviewAlertMetric,
   type WorkbenchOverviewAlertRoute,
 } from '../src/index.ts';
 
@@ -26,7 +29,7 @@ const CRITICAL = workbenchOverviewAlertLabels({
 });
 const WARNING = workbenchOverviewAlertLabels({
   ruleId: 'latency',
-  metric: 'queries.avgMs',
+  metric: 'queries.total',
   comparator: 'gte',
   severity: 'warning',
 });
@@ -36,8 +39,29 @@ function route(
   ruleId: string | null,
   severity: 'warning' | 'critical' | null,
   matchers: readonly WorkbenchOverviewAlertMatcher[] = [],
+  continues = false,
 ): WorkbenchOverviewAlertRoute {
-  return { receiver, ruleId, severity, matchers };
+  return { receiver, ruleId, severity, matchers, continue: continues };
+}
+
+function labels(
+  ruleId: string,
+  metric: WorkbenchOverviewAlertMetric = 'queries.errors',
+  comparator: WorkbenchOverviewAlertComparator = 'gt',
+  severity: 'warning' | 'critical' = 'critical',
+): WorkbenchOverviewAlertLabels {
+  return workbenchOverviewAlertLabels({ ruleId, metric, comparator, severity });
+}
+
+function inhibitionByRule(
+  sourceRuleId: string,
+  targetRuleId: string,
+): WorkbenchOverviewAlertInhibition {
+  return {
+    sourceMatchers: [{ label: 'alertname', operator: '=', value: sourceRuleId }],
+    targetMatchers: [{ label: 'alertname', operator: '=', value: targetRuleId }],
+    equalLabels: [],
+  };
 }
 
 test('routing limits and receiver names stay within the documented bounds', () => {
@@ -166,22 +190,60 @@ test('selectWorkbenchOverviewAlertReceivers evaluates label matchers with anchor
   );
 });
 
-test('selectWorkbenchOverviewAlertReceivers preserves route order, deduplicates and ignores unknown receivers', () => {
-  const selected = selectWorkbenchOverviewAlertReceivers(
+test('selectWorkbenchOverviewAlertReceivers stops at the first match unless continue is true', () => {
+  const warning = { ...CRITICAL, severity: 'warning' as const };
+  const stopped = selectWorkbenchOverviewAlertReceivers(
     NAMES,
     [
       route('ops', 'errors', null),
       route('pager', null, 'warning', [{ label: 'severity', operator: '=', value: 'warning' }]),
       route('ops', null, 'warning'),
-      route('ghost', 'errors', null),
     ],
-    {
-      ...CRITICAL,
-      severity: 'warning',
-    },
+    warning,
   );
-  assert.deepEqual(selected, ['ops', 'pager']);
+  assert.deepEqual(stopped, ['ops']);
 
+  const chained = selectWorkbenchOverviewAlertReceivers(
+    NAMES,
+    [
+      route('ops', 'errors', null, [], true),
+      route('pager', null, 'warning', [{ label: 'severity', operator: '=', value: 'warning' }]),
+      route('ops', null, 'warning', [], true),
+    ],
+    warning,
+  );
+  assert.deepEqual(chained, ['ops', 'pager']);
+
+  const deduped = selectWorkbenchOverviewAlertReceivers(
+    NAMES,
+    [
+      route('ops', 'errors', null, [], true),
+      route('ops', null, 'warning'),
+      route('pager', 'errors', null),
+    ],
+    warning,
+  );
+  assert.deepEqual(deduped, ['ops']);
+
+  const continuedWithoutSelection = selectWorkbenchOverviewAlertReceivers(
+    NAMES,
+    [route('pager', null, 'critical', [], true), route('ops', null, 'critical')],
+    CRITICAL,
+  );
+  assert.deepEqual(continuedWithoutSelection, ['pager', 'ops']);
+});
+
+test('selectWorkbenchOverviewAlertReceivers ignores unknown receivers without stopping evaluation', () => {
+  const selected = selectWorkbenchOverviewAlertReceivers(
+    NAMES,
+    [route('ghost', 'errors', null), route('pager', 'errors', null)],
+    CRITICAL,
+  );
+  assert.deepEqual(selected, ['pager']);
+  assert.deepEqual(
+    selectWorkbenchOverviewAlertReceivers(NAMES, [route('ghost', 'errors', null, [], true)], CRITICAL),
+    ['default'],
+  );
   assert.deepEqual(
     selectWorkbenchOverviewAlertReceivers(['ops'], [route('ops', 'errors', null)], WARNING),
     [],
@@ -206,21 +268,109 @@ test('selectWorkbenchOverviewAlertReceivers treats an explicit empty labels obje
 
 test('isWorkbenchOverviewAlertInhibited only suppresses firing events with a firing source', () => {
   const inhibitions = [
-    { sourceRuleId: 'down', targetRuleId: 'errors' },
-    { sourceRuleId: 'saturated', targetRuleId: 'latency' },
+    inhibitionByRule('down', 'errors'),
+    inhibitionByRule('saturated', 'latency'),
   ];
-  const firing = new Set(['down']);
-  assert.equal(isWorkbenchOverviewAlertInhibited(inhibitions, 'errors', 'firing', firing), true);
-  assert.equal(isWorkbenchOverviewAlertInhibited(inhibitions, 'errors', 'resolved', firing), false);
-  assert.equal(isWorkbenchOverviewAlertInhibited(inhibitions, 'latency', 'firing', firing), false);
-  assert.equal(isWorkbenchOverviewAlertInhibited(inhibitions, 'other', 'firing', firing), false);
-  assert.equal(isWorkbenchOverviewAlertInhibited([], 'errors', 'firing', firing), false);
+  const target = labels('errors');
+  const down = labels('down');
+  const saturated = labels('saturated', 'queries.total', 'gte', 'warning');
+  assert.equal(isWorkbenchOverviewAlertInhibited(inhibitions, target, 'firing', [down]), true);
+  assert.equal(isWorkbenchOverviewAlertInhibited(inhibitions, target, 'resolved', [down]), false);
+  assert.equal(isWorkbenchOverviewAlertInhibited(inhibitions, labels('latency'), 'firing', [down]), false);
+  assert.equal(isWorkbenchOverviewAlertInhibited(inhibitions, labels('other'), 'firing', [down]), false);
+  assert.equal(isWorkbenchOverviewAlertInhibited([], target, 'firing', [down]), false);
+  assert.equal(isWorkbenchOverviewAlertInhibited(inhibitions, target, 'firing', [saturated]), false);
   assert.equal(
-    isWorkbenchOverviewAlertInhibited(inhibitions, 'errors', 'firing', new Set(['saturated'])),
+    isWorkbenchOverviewAlertInhibited(inhibitions, target, 'firing', [down, saturated]),
+    true,
+  );
+  // A firing rule never inhibits itself.
+  assert.equal(isWorkbenchOverviewAlertInhibited(inhibitions, target, 'firing', [target]), false);
+  assert.equal(isWorkbenchOverviewAlertInhibited(inhibitions, target, 'firing', []), false);
+});
+
+test('isWorkbenchOverviewAlertInhibited evaluates matcher sources, targets and equal labels', () => {
+  const metricInhibition: WorkbenchOverviewAlertInhibition = {
+    sourceMatchers: [
+      { label: 'severity', operator: '=', value: 'critical' },
+      { label: 'metric', operator: '=~', value: 'queries\\..*' },
+    ],
+    targetMatchers: [{ label: 'severity', operator: '=', value: 'warning' }],
+    equalLabels: ['metric'],
+  };
+  const warning = labels('warn-rule', 'queries.errors', 'gt', 'warning');
+  const critical = labels('crit-rule', 'queries.errors', 'gte', 'critical');
+  assert.equal(isWorkbenchOverviewAlertInhibited([metricInhibition], warning, 'firing', [critical]), true);
+  assert.equal(
+    isWorkbenchOverviewAlertInhibited(
+      [metricInhibition],
+      warning,
+      'firing',
+      [labels('crit-rule', 'queries.total', 'gte', 'critical')],
+    ),
     false,
   );
   assert.equal(
-    isWorkbenchOverviewAlertInhibited(inhibitions, 'errors', 'firing', new Set(['down', 'saturated'])),
+    isWorkbenchOverviewAlertInhibited([metricInhibition], warning, 'firing', [
+      labels('other-rule', 'queries.errors', 'gt', 'warning'),
+    ]),
+    false,
+  );
+  assert.equal(
+    isWorkbenchOverviewAlertInhibited(
+      [metricInhibition],
+      labels('crit-target', 'queries.errors', 'gt', 'critical'),
+      'firing',
+      [labels('crit-rule', 'queries.errors', 'gte', 'critical')],
+    ),
+    false,
+  );
+  assert.equal(
+    isWorkbenchOverviewAlertInhibited(
+      [metricInhibition],
+      warning,
+      'firing',
+      [labels('crit-rule', 'requests.total', 'gte', 'critical')],
+    ),
+    false,
+  );
+
+  const comparatorInhibition: WorkbenchOverviewAlertInhibition = {
+    sourceMatchers: [{ label: 'severity', operator: '=', value: 'critical' }],
+    targetMatchers: [{ label: 'severity', operator: '=', value: 'warning' }],
+    equalLabels: ['comparator'],
+  };
+  assert.equal(
+    isWorkbenchOverviewAlertInhibited(
+      [comparatorInhibition],
+      labels('warn-rule', 'queries.errors', 'gt', 'warning'),
+      'firing',
+      [labels('crit-rule', 'queries.total', 'gt', 'critical')],
+    ),
+    true,
+  );
+  assert.equal(
+    isWorkbenchOverviewAlertInhibited(
+      [comparatorInhibition],
+      labels('warn-rule', 'queries.errors', 'gte', 'warning'),
+      'firing',
+      [labels('crit-rule', 'queries.total', 'gt', 'critical')],
+    ),
+    false,
+  );
+
+  const unrestrictedSource: WorkbenchOverviewAlertInhibition = {
+    sourceMatchers: [],
+    targetMatchers: [{ label: 'alertname', operator: '=', value: 'errors' }],
+    equalLabels: [],
+  };
+  assert.equal(
+    isWorkbenchOverviewAlertInhibited(
+      [unrestrictedSource],
+      labels('errors', 'queries.errors', 'gt', 'warning'),
+      'firing',
+      [labels('any-rule', 'requests.total', 'gte', 'critical')],
+    ),
     true,
   );
 });

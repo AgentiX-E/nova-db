@@ -3,10 +3,12 @@
  * payloads.
  *
  * Everything in this module is pure: receiver names are validated against a
- * bounded slug shape, routes turn a rule and severity into the receiver names
- * that should be notified, inhibitions suppress firing events while a source
- * rule is firing, and sustained firing rules can build repeat payloads.
- * Configuration parsing, delivery and persistence live in the node package.
+ * bounded slug shape, routes turn a rule, severity and label matchers into the
+ * receiver names that should be notified using Alertmanager-style first-match
+ * evaluation with explicit `continue`, inhibitions suppress firing events
+ * while a matching firing source rule is active, and sustained firing rules can
+ * build repeat payloads. Configuration parsing, delivery and persistence live
+ * in the node package.
  */
 import {
   matchesWorkbenchOverviewAlertMatchers,
@@ -51,12 +53,43 @@ export interface WorkbenchOverviewAlertRoute {
   readonly severity: WorkbenchOverviewAlertSeverity | null;
   /** Label matchers that must all match, or an empty list for no constraint. */
   readonly matchers: readonly WorkbenchOverviewAlertMatcher[];
+  /**
+   * Whether evaluation continues with later routes after this route matched.
+   * The first matching route stops evaluation unless `continue` is `true`.
+   */
+  readonly continue: boolean;
 }
 
-/** One directed inhibition: a firing source suppresses a target's firing events. */
+/** Labels whose values must agree between an inhibiting source and its target. */
+export const WORKBENCH_OVERVIEW_ALERT_INHIBITION_EQUAL_LABELS = Object.freeze([
+  'metric',
+  'comparator',
+  'severity',
+] as const);
+
+/** One label that must carry the same value on an inhibition source and target. */
+export type WorkbenchOverviewAlertInhibitionEqualLabel =
+  (typeof WORKBENCH_OVERVIEW_ALERT_INHIBITION_EQUAL_LABELS)[number];
+
+/**
+ * One inhibition: a firing alert matched by `sourceMatchers` suppresses firing
+ * events of a different rule matched by `targetMatchers` when every label in
+ * `equalLabels` carries the same value on both alerts.
+ */
 export interface WorkbenchOverviewAlertInhibition {
-  readonly sourceRuleId: string;
-  readonly targetRuleId: string;
+  readonly sourceMatchers: readonly WorkbenchOverviewAlertMatcher[];
+  readonly targetMatchers: readonly WorkbenchOverviewAlertMatcher[];
+  readonly equalLabels: readonly WorkbenchOverviewAlertInhibitionEqualLabel[];
+}
+
+/** Whether `value` is one of the labels an inhibition may require to be equal. */
+export function isWorkbenchOverviewAlertInhibitionEqualLabel(
+  value: unknown,
+): value is WorkbenchOverviewAlertInhibitionEqualLabel {
+  return (
+    typeof value === 'string' &&
+    (WORKBENCH_OVERVIEW_ALERT_INHIBITION_EQUAL_LABELS as readonly string[]).includes(value)
+  );
 }
 
 /** Whether a value is a well-formed receiver name (lowercase slug, at most 32 characters). */
@@ -72,12 +105,15 @@ export function isWorkbenchOverviewAlertReceiverName(value: unknown): value is s
 /**
  * Receiver names that should be notified for one alert label set.
  *
- * Without routes every configured receiver is notified. With routes, matching
- * routes (in order, deduplicated) select receivers; a route matches when its
- * `ruleId` (compared with `alertname`), its `severity` and every label matcher
- * all hold. When nothing matches the `default` receiver is used. A route naming
- * a receiver that is not configured is ignored, and an unmatched event without
- * a `default` receiver yields no receivers.
+ * Without routes every configured receiver is notified. With routes, routes
+ * are evaluated in order and a route matches when its `ruleId` (compared with
+ * `alertname`), its `severity` and every label matcher all hold. The first
+ * matching route selects its receiver and stops evaluation unless it sets
+ * `continue`; continued routes accumulate receivers in order and skip
+ * duplicates. A route naming a receiver that is not configured is ignored and
+ * evaluation keeps going. When nothing matches (or every match was ignored)
+ * the `default` receiver is used, and an unmatched event without a `default`
+ * receiver yields no receivers.
  */
 export function selectWorkbenchOverviewAlertReceivers(
   receiverNames: readonly string[],
@@ -92,6 +128,7 @@ export function selectWorkbenchOverviewAlertReceivers(
     if (!matchesWorkbenchOverviewAlertMatchers(route.matchers, labels)) continue;
     if (!receiverNames.includes(route.receiver)) continue;
     if (!selected.includes(route.receiver)) selected.push(route.receiver);
+    if (!route.continue) break;
   }
   if (selected.length > 0) return Object.freeze(selected);
   return Object.freeze(
@@ -102,20 +139,29 @@ export function selectWorkbenchOverviewAlertReceivers(
 }
 
 /**
- * Whether `ruleId`'s event is inhibited. Only firing events are suppressed:
- * when a configured source rule is firing, the target rule's firing event is
- * not sent, while a resolved event stays deliverable.
+ * Whether the target alert's event is inhibited. Only firing events are
+ * suppressed: when a firing alert of a different rule matches the inhibition's
+ * source matchers and agrees with the target on every equal label, the target
+ * firing event is not sent while a resolved event stays deliverable. An alert
+ * never inhibits itself: a source carrying the same `alertname` as the target
+ * rule is ignored.
  */
 export function isWorkbenchOverviewAlertInhibited(
   inhibitions: readonly WorkbenchOverviewAlertInhibition[],
-  ruleId: string,
+  targetLabels: WorkbenchOverviewAlertLabels,
   event: WorkbenchOverviewAlertNotificationEvent,
-  firingRuleIds: ReadonlySet<string>,
+  firingLabels: readonly WorkbenchOverviewAlertLabels[],
 ): boolean {
   if (event !== 'firing') return false;
   return inhibitions.some(
     (inhibition) =>
-      inhibition.targetRuleId === ruleId && firingRuleIds.has(inhibition.sourceRuleId),
+      matchesWorkbenchOverviewAlertMatchers(inhibition.targetMatchers, targetLabels) &&
+      firingLabels.some(
+        (source) =>
+          source.alertname !== targetLabels.alertname &&
+          inhibition.equalLabels.every((label) => source[label] === targetLabels[label]) &&
+          matchesWorkbenchOverviewAlertMatchers(inhibition.sourceMatchers, source),
+      ),
   );
 }
 

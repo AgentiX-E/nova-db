@@ -38,12 +38,15 @@ import {
   MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVERS,
   MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS,
   MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES,
+  WORKBENCH_OVERVIEW_ALERT_INHIBITION_EQUAL_LABELS,
   WORKBENCH_OVERVIEW_ALERT_NOTIFICATION_EVENTS,
   WORKBENCH_OVERVIEW_ALERT_SEVERITIES,
   isWorkbenchOverviewAlertId,
+  isWorkbenchOverviewAlertInhibitionEqualLabel,
   isWorkbenchOverviewAlertMatcher,
   isWorkbenchOverviewAlertReceiverName,
   type WorkbenchOverviewAlertInhibition,
+  type WorkbenchOverviewAlertInhibitionEqualLabel,
   type WorkbenchOverviewAlertMatcher,
   type WorkbenchOverviewAlertNotification,
   type WorkbenchOverviewAlertNotificationEvent,
@@ -171,8 +174,20 @@ const RECEIVER_KEYS: ReadonlySet<string> = new Set([
   'baseDelayMs',
   'repeatIntervalMs',
 ]);
-const ROUTE_KEYS: ReadonlySet<string> = new Set(['receiver', 'ruleId', 'severity', 'matchers']);
-const INHIBITION_KEYS: ReadonlySet<string> = new Set(['sourceRuleId', 'targetRuleId']);
+const ROUTE_KEYS: ReadonlySet<string> = new Set([
+  'receiver',
+  'ruleId',
+  'severity',
+  'matchers',
+  'continue',
+]);
+const INHIBITION_KEYS: ReadonlySet<string> = new Set([
+  'sourceRuleId',
+  'targetRuleId',
+  'sourceMatchers',
+  'targetMatchers',
+  'equalLabels',
+]);
 const MAX_NOTIFY_URL_LENGTH = 2_048;
 const MAX_NOTIFY_CREDENTIAL_LENGTH = 512;
 
@@ -216,12 +231,20 @@ export interface WorkbenchOverviewAlertRouteOptions {
   readonly ruleId?: string | null;
   readonly severity?: WorkbenchOverviewAlertSeverity | null;
   readonly matchers?: readonly WorkbenchOverviewAlertMatcher[];
+  readonly continue?: boolean;
 }
 
-/** Inhibition entry accepted in the grouped configuration. */
+/**
+ * Inhibition entry accepted in the grouped configuration: either the legacy
+ * `sourceRuleId`/`targetRuleId` pair or label matcher lists with optional
+ * equal labels.
+ */
 export interface WorkbenchOverviewAlertInhibitionOptions {
-  readonly sourceRuleId: string;
-  readonly targetRuleId: string;
+  readonly sourceRuleId?: string;
+  readonly targetRuleId?: string;
+  readonly sourceMatchers?: readonly WorkbenchOverviewAlertMatcher[];
+  readonly targetMatchers?: readonly WorkbenchOverviewAlertMatcher[];
+  readonly equalLabels?: readonly WorkbenchOverviewAlertInhibitionEqualLabel[];
 }
 
 /** Grouped receiver, route and inhibition configuration. */
@@ -399,6 +422,40 @@ function parseReceiver(value: unknown, index: number): WorkbenchOverviewAlertRec
   });
 }
 
+function parseNotifyMatchers(
+  value: unknown,
+  path: string,
+): readonly WorkbenchOverviewAlertMatcher[] {
+  if (value === undefined) return Object.freeze([]);
+  if (!Array.isArray(value)) {
+    throw new ConfigError(path, 'must be an array of matchers');
+  }
+  if (value.length > MAX_WORKBENCH_OVERVIEW_ALERT_MATCHERS) {
+    throw new ConfigError(
+      path,
+      `must contain at most ${MAX_WORKBENCH_OVERVIEW_ALERT_MATCHERS} matchers`,
+    );
+  }
+  const matchers: WorkbenchOverviewAlertMatcher[] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < value.length; index += 1) {
+    const entry = value[index];
+    if (!isWorkbenchOverviewAlertMatcher(entry)) {
+      throw new ConfigError(
+        `${path}[${index}]`,
+        'must be a matcher with a known label, operator, non-empty value and valid regular expression',
+      );
+    }
+    const key = `${entry.label}\u0000${entry.operator}\u0000${entry.value}`;
+    if (seen.has(key)) {
+      throw new ConfigError(`${path}[${index}]`, 'duplicates an earlier matcher');
+    }
+    seen.add(key);
+    matchers.push(Object.freeze({ label: entry.label, operator: entry.operator, value: entry.value }));
+  }
+  return Object.freeze(matchers);
+}
+
 function parseRoute(
   value: unknown,
   index: number,
@@ -431,41 +488,10 @@ function parseRoute(
       `must be one of ${WORKBENCH_OVERVIEW_ALERT_SEVERITIES.join(', ')}`,
     );
   }
-  const matchersRaw = value['matchers'];
-  let matchers: readonly WorkbenchOverviewAlertMatcher[] = Object.freeze([]);
-  if (matchersRaw !== undefined) {
-    if (!Array.isArray(matchersRaw)) {
-      throw new ConfigError(`${base}.matchers`, 'must be an array of matchers');
-    }
-    if (matchersRaw.length > MAX_WORKBENCH_OVERVIEW_ALERT_MATCHERS) {
-      throw new ConfigError(
-        `${base}.matchers`,
-        `must contain at most ${MAX_WORKBENCH_OVERVIEW_ALERT_MATCHERS} matchers`,
-      );
-    }
-    const parsedMatchers: WorkbenchOverviewAlertMatcher[] = [];
-    const seenMatchers = new Set<string>();
-    for (let matcherIndex = 0; matcherIndex < matchersRaw.length; matcherIndex += 1) {
-      const entry = matchersRaw[matcherIndex];
-      if (!isWorkbenchOverviewAlertMatcher(entry)) {
-        throw new ConfigError(
-          `${base}.matchers[${matcherIndex}]`,
-          'must be a matcher with a known label, operator, non-empty value and valid regular expression',
-        );
-      }
-      const matcherKey = `${entry.label}\u0000${entry.operator}\u0000${entry.value}`;
-      if (seenMatchers.has(matcherKey)) {
-        throw new ConfigError(
-          `${base}.matchers[${matcherIndex}]`,
-          'duplicates an earlier matcher',
-        );
-      }
-      seenMatchers.add(matcherKey);
-      parsedMatchers.push(
-        Object.freeze({ label: entry.label, operator: entry.operator, value: entry.value }),
-      );
-    }
-    matchers = Object.freeze(parsedMatchers);
+  const matchers = parseNotifyMatchers(value['matchers'], `${base}.matchers`);
+  const continueRaw = value['continue'];
+  if (continueRaw !== undefined && typeof continueRaw !== 'boolean') {
+    throw new ConfigError(`${base}.continue`, 'must be a boolean');
   }
   if (ruleIdRaw === null && severityRaw === null && matchers.length === 0) {
     throw new ConfigError(base, 'must constrain ruleId, severity or matchers');
@@ -475,7 +501,15 @@ function parseRoute(
     ruleId: ruleIdRaw as string | null,
     severity: severityRaw as WorkbenchOverviewAlertSeverity | null,
     matchers,
+    continue: continueRaw === true,
   });
+}
+
+function exactAlertName(matchers: readonly WorkbenchOverviewAlertMatcher[]): string | null {
+  const matcher = matchers.find(
+    (candidate) => candidate.label === 'alertname' && candidate.operator === '=',
+  );
+  return matcher === undefined ? null : matcher.value;
 }
 
 function parseInhibition(value: unknown, index: number): WorkbenchOverviewAlertInhibition {
@@ -488,18 +522,75 @@ function parseInhibition(value: unknown, index: number): WorkbenchOverviewAlertI
       throw new ConfigError(base, `option ${key} is not supported`);
     }
   }
-  const sourceRuleId = value['sourceRuleId'];
-  if (!isWorkbenchOverviewAlertId(sourceRuleId)) {
-    throw new ConfigError(`${base}.sourceRuleId`, 'must be a valid alert rule identifier');
+  const hasLegacy = value['sourceRuleId'] !== undefined || value['targetRuleId'] !== undefined;
+  const hasMatchers =
+    value['sourceMatchers'] !== undefined ||
+    value['targetMatchers'] !== undefined ||
+    value['equalLabels'] !== undefined;
+  if (hasLegacy && hasMatchers) {
+    throw new ConfigError(
+      base,
+      'cannot combine sourceRuleId and targetRuleId with sourceMatchers, targetMatchers or equalLabels',
+    );
   }
-  const targetRuleId = value['targetRuleId'];
-  if (!isWorkbenchOverviewAlertId(targetRuleId)) {
-    throw new ConfigError(`${base}.targetRuleId`, 'must be a valid alert rule identifier');
+  if (hasLegacy) {
+    const sourceRuleId = value['sourceRuleId'];
+    if (!isWorkbenchOverviewAlertId(sourceRuleId)) {
+      throw new ConfigError(`${base}.sourceRuleId`, 'must be a valid alert rule identifier');
+    }
+    const targetRuleId = value['targetRuleId'];
+    if (!isWorkbenchOverviewAlertId(targetRuleId)) {
+      throw new ConfigError(`${base}.targetRuleId`, 'must be a valid alert rule identifier');
+    }
+    if (sourceRuleId === targetRuleId) {
+      throw new ConfigError(base, 'sourceRuleId and targetRuleId must differ');
+    }
+    return Object.freeze({
+      sourceMatchers: Object.freeze([
+        Object.freeze({ label: 'alertname' as const, operator: '=' as const, value: sourceRuleId }),
+      ]),
+      targetMatchers: Object.freeze([
+        Object.freeze({ label: 'alertname' as const, operator: '=' as const, value: targetRuleId }),
+      ]),
+      equalLabels: Object.freeze([]),
+    });
   }
-  if (sourceRuleId === targetRuleId) {
-    throw new ConfigError(base, 'sourceRuleId and targetRuleId must differ');
+  const sourceMatchers = parseNotifyMatchers(value['sourceMatchers'], `${base}.sourceMatchers`);
+  const targetMatchers = parseNotifyMatchers(value['targetMatchers'], `${base}.targetMatchers`);
+  if (sourceMatchers.length === 0 && targetMatchers.length === 0) {
+    throw new ConfigError(base, 'must constrain sourceMatchers or targetMatchers');
   }
-  return Object.freeze({ sourceRuleId, targetRuleId });
+  const rawEqualLabels = value['equalLabels'];
+  const equalLabels: WorkbenchOverviewAlertInhibitionEqualLabel[] = [];
+  if (rawEqualLabels !== undefined) {
+    if (!Array.isArray(rawEqualLabels)) {
+      throw new ConfigError(`${base}.equalLabels`, 'must be an array of label names');
+    }
+    const seenEqual = new Set<string>();
+    for (let labelIndex = 0; labelIndex < rawEqualLabels.length; labelIndex += 1) {
+      const label = rawEqualLabels[labelIndex];
+      if (!isWorkbenchOverviewAlertInhibitionEqualLabel(label)) {
+        throw new ConfigError(
+          `${base}.equalLabels[${labelIndex}]`,
+          `must be one of ${WORKBENCH_OVERVIEW_ALERT_INHIBITION_EQUAL_LABELS.join(', ')}`,
+        );
+      }
+      if (seenEqual.has(label)) {
+        throw new ConfigError(`${base}.equalLabels[${labelIndex}]`, 'duplicates an earlier label');
+      }
+      seenEqual.add(label);
+      equalLabels.push(label);
+    }
+  }
+  const sourceRule = exactAlertName(sourceMatchers);
+  if (sourceRule !== null && sourceRule === exactAlertName(targetMatchers)) {
+    throw new ConfigError(base, 'must reference different alert rules');
+  }
+  return Object.freeze({
+    sourceMatchers,
+    targetMatchers,
+    equalLabels: Object.freeze(equalLabels),
+  });
 }
 
 function parseGroupedNotifyOptions(
@@ -551,7 +642,7 @@ function parseGroupedNotifyOptions(
     const matcherKey = route.matchers
       .map((matcher) => `${matcher.label}${matcher.operator}${matcher.value}`)
       .join('&&');
-    const key = `${route.receiver}\u0000${route.ruleId ?? ''}\u0000${route.severity ?? ''}\u0000${matcherKey}`;
+    const key = `${route.receiver}\u0000${route.ruleId ?? ''}\u0000${route.severity ?? ''}\u0000${matcherKey}\u0000${route.continue ? '1' : '0'}`;
     if (seenRoutes.has(key)) {
       throw new ConfigError(`overviewAlertNotify.routes[${index}]`, 'duplicates an earlier route');
     }
@@ -579,7 +670,9 @@ function parseGroupedNotifyOptions(
   const seenInhibitions = new Set<string>();
   for (let index = 0; index < rawInhibitions.length; index += 1) {
     const inhibition = parseInhibition(rawInhibitions[index], index);
-    const key = `${inhibition.sourceRuleId}\u0000${inhibition.targetRuleId}`;
+    const matcherKey = (matchers: readonly WorkbenchOverviewAlertMatcher[]): string =>
+      matchers.map((matcher) => `${matcher.label}${matcher.operator}${matcher.value}`).join('&&');
+    const key = `${matcherKey(inhibition.sourceMatchers)}\u0000${matcherKey(inhibition.targetMatchers)}\u0000${inhibition.equalLabels.join('&&')}`;
     if (seenInhibitions.has(key)) {
       throw new ConfigError(
         `overviewAlertNotify.inhibitions[${index}]`,
