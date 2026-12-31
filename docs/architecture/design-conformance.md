@@ -16383,6 +16383,33 @@ document faces over committed ontology records, with an `ontology` startup block
   and delivery state stays node-local, alert labels remain limited to the four rule-derived
   labels, and no new npm dependency, linking, API key or evaluation logic was introduced.
 
+## D-N13w corrections (overview history percentiles, rates and saved views)
+
+- **History model.** `packages/extensions/workbench/src/overview.ts` adds `p50`, `p95` and
+  `p99` to `WORKBENCH_OVERVIEW_HISTORY_AGGREGATES`, exports
+  `WORKBENCH_OVERVIEW_HISTORY_PERCENTILES` and `workbenchOverviewHistoryPercentile`
+  (nearest rank, empty set returns `0`, quantiles outside `(0, 1]` raise `RangeError`), and
+  adds frozen `rates` (`requests`, `queries`, `rows`, per-second deltas rounded to two
+  decimals) to every history point.
+- **Saved views.** `packages/extensions/workbench/src/overview-history-views.ts` validates
+  view names (1..64 printable characters, no surrounding whitespace), presets (defaults for
+  missing `rangeMs`/`step`/`aggregate`/`limit`, unknown keys rejected) and persisted views
+  (`createdAt` non-negative, `updatedAt >= createdAt`); lists are capped at 20 unique names.
+- **Persistence and routes.** `packages/node/src/http/workbench-overview-history-views.ts`
+  stores `workbench-overview-history-views.json` (schema 1, `0600`); `list`, `save` and
+  `remove` are exposed through `GET/PUT/DELETE /workbench/overview/history/views` with 422
+  malformed-input, 404 missing-view and 400 unknown-query semantics. The server wires the
+  store under `dataDir` and stamps saves with `Date.now()`.
+- **UI.** The Workbench reference page adds percentile options, a `Points` limit input, a
+  `Requests/s` column and a `Saved views` panel with save, apply and delete actions.
+- **Tests and verification.** `npm run verify` passes with typecheck, `lint: 565 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`, `release-gate: 11 packages checked, 0 violations, total tarball 1667581 bytes`, 2430 tests (2429 passed, 1 skipped, 0 failed) and per-file coverage of 238 source files with none below 95% and 191 at 100% in every dimension (overall 99.85% statements, 99.38% branches, 99.96% functions, 99.85% lines); `overview.ts`, `overview-history-views.ts`, `workbench-overview-history-views.ts` and the Workbench gateway report 100% in all four dimensions and `server.ts` reports 99.34/99.34/100/97.99.
+- **Honest remaining.** Cross-node overview history merging does not exist (the series and
+  saved views are node-local), saved views carry no per-tenant or per-principal ownership and
+  no audit trail, percentiles are nearest-rank over the retained samples rather than a
+  streaming sketch, history points remain limited by the bounded local ring (default 120
+  samples), saved views are not shared between nodes, and no new npm dependency, linking, API
+  key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
