@@ -15916,6 +15916,85 @@ document faces over committed ontology records, with an `ontology` startup block
   model exposes no dynamic labels. No new npm dependency, no linking, no API key
   and no evaluation logic were introduced.
 
+## D-N13p corrections (grouped alert batching and route-level grouping overrides)
+
+- **Grouping model.** `packages/extensions/workbench/src/overview-alert-grouping.ts`
+  closes the grouping label set to `alertname`, `metric`, `comparator` and
+  `severity` (`WORKBENCH_OVERVIEW_ALERT_GROUP_BY_LABELS`), bounds `groupBy` to 4
+  labels and caps `groupWaitMs` at 300000 ms, `groupIntervalMs` at 3600000 ms,
+  buffered alerts per group at 64 (`MAX_WORKBENCH_OVERVIEW_ALERT_GROUP_ALERTS`)
+  and retained groups at 64 (`MAX_WORKBENCH_OVERVIEW_ALERT_GROUPS`).
+  `DEFAULT_WORKBENCH_OVERVIEW_ALERT_GROUPING` keeps an empty `groupBy` (grouping
+  off), zero waits and `repeatIntervalMs: null`. `workbenchOverviewAlertGroupLabels`
+  projects selected labels in sorted label-name order, `workbenchOverviewAlertGroupKey`
+  renders `receiver|label=value,...` (or `receiver|` for an empty selection),
+  `WORKBENCH_OVERVIEW_ALERT_BATCH_EVENTS` lists `firing`, `resolved` and `mixed`,
+  `workbenchOverviewAlertGroupBatchEvent` rejects an empty batch and
+  `buildWorkbenchOverviewAlertGroupBatch` returns a frozen batch carrying
+  `groupKey`, `receiver`, `groupLabels`, `event`, `alerts` and `sentAt`.
+- **Routing.** `WorkbenchOverviewAlertRoute` accepts optional `groupBy`,
+  `groupWaitMs`, `groupIntervalMs` and `repeatIntervalMs`. The new
+  `selectWorkbenchOverviewAlertDeliveryTargets(receiverNames, routes, labels, defaults)`
+  returns frozen targets (receiver plus effective grouping settings) in receiver
+  order: a matching route's overrides inherit down its children, `continue`
+  accumulation keeps the first hit's settings for a repeated receiver, and
+  unmatched events or nodes without overrides use the caller's `defaults`.
+  `selectWorkbenchOverviewAlertReceivers` maps those targets to receiver names,
+  so existing callers keep their signature.
+- **Configuration.** `parseWorkbenchOverviewAlertNotifyOptions` parses root and
+  route `groupBy` (closed set, deduplicated and sorted, at most 4 entries),
+  `groupWaitMs` (0..300000), `groupIntervalMs` (0..3600000) and
+  `repeatIntervalMs` (0..604800000); the root accepts `null` to fall back to the
+  receiver repeat interval while routes reject it, and all four fields join the
+  route identity so routes differing only in grouping are distinct. Unknown
+  keys, wrong types, out-of-range values and duplicate labels are rejected with
+  exact `ConfigError` paths.
+- **Outbox schema 3.** `WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA` becomes 3;
+  documents gain a `groups` array and entries gain `ruleId` (`null` for a batch),
+  `groupKey` and `alertCount`, while `MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_BODY_LENGTH`
+  rises to 32768. Schema 1 and 2 documents still load and are rewritten as
+  schema 3. `recordGrouped(notification, target, options?)` buffers per
+  receiver and selected label values: a new group dispatches after `groupWaitMs`,
+  later buffered alerts are scheduled at least `groupIntervalMs` after the last
+  send, and a buffer of 64 alerts is flushed as a pending batch before the next
+  alert arrives. Suppressed transitions are recorded as suppressed single
+  entries while still updating the group's `active` list and seeding the repeat
+  clock of a group that never sent. `flush({ suppressGroupRepeat })` dispatches
+  due groups (including repeating quiet groups' active firing alerts once
+  `lastSentAt + repeatIntervalMs <= now`, omitting alerts the callback reports
+  as silenced or inhibited and still advancing the clock) and then attempts due
+  pending entries; `listGroups()` returns frozen groups, the oldest group is
+  evicted beyond 64 and groups whose receiver is no longer configured are
+  skipped.
+- **Composition.** `server.ts` routes a transition through `recordGrouped` when
+  the selected target has a non-empty `groupBy` and through `enqueue` otherwise,
+  flushes the outbox after every evaluation and from the alert query and replay
+  paths (passing a silence/inhibition classifier for group repeats), and uses
+  the target's repeat interval for ungrouped repeat notifications.
+- **UI.** The Workbench deliveries table adds a Group column (`groupKey xN` for
+  batches, `-` for single events) and shows `group` as the Rule of a batch;
+  `WorkbenchOverviewAlertDeliveryView` carries `ruleId: string | null`,
+  `groupKey: string | null` and `alertCount: number`.
+- **Tests and verification.** New `packages/extensions/workbench/test/overview-alert-grouping.test.ts`
+  (12 tests: defaults, caps, label projection, group keys, batch events, batch
+  builder and rejections), `packages/node/test/workbench-overview-alert-grouping.test.ts`
+  (14 tests: grouping parsing and rejections, route identity, outbox buffering
+  with `group_wait`/`group_interval`, firing/resolved/mixed batches, silence
+  and inhibition handling, 64-group eviction, immediate flush at 64 alerts,
+  unknown receivers and empty `groupBy`, persistence, orphan group skip and a
+  schema 3 malformed-document matrix) and `packages/node/test/workbench-overview-alert-grouping-http.test.ts`
+  (5 real HTTP tests: firing and resolved batches, route-level `group_wait`,
+  silence pausing and resuming repeats, route override falling back to receiver
+  repeat interval, and an inhibited source not repeating a target alert).
+  `npm run verify` exits 0 with **2332** tests (2331 pass, one `psql` skip), **224/224** files at or above 95 percent on all four dimensions (**177** at 100 percent; `overview-alert-grouping.ts`, `overview-alert-routing.ts` and `workbench-overview-alert-outbox.ts` at 100/100/100/100, `server.ts` at **99.32/99.32/100/97.92**), total statements **99.85** percent, branches **99.37** percent, functions **99.96** percent, lines **99.85** percent, `lint: 533 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations` and `release-gate: 11 packages checked, 0 violations, total tarball 1627554 bytes`.
+- **Honest remaining.** There is still no email/chat/PagerDuty transport, no
+  independent scheduler with delivery jitter, no receiver or silence management
+  API/UI, no silence ownership or RBAC, no key rotation and no cross-node
+  alerting. Group state lives in the node-local outbox and is not replicated,
+  and alert labels remain limited to the four rule-derived labels because the
+  alert model exposes no dynamic labels. No new npm dependency, no linking, no
+  API key and no evaluation logic were introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
