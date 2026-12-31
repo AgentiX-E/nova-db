@@ -13198,6 +13198,73 @@ document faces over committed ontology records, with an `ontology` startup block
   lines 99.83 / statements 99.83 / functions 99.96 / branches 99.33 percent, lint 475 modules clean,
   layout gate 11 packages with zero deviations and docs gate OK.
 
+## D-N12x corrections (replication metrics export, single-flight directory refresh and background peer discovery)
+
+- **Surface.** `packages/node/src/http/cluster-replication.ts` exports
+  `ClusterReplicationLedgerStats` and adds `ClusterReplicationLedger.stats()`.
+  `packages/node/src/http/cluster-replication-metrics.ts` exports
+  `CLUSTER_REPLICATION_METRICS_QUERY_KEYS`, `CLUSTER_REPLICATION_METRICS_FORMATS`,
+  `ClusterReplicationMetricsFormat`, `ClusterReplicationSyncMetrics`,
+  `ClusterReplicationDirectoryMetrics`, `ClusterReplicationMetricsSnapshot`,
+  `ClusterReplicationMetricsSources`, `parseClusterReplicationMetricsFormat`,
+  `collectClusterReplicationMetrics` and `formatClusterReplicationMetricsPrometheus`;
+  `server.ts` adds `GET /cluster/replication/metrics`.
+  `packages/node/src/http/cluster-replication-peers.ts` adds the
+  `refreshIntervalMs` option, single-flight `refresh()`, `dispose()` and the
+  `disposed` getter to `ClusterReplicationPeerDirectory`.
+- **Metrics semantics.** `GET /cluster/replication/metrics` requires
+  `clusterReplication` (404 `E_NOT_FOUND` `cluster replication is not configured`),
+  accepts only the `format` query key (`json` default, `prometheus`; anything
+  else answers `400 E_VALIDATION_FAILED` `query format must be "json" or
+  "prometheus"`), and reads only committed state without contacting peers.
+  The JSON snapshot reports `nodeId`, `replication` (frozen ledger counters:
+  `records`, `capacity`, `conflicts`, `resolutions`, `revision`, `epoch`) and
+  `sync` (`intervalMs`, peers, `lastRound`) and `directory` (`configured`,
+  `discovered`, `failedSources`, `refreshedAt`) sections that are `null` when
+  the corresponding component is not configured. The Prometheus rendering emits
+  `novadb_cluster_replication_records_retained`, `_records_capacity`,
+  `_conflicts_retained`, `_resolutions_retained`, `_revision`, per-peer
+  `novadb_cluster_replication_sync_peer_state{peer,mode,state}`,
+  `_consecutive_failures`, `_pulled`, `_pushed`, `_conflicts`, `_pull_cursor`
+  (`0` before the first pull) and `_last_success_timestamp_seconds` (only for
+  peers that succeeded), and directory gauges
+  `novadb_cluster_replication_directory_configured`, `_discovered`,
+  `_failed_sources`, `_last_refresh_timestamp_seconds` (`0` before the first
+  refresh). Label values escape `\`, `"` and line breaks; timestamps are
+  Unix seconds (`Math.floor(ms / 1000)`).
+- **Directory refresh semantics.** `refresh()` is single-flight: callers that
+  arrive while a round runs join the in-flight round instead of querying the
+  seeds again, and a later call starts a new round. `refreshIntervalMs` must be
+  a positive safe integer or `null` (`ConfigError`
+  `clusterReplicationSync.intervalMs: must be a positive integer or null`); a
+  configured interval schedules a background refresh timer that is unref'ed,
+  reschedules after each completed round, and stops when `dispose()` is called.
+  The server passes `clusterReplicationSync.intervalMs` so discovery refreshes
+  on the synchronization cadence and calls `dispose()` on close. Disposing
+  before the first tick contacts nobody; disposing during a round lets the
+  round settle without scheduling another one.
+- **Workbench.** The replication panel adds a `Refresh peers` button and a
+  `#replication-peers-status` live region. The button is shown when
+  `GET /cluster/replication/peers` answers 200, hidden when sync is not
+  configured and after unavailable or failed directory responses; clicking it
+  posts an empty `POST /cluster/replication/peers/refresh`, re-renders the
+  directory line from the response and reports `Peer directory refreshed.` or
+  `Peer refresh failed.` with the error surfaced in the panel alert.
+- **Tests.** `packages/node/test/cluster-replication-metrics.test.ts` adds 5
+  tests (format parser contract; ledger stats counters and immutability;
+  snapshot collection and complete Prometheus rendering; unset cursors,
+  missing timestamps and escaped labels; real HTTP route gating and bodies).
+  `cluster-replication-peers.test.ts` adds 3 tests (interval validation,
+  single-flight coalescing, background refresh and disposal).
+  `workbench-browser.test.ts` asserts the refresh button behaviour and
+  accessibility after the refresh.
+- **Honest remaining.** Metrics are scrape-time gauges without request
+  histograms, byte counters or per-target labels; there is no
+  `/metrics`-style aggregate over all subsystems, no OpenMetrics exemplars and
+  no metrics authentication beyond the existing tenant header handling.
+  Background discovery is timer-based without jitter or backoff on repeated
+  seed failures, and a stale directory keeps being served between refreshes.
+
 ## D-N12w corrections (incremental replication change feed, sync cursors and peer directory discovery)
 
 - **Surface.** `packages/node/src/http/cluster-replication.ts` exports
