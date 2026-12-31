@@ -31,6 +31,40 @@
         <p id="overview-status" role="status" aria-live="polite" data-state="idle">Overview not loaded.</p>
         <div id="overview-error" role="alert" hidden></div>
         <ul id="overview-cards" class="overview-grid" aria-label="System metrics summary"></ul>
+        <div class="overview-history" aria-labelledby="overview-history-heading">
+          <h3 id="overview-history-heading">Overview history</h3>
+          <p class="lede">Timestamped samples of this node, recorded whenever the overview is read. Deltas show how fast requests, queries and rows grow between samples.</p>
+          <div class="overview-controls">
+            <label for="overview-history-range">Time range</label>
+            <select id="overview-history-range">
+              <option value="all">All retained samples</option>
+              <option value="5m">Last 5 minutes</option>
+              <option value="15m">Last 15 minutes</option>
+              <option value="60m">Last 60 minutes</option>
+            </select>
+            <button id="overview-history-refresh" type="button">Refresh overview history</button>
+          </div>
+          <p id="overview-history-status" role="status" aria-live="polite" data-state="idle">Overview history not loaded.</p>
+          <div id="overview-history-error" role="alert" hidden></div>
+          <div id="overview-history-chart" class="overview-history-chart"></div>
+          <div class="table-scroll" tabindex="0">
+            <table>
+              <caption>Overview samples</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Sampled at</th>
+                  <th scope="col">Requests</th>
+                  <th scope="col">New requests</th>
+                  <th scope="col">Queries</th>
+                  <th scope="col">Errors</th>
+                  <th scope="col">Rows</th>
+                  <th scope="col">New rows</th>
+                </tr>
+              </thead>
+              <tbody id="overview-history-rows"></tbody>
+            </table>
+          </div>
+        </div>
         <div class="overview-cluster" aria-labelledby="overview-cluster-heading">
           <h3 id="overview-cluster-heading">Cluster overview</h3>
           <p class="lede">Sum node-local counters across configured replication peers and show per-node health without hiding failures.</p>
@@ -38,7 +72,24 @@
           <p id="overview-cluster-status" role="status" aria-live="polite" data-state="idle">Cluster overview not loaded.</p>
           <div id="overview-cluster-error" role="alert" hidden></div>
           <ul id="overview-cluster-cards" class="overview-grid" aria-label="Cluster metrics summary"></ul>
-          <div class="table-scroll">
+          <div class="overview-controls">
+            <label for="overview-cluster-filter">Filter nodes</label>
+            <input id="overview-cluster-filter" type="search" placeholder="Node or status">
+            <label for="overview-cluster-sort">Sort nodes</label>
+            <select id="overview-cluster-sort">
+              <option value="position">Configured order</option>
+              <option value="node">Node name</option>
+              <option value="latency">Latency</option>
+              <option value="requests">Requests</option>
+            </select>
+            <label for="overview-cluster-direction">Direction</label>
+            <select id="overview-cluster-direction">
+              <option value="asc">Ascending</option>
+              <option value="desc">Descending</option>
+            </select>
+          </div>
+          <p id="overview-cluster-filter-status" role="status" aria-live="polite"></p>
+          <div class="table-scroll" tabindex="0">
             <table>
               <caption>Configured peers and this node</caption>
               <thead>

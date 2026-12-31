@@ -684,3 +684,56 @@ th[data-column] {
 .overview-cluster .table-scroll {
   overflow-x: auto;
 }
+
+.overview-history {
+  margin-top: 32px;
+}
+
+.overview-history h3 {
+  margin: 0 0 4px;
+  font-size: 1.1rem;
+}
+
+.overview-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 12px 0;
+}
+
+.overview-history-chart svg {
+  display: block;
+  width: 100%;
+  max-width: 720px;
+  height: auto;
+  border: 1px solid var(--border, #d0d7de);
+  border-radius: 6px;
+}
+
+.overview-history-chart .history-series {
+  fill: none;
+  stroke-width: 2;
+}
+
+.overview-history-chart .history-series-requests {
+  stroke: var(--accent, #0969da);
+}
+
+.overview-history-chart .history-series-rows {
+  stroke: var(--ok, #1a7f37);
+}
+
+.overview-history .table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.overview-controls {
+  max-width: 100%;
+}
+
+.overview-controls select,
+.overview-controls input {
+  max-width: 100%;
+}

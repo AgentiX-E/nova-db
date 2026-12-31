@@ -10,8 +10,12 @@ import {
   type WorkbenchExtensionLifecycleControl,
 } from './extension-lifecycle.ts';
 import {
+  DEFAULT_WORKBENCH_OVERVIEW_HISTORY_LIMIT,
+  MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT,
   summarizeWorkbenchOverview,
   type WorkbenchClusterOverview,
+  type WorkbenchOverviewHistory,
+  type WorkbenchOverviewHistoryQuery,
   type WorkbenchOverviewMetrics,
 } from './overview.ts';
 import { WorkbenchService, type WorkbenchActionExecutionRequest } from './service.ts';
@@ -202,6 +206,12 @@ export interface WorkbenchGatewayOptions {
    * observation; without it the cluster route answers `null`.
    */
   readonly clusterOverview?: () => Promise<WorkbenchClusterOverview> | WorkbenchClusterOverview;
+  /**
+   * Optional host reader for the bounded overview history. The composition
+   * root records samples whenever the local overview is read; without it the
+   * history route answers `null`.
+   */
+  readonly overviewHistory?: (query: WorkbenchOverviewHistoryQuery) => WorkbenchOverviewHistory;
 }
 
 export interface WorkbenchGateway {
@@ -362,6 +372,30 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             : await readClusterOverview(),
         applied: lsn(),
       }));
+      const readOverviewHistory = options.overviewHistory;
+      host.add('GET', '/workbench/overview/history', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['limit', 'since', 'until']));
+        const limit = parseBoundedInt(
+          ctx.url,
+          'limit',
+          DEFAULT_WORKBENCH_OVERVIEW_HISTORY_LIMIT,
+          1,
+          MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT,
+        );
+        const since = parseOptionalEpoch(ctx.url, 'since');
+        const until = parseOptionalEpoch(ctx.url, 'until');
+        if (since !== null && until !== null && since > until) {
+          throw new NovaError('E_VIEW_BAD_INPUT', 'since must not be greater than until');
+        }
+        return {
+          status: 200,
+          results:
+            readOverviewHistory === undefined
+              ? null
+              : readOverviewHistory({ limit, since, until }),
+          applied: lsn(),
+        };
+      });
 
       const readExtensionObservation = (): WorkbenchExtensionObservation | null =>
         options.extensionObservation === undefined ? null : options.extensionObservation();

@@ -9,10 +9,14 @@ import {
   parseWorkbenchOverview,
   summarizeWorkbenchClusterOverview,
   summarizeWorkbenchOverview,
+  summarizeWorkbenchOverviewHistory,
   type WorkbenchClusterOverview,
   type WorkbenchGatewayHost,
   type WorkbenchHttpReply,
+  type WorkbenchOverviewHistory,
+  type WorkbenchOverviewHistoryQuery,
   type WorkbenchOverviewMetrics,
+  type WorkbenchOverviewSample,
 } from '../src/index.ts';
 
 function workbenchConfig(): WorkbenchConfig {
@@ -155,8 +159,10 @@ async function routeReply(
   options: {
     readonly overview?: () => WorkbenchOverviewMetrics;
     readonly clusterOverview?: () => Promise<WorkbenchClusterOverview> | WorkbenchClusterOverview;
+    readonly overviewHistory?: (query: WorkbenchOverviewHistoryQuery) => WorkbenchOverviewHistory;
   },
   pattern: string,
+  url?: string,
 ): Promise<{ reply: WorkbenchHttpReply; applied: number }> {
   const dataDir = mkdtempSync(join(tmpdir(), 'novadb-wb-overview-'));
   try {
@@ -165,6 +171,7 @@ async function routeReply(
       dataDir,
       ...(options.overview === undefined ? {} : { overview: options.overview }),
       ...(options.clusterOverview === undefined ? {} : { clusterOverview: options.clusterOverview }),
+      ...(options.overviewHistory === undefined ? {} : { overviewHistory: options.overviewHistory }),
     });
     const routes: {
       pattern: string;
@@ -181,7 +188,8 @@ async function routeReply(
     gateway.register(host);
     const route = routes.find((candidate) => candidate.pattern === pattern);
     assert.ok(route !== undefined, `missing route ${pattern}`);
-    const reply = await route.handler({}, {} as never);
+    const ctx = url === undefined ? ({} as never) : ({ url: new URL(url, 'http://localhost') } as never);
+    const reply = await route.handler({}, ctx);
     return { reply, applied: 7 };
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
@@ -326,4 +334,168 @@ test('Workbench cluster overview route returns null without a source and awaits 
   );
   assert.equal(present.reply.status, 200);
   assert.deepEqual((present.reply as { results: unknown }).results, expected);
+});
+
+
+function overviewAt(requests: number, queries: number, rows: number, errors: number, pending: number) {
+  return summarizeWorkbenchOverview({
+    ...EMPTY_INPUT,
+    http: { requests: requests === 0 ? [] : [{ route: '/queries', count: requests }] },
+    queries: {
+      requests:
+        queries === 0 && errors === 0
+          ? []
+          : [
+              { outcome: 'ok', count: queries },
+              ...(errors === 0 ? [] : [{ outcome: 'error', count: errors }]),
+            ],
+      rows: rows === 0 ? [] : [{ rows }],
+    },
+    extensions: {
+      slots: [],
+      approvals: { total: pending, pending },
+    },
+  });
+}
+
+function sample(at: number, requests: number, queries: number, rows: number, errors = 0, pending = 0): WorkbenchOverviewSample {
+  return { at, overview: overviewAt(requests, queries, rows, errors, pending) };
+}
+
+test('summarizeWorkbenchOverviewHistory filters, bounds and clamps deltas across counter resets', () => {
+  const samples = [
+    sample(1000, 10, 5, 1),
+    sample(2000, 15, 7, 4, 1, 2),
+    sample(3000, 12, 8, 4, 1, 3),
+    sample(4000, 20, 9, 6, 2, 0),
+  ];
+  const full = summarizeWorkbenchOverviewHistory({ samples, total: 4, dropped: 0 });
+  assert.equal(Object.isFrozen(full), true);
+  assert.equal(Object.isFrozen(full.query), true);
+  assert.equal(Object.isFrozen(full.points), true);
+  assert.equal(full.total, 4);
+  assert.equal(full.dropped, 0);
+  assert.equal(full.matched, 4);
+  assert.equal(full.truncated, false);
+  assert.deepEqual(full.query, { limit: 60, since: null, until: null });
+  assert.deepEqual(
+    full.points.map((point) => ({
+      at: point.at,
+      requests: point.requests,
+      queries: point.queries,
+      rows: point.rows,
+      errors: point.errors,
+      pendingApprovals: point.pendingApprovals,
+      deltas: point.deltas,
+    })),
+    [
+      { at: 1000, requests: 10, queries: 5, rows: 1, errors: 0, pendingApprovals: 0, deltas: { requests: 0, queries: 0, rows: 0 } },
+      { at: 2000, requests: 15, queries: 8, rows: 4, errors: 1, pendingApprovals: 2, deltas: { requests: 5, queries: 3, rows: 3 } },
+      { at: 3000, requests: 12, queries: 9, rows: 4, errors: 1, pendingApprovals: 3, deltas: { requests: 0, queries: 1, rows: 0 } },
+      { at: 4000, requests: 20, queries: 11, rows: 6, errors: 2, pendingApprovals: 0, deltas: { requests: 8, queries: 2, rows: 2 } },
+    ],
+  );
+  for (const point of full.points) {
+    assert.equal(Object.isFrozen(point), true);
+    assert.equal(Object.isFrozen(point.deltas), true);
+  }
+
+  const bounded = summarizeWorkbenchOverviewHistory({
+    samples,
+    total: 9,
+    dropped: 5,
+    limit: 1,
+    since: 2000,
+    until: 3000,
+  });
+  assert.equal(bounded.total, 9);
+  assert.equal(bounded.dropped, 5);
+  assert.equal(bounded.matched, 2);
+  assert.equal(bounded.truncated, true);
+  assert.deepEqual(bounded.query, { limit: 1, since: 2000, until: 3000 });
+  assert.deepEqual(bounded.points.map((point) => point.at), [3000]);
+  assert.deepEqual(bounded.points[0]?.deltas, { requests: 0, queries: 0, rows: 0 });
+
+  const empty = summarizeWorkbenchOverviewHistory({
+    samples,
+    total: 4,
+    dropped: 0,
+    since: 5000,
+    until: 6000,
+  });
+  assert.deepEqual(empty.points, []);
+  assert.equal(empty.matched, 0);
+  assert.equal(empty.truncated, true);
+});
+
+test('Workbench overview history route validates bounds and delegates to the history source', async () => {
+  const absent = await routeReply({}, '/workbench/overview/history', '/workbench/overview/history');
+  assert.equal(absent.reply.status, 200);
+  assert.deepEqual(absent.reply, { status: 200, results: null, applied: 7 });
+
+  const summaries = [
+    sample(1000, 1, 0, 0),
+    sample(2000, 3, 2, 5),
+    sample(3000, 3, 3, 5),
+  ];
+  const queries: WorkbenchOverviewHistoryQuery[] = [];
+  const history = (query: WorkbenchOverviewHistoryQuery): WorkbenchOverviewHistory => {
+    queries.push(query);
+    return summarizeWorkbenchOverviewHistory({
+      samples: summaries,
+      total: 3,
+      dropped: 0,
+      ...query,
+    });
+  };
+  const defaulted = await routeReply(
+    { overviewHistory: history },
+    '/workbench/overview/history',
+    '/workbench/overview/history',
+  );
+  assert.equal(defaulted.reply.status, 200);
+  assert.deepEqual(queries[0], { limit: 60, since: null, until: null });
+  assert.equal((defaulted.reply as { results: WorkbenchOverviewHistory }).results.points.length, 3);
+
+  const bounded = await routeReply(
+    { overviewHistory: history },
+    '/workbench/overview/history',
+    '/workbench/overview/history?limit=1&since=1000&until=3000',
+  );
+  assert.deepEqual(queries[1], { limit: 1, since: 1000, until: 3000 });
+  assert.deepEqual(
+    (bounded.reply as { results: WorkbenchOverviewHistory }).results.points.map((point) => point.at),
+    [3000],
+  );
+
+  const equalBounds = await routeReply(
+    { overviewHistory: history },
+    '/workbench/overview/history',
+    '/workbench/overview/history?since=2000&until=2000',
+  );
+  assert.deepEqual(queries[2], { limit: 60, since: 2000, until: 2000 });
+  assert.equal(
+    (equalBounds.reply as { results: WorkbenchOverviewHistory }).results.points.length,
+    1,
+  );
+
+  for (const [url, code] of [
+    ['/workbench/overview/history?limit=0', 'E_VIEW_BAD_INPUT'],
+    ['/workbench/overview/history?limit=501', 'E_VIEW_BAD_INPUT'],
+    ['/workbench/overview/history?limit=abc', 'E_VIEW_BAD_INPUT'],
+    ['/workbench/overview/history?limit=1.5', 'E_VIEW_BAD_INPUT'],
+    ['/workbench/overview/history?since=-1', 'E_VIEW_BAD_INPUT'],
+    ['/workbench/overview/history?since=abc', 'E_VIEW_BAD_INPUT'],
+    ['/workbench/overview/history?until=abc', 'E_VIEW_BAD_INPUT'],
+    ['/workbench/overview/history?since=2000&until=1000', 'E_VIEW_BAD_INPUT'],
+    ['/workbench/overview/history?foo=1', 'E_VALIDATION_FAILED'],
+  ] as const) {
+    await assert.rejects(
+      () => routeReply({ overviewHistory: history }, '/workbench/overview/history', url),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, code);
+        return true;
+      },
+    );
+  }
 });

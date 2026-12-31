@@ -282,6 +282,7 @@ import {
 } from './cluster-replication-sync.ts';
 import { ClusterReplicationPeerDirectory } from './cluster-replication-peers.ts';
 import { collectWorkbenchClusterOverview } from './workbench-cluster-overview.ts';
+import { WorkbenchOverviewHistoryStore } from './workbench-overview-history.ts';
 import {
   CLUSTER_REPLICATION_METRICS_QUERY_KEYS,
   collectClusterReplicationMetrics,
@@ -3449,16 +3450,23 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         extensionLifecycle === null ? null : collectExtensionMetrics(extensionLifecycle),
       runProgress: runProgress === null ? null : runProgress.metrics(),
     });
+  const overviewHistory = new WorkbenchOverviewHistoryStore();
+  const recordOverviewRead = (): GlobalMetricsSnapshot => {
+    const snapshot = collectMetricsSnapshot();
+    overviewHistory.record(summarizeWorkbenchOverview(snapshot));
+    return snapshot;
+  };
   const workbenchGateway =
     config.extensions.workbench
       ? createWorkbenchGateway({
           workbench: config.workbench,
           dataDir: config.dataDir,
-          overview: collectMetricsSnapshot,
+          overview: recordOverviewRead,
+          overviewHistory: (query) => overviewHistory.query(query),
           clusterOverview: () =>
             collectWorkbenchClusterOverview({
               nodeId: clusterReplication?.nodeId ?? null,
-              local: summarizeWorkbenchOverview(collectMetricsSnapshot()),
+              local: summarizeWorkbenchOverview(recordOverviewRead()),
               peers: clusterReplicationSyncOptions?.peers ?? [],
               timeoutMs: clusterReplicationSyncOptions?.timeoutMs ?? 5000,
               ...(clusterReplicationSyncOptions?.fetch === undefined

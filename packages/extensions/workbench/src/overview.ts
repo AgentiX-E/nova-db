@@ -442,3 +442,116 @@ export function summarizeWorkbenchClusterOverview(
     }),
   });
 }
+
+/** Default number of history samples returned by `GET /workbench/overview/history`. */
+export const DEFAULT_WORKBENCH_OVERVIEW_HISTORY_LIMIT = 60;
+
+/** Maximum number of history samples one request may return. */
+export const MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT = 500;
+
+/** One timestamped overview observation retained by the host history store. */
+export interface WorkbenchOverviewSample {
+  readonly at: number;
+  readonly overview: WorkbenchOverview;
+}
+
+/** Validated query accepted by `GET /workbench/overview/history`. */
+export interface WorkbenchOverviewHistoryQuery {
+  readonly limit?: number;
+  readonly since?: number | null;
+  readonly until?: number | null;
+}
+
+/** One point of the bounded overview history series. */
+export interface WorkbenchOverviewHistoryPoint {
+  readonly at: number;
+  readonly requests: number;
+  readonly queries: number;
+  readonly rows: number;
+  readonly errors: number;
+  readonly pendingApprovals: number;
+  /** Non-negative increments since the previous returned point. */
+  readonly deltas: {
+    readonly requests: number;
+    readonly queries: number;
+    readonly rows: number;
+  };
+}
+
+/** Frozen history document served by `GET /workbench/overview/history`. */
+export interface WorkbenchOverviewHistory {
+  /** Samples recorded since the node started, including evicted ones. */
+  readonly total: number;
+  /** Samples evicted by the bounded ring before this response. */
+  readonly dropped: number;
+  /** Samples that matched the time bound before the limit was applied. */
+  readonly matched: number;
+  /** True when fewer points than recorded or matched samples are returned. */
+  readonly truncated: boolean;
+  readonly query: {
+    readonly limit: number;
+    readonly since: number | null;
+    readonly until: number | null;
+  };
+  readonly points: readonly WorkbenchOverviewHistoryPoint[];
+}
+
+/** Inputs of one overview history summary. */
+export interface WorkbenchOverviewHistoryInput extends WorkbenchOverviewHistoryQuery {
+  readonly samples: readonly WorkbenchOverviewSample[];
+  readonly total: number;
+  readonly dropped: number;
+}
+
+function delta(current: number, previous: number | null): number {
+  if (previous === null) return 0;
+  return current >= previous ? current - previous : 0;
+}
+
+/**
+ * Summarize retained overview samples into a bounded, frozen series. Samples
+ * outside the inclusive `since`/`until` bounds are excluded before the most
+ * recent `limit` points are kept, so a long-running node always returns its
+ * newest observations. Deltas are clamped at zero because a restarted node
+ * resets its in-process counters.
+ */
+export function summarizeWorkbenchOverviewHistory(
+  input: WorkbenchOverviewHistoryInput,
+): WorkbenchOverviewHistory {
+  const limit = input.limit ?? DEFAULT_WORKBENCH_OVERVIEW_HISTORY_LIMIT;
+  const since = input.since ?? null;
+  const until = input.until ?? null;
+  const filtered = input.samples.filter(
+    (sample) =>
+      (since === null || sample.at >= since) && (until === null || sample.at <= until),
+  );
+  const selected = filtered.slice(-limit);
+  const points: WorkbenchOverviewHistoryPoint[] = [];
+  let previous: WorkbenchOverviewHistoryPoint | null = null;
+  for (const sample of selected) {
+    const overview = sample.overview;
+    const point: WorkbenchOverviewHistoryPoint = Object.freeze({
+      at: sample.at,
+      requests: overview.requests.total,
+      queries: overview.queries.total,
+      rows: overview.queries.rows,
+      errors: overview.queries.error,
+      pendingApprovals: overview.extensions.approvalsPending,
+      deltas: Object.freeze({
+        requests: delta(overview.requests.total, previous === null ? null : previous.requests),
+        queries: delta(overview.queries.total, previous === null ? null : previous.queries),
+        rows: delta(overview.queries.rows, previous === null ? null : previous.rows),
+      }),
+    });
+    points.push(point);
+    previous = point;
+  }
+  return Object.freeze({
+    total: input.total,
+    dropped: input.dropped,
+    matched: filtered.length,
+    truncated: points.length < input.total,
+    query: Object.freeze({ limit, since, until }),
+    points: Object.freeze(points),
+  });
+}

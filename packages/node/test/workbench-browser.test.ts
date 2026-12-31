@@ -1255,6 +1255,61 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     assert.match(clusterRows[0] ?? '', /node-a \(this node\)Local/);
     assert.match(clusterRows[1] ?? '', /node-bReachable/);
     assert.match(clusterRows[1] ?? '', /request\(s\).*query request\(s\).*/);
+    assert.equal(
+      await page.locator('#overview-cluster-filter-status').textContent(),
+      'Showing 2 of 2 node(s).',
+    );
+    await page.fill('#overview-cluster-filter', 'node-b');
+    assert.equal(await page.locator('#overview-cluster-nodes tr').count(), 1);
+    assert.equal(
+      await page.locator('#overview-cluster-filter-status').textContent(),
+      'Showing 1 of 2 node(s).',
+    );
+    await page.fill('#overview-cluster-filter', 'missing-node');
+    assert.equal(await page.locator('#overview-cluster-nodes tr').count(), 0);
+    assert.equal(
+      await page.locator('#overview-cluster-filter-status').textContent(),
+      'Showing 0 of 2 node(s).',
+    );
+    await page.fill('#overview-cluster-filter', '');
+    await page.selectOption('#overview-cluster-sort', 'latency');
+    const latencyRows = await page.locator('#overview-cluster-nodes tr').allTextContents();
+    assert.match(latencyRows[0] ?? '', /node-bReachable/);
+    assert.match(latencyRows[1] ?? '', /node-a \(this node\)Local/);
+    await page.selectOption('#overview-cluster-direction', 'desc');
+    const latencyDescRows = await page.locator('#overview-cluster-nodes tr').allTextContents();
+    assert.match(latencyDescRows[0] ?? '', /node-bReachable/);
+    assert.match(latencyDescRows[1] ?? '', /node-a \(this node\)Local/);
+    await page.selectOption('#overview-cluster-sort', 'node');
+    const nodeDescRows = await page.locator('#overview-cluster-nodes tr').allTextContents();
+    assert.match(nodeDescRows[0] ?? '', /node-bReachable/);
+    assert.match(nodeDescRows[1] ?? '', /node-a \(this node\)Local/);
+    await page.selectOption('#overview-cluster-sort', 'requests');
+    assert.equal(await page.locator('#overview-cluster-nodes tr').count(), 2);
+    await page.selectOption('#overview-cluster-sort', 'position');
+    await page.selectOption('#overview-cluster-direction', 'asc');
+
+    await page.click('#overview-refresh');
+    await page.waitForSelector('#overview-status[data-state="ready"]');
+    await page.click('#overview-history-refresh');
+    await page.waitForSelector('#overview-history-status[data-state="ready"]');
+    const historyStatus = (await page.locator('#overview-history-status').textContent()) ?? '';
+    const historyMatch = /^Overview history loaded: (\d+) of (\d+) recorded sample\(s\) shown, 0 evicted\.$/.exec(
+      historyStatus,
+    );
+    assert.ok(historyMatch !== null, historyStatus);
+    assert.equal(Number(historyMatch[1]), Number(historyMatch[2]));
+    assert.equal(Number(historyMatch[1]) >= 3, true);
+    assert.equal(await page.locator('#overview-history-rows tr').count(), Number(historyMatch[1]));
+    assert.equal(await page.locator('#overview-history-chart svg polyline.history-series-requests').count(), 1);
+    assert.equal(await page.locator('#overview-history-chart svg polyline.history-series-rows').count(), 1);
+    assert.match(
+      (await page.locator('#overview-history-rows tr').last().textContent()) ?? '',
+      /T\d{2}:\d{2}:\d{2}\.\d{3}Z/,
+    );
+    await page.selectOption('#overview-history-range', '5m');
+    assert.equal(await page.locator('#overview-history-rows tr').count(), Number(historyMatch[1]));
+    await page.selectOption('#overview-history-range', 'all');
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {

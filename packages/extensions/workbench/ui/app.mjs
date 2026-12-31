@@ -14,6 +14,16 @@ const overviewClusterStatusEl = document.querySelector('#overview-cluster-status
 const overviewClusterErrorEl = document.querySelector('#overview-cluster-error');
 const overviewClusterCardsEl = document.querySelector('#overview-cluster-cards');
 const overviewClusterNodesEl = document.querySelector('#overview-cluster-nodes');
+const overviewHistoryRangeEl = document.querySelector('#overview-history-range');
+const overviewHistoryRefreshEl = document.querySelector('#overview-history-refresh');
+const overviewHistoryStatusEl = document.querySelector('#overview-history-status');
+const overviewHistoryErrorEl = document.querySelector('#overview-history-error');
+const overviewHistoryChartEl = document.querySelector('#overview-history-chart');
+const overviewHistoryRowsEl = document.querySelector('#overview-history-rows');
+const overviewClusterFilterEl = document.querySelector('#overview-cluster-filter');
+const overviewClusterSortEl = document.querySelector('#overview-cluster-sort');
+const overviewClusterDirectionEl = document.querySelector('#overview-cluster-direction');
+const overviewClusterFilterStatusEl = document.querySelector('#overview-cluster-filter-status');
 const storageRefreshEl = document.querySelector('#storage-refresh');
 const storageStatusEl = document.querySelector('#storage-status');
 const storageErrorEl = document.querySelector('#storage-error');
@@ -3759,10 +3769,63 @@ function clusterNodeRow(nodeLabel, status, latency, summary) {
   return row;
 }
 
+let clusterState = null;
+
+function compareClusterRows(left, right, sortKey) {
+  if (sortKey === 'node') return left.label.localeCompare(right.label);
+  if (sortKey === 'latency') return (left.latencyMs ?? 0) - (right.latencyMs ?? 0);
+  if (sortKey === 'requests') return left.requests - right.requests;
+  return 0;
+}
+
+function renderClusterNodes() {
+  if (clusterState === null) {
+    overviewClusterNodesEl.replaceChildren();
+    overviewClusterFilterStatusEl.textContent = '';
+    return;
+  }
+  const filter = overviewClusterFilterEl.value.trim().toLowerCase();
+  const sortKey = overviewClusterSortEl.value;
+  const direction = overviewClusterDirectionEl.value === 'desc' ? -1 : 1;
+  let rows = clusterState.rows.filter(
+    (row) => filter.length === 0 || row.search.includes(filter),
+  );
+  if (sortKey !== 'position') {
+    rows = rows
+      .map((row, index) => ({ row, index }))
+      .sort((left, right) => {
+        const leftMissing = left.row.latencyMs === null;
+        const rightMissing = right.row.latencyMs === null;
+        if (sortKey === 'latency' && leftMissing !== rightMissing) {
+          return leftMissing ? 1 : -1;
+        }
+        const comparison = compareClusterRows(left.row, right.row, sortKey);
+        return comparison !== 0 ? comparison * direction : left.index - right.index;
+      })
+      .map((entry) => entry.row);
+  }
+  overviewClusterNodesEl.replaceChildren(...rows.map((row) => row.element));
+  overviewClusterFilterStatusEl.textContent = `Showing ${rows.length} of ${clusterState.total} node(s).`;
+}
+
+function clusterRowDescriptor(nodeLabel, status, latency, latencyMs, requests, summary) {
+  return {
+    label: nodeLabel,
+    status,
+    latency,
+    latencyMs,
+    requests,
+    search: `${nodeLabel} ${status}`.toLowerCase(),
+    element: clusterNodeRow(nodeLabel, status, latency, summary),
+  };
+}
+
 function renderClusterOverview(cluster) {
   if (cluster === null || typeof cluster !== 'object') {
+    clusterState = null;
     overviewClusterCardsEl.replaceChildren();
     overviewClusterNodesEl.replaceChildren();
+    overviewClusterFilterStatusEl.textContent = '';
     overviewClusterStatusEl.dataset.state = 'idle';
     overviewClusterStatusEl.textContent = 'Cluster overview is not configured on this node.';
     return;
@@ -3815,27 +3878,168 @@ function renderClusterOverview(cluster) {
     ),
   ];
   const rows = [
-    clusterNodeRow(
+    clusterRowDescriptor(
       `${cluster.nodeId ?? 'local'} (this node)`,
       'Local',
       '-',
+      null,
+      cluster.local.requests.total,
       clusterNodeSummary(cluster.local),
     ),
     ...cluster.peers.map((peer) =>
-      clusterNodeRow(
+      clusterRowDescriptor(
         peer.peerId,
         peer.ok ? 'Reachable' : `Unreachable: ${peer.error ?? 'unknown error'}`,
         `${peer.latencyMs} ms`,
+        peer.latencyMs,
+        peer.ok && peer.overview !== null ? peer.overview.requests.total : 0,
         peer.ok && peer.overview !== null
           ? clusterNodeSummary(peer.overview)
           : 'No counters counted.',
       ),
     ),
   ];
+  clusterState = { rows, total: rows.length };
   overviewClusterCardsEl.replaceChildren(...cards);
-  overviewClusterNodesEl.replaceChildren(...rows);
+  renderClusterNodes();
   overviewClusterStatusEl.dataset.state = 'ready';
   overviewClusterStatusEl.textContent = `Cluster overview loaded: ${summary.reachable} of ${summary.nodes} node(s) reachable.`;
+}
+
+function historyRangeMs(value) {
+  if (value === '5m') return 5 * 60 * 1000;
+  if (value === '15m') return 15 * 60 * 1000;
+  if (value === '60m') return 60 * 60 * 1000;
+  return null;
+}
+
+function renderHistoryChart(points) {
+  overviewHistoryChartEl.replaceChildren();
+  const width = 560;
+  const height = 120;
+  const svg = svgNode('svg', {
+    viewBox: `0 0 ${width} ${height}`,
+    role: 'img',
+    'aria-label': 'Requests and rows added per sample',
+  });
+  if (points.length < 2) {
+    const note = svgNode('text', {
+      x: '16',
+      y: '64',
+      'font-size': '12',
+      fill: 'currentColor',
+    });
+    note.textContent = 'At least two samples are needed to draw a trend.';
+    svg.append(note);
+    overviewHistoryChartEl.append(svg);
+    return;
+  }
+  const maxDelta = Math.max(
+    1,
+    ...points.map((point) => Math.max(point.deltas.requests, point.deltas.rows)),
+  );
+  const stepX = (width - 32) / (points.length - 1);
+  const series = [
+    ['history-series-requests', 'requests'],
+    ['history-series-rows', 'rows'],
+  ];
+  for (const [className, key] of series) {
+    const coordinates = points
+      .map((point, index) => {
+        const x = 16 + index * stepX;
+        const y = height - 16 - (point.deltas[key] / maxDelta) * (height - 32);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(' ');
+    svg.append(
+      svgNode('polyline', {
+        class: `history-series ${className}`,
+        points: coordinates,
+        fill: 'none',
+        stroke: 'currentColor',
+        'stroke-width': '2',
+      }),
+    );
+  }
+  const legend = svgNode('text', {
+    x: '16',
+    y: '16',
+    'font-size': '11',
+    fill: 'currentColor',
+  });
+  legend.textContent = `Max new requests/rows per sample: ${maxDelta}`;
+  svg.append(legend);
+  overviewHistoryChartEl.append(svg);
+}
+
+function renderHistoryRows(points) {
+  const rows = points.slice(-20).map((point) => {
+    const row = document.createElement('tr');
+    const cells = [
+      new Date(point.at).toISOString(),
+      String(point.requests),
+      String(point.deltas.requests),
+      String(point.queries),
+      String(point.errors),
+      String(point.rows),
+      String(point.deltas.rows),
+    ];
+    for (const text of cells) {
+      const cell = document.createElement('td');
+      cell.textContent = text;
+      row.append(cell);
+    }
+    return row;
+  });
+  overviewHistoryRowsEl.replaceChildren(...rows);
+}
+
+let historyCache = null;
+
+function renderHistory(history) {
+  if (history === null || typeof history !== 'object') {
+    historyCache = null;
+    overviewHistoryChartEl.replaceChildren();
+    overviewHistoryRowsEl.replaceChildren();
+    overviewHistoryStatusEl.dataset.state = 'idle';
+    overviewHistoryStatusEl.textContent = 'Overview history is not available on this node.';
+    return;
+  }
+  const points = Array.isArray(history.points) ? history.points : [];
+  const rangeMs = historyRangeMs(overviewHistoryRangeEl.value);
+  const anchor = points.length === 0 ? null : points[points.length - 1].at;
+  const visible =
+    rangeMs === null || anchor === null
+      ? points
+      : points.filter((point) => point.at >= anchor - rangeMs);
+  renderHistoryChart(visible);
+  renderHistoryRows(visible);
+  overviewHistoryStatusEl.dataset.state = 'ready';
+  overviewHistoryStatusEl.textContent = `Overview history loaded: ${visible.length} of ${history.total} recorded sample(s) shown, ${history.dropped} evicted.`;
+}
+
+async function loadOverviewHistory() {
+  overviewHistoryErrorEl.hidden = true;
+  overviewHistoryErrorEl.textContent = '';
+  overviewHistoryStatusEl.dataset.state = 'loading';
+  overviewHistoryStatusEl.textContent = 'Loading overview history...';
+  try {
+    const response = await fetch('/workbench/overview/history?limit=60', {
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview history request failed');
+    historyCache = body.results ?? null;
+    renderHistory(historyCache);
+  } catch (error) {
+    historyCache = null;
+    overviewHistoryChartEl.replaceChildren();
+    overviewHistoryRowsEl.replaceChildren();
+    overviewHistoryStatusEl.dataset.state = 'error';
+    overviewHistoryStatusEl.textContent = 'Overview history could not be loaded.';
+    overviewHistoryErrorEl.hidden = false;
+    overviewHistoryErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
 }
 
 async function loadClusterOverview() {
@@ -3931,6 +4135,24 @@ overviewRefreshEl.addEventListener('click', () => {
 overviewClusterRefreshEl.addEventListener('click', () => {
   void loadClusterOverview();
 });
+overviewHistoryRefreshEl.addEventListener('click', () => {
+  void loadOverviewHistory();
+});
+overviewHistoryRangeEl.addEventListener('change', () => {
+  if (historyCache !== null) renderHistory(historyCache);
+});
+for (const control of [
+  overviewClusterFilterEl,
+  overviewClusterSortEl,
+  overviewClusterDirectionEl,
+]) {
+  control.addEventListener('input', () => {
+    renderClusterNodes();
+  });
+  control.addEventListener('change', () => {
+    renderClusterNodes();
+  });
+}
 storageRefreshEl.addEventListener('click', () => {
   void loadStorage();
   void loadStorageActivityMetrics();
