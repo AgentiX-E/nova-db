@@ -5,6 +5,10 @@ const questionEl = document.querySelector('#question');
 const queryEl = document.querySelector('#query');
 const tablesEl = document.querySelector('#tables');
 const tenantEl = document.querySelector('#tenant');
+const overviewRefreshEl = document.querySelector('#overview-refresh');
+const overviewStatusEl = document.querySelector('#overview-status');
+const overviewErrorEl = document.querySelector('#overview-error');
+const overviewCardsEl = document.querySelector('#overview-cards');
 const storageRefreshEl = document.querySelector('#storage-refresh');
 const storageStatusEl = document.querySelector('#storage-status');
 const storageErrorEl = document.querySelector('#storage-error');
@@ -3655,6 +3659,99 @@ function toggleExtensionLive() {
   void startExtensionLive();
 }
 
+
+function overviewCard(cardId, title, lines) {
+  const item = document.createElement('li');
+  item.className = 'overview-card';
+  item.dataset.overviewCard = cardId;
+  const heading = document.createElement('h3');
+  heading.textContent = title;
+  item.append(heading);
+  for (const line of lines) {
+    const paragraph = document.createElement('p');
+    paragraph.textContent = line;
+    item.append(paragraph);
+  }
+  return item;
+}
+
+function describeReplicationOverview(replication) {
+  if (!replication.configured) return ['Not configured on this node.'];
+  const lines = [
+    `Node ${replication.nodeId}: ${replication.records} record(s), ${replication.bytes} byte(s), ${replication.conflicts} conflict(s).`,
+    replication.sync.configured
+      ? `Sync: ${replication.sync.peers} peer(s), ${replication.sync.healthy} healthy, ${replication.sync.degraded} degraded, ${replication.sync.down} down.`
+      : 'Sync: not configured.',
+    replication.directory.configured
+      ? `Directory: ${replication.directory.seeds} seed(s), ${replication.directory.discovered} discovered, ${replication.directory.stale ? 'stale' : 'fresh'}.`
+      : 'Directory: not configured.',
+  ];
+  return lines;
+}
+
+function renderOverview(summary) {
+  if (summary === null || typeof summary !== 'object') {
+    overviewCardsEl.replaceChildren();
+    overviewStatusEl.dataset.state = 'idle';
+    overviewStatusEl.textContent = 'Overview is not available on this node.';
+    return;
+  }
+  const extensions = summary.extensions;
+  const runs = summary.runs;
+  const cards = [
+    overviewCard('replication', 'Replication', describeReplicationOverview(summary.replication)),
+    overviewCard('requests', 'HTTP requests', [
+      `${summary.requests.total} request(s) across ${summary.requests.routes} route(s).`,
+    ]),
+    overviewCard('queries', 'Queries', [
+      `${summary.queries.total} query request(s): ${summary.queries.ok} ok, ${summary.queries.error} error, ${summary.queries.rows} row(s).`,
+    ]),
+    overviewCard(
+      'extensions',
+      'Extensions',
+      extensions.configured
+        ? [
+            `${extensions.slots} slot(s), ${extensions.approvalsPending} pending of ${extensions.approvalsTotal} approval(s).`,
+          ]
+        : ['Lifecycle metrics are not configured.'],
+    ),
+    overviewCard('storage', 'Storage events', [
+      `${summary.storage.activeStreams} active stream(s), ${summary.storage.openedStreams} opened, ${summary.storage.droppedFrames} dropped frame(s).`,
+    ]),
+    overviewCard(
+      'runs',
+      'Run progress',
+      runs.configured
+        ? [
+            `${runs.running} running, ${runs.succeeded} succeeded, ${runs.failed} failed, ${runs.cancelled} cancelled, ${runs.events} event(s).`,
+          ]
+        : ['Run progress is not configured.'],
+    ),
+  ];
+  overviewCardsEl.replaceChildren(...cards);
+  overviewStatusEl.dataset.state = 'ready';
+  overviewStatusEl.textContent = 'Overview loaded.';
+}
+
+async function loadOverview() {
+  overviewErrorEl.hidden = true;
+  overviewErrorEl.textContent = '';
+  overviewStatusEl.dataset.state = 'loading';
+  overviewStatusEl.textContent = 'Loading overview...';
+  try {
+    const response = await fetch('/workbench/overview', { headers: { accept: 'application/json' } });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview request failed');
+    renderOverview(body.results ?? null);
+  } catch (error) {
+    overviewCardsEl.replaceChildren();
+    overviewStatusEl.dataset.state = 'error';
+    overviewStatusEl.textContent = 'Overview could not be loaded.';
+    overviewErrorEl.hidden = false;
+    overviewErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
 async function loadExtensions() {
   extensionsErrorEl.hidden = true;
   extensionsErrorEl.textContent = '';
@@ -3701,6 +3798,9 @@ compileStreamRenderEl.addEventListener('click', toggleOpenUiRender);
 layoutFormEl.addEventListener('submit', runLayout);
 viewFormEl.addEventListener('submit', runView);
 extensionsRefreshEl.addEventListener('click', loadExtensions);
+overviewRefreshEl.addEventListener('click', () => {
+  void loadOverview();
+});
 storageRefreshEl.addEventListener('click', () => {
   void loadStorage();
   void loadStorageActivityMetrics();
@@ -4835,6 +4935,7 @@ loadManifest()
   });
 
 renderStorageActivity();
+void loadOverview();
 void loadStorage();
 void loadStorageActivityMetrics();
 void loadExtensions();

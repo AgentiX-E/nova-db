@@ -9,6 +9,7 @@ import {
   type WorkbenchExtensionLifecycleAction,
   type WorkbenchExtensionLifecycleControl,
 } from './extension-lifecycle.ts';
+import { summarizeWorkbenchOverview, type WorkbenchOverviewMetrics } from './overview.ts';
 import { WorkbenchService, type WorkbenchActionExecutionRequest } from './service.ts';
 import { WORKBENCH_STATE_FILENAME } from './state.ts';
 import { EXTENSION_REPLAY_STORE_FILENAME, ExtensionReplayStore } from './replay-store.ts';
@@ -184,6 +185,13 @@ export interface WorkbenchGatewayOptions {
    * keeps polling.
    */
   readonly extensionAlarmEvents?: WorkbenchExtensionAlarmEventSource;
+  /**
+   * Optional host reader for the unified node metrics snapshot projected into
+   * the bounded overview shown on the reference page. The Workbench package
+   * never imports the node metrics modules; the composition root supplies the
+   * snapshot through this structural source.
+   */
+  readonly overview?: () => WorkbenchOverviewMetrics;
 }
 
 export interface WorkbenchGateway {
@@ -326,6 +334,13 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       host.add('GET', '/workbench/capabilities', () => ({
         status: 200,
         results: workbench.capabilities(),
+        applied: lsn(),
+      }));
+
+      const readOverview = options.overview;
+      host.add('GET', '/workbench/overview', () => ({
+        status: 200,
+        results: readOverview === undefined ? null : summarizeWorkbenchOverview(readOverview()),
         applied: lsn(),
       }));
 

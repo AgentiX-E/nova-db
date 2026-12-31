@@ -1370,3 +1370,104 @@ test('workbench replication panel follows live replication changes without a ref
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('workbench overview summarizes live metrics, exposes section navigation and refreshes on demand', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-overview-'));
+  const baseMs = Date.parse('2026-12-31T00:00:00.000Z');
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+  });
+  const server = createNovaServer(config, {
+    clusterClock: { nodeId: 'node-a', now: () => baseMs },
+    clusterReplication: { capacity: 8, conflictCapacity: 4, now: () => baseMs + 5 },
+  });
+  const { host, port } = await server.listen();
+  const base = `http://${host}:${port}`;
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const createRecord = async (key: string): Promise<void> => {
+      const response = await fetch(`${base}/cluster/replication/records`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ target: 'bucket', key, sha256: 'a'.repeat(64), size: 10 }),
+      });
+      assert.equal(response.status, 201);
+      await response.text();
+    };
+    await createRecord('obj-1');
+
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    await page.waitForSelector('#overview-status[data-state="ready"]');
+    const runAxe = await attachAxe(page);
+
+    assert.equal(await page.locator('#overview-status').textContent(), 'Overview loaded.');
+    assert.equal(await page.locator('#overview-cards li').count(), 6);
+    const replicationCard = (await page.locator('li[data-overview-card="replication"]').textContent()) ?? '';
+    assert.match(replicationCard, /Node node-a: 1 record\(s\), 10 byte\(s\), 0 conflict\(s\)\./);
+    assert.match(replicationCard, /Sync: not configured\./);
+    assert.match(replicationCard, /Directory: not configured\./);
+    assert.match(
+      (await page.locator('li[data-overview-card="requests"]').textContent()) ?? '',
+      /[0-9]+ request\(s\) across [0-9]+ route\(s\)\./,
+    );
+    assert.match(
+      (await page.locator('li[data-overview-card="queries"]').textContent()) ?? '',
+      /[0-9]+ query request\(s\): [0-9]+ ok, [0-9]+ error, [0-9]+ row\(s\)\./,
+    );
+    assert.equal(
+      await page.locator('li[data-overview-card="extensions"]').textContent(),
+      'ExtensionsLifecycle metrics are not configured.',
+    );
+    assert.equal(
+      await page.locator('li[data-overview-card="storage"]').textContent(),
+      'Storage events0 active stream(s), 0 opened, 0 dropped frame(s).',
+    );
+
+    const navTargets = await page.locator('.workbench-nav a').evaluateAll((links) =>
+      links.map((link) => (link as { getAttribute(name: string): string | null }).getAttribute('href')),
+    );
+    assert.equal(navTargets.length, 10);
+    for (const target of navTargets) {
+      assert.equal(typeof target, 'string');
+      const exists = await page.evaluate((selector) => {
+        const root = globalThis as unknown as {
+          document: { querySelector(query: string): unknown };
+        };
+        return root.document.querySelector(selector) !== null;
+      }, target as string);
+      assert.equal(exists, true, target as string);
+    }
+
+    await createRecord('obj-2');
+    await page.click('#overview-refresh');
+    await page.waitForFunction(() => {
+      const root = globalThis as unknown as {
+        document: { querySelector(query: string): { textContent: string | null } | null };
+      };
+      const node = root.document.querySelector('li[data-overview-card="replication"]');
+      return node !== null && /2 record\(s\)/.test(node.textContent ?? '');
+    });
+    assert.match(
+      (await page.locator('li[data-overview-card="replication"]').textContent()) ?? '',
+      /Node node-a: 2 record\(s\), 20 byte\(s\)/,
+    );
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

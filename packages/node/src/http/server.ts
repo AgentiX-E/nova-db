@@ -292,6 +292,7 @@ import {
   collectGlobalMetrics,
   formatGlobalMetricsPrometheus,
   parseGlobalMetricsFormat,
+  type GlobalMetricsSnapshot,
 } from './metrics.ts';
 import { collectExtensionMetrics } from './extension-metrics.ts';
 import { HttpRequestMetrics } from './request-metrics.ts';
@@ -3427,11 +3428,31 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     maxPageSize: config.limits.maxPageSize,
   });
   const staticAssets = new Map<string, WorkbenchAssetLoader>();
+  const httpMetrics = new HttpRequestMetrics();
+  const queryMetrics = new QueryMetrics();
+  const collectMetricsSnapshot = (): GlobalMetricsSnapshot =>
+    collectGlobalMetrics({
+      replication:
+        clusterReplication === null
+          ? null
+          : {
+              ledger: clusterReplication,
+              sync: clusterReplicationSync,
+              directory: clusterReplicationDirectory,
+            },
+      storageEvents: storageEvents.metrics(),
+      http: httpMetrics.snapshot(),
+      queries: queryMetrics.snapshot(),
+      extensions:
+        extensionLifecycle === null ? null : collectExtensionMetrics(extensionLifecycle),
+      runProgress: runProgress === null ? null : runProgress.metrics(),
+    });
   const workbenchGateway =
     config.extensions.workbench
       ? createWorkbenchGateway({
           workbench: config.workbench,
           dataDir: config.dataDir,
+          overview: collectMetricsSnapshot,
           extensionObservation: () =>
             observeExtensionLifecycle({ lifecycle: extensionLifecycle, upgrades: extensionUpgrades }),
           extensionAuditPage: (query) =>
@@ -4980,28 +5001,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 200, results: snapshot, applied: engine.lsn };
   });
 
-  const httpMetrics = new HttpRequestMetrics();
-  const queryMetrics = new QueryMetrics();
-
   router.add('GET', '/metrics', (_params, ctx) => {
     checkQueryKeys(ctx.url, GLOBAL_METRICS_QUERY_KEYS);
     const format = parseGlobalMetricsFormat(ctx.url.searchParams.get('format'));
-    const snapshot = collectGlobalMetrics({
-      replication:
-        clusterReplication === null
-          ? null
-          : {
-              ledger: clusterReplication,
-              sync: clusterReplicationSync,
-              directory: clusterReplicationDirectory,
-            },
-      storageEvents: storageEvents.metrics(),
-      http: httpMetrics.snapshot(),
-      queries: queryMetrics.snapshot(),
-      extensions:
-        extensionLifecycle === null ? null : collectExtensionMetrics(extensionLifecycle),
-      runProgress: runProgress === null ? null : runProgress.metrics(),
-    });
+    const snapshot = collectMetricsSnapshot();
     if (format === 'prometheus') {
       return {
         status: 200,

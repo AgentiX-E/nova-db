@@ -619,3 +619,55 @@ th[data-column] {
     grid-template-columns: 1fr;
   }
 }
+
+.workbench-nav {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin: 0 0 20px;
+  padding: 10px 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.workbench-nav a {
+  color: #1d4ed8;
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+.workbench-nav a:focus-visible {
+  outline: 2px solid #111827;
+  outline-offset: 2px;
+}
+
+.overview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin: 12px 0 24px;
+  padding: 0;
+  list-style: none;
+}
+
+.overview-card {
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 12px;
+  background: #ffffff;
+}
+
+.overview-card h3 {
+  margin: 0 0 6px;
+  font-size: 1rem;
+}
+
+.overview-card p {
+  margin: 0 0 4px;
+  color: #374151;
+  overflow-wrap: anywhere;
+}

@@ -12,6 +12,26 @@
         <h1>NovaDB Workbench</h1>
         <p class="lede">Describe the question, run a read-only query, and the server compiles the view.</p>
       </header>
+      <nav class="workbench-nav" aria-label="Sections">
+        <a href="#overview-section">Overview</a>
+        <a href="#workbench-form">Query</a>
+        <a href="#storage-section">Storage</a>
+        <a href="#runs-section">Runs</a>
+        <a href="#replication-section">Replication</a>
+        <a href="#extensions-section">Extensions</a>
+        <a href="#layout-section">Layout</a>
+        <a href="#view-section">View</a>
+        <a href="#stream-section">Event stream</a>
+        <a href="#compile-stream-section">Compiled program</a>
+      </nav>
+      <section aria-labelledby="overview-heading" id="overview-section">
+        <h2 id="overview-heading">System overview</h2>
+        <p class="lede">A live snapshot of replication, requests, queries, extensions, storage events and run progress on this node.</p>
+        <button id="overview-refresh" type="button">Refresh overview</button>
+        <p id="overview-status" role="status" aria-live="polite" data-state="idle">Overview not loaded.</p>
+        <div id="overview-error" role="alert" hidden></div>
+        <ul id="overview-cards" class="overview-grid" aria-label="System metrics summary"></ul>
+      </section>
       <form id="workbench-form" novalidate>
         <div class="field">
           <label for="question">Question</label>
@@ -797,7 +817,7 @@
         <h4 id="extensions-alarm-events-heading">Live alarm events</h4>
         <ol id="extensions-alarm-events" class="extensions-timeline" aria-labelledby="extensions-alarm-events-heading"></ol>
       </section>
-      <section aria-labelledby="layout-heading">
+      <section aria-labelledby="layout-heading" id="layout-section">
         <h2 id="layout-heading">Layout</h2>
         <p class="lede">Render a stored workbench.layout descriptor by id; panels load their own data by reference.</p>
         <form id="layout-form" novalidate>
@@ -808,7 +828,7 @@
           <button type="submit">Render layout</button>
         </form>
       </section>
-      <section aria-labelledby="view-heading">
+      <section aria-labelledby="view-heading" id="view-section">
         <h2 id="view-heading">View</h2>
         <p class="lede">Render any stored view descriptor by id through the manifest-driven renderer runtime.</p>
         <form id="view-form" novalidate>
@@ -819,7 +839,7 @@
           <button type="submit">Render view</button>
         </form>
       </section>
-      <section aria-labelledby="stream-heading">
+      <section aria-labelledby="stream-heading" id="stream-section">
         <h2 id="stream-heading">Event stream</h2>
         <p class="lede">Consume the AG-UI 1.0 SSE stream for a stored view directly in this page.</p>
         <form id="stream-form" novalidate>
@@ -836,7 +856,7 @@
         <p id="stream-text" class="stream-text"></p>
         <ol id="stream-events" class="event-list" aria-label="AG-UI events"></ol>
       </section>
-      <section aria-labelledby="compile-stream-heading">
+      <section aria-labelledby="compile-stream-heading" id="compile-stream-section">
         <h2 id="compile-stream-heading">Compiled program stream</h2>
         <p class="lede">Stream a stored view's compiled OpenUI Lang program chunk by chunk and resume from the last event.</p>
         <form id="compile-stream-form" novalidate>
