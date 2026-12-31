@@ -15367,6 +15367,75 @@ document faces over committed ontology records, with an `ontology` startup block
   thresholds. No new npm dependency, no linking and no API key was introduced; product code
   contains no evaluation logic.
 
+## D-N13h corrections (overview alert rules, evaluation and durable rule storage)
+
+- **Rule contract.** `packages/extensions/workbench/src/overview-alerts.ts` defines
+  `WORKBENCH_OVERVIEW_ALERT_METRICS` (`requests.total`, `queries.total`,
+  `queries.errors`, `approvals.pending`, `replication.conflicts`,
+  `replication.syncDown`, `runs.failed`, `storage.droppedFrames`),
+  `WORKBENCH_OVERVIEW_ALERT_COMPARATORS` (`gt`, `gte`, `lt`, `lte`, `eq`),
+  `WORKBENCH_OVERVIEW_ALERT_SEVERITIES` (`warning`, `critical`),
+  `MAX_WORKBENCH_OVERVIEW_ALERT_RULES` (32) and
+  `MAX_WORKBENCH_OVERVIEW_ALERT_ID_LENGTH` (64). `parseWorkbenchOverviewAlertRules`
+  accepts only a `{ rules: [...] }` object, rejects unknown keys, non-object bodies,
+  non-array or oversized rule sets, invalid identifiers (pattern
+  `^[a-z0-9][a-z0-9._-]*$`), unknown metric, comparator or severity names,
+  non-integer or negative thresholds and duplicate identifiers with 422
+  `E_VIEW_BAD_INPUT`, defaults an omitted severity to `warning`, and returns frozen
+  rules. `evaluateWorkbenchOverviewAlerts` maps every metric from one
+  `WorkbenchOverview`, applies the comparator and returns a frozen
+  `{ evaluatedAt, rules, firing, alerts }` report whose alerts repeat the rule
+  condition, observed value and firing state in order.
+- **Routes.** `GET /workbench/overview/alerts` accepts no query keys, evaluates the
+  persisted rules against the live overview through `options.overview` and answers
+  `results: null` when either the overview or rule source is absent.
+  `PUT /workbench/overview/alerts` accepts no query keys, validates the body, calls
+  the injected writer and returns `{ rules, count }`; without a writer it answers
+  422 `E_VIEW_BAD_INPUT` rather than silently discarding rules.
+- **Durable rule store.** `packages/node/src/http/workbench-overview-alerts.ts`
+  exports `WorkbenchOverviewAlertStore`: `list()` returns the current frozen rules,
+  `size` reports their count, and `replace()` re-validates the whole set before
+  persisting. With a `filePath` the store mirrors each replacement atomically to
+  schema 1 JSON (`{ schema, rules }`) named `workbench-overview-alerts.json` under
+  `dataDir` through a `0600` temporary sibling and rename; on construction it
+  validates the schema and every rule through `parseWorkbenchOverviewAlertRules`,
+  ignoring a missing, unreadable, malformed or inconsistent document as empty.
+  Failed writes are swallowed and leave the previous document untouched.
+  `server.ts` creates the store, wires `overviewAlertRules` and
+  `saveOverviewAlertRules` into the Workbench gateway and keeps rules node-local.
+- **Page.** The Overview section adds an Overview alerts panel with a refresh button,
+  a status line (`Overview alerts loaded: X of Y rule(s) firing.`), an Add alert
+  rule form (id, metric, comparator, threshold, severity) and a rule table with
+  rule, metric, condition, severity, value, Firing/Ok state and a Remove button per
+  row. Adding or removing a rule sends the whole rule set through `PUT` and reloads
+  the report; raw `alertReportCache` holds the last report for edits.
+- **Tests and verification.** `packages/extensions/workbench/test/overview-alerts.test.ts`
+  adds 5 tests (normalisation and freezing, a 25-document rejection matrix, metric
+  and comparator mapping, null/evaluation/error paths of both routes, PUT capture
+  and validation). `packages/node/test/workbench-overview-alerts.test.ts` adds 5
+  tests (in-memory store, invalid replacements, persistence round-trip, malformed
+  documents plus write-failure tolerance, and a real HTTP server restart test). The
+  two-node Chromium/axe test adds and removes a critical rule and asserts the
+  status, Firing row, Remove button, empty table and zero axe violations.
+  `npm run verify` exits 0 with **2227** tests (2226 pass, one `psql` skip, zero
+  fail), **216/216** files at or above 95 percent on all four dimensions (**169** at
+  100 percent; `overview-alerts.ts`, `workbench-overview-alerts.ts`, `overview.ts`,
+  `gateway.ts`, `config.ts` and `workbench-overview-history.ts` at 100/100/100/100,
+  `server.ts` at 99.3/99.3/100/97.97), total lines 99.84 percent, statements 99.84
+  percent, functions 99.96 percent, branches 99.36 percent, `lint: 514 modules
+  clean`, `layout-gate: 11 documented packages checked, 0 known deviations` and
+  `release-gate: 11 packages checked, 0 violations, total tarball 1586431 bytes`.
+- **Honest remaining.** Rules evaluate only the latest live overview on read; there
+  is no scheduler, no sustained-duration (`for`) or cool-down state, no alert
+  transition history, no notification/webhook delivery, no silence/snooze and no
+  cross-node or cluster-scoped alert evaluation. Thresholds are non-negative
+  integers restricted to the eight closed metrics, so ratios, rates and per-sample
+  deltas cannot be alerted on. Rules are one node-local file with no cross-process
+  lock, no RBAC on `PUT` beyond the deployment's Workbench exposure, and malformed
+  persisted files are silently reset to empty rather than quarantined. No new npm
+  dependency, no linking and no API key was introduced; product code contains no
+  evaluation logic.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
