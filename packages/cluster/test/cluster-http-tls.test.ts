@@ -459,31 +459,54 @@ test('cluster HTTP gateway reloads mTLS material before start and refreshes capa
 
 test('two-node cluster forwards writes across mutual TLS HTTP gateways', { timeout: 45_000 }, async () => {
   const ids = ['n1', 'n2'];
-  const ports = await Promise.all(ids.map(() => freePort()));
-  const dirs = ids.map(() => mkdtempSync(join(tmpdir(), 'novadb-cluster-http-fwd-')));
-  const nodes = ids.map((nodeId, index) => {
-    const peerId = ids[1 - index] as string;
-    const peerPort = ports[1 - index] as number;
-    return new ClusterNode({
-      ...configFor(nodeId, dirs[index] as string),
-      raftPort: ports[index] as number,
-      peers: [{ nodeId: peerId, host: '127.0.0.1', port: peerPort }],
-      raft: {
-        electionTimeoutMs: 120,
-        heartbeatIntervalMs: 25,
-        rpcTimeoutMs: 250,
-        leaseDurationMs: 90,
-        tickIntervalMs: 10,
-        snapshotThresholdEntries: 1000,
-      },
-      operationTimeoutMs: 500,
-      tls: clusterTlsFor(nodeId),
-      httpTls: httpTlsFor(nodeId, true),
+  // `freePort()` releases its probe socket before the nodes bind, so another
+  // parallel test process can win the same ephemeral port. Retry the whole
+  // two-node startup on a fresh pair of ports instead of failing the suite.
+  const maxAttempts = 5;
+  let nodes: ClusterNode[] = [];
+  let dirs: string[] = [];
+  let addresses: Array<{ host: string; raftPort: number; httpPort: number }> = [];
+  let started = false;
+  for (let attempt = 1; attempt <= maxAttempts && !started; attempt += 1) {
+    const ports = await Promise.all(ids.map(() => freePort()));
+    dirs = ids.map(() => mkdtempSync(join(tmpdir(), 'novadb-cluster-http-fwd-')));
+    nodes = ids.map((nodeId, index) => {
+      const peerId = ids[1 - index] as string;
+      const peerPort = ports[1 - index] as number;
+      return new ClusterNode({
+        ...configFor(nodeId, dirs[index] as string),
+        raftPort: ports[index] as number,
+        peers: [{ nodeId: peerId, host: '127.0.0.1', port: peerPort }],
+        raft: {
+          electionTimeoutMs: 120,
+          heartbeatIntervalMs: 25,
+          rpcTimeoutMs: 250,
+          leaseDurationMs: 90,
+          tickIntervalMs: 10,
+          snapshotThresholdEntries: 1000,
+        },
+        operationTimeoutMs: 500,
+        tls: clusterTlsFor(nodeId),
+        httpTls: httpTlsFor(nodeId, true),
+      });
     });
-  });
+    addresses = [];
+    const running: ClusterNode[] = [];
+    try {
+      for (const node of nodes) {
+        addresses.push(await node.start());
+        running.push(node);
+      }
+      started = true;
+    } catch (error) {
+      for (const node of running) await node.close();
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/EADDRINUSE/.test(message) || attempt === maxAttempts) throw error;
+    }
+  }
+  assert.equal(started, true, 'two-node HTTPS cluster could not bind free ports');
   try {
-    const addresses: Array<{ host: string; raftPort: number; httpPort: number }> = [];
-    for (const node of nodes) addresses.push(await node.start());
     const client = material('n1');
     const leaderId = await waitFor(async () => {
       const views: string[] = [];
