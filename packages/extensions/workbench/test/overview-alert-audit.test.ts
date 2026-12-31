@@ -76,6 +76,7 @@ test('audit constants are bounded and consistent', () => {
     'receiver.replaced',
     'receiver.deleted',
     'receiver.secret-rotated',
+    'delivery.replayed',
   ]);
   assert.deepEqual(WORKBENCH_OVERVIEW_ALERT_AUDIT_RECEIVER_FIELDS, [
     'format',

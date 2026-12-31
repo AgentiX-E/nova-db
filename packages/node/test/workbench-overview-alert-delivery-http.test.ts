@@ -567,8 +567,42 @@ test('workbench overview alert dead letters can be replayed over HTTP with the s
     assert.equal(webhook.requests.length, 1);
 
     mode = 'ok';
-    const replay = await jsonRequest(server.base, 'POST', '/workbench/overview/alerts/outbox/d1/replay');
+    const replayResponse = await fetch(
+      `${server.base}/workbench/overview/alerts/outbox/d1/replay`,
+      {
+        method: 'POST',
+        headers: { accept: 'application/json', 'x-novadb-principal': 'sre@ops' },
+      },
+    );
+    const replay = {
+      status: replayResponse.status,
+      body: (await replayResponse.json()) as {
+        results?: unknown;
+        code?: string;
+        message?: string;
+      },
+    };
     assert.equal(replay.status, 200);
+    const replayAudit = await jsonRequest(
+      server.base,
+      'GET',
+      '/workbench/overview/alerts/audit?action=delivery.replayed',
+    );
+    assert.equal(replayAudit.status, 200);
+    const replayAuditResults = replayAudit.body.results as {
+      events: Record<string, unknown>[];
+      matched: number;
+      total: number;
+      nextBefore: number | null;
+    };
+    assert.equal(replayAuditResults.events.length, 1);
+    assert.equal(replayAuditResults.events[0]!.receiver, 'default');
+    assert.equal(replayAuditResults.events[0]!.format, 'json');
+    assert.equal(replayAuditResults.events[0]!.actor, 'sre@ops');
+    assert.deepEqual(replayAuditResults.events[0]!.changedFields, []);
+    assert.equal(replayAuditResults.events[0]!.expiresAt, null);
+    assert.equal(replayAuditResults.matched, 1);
+    assert.equal(replayAuditResults.total, 1);
     const replayed = (replay.body.results as { entry: DeliveryEntryBody }).entry;
     assert.equal(replayed.state, 'pending');
     assert.equal(replayed.attempts, 0);

@@ -44,9 +44,9 @@ import {
   type WorkbenchOverviewHistoryView,
 } from './overview-history-views.ts';
 import {
-  DEFAULT_WORKBENCH_OVERVIEW_ALERT_AUDIT_LIMIT,
-  MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_EVENTS,
-  type WorkbenchOverviewAlertAuditEvent,
+  parseWorkbenchOverviewAlertAuditQuery,
+  type WorkbenchOverviewAlertAuditPage,
+  type WorkbenchOverviewAlertAuditQuery,
 } from './overview-alert-audit.ts';
 import type {
   WorkbenchOverviewAlertManagementView,
@@ -403,13 +403,14 @@ export interface WorkbenchGatewayOptions {
     readonly management: WorkbenchOverviewAlertManagementView;
   } | null;
   /**
-   * Optional host reader for the sanitized receiver mutation audit trail,
-   * most recent first and limited to `limit` events. Without it
-   * `GET /workbench/overview/alerts/audit` answers `null`.
+   * Optional host reader for the sanitized receiver mutation and delivery
+   * replay audit trail, most recent first, filtered and cursor-paginated by
+   * the validated query. Without it `GET /workbench/overview/alerts/audit`
+   * answers `null`.
    */
   readonly overviewAlertAudit?: (
-    limit: number,
-  ) => readonly WorkbenchOverviewAlertAuditEvent[] | null;
+    query: WorkbenchOverviewAlertAuditQuery,
+  ) => WorkbenchOverviewAlertAuditPage | null;
   /**
    * Optional host reader for the sanitized alert management view: receiver
    * inventory with secrets reduced to flags, route node count, inhibition
@@ -430,6 +431,7 @@ export interface WorkbenchGatewayOptions {
    */
   readonly replayOverviewAlertDelivery?: (
     deliveryId: string,
+    actor: string,
   ) => WorkbenchOverviewAlertDeliveryView | null;
 }
 
@@ -1041,19 +1043,25 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       );
       const readOverviewAlertAudit = options.overviewAlertAudit;
       host.add('GET', '/workbench/overview/alerts/audit', (_params, ctx) => {
-        checkQueryKeys(ctx.url, new Set(['limit']));
-        requireAlertRead(ctx.headers);
-        const limit = parseBoundedInt(
+        checkQueryKeys(
           ctx.url,
-          'limit',
-          DEFAULT_WORKBENCH_OVERVIEW_ALERT_AUDIT_LIMIT,
-          1,
-          MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_EVENTS,
+          new Set(['limit', 'before', 'action', 'receiver', 'actor', 'since', 'until']),
         );
-        const events = readOverviewAlertAudit === undefined ? null : readOverviewAlertAudit(limit);
+        requireAlertRead(ctx.headers);
+        const query = parseWorkbenchOverviewAlertAuditQuery({
+          limit: ctx.url.searchParams.get('limit'),
+          before: ctx.url.searchParams.get('before'),
+          action: ctx.url.searchParams.get('action'),
+          receiver: ctx.url.searchParams.get('receiver'),
+          actor: ctx.url.searchParams.get('actor'),
+          since: ctx.url.searchParams.get('since'),
+          until: ctx.url.searchParams.get('until'),
+        });
+        const page =
+          readOverviewAlertAudit === undefined ? null : readOverviewAlertAudit(query);
         return {
           status: 200,
-          results: events === null ? null : { events },
+          results: page,
           applied: lsn(),
         };
       });
@@ -1101,7 +1109,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
               'deliveryId must be a valid alert delivery identifier',
             );
           }
-          const entry = replayDelivery(deliveryId);
+          const entry = replayDelivery(deliveryId, ctx.principal);
           if (entry === null) {
             throw new NovaError('E_VIEW_NOT_FOUND', `alert delivery ${deliveryId} does not exist`, {
               deliveryId,

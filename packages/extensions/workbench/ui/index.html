@@ -357,7 +357,31 @@
           </div>
           <div class="overview-receiver-audit" aria-labelledby="overview-receiver-audit-heading">
             <h4 id="overview-receiver-audit-heading">Receiver audit trail</h4>
-            <p class="lede">Sanitized receiver mutations, most recent first. Events record the action, receiver, format, acting principal, changed receiver field names and the end of a rotation window, never secret, token or password values.</p>
+            <p class="lede">Sanitized receiver mutations and delivery replays, most recent first. Events record the action, receiver, format, acting principal, changed receiver field names and the end of a rotation window, never secret, token or password values. Filters narrow the trail by action, receiver, actor and cursor page.</p>
+            <div class="overview-receiver-audit-filters">
+              <div class="field">
+                <label for="overview-receiver-audit-action">Action</label>
+                <select id="overview-receiver-audit-action">
+                  <option value="">All actions</option>
+                  <option value="receiver.created">receiver.created</option>
+                  <option value="receiver.replaced">receiver.replaced</option>
+                  <option value="receiver.deleted">receiver.deleted</option>
+                  <option value="receiver.secret-rotated">receiver.secret-rotated</option>
+                  <option value="delivery.replayed">delivery.replayed</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="overview-receiver-audit-receiver">Receiver</label>
+                <input id="overview-receiver-audit-receiver" name="auditReceiver" type="text" maxlength="32" placeholder="any receiver" autocomplete="off">
+              </div>
+              <div class="field">
+                <label for="overview-receiver-audit-actor">Actor</label>
+                <input id="overview-receiver-audit-actor" name="auditActor" type="text" maxlength="128" placeholder="any actor" autocomplete="off">
+              </div>
+              <button type="button" id="overview-receiver-audit-apply">Apply filters</button>
+              <button type="button" id="overview-receiver-audit-reset">Reset filters</button>
+              <button type="button" id="overview-receiver-audit-older" disabled>Load older</button>
+            </div>
             <p id="overview-receiver-audit-status" role="status" aria-live="polite" data-state="idle">Receiver audit not loaded.</p>
             <div id="overview-receiver-audit-error" role="alert" hidden></div>
             <div class="table-scroll" tabindex="0">

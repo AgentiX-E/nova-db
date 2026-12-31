@@ -10,7 +10,9 @@ import {
 } from '../src/gateway.ts';
 import {
   DEFAULT_WORKBENCH_OVERVIEW_ALERT_AUDIT_LIMIT,
+  filterWorkbenchOverviewAlertAuditEvents,
   type WorkbenchOverviewAlertAuditEvent,
+  type WorkbenchOverviewAlertAuditQuery,
 } from '../src/overview-alert-audit.ts';
 import type { WorkbenchOverviewAlertReceiverView } from '../src/overview-alert-management.ts';
 
@@ -140,51 +142,116 @@ const MANAGEMENT = {
   grouping: { groupBy: [], groupWaitMs: 0, groupIntervalMs: 0, repeatIntervalMs: 0 },
 };
 
-test('audit route exposes bounded listings and rejects malformed queries', async () => {
+test('audit route validates filters, cursor pages and rejects malformed queries', async () => {
   const base = 'http://localhost/workbench/overview/alerts/audit';
   const empty = await callRoute({}, 'GET', base);
   assert.deepEqual(empty, { status: 200, results: null, applied: 7 });
 
-  const seen: number[] = [];
+  const seen: WorkbenchOverviewAlertAuditQuery[] = [];
   const events = [auditEvent(3), auditEvent(2), auditEvent(1)];
   const options = {
-    overviewAlertAudit: (limit: number) => {
-      seen.push(limit);
-      return events.slice(0, limit);
+    overviewAlertAudit: (query: WorkbenchOverviewAlertAuditQuery) => {
+      seen.push(query);
+      return filterWorkbenchOverviewAlertAuditEvents(events, query);
     },
   };
   const listed = await callRoute(options, 'GET', base);
   assert.equal(listed.status, 200);
-  assert.deepEqual(listed.results, { events });
-  assert.deepEqual(seen, [DEFAULT_WORKBENCH_OVERVIEW_ALERT_AUDIT_LIMIT]);
+  assert.deepEqual(listed.results, {
+    events,
+    matched: 3,
+    total: 3,
+    nextBefore: null,
+  });
+  assert.deepEqual(seen, [
+    {
+      limit: DEFAULT_WORKBENCH_OVERVIEW_ALERT_AUDIT_LIMIT,
+      before: null,
+      action: null,
+      receiver: null,
+      actor: null,
+      since: null,
+      until: null,
+    },
+  ]);
+
   const limited = await callRoute(options, 'GET', `${base}?limit=2`);
   assert.equal(limited.status, 200);
-  assert.deepEqual(limited.results, { events: events.slice(0, 2) });
-  assert.deepEqual(seen, [DEFAULT_WORKBENCH_OVERVIEW_ALERT_AUDIT_LIMIT, 2]);
+  assert.deepEqual(limited.results, {
+    events: events.slice(0, 2),
+    matched: 3,
+    total: 3,
+    nextBefore: 2,
+  });
 
-  await assert.rejects(callRoute(options, 'GET', `${base}?limit=0`), (error: unknown) =>
-    isBadInput(error),
+  const filtered = await callRoute(
+    options,
+    'GET',
+    `${base}?limit=1&before=3&action=receiver.created&receiver=oncall&actor=root%40platform&since=2026-12-31T00:00:00.000Z&until=2026-12-31T01:00:00.000Z`,
   );
-  await assert.rejects(callRoute(options, 'GET', `${base}?limit=201`), (error: unknown) =>
-    isBadInput(error),
-  );
-  await assert.rejects(callRoute(options, 'GET', `${base}?limit=two`), (error: unknown) =>
-    isBadInput(error),
-  );
+  assert.equal(filtered.status, 200);
+  assert.deepEqual(filtered.results, {
+    events: [events[1]],
+    matched: 3,
+    total: 3,
+    nextBefore: 2,
+  });
+  assert.deepEqual(seen[seen.length - 1], {
+    limit: 1,
+    before: 3,
+    action: 'receiver.created',
+    receiver: 'oncall',
+    actor: 'root@platform',
+    since: '2026-12-31T00:00:00.000Z',
+    until: '2026-12-31T01:00:00.000Z',
+  });
+
+  for (const query of [
+    'limit=0',
+    'limit=201',
+    'limit=two',
+    'before=0',
+    'action=receiver.rotated',
+    'receiver=OnCall',
+    'actor=',
+    'since=bad',
+    'until=bad',
+    'since=2026-12-31T02:00:00.000Z&until=2026-12-31T01:00:00.000Z',
+  ]) {
+    await assert.rejects(callRoute(options, 'GET', `${base}?${query}`), (error: unknown) =>
+      isBadInput(error),
+    );
+  }
   await assert.rejects(callRoute(options, 'GET', `${base}?state=all`), (error: unknown) =>
     isValidationFailed(error),
   );
 
   const guarded = {
     overviewAlertReadRoles: ['alert-viewer'],
-    overviewAlertAudit: () => events,
+    overviewAlertAudit: options.overviewAlertAudit,
   };
   await assert.rejects(callRoute(guarded, 'GET', base), (error: unknown) => isForbidden(error));
   const allowed = await callRoute(guarded, 'GET', base, undefined, {
     headers: { 'x-novadb-roles': 'alert-viewer' },
   });
   assert.equal(allowed.status, 200);
-  assert.deepEqual(allowed.results, { events });
+  assert.equal((allowed.results as { events: unknown[] }).events.length, 3);
+});
+
+test('replay route forwards the acting principal to the host replay hook', async () => {
+  const base = 'http://localhost/workbench/overview/alerts/outbox/d1/replay';
+  const calls: Array<{ deliveryId: string; actor: string }> = [];
+  const options = {
+    replayOverviewAlertDelivery: (deliveryId: string, actor: string) => {
+      calls.push({ deliveryId, actor });
+      return null;
+    },
+  };
+  await assert.rejects(
+    callRoute(options, 'POST', base, undefined, { principal: 'alice@ops' }),
+    (error: unknown) => isNotFound(error),
+  );
+  assert.deepEqual(calls, [{ deliveryId: 'd1', actor: 'alice@ops' }]);
 });
 
 test('rotate route validates names, passes the actor and reports unavailable writers', async () => {

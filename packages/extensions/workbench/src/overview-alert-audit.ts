@@ -20,6 +20,7 @@ export const WORKBENCH_OVERVIEW_ALERT_AUDIT_ACTIONS = Object.freeze([
   'receiver.replaced',
   'receiver.deleted',
   'receiver.secret-rotated',
+  'delivery.replayed',
 ] as const);
 
 /** One recognised audit action. */
@@ -79,6 +80,46 @@ export interface WorkbenchOverviewAlertAuditEvent {
   readonly changedFields: readonly WorkbenchOverviewAlertAuditReceiverField[];
   /** ISO 8601 UTC end of the previous-secret window, or `null`. */
   readonly expiresAt: string | null;
+}
+
+/** One validated audit listing query. */
+export interface WorkbenchOverviewAlertAuditQuery {
+  /** Maximum number of events returned on this page. */
+  readonly limit: number;
+  /** Exclusive sequence cursor: only events with a smaller sequence match. */
+  readonly before: number | null;
+  /** Exact action filter, or `null` for every action. */
+  readonly action: WorkbenchOverviewAlertAuditAction | null;
+  /** Exact receiver name filter, or `null` for every receiver. */
+  readonly receiver: string | null;
+  /** Exact acting principal filter, or `null` for every actor. */
+  readonly actor: string | null;
+  /** Inclusive ISO 8601 lower bound, or `null`. */
+  readonly since: string | null;
+  /** Inclusive ISO 8601 upper bound, or `null`. */
+  readonly until: string | null;
+}
+
+/** Untrusted raw query values accepted by {@link parseWorkbenchOverviewAlertAuditQuery}. */
+export interface WorkbenchOverviewAlertAuditQueryInput {
+  readonly limit?: string | number | null;
+  readonly before?: string | number | null;
+  readonly action?: string | null;
+  readonly receiver?: string | null;
+  readonly actor?: string | null;
+  readonly since?: string | null;
+  readonly until?: string | null;
+}
+
+/** One filtered page of audit events, newest first. */
+export interface WorkbenchOverviewAlertAuditPage {
+  readonly events: readonly WorkbenchOverviewAlertAuditEvent[];
+  /** Retained events matching the filters, across every page. */
+  readonly matched: number;
+  /** Retained events before filtering. */
+  readonly total: number;
+  /** Sequence cursor for the next page, or `null` when this page is the last. */
+  readonly nextBefore: number | null;
 }
 
 /** Receiver fields compared by {@link workbenchOverviewAlertReceiverChangedFields}. */
@@ -285,4 +326,165 @@ export function workbenchOverviewAlertReceiverChangedFields(
   if (before.retryJitterMs !== after.retryJitterMs) changed.push('retryJitterMs');
   if (before.repeatIntervalMs !== after.repeatIntervalMs) changed.push('repeatIntervalMs');
   return Object.freeze(changed);
+}
+
+const POSITIVE_INTEGER_PATTERN = /^[1-9][0-9]*$/;
+
+function parseAuditQueryInteger(
+  raw: string | number | null | undefined,
+  name: string,
+  minimum: number,
+  maximum: number,
+  fallback: number | null,
+): number | null {
+  if (raw === undefined || raw === null) return fallback;
+  let value: number;
+  if (typeof raw === 'number') {
+    value = raw;
+  } else if (POSITIVE_INTEGER_PATTERN.test(raw)) {
+    value = Number(raw);
+  } else {
+    reject(`${name} must be an integer between ${minimum} and ${maximum}`);
+  }
+  if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
+    reject(`${name} must be an integer between ${minimum} and ${maximum}`);
+  }
+  return value;
+}
+
+/**
+ * Validate raw audit listing query values. Absent values resolve to the
+ * defaults documented on {@link WorkbenchOverviewAlertAuditQuery}; malformed
+ * integers, unknown actions, invalid receiver names, actors with control
+ * characters, non-ISO bounds and inverted bounds are rejected with 422
+ * `E_VIEW_BAD_INPUT`.
+ */
+export function parseWorkbenchOverviewAlertAuditQuery(
+  input: WorkbenchOverviewAlertAuditQueryInput,
+): WorkbenchOverviewAlertAuditQuery {
+  const limit = parseAuditQueryInteger(
+    input.limit,
+    'limit',
+    1,
+    MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_EVENTS,
+    DEFAULT_WORKBENCH_OVERVIEW_ALERT_AUDIT_LIMIT,
+  )!;
+  const before = parseAuditQueryInteger(
+    input.before,
+    'before',
+    1,
+    Number.MAX_SAFE_INTEGER,
+    null,
+  );
+  const rawAction = input.action ?? null;
+  if (rawAction !== null && !isWorkbenchOverviewAlertAuditAction(rawAction)) {
+    reject(
+      `action must be one of ${WORKBENCH_OVERVIEW_ALERT_AUDIT_ACTIONS.join(', ')}`,
+    );
+  }
+  const rawReceiver = input.receiver ?? null;
+  if (rawReceiver !== null && !isWorkbenchOverviewAlertReceiverName(rawReceiver)) {
+    reject('receiver must be a lowercase receiver name of at most 32 characters');
+  }
+  const rawActor = input.actor ?? null;
+  if (
+    rawActor !== null &&
+    (rawActor.length === 0 ||
+      rawActor.length > MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_ACTOR_LENGTH ||
+      CONTROL_CHARACTER_PATTERN.test(rawActor))
+  ) {
+    reject(
+      `actor must be a non-empty string of at most ${MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_ACTOR_LENGTH} printable characters`,
+    );
+  }
+  const since = input.since ?? null;
+  if (since !== null && !isIsoTimestamp(since)) {
+    reject('since must be an ISO 8601 UTC timestamp');
+  }
+  const until = input.until ?? null;
+  if (until !== null && !isIsoTimestamp(until)) {
+    reject('until must be an ISO 8601 UTC timestamp');
+  }
+  if (since !== null && until !== null && Date.parse(since) > Date.parse(until)) {
+    reject('since must not be after until');
+  }
+  return Object.freeze({
+    limit,
+    before,
+    action: rawAction as WorkbenchOverviewAlertAuditAction | null,
+    receiver: rawReceiver,
+    actor: rawActor,
+    since,
+    until,
+  });
+}
+
+/**
+ * Filter and page a most-recent-first audit trail. Events must match every
+ * supplied filter; the sequence cursor `before` is exclusive so a client can
+ * walk older pages without re-reading newer events. `nextBefore` carries the
+ * sequence of the oldest event on this page while more matching events remain.
+ */
+export function filterWorkbenchOverviewAlertAuditEvents(
+  events: readonly WorkbenchOverviewAlertAuditEvent[],
+  query: WorkbenchOverviewAlertAuditQuery,
+): WorkbenchOverviewAlertAuditPage {
+  const sinceMs = query.since === null ? null : Date.parse(query.since);
+  const untilMs = query.until === null ? null : Date.parse(query.until);
+  const filtered = events.filter((event) => {
+    if (query.action !== null && event.action !== query.action) return false;
+    if (query.receiver !== null && event.receiver !== query.receiver) return false;
+    if (query.actor !== null && event.actor !== query.actor) return false;
+    if (sinceMs !== null && Date.parse(event.at) < sinceMs) return false;
+    if (untilMs !== null && Date.parse(event.at) > untilMs) return false;
+    return true;
+  });
+  const eligible =
+    query.before === null
+      ? filtered
+      : filtered.filter((event) => event.sequence < query.before!);
+  const page = eligible.slice(0, query.limit);
+  const last = page[page.length - 1];
+  let nextBefore: number | null = null;
+  if (last !== undefined && page.length < eligible.length) nextBefore = last.sequence;
+  return Object.freeze({
+    events: Object.freeze(page),
+    matched: filtered.length,
+    total: events.length,
+    nextBefore,
+  });
+}
+
+/** Sanitized receiver-tracking fields available after a delivery replay. */
+export interface WorkbenchOverviewAlertReplayAuditReceiver {
+  readonly name: string;
+  readonly format: string;
+}
+
+/**
+ * Build the audit record input for a replayed dead delivery. The receiver is
+ * looked up to recover its format; when the receiver has since been removed
+ * the record falls back to the `json` format so the replay stays auditable.
+ */
+export function workbenchOverviewAlertReplayAuditInput(
+  delivery: { readonly receiver: string },
+  receivers: readonly WorkbenchOverviewAlertReplayAuditReceiver[],
+  actor: string,
+): {
+  readonly action: 'delivery.replayed';
+  readonly receiver: string;
+  readonly format: string;
+  readonly actor: string;
+  readonly changedFields: readonly WorkbenchOverviewAlertAuditReceiverField[];
+  readonly expiresAt: null;
+} {
+  const receiver = receivers.find((entry) => entry.name === delivery.receiver);
+  return Object.freeze({
+    action: 'delivery.replayed' as const,
+    receiver: delivery.receiver,
+    format: receiver === undefined ? 'json' : receiver.format,
+    actor,
+    changedFields: Object.freeze([]),
+    expiresAt: null,
+  });
 }

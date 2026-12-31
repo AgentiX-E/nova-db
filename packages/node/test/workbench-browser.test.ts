@@ -2198,7 +2198,7 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
     await page.waitForSelector('#overview-receiver-audit-status[data-state="ready"]');
     assert.equal(
       await page.locator('#overview-receiver-audit-status').textContent(),
-      'Receiver audit loaded: 1 event(s).',
+      'Receiver audit loaded: 1 of 1 matched event(s), 1 retained.',
     );
     assert.equal(await page.locator('#overview-receiver-audit-rows tr').count(), 1);
     const createdAuditRow =
@@ -2215,7 +2215,7 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
       const node = (
         globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
       ).document.querySelector('#overview-receiver-audit-status');
-      return node !== null && (node.textContent ?? '').includes('2 event(s)');
+      return node !== null && (node.textContent ?? '').includes('2 matched event(s), 2 retained.');
     });
     const auditRows = page.locator('#overview-receiver-audit-rows tr');
     assert.equal(await auditRows.count(), 2);
@@ -2304,6 +2304,91 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
       return node !== null && (node.textContent ?? '').includes('1 receiver(s)');
     });
     assert.equal(await page.locator('#overview-receiver-rows tr').count(), 1);
+    for (let index = 0; index < 15; index += 1) {
+      const created = await fetch(`${base}/workbench/overview/alerts/receivers`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: `seeded${String(index)}`,
+          url: 'https://hooks.example.test/seeded',
+        }),
+      });
+      assert.equal(created.status, 201);
+      await created.text();
+      const removed = await fetch(
+        `${base}/workbench/overview/alerts/receivers/seeded${String(index)}`,
+        { method: 'DELETE' },
+      );
+      assert.equal(removed.status, 200);
+      await removed.text();
+    }
+    await page.click('#overview-receiver-audit-apply');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receiver-audit-status');
+      return node !== null && (node.textContent ?? '') === 'Receiver audit loaded: 20 of 37 matched event(s), 37 retained.';
+    });
+    assert.equal(await page.locator('#overview-receiver-audit-rows tr').count(), 20);
+    assert.equal(await page.locator('#overview-receiver-audit-older').isDisabled(), false);
+    await page.click('#overview-receiver-audit-older');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receiver-audit-status');
+      return node !== null && (node.textContent ?? '') === 'Receiver audit loaded: 37 of 37 matched event(s), 37 retained.';
+    });
+    assert.equal(await page.locator('#overview-receiver-audit-rows tr').count(), 37);
+    assert.equal(await page.locator('#overview-receiver-audit-older').isDisabled(), true);
+    await page.selectOption('#overview-receiver-audit-action', 'receiver.secret-rotated');
+    await page.click('#overview-receiver-audit-apply');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receiver-audit-status');
+      return node !== null && (node.textContent ?? '') === 'Receiver audit loaded: 1 of 1 matched event(s), 37 retained.';
+    });
+    const filteredAuditRow =
+      (await page.locator('#overview-receiver-audit-rows tr').first().textContent()) ?? '';
+    assert.match(filteredAuditRow, /receiver\.secret-rotated/);
+    assert.match(filteredAuditRow, /pager/);
+    assert.equal(await page.locator('#overview-receiver-audit-older').isDisabled(), true);
+    await page.click('#overview-receiver-audit-reset');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receiver-audit-status');
+      return node !== null && (node.textContent ?? '') === 'Receiver audit loaded: 20 of 37 matched event(s), 37 retained.';
+    });
+    assert.equal(await page.locator('#overview-receiver-audit-action').inputValue(), '');
+    await page.fill('#overview-receiver-audit-receiver', 'pager');
+    await page.click('#overview-receiver-audit-apply');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receiver-audit-status');
+      return node !== null && (node.textContent ?? '') === 'Receiver audit loaded: 3 of 3 matched event(s), 37 retained.';
+    });
+    assert.equal(await page.locator('#overview-receiver-audit-rows tr').count(), 3);
+    await page.fill('#overview-receiver-audit-receiver', 'missing');
+    await page.click('#overview-receiver-audit-apply');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receiver-audit-status');
+      return node !== null && (node.textContent ?? '') === 'Receiver audit loaded: 0 of 0 matched event(s), 37 retained.';
+    });
+    assert.match(
+      (await page.locator('#overview-receiver-audit-rows tr').first().textContent()) ?? '',
+      /No receiver audit events match these filters\./,
+    );
+    await page.click('#overview-receiver-audit-reset');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receiver-audit-status');
+      return node !== null && (node.textContent ?? '') === 'Receiver audit loaded: 20 of 37 matched event(s), 37 retained.';
+    });
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {

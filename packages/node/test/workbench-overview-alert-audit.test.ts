@@ -294,6 +294,75 @@ test('audit store records, persists, trims and lists bounded events', () => {
   }
 });
 
+test('audit store pages and filters events through validated queries', () => {
+  const store = new WorkbenchOverviewAlertAuditStore();
+  const record = (
+    action: WorkbenchOverviewAlertAuditRecordInput['action'],
+    receiver: string,
+    actor: string,
+    now: number,
+  ) =>
+    store.record(
+      auditInput({ action, receiver, actor, changedFields: [], expiresAt: null }),
+      now,
+    );
+  record('receiver.created', 'oncall', 'alice@ops', 1_000);
+  record('receiver.replaced', 'pager', 'bob@ops', 2_000);
+  record('receiver.deleted', 'pager', 'bob@ops', 3_000);
+  record('delivery.replayed', 'oncall', 'alice@ops', 4_000);
+
+  const all = store.page({});
+  assert.deepEqual(all.events.map((event) => event.sequence), [4, 3, 2, 1]);
+  assert.equal(all.matched, 4);
+  assert.equal(all.total, 4);
+  assert.equal(all.nextBefore, null);
+  assert.equal(Object.isFrozen(all), true);
+  assert.equal(Object.isFrozen(all.events), true);
+
+  const firstPage = store.page({ limit: '2' });
+  assert.deepEqual(firstPage.events.map((event) => event.sequence), [4, 3]);
+  assert.equal(firstPage.matched, 4);
+  assert.equal(firstPage.total, 4);
+  assert.equal(firstPage.nextBefore, 3);
+
+  const secondPage = store.page({ limit: 2, before: '3' });
+  assert.deepEqual(secondPage.events.map((event) => event.sequence), [2, 1]);
+  assert.equal(secondPage.matched, 4);
+  assert.equal(secondPage.nextBefore, null);
+
+  const byAction = store.page({ action: 'delivery.replayed' });
+  assert.deepEqual(byAction.events.map((event) => event.sequence), [4]);
+  assert.equal(byAction.matched, 1);
+  assert.equal(byAction.total, 4);
+
+  const byReceiver = store.page({ receiver: 'pager' });
+  assert.deepEqual(byReceiver.events.map((event) => event.sequence), [3, 2]);
+
+  const byActor = store.page({ actor: 'alice@ops', limit: '1' });
+  assert.deepEqual(byActor.events.map((event) => event.sequence), [4]);
+  assert.equal(byActor.matched, 2);
+  assert.equal(byActor.nextBefore, 4);
+
+  const byTime = store.page({
+    since: new Date(2_500).toISOString(),
+    until: new Date(4_000).toISOString(),
+  });
+  assert.deepEqual(byTime.events.map((event) => event.sequence), [4, 3]);
+
+  assert.throws(
+    () => store.page({ limit: '0' }),
+    (error: unknown) => isBadInput(error),
+  );
+  assert.throws(
+    () => store.page({ before: 'nope' }),
+    (error: unknown) => isBadInput(error),
+  );
+  assert.throws(
+    () => store.page({ action: 'receiver.rotated' as never }),
+    (error: unknown) => isBadInput(error),
+  );
+});
+
 test('audit store tolerates corrupt documents and unwritable paths', () => {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-alert-audit-corrupt-'));
   try {
@@ -630,7 +699,7 @@ test('HTTP receiver mutations record audits and rotation signs deliveries with b
 
     const empty = await request(base, 'GET', '/workbench/overview/alerts/audit');
     assert.equal(empty.status, 200);
-    assert.deepEqual(empty.body.results, { events: [] });
+    assert.deepEqual(empty.body.results, { events: [], matched: 0, total: 0, nextBefore: null });
 
     const created = await request(base, 'POST', '/workbench/overview/alerts/receivers', {
       body: {
@@ -712,6 +781,74 @@ test('HTTP receiver mutations record audits and rotation signs deliveries with b
     assert.equal(events[3]!.actor, 'root@platform');
     assert.equal(events[4]!.actor, 'alice@example.test');
     assert.deepEqual(events[4]!.changedFields, []);
+    const filteredByAction = await request(
+      base,
+      'GET',
+      '/workbench/overview/alerts/audit?action=receiver.created',
+    );
+    assert.equal(filteredByAction.status, 200);
+    const createdEvents = filteredByAction.body.results as {
+      events: Record<string, unknown>[];
+      matched: number;
+      total: number;
+      nextBefore: number | null;
+    };
+    assert.deepEqual(createdEvents.events.map((event) => event.sequence), [2, 1]);
+    assert.equal(createdEvents.matched, 2);
+    assert.equal(createdEvents.total, 5);
+    assert.equal(createdEvents.nextBefore, null);
+
+    const filteredByActor = await request(
+      base,
+      'GET',
+      '/workbench/overview/alerts/audit?actor=bob%40example.test',
+    );
+    assert.equal(filteredByActor.status, 200);
+    assert.deepEqual(
+      (filteredByActor.body.results as { events: Record<string, unknown>[] }).events.map(
+        (event) => event.sequence,
+      ),
+      [4],
+    );
+
+    const firstPage = await request(base, 'GET', '/workbench/overview/alerts/audit?limit=2');
+    assert.equal(firstPage.status, 200);
+    const firstPageResults = firstPage.body.results as {
+      events: Record<string, unknown>[];
+      matched: number;
+      total: number;
+      nextBefore: number | null;
+    };
+    assert.deepEqual(firstPageResults.events.map((event) => event.sequence), [5, 4]);
+    assert.equal(firstPageResults.matched, 5);
+    assert.equal(firstPageResults.nextBefore, 4);
+    const olderPage = await request(
+      base,
+      'GET',
+      `/workbench/overview/alerts/audit?limit=2&before=${String(firstPageResults.nextBefore)}`,
+    );
+    assert.equal(olderPage.status, 200);
+    const olderResults = olderPage.body.results as {
+      events: Record<string, unknown>[];
+      matched: number;
+      nextBefore: number | null;
+    };
+    assert.deepEqual(olderResults.events.map((event) => event.sequence), [3, 2]);
+    assert.equal(olderResults.matched, 5);
+    assert.equal(olderResults.nextBefore, 2);
+    for (const query of [
+      'action=receiver.rotated',
+      'receiver=OnCall',
+      'before=0',
+      'actor=',
+      'since=yesterday',
+      'since=2026-12-31T02:00:00.000Z&until=2026-12-31T01:00:00.000Z',
+    ]) {
+      const rejected = await request(base, 'GET', `/workbench/overview/alerts/audit?${query}`);
+      assert.equal(rejected.status, 422, query);
+      assert.equal(rejected.body.code, 'E_VIEW_BAD_INPUT', query);
+    }
+
     for (const secret of ['legacy-secret', 'first-secret', 'second-secret', rotatedResults.secret, rotatedSecondResults.secret]) {
       assert.equal(audit.text.includes(secret), false, secret);
       assert.equal(created.text.includes(secret), false, secret);

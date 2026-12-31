@@ -404,6 +404,7 @@ import {
   MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT,
   buildWorkbenchOverviewAlertManagementView,
   buildWorkbenchOverviewAlertNotification,
+  workbenchOverviewAlertReplayAuditInput,
   buildWorkbenchOverviewAlertReceiverView,
   buildWorkbenchOverviewAlertRepeatNotification,
   createWorkbenchGateway,
@@ -3946,8 +3947,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           overviewAlertSilenceOwnerActions,
           ...overviewAlertReceiverManagement,
           overviewAlertManagement: overviewAlertManagementView,
-          overviewAlertAudit: (limit) =>
-            overviewAlertNotify === null ? null : overviewAlertAudit.list(limit),
+          overviewAlertAudit: (query) =>
+            overviewAlertNotify === null ? null : overviewAlertAudit.page(query),
           overviewAlertDeliveries: (state) => {
             if (overviewAlertNotify === null) return null;
             void flushOverviewAlertOutbox(overviewAlertNotify);
@@ -3956,10 +3957,20 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
               counts: overviewAlertNotify.outbox.counts(),
             };
           },
-          replayOverviewAlertDelivery: (deliveryId) => {
+          replayOverviewAlertDelivery: (deliveryId, actor) => {
             if (overviewAlertNotify === null) return null;
             const entry = overviewAlertNotify.outbox.replay(deliveryId);
-            if (entry !== null) void flushOverviewAlertOutbox(overviewAlertNotify);
+            if (entry !== null) {
+              overviewAlertAudit.record(
+                workbenchOverviewAlertReplayAuditInput(
+                  entry,
+                  overviewAlertNotify.endpoint.receivers,
+                  actor,
+                ),
+                Date.now(),
+              );
+              void flushOverviewAlertOutbox(overviewAlertNotify);
+            }
             return entry;
           },
           saveOverviewAlertRules: (rules) => {

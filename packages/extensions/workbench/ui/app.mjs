@@ -82,6 +82,12 @@ const overviewReceiverRotatedSecretEl = document.querySelector('#overview-receiv
 const overviewReceiverAuditStatusEl = document.querySelector('#overview-receiver-audit-status');
 const overviewReceiverAuditErrorEl = document.querySelector('#overview-receiver-audit-error');
 const overviewReceiverAuditRowsEl = document.querySelector('#overview-receiver-audit-rows');
+const overviewReceiverAuditActionEl = document.querySelector('#overview-receiver-audit-action');
+const overviewReceiverAuditReceiverEl = document.querySelector('#overview-receiver-audit-receiver');
+const overviewReceiverAuditActorEl = document.querySelector('#overview-receiver-audit-actor');
+const overviewReceiverAuditApplyEl = document.querySelector('#overview-receiver-audit-apply');
+const overviewReceiverAuditResetEl = document.querySelector('#overview-receiver-audit-reset');
+const overviewReceiverAuditOlderEl = document.querySelector('#overview-receiver-audit-older');
 const overviewSilencesRefreshEl = document.querySelector('#overview-silences-refresh');
 const overviewSilencesStatusEl = document.querySelector('#overview-silences-status');
 const overviewSilencesErrorEl = document.querySelector('#overview-silences-error');
@@ -4845,65 +4851,111 @@ async function loadReceivers() {
   }
 }
 
-function renderReceiverAudit(payload) {
-  if (payload === null || typeof payload !== 'object') {
-    overviewReceiverAuditRowsEl.replaceChildren();
-    overviewReceiverAuditStatusEl.dataset.state = 'idle';
-    overviewReceiverAuditStatusEl.textContent = 'Receiver audit is not available on this node.';
-    return;
-  }
-  const events = Array.isArray(payload.events) ? payload.events : [];
-  if (events.length === 0) {
+let receiverAuditEvents = [];
+let receiverAuditNextBefore = null;
+
+function receiverAuditQueryString(before) {
+  const params = new URLSearchParams();
+  params.set('limit', '20');
+  const action = overviewReceiverAuditActionEl.value;
+  if (action !== '') params.set('action', action);
+  const receiver = overviewReceiverAuditReceiverEl.value.trim();
+  if (receiver !== '') params.set('receiver', receiver);
+  const actor = overviewReceiverAuditActorEl.value.trim();
+  if (actor !== '') params.set('actor', actor);
+  if (before !== null) params.set('before', String(before));
+  return params.toString();
+}
+
+function renderReceiverAuditRows() {
+  if (receiverAuditEvents.length === 0) {
     const emptyRow = document.createElement('tr');
     const cell = document.createElement('td');
     cell.colSpan = 7;
-    cell.textContent = 'No receiver mutations recorded.';
+    cell.textContent = 'No receiver audit events match these filters.';
     emptyRow.append(cell);
     overviewReceiverAuditRowsEl.replaceChildren(emptyRow);
-  } else {
-    const rows = events.map((event, index) => {
-      const row = document.createElement('tr');
-      row.dataset.auditSequence = String(event.sequence ?? index);
-      const changed = Array.isArray(event.changedFields) && event.changedFields.length > 0
-        ? event.changedFields.join(', ')
-        : 'None';
-      const actor = typeof event.actor === 'string' && event.actor !== '' ? event.actor : 'Unknown';
-      const cells = [
-        String(event.sequence ?? ''),
-        String(event.at ?? ''),
-        String(event.action ?? ''),
-        String(event.receiver ?? ''),
-        String(event.format ?? ''),
-        actor,
-        changed,
-      ];
-      for (const text of cells) {
-        const cell = document.createElement('td');
-        cell.textContent = text;
-        row.append(cell);
-      }
-      return row;
-    });
-    overviewReceiverAuditRowsEl.replaceChildren(...rows);
+    return;
   }
-  overviewReceiverAuditStatusEl.dataset.state = 'ready';
-  overviewReceiverAuditStatusEl.textContent = `Receiver audit loaded: ${events.length} event(s).`;
+  const rows = receiverAuditEvents.map((event, index) => {
+    const row = document.createElement('tr');
+    row.dataset.auditSequence = String(event.sequence ?? index);
+    const changed = Array.isArray(event.changedFields) && event.changedFields.length > 0
+      ? event.changedFields.join(', ')
+      : 'None';
+    const actor = typeof event.actor === 'string' && event.actor !== '' ? event.actor : 'Unknown';
+    const cells = [
+      String(event.sequence ?? ''),
+      String(event.at ?? ''),
+      String(event.action ?? ''),
+      String(event.receiver ?? ''),
+      String(event.format ?? ''),
+      actor,
+      changed,
+    ];
+    for (const text of cells) {
+      const cell = document.createElement('td');
+      cell.textContent = text;
+      row.append(cell);
+    }
+    return row;
+  });
+  overviewReceiverAuditRowsEl.replaceChildren(...rows);
 }
 
-async function loadReceiverAudit() {
+async function loadReceiverAudit(options = {}) {
+  const append = options.append === true;
+  if (!append) {
+    receiverAuditEvents = [];
+    receiverAuditNextBefore = null;
+  }
   overviewReceiverAuditErrorEl.hidden = true;
   overviewReceiverAuditErrorEl.textContent = '';
   overviewReceiverAuditStatusEl.dataset.state = 'loading';
-  overviewReceiverAuditStatusEl.textContent = 'Loading receiver audit...';
+  overviewReceiverAuditStatusEl.textContent = append
+    ? 'Loading older receiver audit events...'
+    : 'Loading receiver audit...';
   try {
-    const response = await fetch('/workbench/overview/alerts/audit?limit=20', {
-      headers: { accept: 'application/json' },
-    });
+    const before = append ? receiverAuditNextBefore : null;
+    const response = await fetch(
+      `/workbench/overview/alerts/audit?${receiverAuditQueryString(before)}`,
+      { headers: { accept: 'application/json' } },
+    );
     const body = await readResponseBody(response);
     if (!response.ok) throw responseError(response, body, 'overview alert receiver audit request failed');
-    renderReceiverAudit(body.results ?? null);
+    const payload = body.results ?? null;
+    overviewReceiverAuditOlderEl.disabled = true;
+    if (payload === null || typeof payload !== 'object') {
+      receiverAuditEvents = [];
+      receiverAuditNextBefore = null;
+      renderReceiverAuditRows();
+      overviewReceiverAuditStatusEl.dataset.state = 'idle';
+      overviewReceiverAuditStatusEl.textContent = 'Receiver audit is not available on this node.';
+      return;
+    }
+    const events = Array.isArray(payload.events) ? payload.events : [];
+    const matched = Number.isFinite(payload.matched) ? payload.matched : events.length;
+    const total = Number.isFinite(payload.total) ? payload.total : events.length;
+    if (append) {
+      const seen = new Set(receiverAuditEvents.map((event) => event.sequence));
+      for (const event of events) {
+        if (!seen.has(event.sequence)) receiverAuditEvents.push(event);
+      }
+    } else {
+      receiverAuditEvents = events;
+    }
+    receiverAuditNextBefore = Number.isFinite(payload.nextBefore) ? payload.nextBefore : null;
+    renderReceiverAuditRows();
+    overviewReceiverAuditOlderEl.disabled = receiverAuditNextBefore === null;
+    overviewReceiverAuditStatusEl.dataset.state = 'ready';
+    overviewReceiverAuditStatusEl.textContent = `Receiver audit loaded: ${receiverAuditEvents.length} of ${matched} matched event(s), ${total} retained.`;
   } catch (error) {
-    overviewReceiverAuditRowsEl.replaceChildren();
+    if (!append) {
+      receiverAuditEvents = [];
+      receiverAuditNextBefore = null;
+    }
+    renderReceiverAuditRows();
+    overviewReceiverAuditOlderEl.disabled = true;
     overviewReceiverAuditStatusEl.dataset.state = 'error';
     overviewReceiverAuditStatusEl.textContent = 'Receiver audit could not be loaded.';
     overviewReceiverAuditErrorEl.hidden = false;
@@ -5514,6 +5566,19 @@ overviewReceiverFormatEl.addEventListener('change', syncReceiverFormatFields);
 syncReceiverFormatFields();
 overviewReceiverFormEl.addEventListener('submit', addReceiver);
 overviewReceiverRowsEl.addEventListener('click', rotateReceiver);
+overviewReceiverAuditApplyEl.addEventListener('click', () => {
+  void loadReceiverAudit();
+});
+overviewReceiverAuditResetEl.addEventListener('click', () => {
+  overviewReceiverAuditActionEl.value = '';
+  overviewReceiverAuditReceiverEl.value = '';
+  overviewReceiverAuditActorEl.value = '';
+  void loadReceiverAudit();
+});
+overviewReceiverAuditOlderEl.addEventListener('click', () => {
+  if (receiverAuditNextBefore === null) return;
+  void loadReceiverAudit({ append: true });
+});
 overviewReceiverRowsEl.addEventListener('click', removeReceiver);
 overviewSilencesRefreshEl.addEventListener('click', () => {
   void loadSilences();

@@ -14,10 +14,14 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { dirname } from 'node:path';
 import {
   MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_EVENTS,
+  filterWorkbenchOverviewAlertAuditEvents,
   parseWorkbenchOverviewAlertAuditEvent,
   parseWorkbenchOverviewAlertAuditEvents,
+  parseWorkbenchOverviewAlertAuditQuery,
   type WorkbenchOverviewAlertAuditAction,
   type WorkbenchOverviewAlertAuditEvent,
+  type WorkbenchOverviewAlertAuditPage,
+  type WorkbenchOverviewAlertAuditQueryInput,
   type WorkbenchOverviewAlertAuditReceiverField,
 } from '@agentix-e/novadb-extension-workbench';
 import { isPlainObject } from '../envelope.ts';
@@ -167,6 +171,16 @@ export class WorkbenchOverviewAlertAuditStore {
     }
     const count = Math.min(limit, this.#events.length);
     return Object.freeze([...this.#events.slice(this.#events.length - count)].reverse());
+  }
+
+  /**
+   * Validate raw query values and return one filtered, cursor-paginated
+   * page of events, newest first. Malformed queries raise 422
+   * `E_VIEW_BAD_INPUT` without changing the trail.
+   */
+  page(input: WorkbenchOverviewAlertAuditQueryInput): WorkbenchOverviewAlertAuditPage {
+    const query = parseWorkbenchOverviewAlertAuditQuery(input);
+    return filterWorkbenchOverviewAlertAuditEvents([...this.#events].reverse(), query);
   }
 
   /** Number of events currently retained. */
