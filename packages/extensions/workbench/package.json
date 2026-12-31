@@ -21,7 +21,12 @@
   "files": [
     "dist",
     "bin",
-    "ui"
+    "ui",
+    "LICENSE",
+    "README.md",
+    "!dist/test",
+    "!dist/**/*.map",
+    "!dist/tsconfig.tsbuildinfo"
   ],
   "scripts": {
     "build": "tsc -b --pretty false"
@@ -32,5 +37,28 @@
     "@agentix-e/nl2charts-openui": "1.1.1",
     "@agentix-e/nl2charts-spec": "1.1.1",
     "@agentix-e/novadb-specs": "workspace:*"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AgentiX-E/nova-db.git",
+    "directory": "packages/extensions/workbench"
+  },
+  "homepage": "https://github.com/AgentiX-E/nova-db/tree/master/packages/extensions/workbench#readme",
+  "bugs": {
+    "url": "https://github.com/AgentiX-E/nova-db/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/src/index.d.ts",
+        "import": "./dist/src/index.js"
+      },
+      "./ui": "./ui/index.html",
+      "./ui/*": "./ui/*"
+    }
   }
 }

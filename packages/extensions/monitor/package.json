@@ -14,7 +14,12 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "LICENSE",
+    "README.md",
+    "!dist/test",
+    "!dist/**/*.map",
+    "!dist/tsconfig.tsbuildinfo"
   ],
   "scripts": {
     "build": "tsc -b --pretty false"
@@ -22,5 +27,26 @@
   "dependencies": {},
   "devDependencies": {
     "@agentix-e/novadb-specs": "workspace:*"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AgentiX-E/nova-db.git",
+    "directory": "packages/extensions/monitor"
+  },
+  "homepage": "https://github.com/AgentiX-E/nova-db/tree/master/packages/extensions/monitor#readme",
+  "bugs": {
+    "url": "https://github.com/AgentiX-E/nova-db/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/src/index.d.ts",
+        "import": "./dist/src/index.js"
+      }
+    }
   }
 }

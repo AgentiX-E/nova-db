@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { planOntologySpawns, isCoreOntologyCapability } from '../src/ontology/register.ts';
@@ -253,7 +253,7 @@ test('the two worker bins keep runtime import graphs disjoint', () => {
       seen.add(file);
       for (const specifier of runtimeImports(file)) {
         let target = resolve(dirname(file), specifier);
-        if (!target.endsWith('.ts') && !target.endsWith('.mjs')) target = `${target}.ts`;
+        if (!existsSync(target) && existsSync(`${target}.ts`)) target = `${target}.ts`;
         visit(target);
       }
     };

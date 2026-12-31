@@ -5,7 +5,7 @@ import {
   SERVICE_QUOTA_WINDOW_MS,
   ServiceFederationClient,
   normalizeServiceEndpoint,
-} from '../src/ontology/federation/federation.ts';
+} from '../dist/src/ontology/federation/federation.js';
 
 const WORKER = 'federated-worker';
 const CAPABILITY = 'federatedService';

@@ -10,8 +10,30 @@
       "types": "./dist/index.d.ts"
     }
   },
-  "files": ["dist"],
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md",
+    "!dist/test",
+    "!dist/**/*.map",
+    "!dist/tsconfig.tsbuildinfo"
+  ],
   "scripts": {
     "build": "tsc -b --pretty false"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AgentiX-E/nova-db.git",
+    "directory": "packages/specs"
+  },
+  "homepage": "https://github.com/AgentiX-E/nova-db/tree/master/packages/specs#readme",
+  "bugs": {
+    "url": "https://github.com/AgentiX-E/nova-db/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline';
-import { planWorkbenchSpawns } from '../src/register.ts';
-import { validateViewDescriptor } from '../src/descriptor.ts';
-import { chartContract, compileChartBoard } from '../src/charts.ts';
-import { negotiateTransport, transportCatalog } from '../src/transport.ts';
+import { planWorkbenchSpawns } from '../dist/src/register.js';
+import { validateViewDescriptor } from '../dist/src/descriptor.js';
+import { chartContract, compileChartBoard } from '../dist/src/charts.js';
+import { negotiateTransport, transportCatalog } from '../dist/src/transport.js';
 
 const WORKER = 'workbench-gateway';
 const CAPABILITY = 'workbench';

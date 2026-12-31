@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline';
-import { parseTurtle } from '../src/ontology/semantics/turtle.ts';
-import { evaluateSparql } from '../src/ontology/algebra/sparql.ts';
-import { evaluateAssessment } from '../src/ontology/reasoning/reasoning.ts';
+import { parseTurtle } from '../dist/src/ontology/semantics/turtle.js';
+import { evaluateSparql } from '../dist/src/ontology/algebra/sparql.js';
+import { evaluateAssessment } from '../dist/src/ontology/reasoning/reasoning.js';
 
 const WORKER = 'ontology-worker';
 const CAPABILITY = 'ontology';

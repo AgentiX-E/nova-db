@@ -19,7 +19,13 @@
   },
   "files": [
     "dist",
-    "bin"
+    "bin",
+    "LICENSE",
+    "README.md",
+    "!dist/test",
+    "!dist/**/*.map",
+    "!dist/tsconfig.tsbuildinfo",
+    "!bin/novadb.ts"
   ],
   "scripts": {
     "build": "tsc -b --pretty false"
@@ -34,5 +40,20 @@
     "@agentix-e/novadb-extension-gcp": "workspace:*",
     "@agentix-e/novadb-extension-mqs": "workspace:*",
     "@agentix-e/novadb-extension-dvs": "workspace:*"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AgentiX-E/nova-db.git",
+    "directory": "packages/node"
+  },
+  "homepage": "https://github.com/AgentiX-E/nova-db/tree/master/packages/node#readme",
+  "bugs": {
+    "url": "https://github.com/AgentiX-E/nova-db/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }
