@@ -15025,6 +15025,9 @@ document faces over committed ontology records, with an `ontology` startup block
   `#overview-cards`) and section ids for Layout, View, Event stream and Compiled
   program; `ui/style.css` styles the navigation and the six-card grid;
   `ui/app.mjs` renders the projection and loads it on startup and on refresh.
+  `@agentix-e/nl2charts-{core,openui,spec}` move from `1.1.0` to `1.1.1` (transitive
+  `@agentix-e/nl2charts-chart` 1.1.1), the Workbench manifest dependency assertion in
+  `workbench-extension.test.ts` follows, and `pnpm-workspace.yaml` allows `1.1.1`.
 - **Projection semantics.** `summarizeWorkbenchOverview` reads only counters and
   status fields from its injected input. Replication is `null` when the node
   has no replication register, in which case `configured` is false, `nodeId` is
