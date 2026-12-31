@@ -29,11 +29,17 @@ const overviewHistoryScopeEl = document.querySelector('#overview-history-scope')
 const overviewHistoryClusterPanelEl = document.querySelector('#overview-history-cluster-panel');
 const overviewHistoryClusterRowsEl = document.querySelector('#overview-history-cluster-rows');
 const overviewHistoryViewNameEl = document.querySelector('#overview-history-view-name');
+const overviewHistoryViewVisibilityEl = document.querySelector('#overview-history-view-visibility');
 const overviewHistoryViewSaveEl = document.querySelector('#overview-history-view-save');
+const overviewHistoryViewsScopeEl = document.querySelector('#overview-history-views-scope');
 const overviewHistoryViewsRefreshEl = document.querySelector('#overview-history-views-refresh');
 const overviewHistoryViewsStatusEl = document.querySelector('#overview-history-views-status');
 const overviewHistoryViewsErrorEl = document.querySelector('#overview-history-views-error');
 const overviewHistoryViewRowsEl = document.querySelector('#overview-history-view-rows');
+const overviewHistoryViewAuditRefreshEl = document.querySelector('#overview-history-view-audit-refresh');
+const overviewHistoryViewAuditStatusEl = document.querySelector('#overview-history-view-audit-status');
+const overviewHistoryViewAuditErrorEl = document.querySelector('#overview-history-view-audit-error');
+const overviewHistoryViewAuditRowsEl = document.querySelector('#overview-history-view-audit-rows');
 const overviewClusterFilterEl = document.querySelector('#overview-cluster-filter');
 const overviewClusterSortEl = document.querySelector('#overview-cluster-sort');
 const overviewClusterDirectionEl = document.querySelector('#overview-cluster-direction');
@@ -4401,7 +4407,7 @@ function renderSavedViews(payload) {
     savedViewsCache = [];
     const row = document.createElement('tr');
     const cell = document.createElement('td');
-    cell.colSpan = 6;
+    cell.colSpan = 8;
     cell.textContent = 'Saved views are not available on this node.';
     row.append(cell);
     overviewHistoryViewRowsEl.replaceChildren(row);
@@ -4414,7 +4420,7 @@ function renderSavedViews(payload) {
   if (views.length === 0) {
     const row = document.createElement('tr');
     const cell = document.createElement('td');
-    cell.colSpan = 6;
+    cell.colSpan = 8;
     cell.textContent = 'No saved views yet.';
     row.append(cell);
     overviewHistoryViewRowsEl.replaceChildren(row);
@@ -4424,6 +4430,8 @@ function renderSavedViews(payload) {
       row.dataset.historyView = String(view.name);
       const cells = [
         String(view.name),
+        String(view.visibility ?? 'shared'),
+        view.owner ? String(view.owner) : '\u2014',
         historyRangeLabel(view.rangeMs),
         historyStepLabel(view.step),
         String(view.aggregate),
@@ -4461,7 +4469,9 @@ async function loadSavedViews() {
   overviewHistoryViewsStatusEl.dataset.state = 'loading';
   overviewHistoryViewsStatusEl.textContent = 'Loading saved views...';
   try {
-    const response = await fetch('/workbench/overview/history/views', {
+    const scope = overviewHistoryViewsScopeEl.value;
+    const query = scope === 'all' ? '' : `?scope=${encodeURIComponent(scope)}`;
+    const response = await fetch(`/workbench/overview/history/views${query}`, {
       headers: { accept: 'application/json' },
     });
     const body = await readResponseBody(response);
@@ -4492,6 +4502,7 @@ async function saveCurrentView() {
     step: stepValue === 'raw' ? null : Number(stepValue),
     aggregate: overviewHistoryAggregateEl.value,
     limit: historyLimitValue(),
+    visibility: overviewHistoryViewVisibilityEl.value,
   };
   try {
     const response = await fetch(
@@ -4506,6 +4517,7 @@ async function saveCurrentView() {
     if (!response.ok) throw responseError(response, body, 'saved view request failed');
     overviewHistoryViewNameEl.value = '';
     await loadSavedViews();
+    await loadViewAudit();
   } catch (error) {
     overviewHistoryViewsStatusEl.dataset.state = 'error';
     overviewHistoryViewsStatusEl.textContent = 'Saved view could not be saved.';
@@ -4528,11 +4540,81 @@ async function removeSavedView(name) {
     const body = await readResponseBody(response);
     if (!response.ok) throw responseError(response, body, 'saved view delete failed');
     await loadSavedViews();
+    await loadViewAudit();
   } catch (error) {
     overviewHistoryViewsStatusEl.dataset.state = 'error';
     overviewHistoryViewsStatusEl.textContent = 'Saved view could not be deleted.';
     overviewHistoryViewsErrorEl.hidden = false;
     overviewHistoryViewsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+function renderViewAudit(payload) {
+  overviewHistoryViewAuditErrorEl.hidden = true;
+  overviewHistoryViewAuditErrorEl.textContent = '';
+  if (payload === null || typeof payload !== 'object') {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 7;
+    cell.textContent = 'View audit is not available on this node.';
+    row.append(cell);
+    overviewHistoryViewAuditRowsEl.replaceChildren(row);
+    overviewHistoryViewAuditStatusEl.dataset.state = 'idle';
+    overviewHistoryViewAuditStatusEl.textContent = 'View audit is not available on this node.';
+    return;
+  }
+  const events = Array.isArray(payload.events) ? payload.events : [];
+  if (events.length === 0) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 7;
+    cell.textContent = 'No saved view changes recorded yet.';
+    row.append(cell);
+    overviewHistoryViewAuditRowsEl.replaceChildren(row);
+  } else {
+    const rows = events.map((event) => {
+      const row = document.createElement('tr');
+      row.dataset.viewAuditSequence = String(event.sequence);
+      const cells = [
+        String(event.sequence),
+        String(event.at),
+        String(event.action),
+        String(event.name),
+        String(event.visibility),
+        event.owner ? String(event.owner) : '\u2014',
+        event.actor ? String(event.actor) : '\u2014',
+      ];
+      for (const text of cells) {
+        const cell = document.createElement('td');
+        cell.textContent = text;
+        row.append(cell);
+      }
+      return row;
+    });
+    overviewHistoryViewAuditRowsEl.replaceChildren(...rows);
+  }
+  overviewHistoryViewAuditStatusEl.dataset.state = 'ready';
+  overviewHistoryViewAuditStatusEl.textContent = `View audit loaded: ${events.length} of ${String(payload.total)} event(s).`;
+}
+
+async function loadViewAudit() {
+  overviewHistoryViewAuditErrorEl.hidden = true;
+  overviewHistoryViewAuditErrorEl.textContent = '';
+  overviewHistoryViewAuditStatusEl.dataset.state = 'loading';
+  overviewHistoryViewAuditStatusEl.textContent = 'Loading view audit...';
+  try {
+    const response = await fetch('/workbench/overview/history/views/audit', {
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'view audit request failed');
+    renderViewAudit(body.results ?? null);
+  } catch (error) {
+    overviewHistoryViewAuditRowsEl.replaceChildren();
+    overviewHistoryViewAuditStatusEl.dataset.state = 'error';
+    overviewHistoryViewAuditStatusEl.textContent = 'View audit could not be loaded.';
+    overviewHistoryViewAuditErrorEl.hidden = false;
+    overviewHistoryViewAuditErrorEl.textContent = error instanceof Error ? error.message : String(error);
   }
 }
 
@@ -5552,6 +5634,12 @@ overviewHistoryViewSaveEl.addEventListener('click', () => {
 });
 overviewHistoryViewsRefreshEl.addEventListener('click', () => {
   void loadSavedViews();
+});
+overviewHistoryViewsScopeEl.addEventListener('change', () => {
+  void loadSavedViews();
+});
+overviewHistoryViewAuditRefreshEl.addEventListener('click', () => {
+  void loadViewAudit();
 });
 overviewHistoryViewRowsEl.addEventListener('click', handleSavedViewAction);
 overviewAlertsRefreshEl.addEventListener('click', () => {
@@ -6738,6 +6826,7 @@ loadManifest()
 renderStorageActivity();
 void loadOverview();
 void loadSavedViews();
+void loadViewAudit();
 void loadOverviewAlerts();
 void loadReceivers();
 void loadSilences();

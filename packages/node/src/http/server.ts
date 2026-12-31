@@ -293,6 +293,10 @@ import {
   WorkbenchOverviewHistoryViewStore,
 } from './workbench-overview-history-views.ts';
 import {
+  WORKBENCH_OVERVIEW_HISTORY_VIEW_AUDIT_FILE,
+  WorkbenchOverviewHistoryViewAuditStore,
+} from './workbench-overview-history-view-audit.ts';
+import {
   WORKBENCH_OVERVIEW_ALERT_RULES_FILE,
   WorkbenchOverviewAlertStore,
 } from './workbench-overview-alerts.ts';
@@ -1457,6 +1461,13 @@ export interface NovaServerOptions {
    * deliveries (and to replay dead deliveries). Absent leaves reads open.
    */
   readonly overviewAlertReadRoles?: readonly string[];
+  /**
+   * Optional roles permitted to save and remove shared overview history
+   * views, read from the `x-novadb-roles` request header. A caller that owns
+   * the view may always replace or delete it; private views only ever belong
+   * to their owner. Absent leaves shared view mutations open to any caller.
+   */
+  readonly overviewHistoryViewRoles?: readonly string[];
   /** Optional tuning for the monitor metrics-index snapshot store. */
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
@@ -1719,6 +1730,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const overviewAlertReadRoles = parseWorkbenchOverviewAlertRoles(
     options.overviewAlertReadRoles,
     'overviewAlertReadRoles',
+  );
+  const overviewHistoryViewRoles = parseWorkbenchOverviewAlertRoles(
+    options.overviewHistoryViewRoles,
+    'overviewHistoryViewRoles',
   );
   const rawOverviewAlertSilenceOwnerActions: unknown =
     options.overviewAlertSilenceOwnerActions;
@@ -3608,6 +3623,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const overviewHistoryViews = new WorkbenchOverviewHistoryViewStore({
     filePath: join(config.dataDir, WORKBENCH_OVERVIEW_HISTORY_VIEWS_FILE),
   });
+  const overviewHistoryViewAudit = new WorkbenchOverviewHistoryViewAuditStore({
+    filePath: join(config.dataDir, WORKBENCH_OVERVIEW_HISTORY_VIEW_AUDIT_FILE),
+  });
   const overviewAlertStore = new WorkbenchOverviewAlertStore({
     filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_RULES_FILE),
   });
@@ -3932,8 +3950,39 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           overview: recordOverviewRead,
           overviewHistory: (query) => overviewHistory.query(query),
           overviewHistoryViews: () => overviewHistoryViews.list(),
-          saveOverviewHistoryView: (name, body) => overviewHistoryViews.save(name, body, Date.now()),
-          removeOverviewHistoryView: (name) => overviewHistoryViews.remove(name),
+          ...(overviewHistoryViewRoles === null ? {} : { overviewHistoryViewRoles }),
+          saveOverviewHistoryView: (name, body, actor) => {
+            const view = overviewHistoryViews.save(name, body, Date.now(), actor);
+            overviewHistoryViewAudit.record(
+              {
+                action: 'view.saved',
+                name: view.name,
+                visibility: view.visibility,
+                owner: view.owner,
+                actor,
+              },
+              Date.now(),
+            );
+            return view;
+          },
+          removeOverviewHistoryView: (name, actor) => {
+            const existing = overviewHistoryViews.list().find((view) => view.name === name);
+            const removed = overviewHistoryViews.remove(name, actor);
+            if (removed && existing !== undefined) {
+              overviewHistoryViewAudit.record(
+                {
+                  action: 'view.removed',
+                  name: existing.name,
+                  visibility: existing.visibility,
+                  owner: existing.owner,
+                  actor,
+                },
+                Date.now(),
+              );
+            }
+            return removed;
+          },
+          overviewHistoryViewAudit: (query) => overviewHistoryViewAudit.page(query),
           evaluateOverviewAlerts,
           overviewAlertSilences: (now) => overviewAlertSilences.list(now),
           addOverviewAlertSilence: (silence, now) => overviewAlertSilences.add(silence, now),

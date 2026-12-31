@@ -113,11 +113,22 @@
           </div>
           <div class="overview-history-views" aria-labelledby="overview-history-views-heading">
             <h4 id="overview-history-views-heading">Saved views</h4>
-            <p class="lede">Save the current time range, bucket size, statistic and point limit as a named view, then apply or delete it later.</p>
+            <p class="lede">Save the current time range, bucket size, statistic and point limit as a named view, then apply or delete it later. Shared views are readable by every caller; private views are visible only to the principal that saved them.</p>
             <div class="overview-controls">
               <label for="overview-history-view-name">View name</label>
               <input id="overview-history-view-name" name="historyViewName" type="text" maxlength="64" placeholder="Peak request rate">
+              <label for="overview-history-view-visibility">Visibility</label>
+              <select id="overview-history-view-visibility" name="historyViewVisibility">
+                <option value="shared">Shared (all callers)</option>
+                <option value="private">Private (owner only)</option>
+              </select>
               <button id="overview-history-view-save" type="button">Save current view</button>
+              <label for="overview-history-views-scope">Show</label>
+              <select id="overview-history-views-scope" name="historyViewsScope">
+                <option value="all">All visible views</option>
+                <option value="shared">Shared only</option>
+                <option value="mine">Mine only</option>
+              </select>
               <button id="overview-history-views-refresh" type="button">Refresh saved views</button>
             </div>
             <p id="overview-history-views-status" role="status" aria-live="polite" data-state="idle">Saved views not loaded.</p>
@@ -128,6 +139,8 @@
                 <thead>
                   <tr>
                     <th scope="col">Name</th>
+                    <th scope="col">Visibility</th>
+                    <th scope="col">Owner</th>
                     <th scope="col">Range</th>
                     <th scope="col">Bucket size</th>
                     <th scope="col">Statistic</th>
@@ -137,6 +150,32 @@
                 </thead>
                 <tbody id="overview-history-view-rows"></tbody>
               </table>
+            </div>
+            <div class="overview-history-views" aria-labelledby="overview-history-view-audit-heading">
+              <h4 id="overview-history-view-audit-heading">View audit</h4>
+              <p class="lede">Saved view saves and removals recorded on this node, newest first.</p>
+              <div class="overview-controls">
+                <button id="overview-history-view-audit-refresh" type="button">Refresh view audit</button>
+              </div>
+              <p id="overview-history-view-audit-status" role="status" aria-live="polite" data-state="idle">View audit not loaded.</p>
+              <div id="overview-history-view-audit-error" role="alert" hidden></div>
+              <div class="table-scroll" tabindex="0">
+                <table>
+                  <caption>Saved view audit trail</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Sequence</th>
+                      <th scope="col">At</th>
+                      <th scope="col">Action</th>
+                      <th scope="col">View</th>
+                      <th scope="col">Visibility</th>
+                      <th scope="col">Owner</th>
+                      <th scope="col">Actor</th>
+                    </tr>
+                  </thead>
+                  <tbody id="overview-history-view-audit-rows"></tbody>
+                </table>
+              </div>
             </div>
           </div>
         </div>

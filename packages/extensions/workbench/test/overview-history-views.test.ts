@@ -4,11 +4,20 @@ import { NovaError } from '../src/errors.ts';
 import {
   MAX_WORKBENCH_OVERVIEW_HISTORY_VIEWS,
   MAX_WORKBENCH_OVERVIEW_HISTORY_VIEW_NAME_LENGTH,
+  MAX_WORKBENCH_OVERVIEW_HISTORY_VIEW_OWNER_LENGTH,
   MAX_WORKBENCH_OVERVIEW_HISTORY_VIEW_RANGE_MS,
   MIN_WORKBENCH_OVERVIEW_HISTORY_VIEW_RANGE_MS,
+  WORKBENCH_OVERVIEW_HISTORY_VIEW_SCOPES,
+  WORKBENCH_OVERVIEW_HISTORY_VIEW_VISIBILITIES,
+  filterWorkbenchOverviewHistoryViews,
   isWorkbenchOverviewHistoryViewName,
+  isWorkbenchOverviewHistoryViewOwner,
+  isWorkbenchOverviewHistoryViewVisibility,
+  isWorkbenchOverviewHistoryViewVisibleTo,
   parseWorkbenchOverviewHistoryView,
   parseWorkbenchOverviewHistoryViewBody,
+  parseWorkbenchOverviewHistoryViewSave,
+  parseWorkbenchOverviewHistoryViewScope,
   parseWorkbenchOverviewHistoryViews,
   type WorkbenchOverviewHistoryView,
 } from '../src/index.ts';
@@ -111,6 +120,8 @@ test('parseWorkbenchOverviewHistoryView validates names, timestamps and unknown 
   const parsed = parseWorkbenchOverviewHistoryView(view('Peak rate'));
   assert.deepEqual(parsed, {
     name: 'Peak rate',
+    owner: '',
+    visibility: 'shared',
     rangeMs: 3_600_000,
     step: 60_000,
     aggregate: 'p95',
@@ -123,6 +134,8 @@ test('parseWorkbenchOverviewHistoryView validates names, timestamps and unknown 
   const minimal = parseWorkbenchOverviewHistoryView({ name: 'Minimal', createdAt: 0, updatedAt: 0 });
   assert.deepEqual(minimal, {
     name: 'Minimal',
+    owner: '',
+    visibility: 'shared',
     rangeMs: null,
     step: null,
     aggregate: 'last',
@@ -203,4 +216,151 @@ test('parseWorkbenchOverviewHistoryViews enforces the cap, uniqueness and indexe
 
   const typed: readonly WorkbenchOverviewHistoryView[] = one;
   assert.equal(typed[0]?.name, 'One');
+});
+
+test('parseWorkbenchOverviewHistoryViewSave accepts visibility and rejects unknown fields', () => {
+  const defaults = parseWorkbenchOverviewHistoryViewSave({});
+  assert.deepEqual(defaults, {
+    preset: { rangeMs: null, step: null, aggregate: 'last', limit: 60 },
+    visibility: null,
+  });
+  assert.equal(Object.isFrozen(defaults), true);
+  assert.equal(Object.isFrozen(defaults.preset), true);
+
+  const privateSave = parseWorkbenchOverviewHistoryViewSave({
+    visibility: 'private',
+    aggregate: 'p99',
+    limit: 10,
+  });
+  assert.deepEqual(privateSave, {
+    preset: { rangeMs: null, step: null, aggregate: 'p99', limit: 10 },
+    visibility: 'private',
+  });
+
+  for (const value of [null, [], 'body', 5]) {
+    assert.throws(
+      () => parseWorkbenchOverviewHistoryViewSave(value),
+      (error: unknown) => badInputMatching(error, /^body must be a JSON object$/),
+    );
+  }
+  for (const visibility of ['public', '', 5, null, undefined]) {
+    assert.throws(
+      () => parseWorkbenchOverviewHistoryViewSave({ visibility }),
+      (error: unknown) =>
+        badInputMatching(error, /^body\.visibility must be one of shared, private$/),
+    );
+  }
+  assert.throws(
+    () => parseWorkbenchOverviewHistoryViewSave({ owner: 'sre@ops' }),
+    (error: unknown) =>
+      badInputMatching(error, /^body\.owner is not a recognised view field$/),
+  );
+  assert.throws(
+    () => parseWorkbenchOverviewHistoryViewSave({ visibility: 'shared', limit: 0 }, 'payload'),
+    (error: unknown) => badInputMatching(error, /^payload\.limit must be an integer between 1 and 500$/),
+  );
+});
+
+test('parseWorkbenchOverviewHistoryView validates owner and visibility', () => {
+  const shared = parseWorkbenchOverviewHistoryView(
+    view('Shared', { owner: 'sre@ops', visibility: 'shared' }),
+  );
+  assert.equal(shared.owner, 'sre@ops');
+  assert.equal(shared.visibility, 'shared');
+
+  const privateView = parseWorkbenchOverviewHistoryView(
+    view('Private', { owner: 'sre@ops', visibility: 'private' }),
+  );
+  assert.equal(privateView.visibility, 'private');
+
+  assert.throws(
+    () => parseWorkbenchOverviewHistoryView(view('Private', { visibility: 'private' })),
+    (error: unknown) => badInputMatching(error, /^view\.owner is required for private views$/),
+  );
+  for (const owner of [' sre', 'sre ', 'x'.repeat(129), 5, null, 'bad\nname']) {
+    assert.throws(
+      () => parseWorkbenchOverviewHistoryView(view('A', { owner })),
+      (error: unknown) =>
+        badInputMatching(
+          error,
+          /^view\.owner must be a string of at most 128 printable characters without surrounding whitespace$/,
+        ),
+    );
+  }
+  for (const visibility of ['public', '', 5, null]) {
+    assert.throws(
+      () => parseWorkbenchOverviewHistoryView(view('A', { visibility })),
+      (error: unknown) =>
+        badInputMatching(error, /^view\.visibility must be one of shared, private$/),
+    );
+  }
+});
+
+test('view scopes and visibility filter shared and private views for a principal', () => {
+  assert.deepEqual(WORKBENCH_OVERVIEW_HISTORY_VIEW_SCOPES, ['all', 'shared', 'mine']);
+  assert.deepEqual(WORKBENCH_OVERVIEW_HISTORY_VIEW_VISIBILITIES, ['shared', 'private']);
+  assert.equal(MAX_WORKBENCH_OVERVIEW_HISTORY_VIEW_OWNER_LENGTH, 128);
+
+  assert.equal(parseWorkbenchOverviewHistoryViewScope(null), 'all');
+  assert.equal(parseWorkbenchOverviewHistoryViewScope(undefined), 'all');
+  assert.equal(parseWorkbenchOverviewHistoryViewScope('all'), 'all');
+  assert.equal(parseWorkbenchOverviewHistoryViewScope('shared'), 'shared');
+  assert.equal(parseWorkbenchOverviewHistoryViewScope('mine'), 'mine');
+  for (const value of ['', 'private', 'ALL', 5, {}]) {
+    assert.throws(
+      () => parseWorkbenchOverviewHistoryViewScope(value),
+      (error: unknown) => badInputMatching(error, /^scope must be one of all, shared, mine$/),
+    );
+  }
+
+  assert.equal(isWorkbenchOverviewHistoryViewOwner(''), true);
+  assert.equal(isWorkbenchOverviewHistoryViewOwner('sre@ops'), true);
+  assert.equal(isWorkbenchOverviewHistoryViewOwner('x'.repeat(128)), true);
+  for (const value of [' sre', 'sre ', 'x'.repeat(129), 'bad\nname', 5, null]) {
+    assert.equal(isWorkbenchOverviewHistoryViewOwner(value), false);
+  }
+  assert.equal(isWorkbenchOverviewHistoryViewVisibility('shared'), true);
+  assert.equal(isWorkbenchOverviewHistoryViewVisibility('private'), true);
+  for (const value of ['public', '', 5, null]) {
+    assert.equal(isWorkbenchOverviewHistoryViewVisibility(value), false);
+  }
+
+  const shared = parseWorkbenchOverviewHistoryView(view('Shared', { owner: 'alice', visibility: 'shared' }));
+  const anonymous = parseWorkbenchOverviewHistoryView(view('Anonymous'));
+  const alicePrivate = parseWorkbenchOverviewHistoryView(
+    view('Private alice', { owner: 'alice', visibility: 'private' }),
+  );
+  const bobPrivate = parseWorkbenchOverviewHistoryView(
+    view('Private bob', { owner: 'bob', visibility: 'private' }),
+  );
+  const views = [shared, anonymous, alicePrivate, bobPrivate];
+
+  assert.equal(isWorkbenchOverviewHistoryViewVisibleTo(shared, 'bob'), true);
+  assert.equal(isWorkbenchOverviewHistoryViewVisibleTo(anonymous, ''), true);
+  assert.equal(isWorkbenchOverviewHistoryViewVisibleTo(alicePrivate, 'alice'), true);
+  assert.equal(isWorkbenchOverviewHistoryViewVisibleTo(alicePrivate, 'bob'), false);
+  assert.equal(isWorkbenchOverviewHistoryViewVisibleTo(alicePrivate, ''), false);
+
+  assert.deepEqual(
+    filterWorkbenchOverviewHistoryViews(views, 'alice', 'all').map((entry) => entry.name),
+    ['Shared', 'Anonymous', 'Private alice'],
+  );
+  assert.deepEqual(
+    filterWorkbenchOverviewHistoryViews(views, 'bob', 'all').map((entry) => entry.name),
+    ['Shared', 'Anonymous', 'Private bob'],
+  );
+  assert.deepEqual(
+    filterWorkbenchOverviewHistoryViews(views, '', 'all').map((entry) => entry.name),
+    ['Shared', 'Anonymous'],
+  );
+  assert.deepEqual(
+    filterWorkbenchOverviewHistoryViews(views, 'alice', 'shared').map((entry) => entry.name),
+    ['Shared', 'Anonymous'],
+  );
+  assert.deepEqual(
+    filterWorkbenchOverviewHistoryViews(views, 'alice', 'mine').map((entry) => entry.name),
+    ['Shared', 'Private alice'],
+  );
+  assert.deepEqual(filterWorkbenchOverviewHistoryViews(views, '', 'mine'), []);
+  assert.equal(Object.isFrozen(filterWorkbenchOverviewHistoryViews(views, 'alice', 'all')), true);
 });

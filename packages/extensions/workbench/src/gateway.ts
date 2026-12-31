@@ -40,9 +40,17 @@ import {
   isWorkbenchOverviewAlertReceiverName,
 } from './overview-alert-routing.ts';
 import {
+  filterWorkbenchOverviewHistoryViews,
   isWorkbenchOverviewHistoryViewName,
+  parseWorkbenchOverviewHistoryViewSave,
+  parseWorkbenchOverviewHistoryViewScope,
   type WorkbenchOverviewHistoryView,
 } from './overview-history-views.ts';
+import type {
+  WorkbenchOverviewHistoryViewAuditPage,
+  WorkbenchOverviewHistoryViewAuditQuery,
+} from './overview-history-view-audit.ts';
+import { parseWorkbenchOverviewHistoryViewAuditQuery } from './overview-history-view-audit.ts';
 import {
   parseWorkbenchOverviewAlertAuditQuery,
   type WorkbenchOverviewAlertAuditPage,
@@ -261,20 +269,37 @@ export interface WorkbenchGatewayOptions {
    */
   readonly overviewHistoryViews?: () => readonly WorkbenchOverviewHistoryView[];
   /**
+   * Roles allowed to save or remove shared overview history views and to
+   * replace or delete shared views they do not own. An empty or absent list
+   * permits any caller; otherwise the caller must present one of these roles
+   * in `x-novadb-roles` or own the view. Private views always require their
+   * owner and never require a role.
+   */
+  readonly overviewHistoryViewRoles?: readonly string[];
+  /**
    * Optional host writer creating or replacing one named overview history
-   * view. Without it `PUT /workbench/overview/history/views/:name` answers 422
+   * view on behalf of `actor`. Without it
+   * `PUT /workbench/overview/history/views/:name` answers 422
    * `E_VIEW_BAD_INPUT`.
    */
   readonly saveOverviewHistoryView?: (
     name: string,
     body: unknown,
+    actor: string,
   ) => WorkbenchOverviewHistoryView;
   /**
-   * Optional host remover deleting one named overview history view. Without
-   * it `DELETE /workbench/overview/history/views/:name` answers 422
-   * `E_VIEW_BAD_INPUT`.
+   * Optional host remover deleting one named overview history view on behalf
+   * of `actor`. Without it `DELETE /workbench/overview/history/views/:name`
+   * answers 422 `E_VIEW_BAD_INPUT`.
    */
-  readonly removeOverviewHistoryView?: (name: string) => boolean;
+  readonly removeOverviewHistoryView?: (name: string, actor: string) => boolean;
+  /**
+   * Optional host reader for the saved view mutation audit trail. Without it
+   * `GET /workbench/overview/history/views/audit` answers `null`.
+   */
+  readonly overviewHistoryViewAudit?: (
+    query: WorkbenchOverviewHistoryViewAuditQuery,
+  ) => WorkbenchOverviewHistoryViewAuditPage | null;
   /**
    * Optional host reader for persisted overview alert rules. Without it the
    * alert report route answers `null`, mirroring the other overview sources.
@@ -673,6 +698,8 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       const readOverviewHistoryViews = options.overviewHistoryViews;
       const saveOverviewHistoryView = options.saveOverviewHistoryView;
       const removeOverviewHistoryView = options.removeOverviewHistoryView;
+      const readOverviewHistoryViewAudit = options.overviewHistoryViewAudit;
+      const historyViewRoles = options.overviewHistoryViewRoles ?? [];
       const requireHistoryViewName = (name: string): void => {
         if (!isWorkbenchOverviewHistoryViewName(name)) {
           throw new NovaError(
@@ -681,11 +708,47 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           );
         }
       };
+      const requireHistoryViewRole = (
+        ctx: WorkbenchHttpContext,
+        owner: string,
+        action: string,
+      ): void => {
+        if (historyViewRoles.length === 0) return;
+        if (hasAllowedRole(ctx.headers ?? {}, historyViewRoles)) return;
+        if (owner !== '' && owner === ctx.principal) return;
+        throw new NovaError(
+          'E_VIEW_FORBIDDEN',
+          `${action} requires one of the roles: ${historyViewRoles.join(', ')}`,
+        );
+      };
       host.add('GET', '/workbench/overview/history/views', (_params, ctx) => {
-        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        checkQueryKeys(ctx.url, new Set(['scope']));
+        const scope = parseWorkbenchOverviewHistoryViewScope(ctx.url.searchParams.get('scope'));
         return {
           status: 200,
-          results: readOverviewHistoryViews === undefined ? null : { views: readOverviewHistoryViews() },
+          results:
+            readOverviewHistoryViews === undefined
+              ? null
+              : {
+                  views: filterWorkbenchOverviewHistoryViews(
+                    readOverviewHistoryViews(),
+                    ctx.principal ?? '',
+                    scope,
+                  ),
+                },
+          applied: lsn(),
+        };
+      });
+      host.add('GET', '/workbench/overview/history/views/audit', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['limit', 'before']));
+        const query = parseWorkbenchOverviewHistoryViewAuditQuery({
+          limit: ctx.url.searchParams.get('limit'),
+          before: ctx.url.searchParams.get('before'),
+        });
+        return {
+          status: 200,
+          results:
+            readOverviewHistoryViewAudit === undefined ? null : readOverviewHistoryViewAudit(query),
           applied: lsn(),
         };
       });
@@ -699,9 +762,20 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         }
         const name = params.name!;
         requireHistoryViewName(name);
+        const save = parseWorkbenchOverviewHistoryViewSave(ctx.body);
+        const existing = readOverviewHistoryViews?.().find((view) => view.name === name);
+        const targetVisibility =
+          save.visibility ?? (existing === undefined ? 'shared' : existing.visibility);
+        if (targetVisibility === 'shared') {
+          requireHistoryViewRole(
+            ctx,
+            existing === undefined ? '' : existing.owner,
+            'saving shared overview history views',
+          );
+        }
         return {
           status: 200,
-          results: { view: saveOverviewHistoryView(name, ctx.body) },
+          results: { view: saveOverviewHistoryView(name, ctx.body, ctx.principal ?? '') },
           applied: lsn(),
         };
       });
@@ -715,7 +789,19 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         }
         const name = params.name!;
         requireHistoryViewName(name);
-        if (!removeOverviewHistoryView(name)) {
+        const existing = readOverviewHistoryViews?.().find((view) => view.name === name);
+        if (existing !== undefined) {
+          if (existing.visibility === 'private') {
+            if (existing.owner !== (ctx.principal ?? '')) {
+              throw new NovaError('E_VIEW_FORBIDDEN', `overview history view ${name} is private`, {
+                name,
+              });
+            }
+          } else {
+            requireHistoryViewRole(ctx, existing.owner, 'removing shared overview history views');
+          }
+        }
+        if (!removeOverviewHistoryView(name, ctx.principal ?? '')) {
           throw new NovaError('E_VIEW_NOT_FOUND', `overview history view ${name} does not exist`, {
             name,
           });

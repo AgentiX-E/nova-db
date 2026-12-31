@@ -1435,6 +1435,31 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     assert.match(savedViewText, /10 second bucket\(s\)/);
     assert.match(savedViewText, /p95/);
     assert.equal(await page.locator('#overview-history-view-name').inputValue(), '');
+    const savedViewCells = await page
+      .locator('#overview-history-view-rows tr')
+      .first()
+      .locator('td')
+      .allTextContents();
+    assert.equal(savedViewCells.length, 8);
+    assert.deepEqual(savedViewCells.slice(0, 3), ['Peak 95', 'shared', 'root@platform']);
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-view-audit-status');
+      return node !== null && (node.textContent ?? '') === 'View audit loaded: 1 of 1 event(s).';
+    });
+    const savedAuditCells = await page
+      .locator('#overview-history-view-audit-rows tr')
+      .first()
+      .locator('td')
+      .allTextContents();
+    assert.equal(savedAuditCells.length, 7);
+    assert.deepEqual(savedAuditCells.slice(2, 6), [
+      'view.saved',
+      'Peak 95',
+      'shared',
+      'root@platform',
+    ]);
 
     await page.selectOption('#overview-history-step', 'raw');
     await page.selectOption('#overview-history-aggregate', 'last');
@@ -1466,6 +1491,65 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
       await page.locator('#overview-history-view-rows tr').textContent(),
       'No saved views yet.',
     );
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-view-audit-status');
+      return node !== null && (node.textContent ?? '') === 'View audit loaded: 2 of 2 event(s).';
+    });
+
+    await page.selectOption('#overview-history-view-visibility', 'private');
+    await page.fill('#overview-history-view-name', 'Private peak');
+    await page.click('#overview-history-view-save');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-views-status');
+      return node !== null && (node.textContent ?? '') === 'Saved views loaded: 1 view(s).';
+    });
+    const privateCells = await page
+      .locator('#overview-history-view-rows tr')
+      .first()
+      .locator('td')
+      .allTextContents();
+    assert.deepEqual(privateCells.slice(0, 3), ['Private peak', 'private', 'root@platform']);
+    await page.selectOption('#overview-history-views-scope', 'shared');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-views-status');
+      return node !== null && (node.textContent ?? '') === 'Saved views loaded: 0 view(s).';
+    });
+    await page.selectOption('#overview-history-views-scope', 'mine');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-views-status');
+      return node !== null && (node.textContent ?? '') === 'Saved views loaded: 1 view(s).';
+    });
+    await page.selectOption('#overview-history-views-scope', 'all');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-view-rows tr td');
+      return node !== null && (node.textContent ?? '') === 'Private peak';
+    });
+    await page.click('#overview-history-view-rows button[data-history-view-action="delete"]');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-views-status');
+      return node !== null && (node.textContent ?? '') === 'Saved views loaded: 0 view(s).';
+    });
+    await page.selectOption('#overview-history-view-visibility', 'shared');
+    await page.click('#overview-history-view-audit-refresh');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-view-audit-status');
+      return node !== null && (node.textContent ?? '') === 'View audit loaded: 4 of 4 event(s).';
+    });
+    assert.equal(await page.locator('#overview-history-view-audit-rows tr').count(), 4);
     await page.selectOption('#overview-history-step', 'raw');
     await page.waitForFunction(() => {
       const node = (
