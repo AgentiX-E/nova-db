@@ -20,8 +20,15 @@
  * jitter offset derived from the delivery id and attempt number, so replicas
  * sharing one receiver spread their retry bursts without making schedules
  * unpredictable. Receivers with format `slack` receive a `{ text }` chat
- * message rendered once when the entry is created; every other receiver keeps
- * the canonical JSON payload.
+ * message rendered once when the entry is created; receivers with format
+ * `pagerduty` send Events API v2 payloads keyed by the receiver token as
+ * routing key (`trigger` with a payload for firing and mixed batches,
+ * `resolve` with the stable dedup key and no payload for resolved events) and
+ * never send an Authorization header; receivers with format `opsgenie` send
+ * Alerts API create payloads with an `Authorization: GenieKey <token>` header
+ * for firing and mixed deliveries and POST the close body to
+ * `<url>/<alias>/close?identifierType=alias` for resolved deliveries; every
+ * other receiver keeps the canonical JSON payload.
  *
  * Grouped targets buffer alerts per group key (receiver plus selected label
  * values): a new group waits `groupWaitMs`, later alerts wait at least
@@ -71,6 +78,10 @@ import {
   WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMATS,
   WORKBENCH_OVERVIEW_ALERT_SEVERITIES,
   buildWorkbenchOverviewAlertGroupBatch,
+  formatWorkbenchOverviewAlertOpsgenieBatch,
+  formatWorkbenchOverviewAlertOpsgenieNotification,
+  formatWorkbenchOverviewAlertPagerDutyBatch,
+  formatWorkbenchOverviewAlertPagerDutyNotification,
   formatWorkbenchOverviewAlertSlackBatch,
   formatWorkbenchOverviewAlertSlackNotification,
   isWorkbenchOverviewAlertGroupByLabel,
@@ -82,8 +93,12 @@ import {
   workbenchOverviewAlertGroupKey,
   workbenchOverviewAlertGroupLabels,
   workbenchOverviewAlertLabels,
+  workbenchOverviewAlertOpsgenieDeliveryUrl,
+  workbenchOverviewAlertOpsgenieGroupAlias,
+  workbenchOverviewAlertOpsgenieRuleAlias,
   workbenchOverviewAlertRetryDelayMs,
   type WorkbenchOverviewAlertDeliveryTarget,
+  type WorkbenchOverviewAlertGroupBatch,
   type WorkbenchOverviewAlertGroupByLabel,
   type WorkbenchOverviewAlertGroupingSettings,
   type WorkbenchOverviewAlertInhibition,
@@ -661,7 +676,9 @@ function parseReceiverFormat(
  * `format` and `repeatIntervalMs`) and rejects unknown keys, non-HTTP(S)
  * URLs with embedded credentials, empty or whitespace credentials, invalid
  * receiver names and out-of-range budgets with `ConfigError` naming `path`.
- * The returned receiver is frozen.
+ * Receivers with format `pagerduty` or `opsgenie` require a `token` (the
+ * PagerDuty routing key or the Opsgenie GenieKey). The returned receiver is
+ * frozen.
  */
 export function parseWorkbenchOverviewAlertReceiver(
   value: unknown,
@@ -682,10 +699,15 @@ export function parseWorkbenchOverviewAlertReceiver(
       `must be a lowercase name of at most ${MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVER_NAME_LENGTH} characters`,
     );
   }
+  const format = parseReceiverFormat(value['format'], `${path}.format`);
+  const token = parseCredential(value['token'], `${path}.token`);
+  if ((format === 'pagerduty' || format === 'opsgenie') && token === null) {
+    throw new ConfigError(`${path}.token`, `must be set for ${format} receivers`);
+  }
   return Object.freeze({
     name,
     url: parseNotifyUrl(value['url'], `${path}.url`),
-    token: parseCredential(value['token'], `${path}.token`),
+    token,
     secret: parseCredential(value['secret'], `${path}.secret`),
     timeoutMs: parseBoundedInteger(
       value['timeoutMs'],
@@ -715,7 +737,7 @@ export function parseWorkbenchOverviewAlertReceiver(
       0,
       MAX_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS,
     ),
-    format: parseReceiverFormat(value['format'], `${path}.format`),
+    format,
     repeatIntervalMs: parseBoundedInteger(
       value['repeatIntervalMs'],
       `${path}.repeatIntervalMs`,
@@ -1107,42 +1129,20 @@ export function parseWorkbenchOverviewAlertNotifyOptions(
       throw new ConfigError('overviewAlertNotify', `option ${key} is not supported`);
     }
   }
-  const receiver = Object.freeze({
-    name: DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER,
-    url: parseNotifyUrl(value['url'], 'overviewAlertNotify.url'),
-    token: parseCredential(value['token'], 'overviewAlertNotify.token'),
-    secret: parseCredential(value['secret'], 'overviewAlertNotify.secret'),
-    timeoutMs: parseBoundedInteger(
-      value['timeoutMs'],
-      'overviewAlertNotify.timeoutMs',
-      DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
-      MIN_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
-      MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
-    ),
-    maxAttempts: parseBoundedInteger(
-      value['maxAttempts'],
-      'overviewAlertNotify.maxAttempts',
-      DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
-      1,
-      MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
-    ),
-    baseDelayMs: parseBoundedInteger(
-      value['baseDelayMs'],
-      'overviewAlertNotify.baseDelayMs',
-      DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
-      MIN_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
-      MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
-    ),
-    retryJitterMs: parseBoundedInteger(
-      value['retryJitterMs'],
-      'overviewAlertNotify.retryJitterMs',
-      DEFAULT_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS,
-      0,
-      MAX_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS,
-    ),
-    format: parseReceiverFormat(value['format'], 'overviewAlertNotify.format'),
-    repeatIntervalMs: 0,
-  });
+  const receiver = parseWorkbenchOverviewAlertReceiver(
+    {
+      name: DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER,
+      url: value['url'],
+      token: value['token'],
+      secret: value['secret'],
+      timeoutMs: value['timeoutMs'],
+      maxAttempts: value['maxAttempts'],
+      baseDelayMs: value['baseDelayMs'],
+      retryJitterMs: value['retryJitterMs'],
+      format: value['format'],
+    },
+    'overviewAlertNotify',
+  );
   return Object.freeze({
     receivers: Object.freeze([receiver]),
     routes: Object.freeze([]),
@@ -1542,6 +1542,40 @@ interface DeliveryOutcome {
   readonly error: string | null;
 }
 
+function singleDeliveryBody(
+  deliveryId: string,
+  notification: WorkbenchOverviewAlertNotification,
+  receiver: WorkbenchOverviewAlertReceiver,
+): string {
+  if (receiver.format === 'pagerduty') {
+    return formatWorkbenchOverviewAlertPagerDutyNotification(notification, receiver.token!);
+  }
+  if (receiver.format === 'opsgenie') {
+    return formatWorkbenchOverviewAlertOpsgenieNotification(notification);
+  }
+  if (receiver.format === 'slack') {
+    return JSON.stringify({ text: formatWorkbenchOverviewAlertSlackNotification(notification) });
+  }
+  return JSON.stringify({ deliveryId, ...notification });
+}
+
+function batchDeliveryBody(
+  deliveryId: string,
+  batch: WorkbenchOverviewAlertGroupBatch,
+  receiver: WorkbenchOverviewAlertReceiver,
+): string {
+  if (receiver.format === 'pagerduty') {
+    return formatWorkbenchOverviewAlertPagerDutyBatch(batch, receiver.token!);
+  }
+  if (receiver.format === 'opsgenie') {
+    return formatWorkbenchOverviewAlertOpsgenieBatch(batch);
+  }
+  if (receiver.format === 'slack') {
+    return JSON.stringify({ text: formatWorkbenchOverviewAlertSlackBatch(batch) });
+  }
+  return JSON.stringify({ deliveryId, ...batch });
+}
+
 /** Durable, bounded outbox that delivers alert notifications over HTTP. */
 export class WorkbenchOverviewAlertOutbox {
   #receivers: ReadonlyMap<string, WorkbenchOverviewAlertReceiver>;
@@ -1623,10 +1657,7 @@ export class WorkbenchOverviewAlertOutbox {
   ): WorkbenchOverviewAlertDeliveryEntry {
     this.#sequence += 1;
     const deliveryId = `d${this.#sequence}`;
-    const body =
-      receiver.format === 'slack'
-        ? JSON.stringify({ text: formatWorkbenchOverviewAlertSlackNotification(notification) })
-        : JSON.stringify({ deliveryId, ...notification });
+    const body = singleDeliveryBody(deliveryId, notification, receiver);
     return Object.freeze({
       deliveryId,
       ruleId: notification.ruleId,
@@ -1663,10 +1694,7 @@ export class WorkbenchOverviewAlertOutbox {
       alerts,
       at,
     );
-    const body =
-      receiver.format === 'slack'
-        ? JSON.stringify({ text: formatWorkbenchOverviewAlertSlackBatch(batch) })
-        : JSON.stringify({ deliveryId, ...batch });
+    const body = batchDeliveryBody(deliveryId, batch, receiver);
     return Object.freeze({
       deliveryId,
       ruleId: null,
@@ -2094,15 +2122,28 @@ export class WorkbenchOverviewAlertOutbox {
       [WORKBENCH_OVERVIEW_ALERT_DELIVERY_HEADER]: entry.deliveryId,
       [WORKBENCH_OVERVIEW_ALERT_EVENT_HEADER]: entry.event,
     };
-    if (receiver.token !== null) {
-      headers['authorization'] = `Bearer ${receiver.token}`;
+    if (receiver.token !== null && receiver.format !== 'pagerduty') {
+      headers['authorization'] =
+        receiver.format === 'opsgenie'
+          ? `GenieKey ${receiver.token}`
+          : `Bearer ${receiver.token}`;
     }
     if (receiver.secret !== null) {
       headers[WORKBENCH_OVERVIEW_ALERT_SIGNATURE_HEADER] =
         `sha256=${createHmac('sha256', receiver.secret).update(entry.body).digest('hex')}`;
     }
+    const url =
+      receiver.format === 'opsgenie' && entry.event === 'resolved'
+        ? workbenchOverviewAlertOpsgenieDeliveryUrl(
+            receiver.url,
+            entry.ruleId !== null
+              ? workbenchOverviewAlertOpsgenieRuleAlias(entry.ruleId)
+              : workbenchOverviewAlertOpsgenieGroupAlias(entry.groupKey!),
+            true,
+          )
+        : receiver.url;
     try {
-      const response = await this.#fetch(receiver.url, {
+      const response = await this.#fetch(url, {
         method: 'POST',
         headers,
         body: entry.body,

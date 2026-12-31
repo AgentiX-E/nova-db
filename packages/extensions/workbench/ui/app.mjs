@@ -4488,11 +4488,18 @@ function renderReceivers(payload) {
     const rows = receivers.map((receiver) => {
       const row = document.createElement('tr');
       row.dataset.receiverName = receiver.name;
+      const authentication = receiver.authenticated
+        ? receiver.format === 'pagerduty'
+          ? 'Routing key'
+          : receiver.format === 'opsgenie'
+            ? 'GenieKey'
+            : 'Bearer token'
+        : 'None';
       const cells = [
         receiver.name,
         receiver.endpoint,
         receiver.format,
-        receiver.authenticated ? 'Bearer token' : 'None',
+        authentication,
         receiver.signed ? 'HMAC-SHA256' : 'None',
         `${receiver.timeoutMs} ms`,
         String(receiver.maxAttempts),

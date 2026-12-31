@@ -2047,6 +2047,10 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
       await page.locator('#overview-receiver-rows button[data-overview-receiver-remove="default"]').count(),
       1,
     );
+    assert.deepEqual(
+      await page.locator('#overview-receiver-format option').allTextContents(),
+      ['json', 'slack', 'pagerduty', 'opsgenie'],
+    );
     await page.fill('#overview-receiver-name', 'pager');
     await page.fill('#overview-receiver-url', webhookUrl);
     await page.selectOption('#overview-receiver-format', 'slack');
@@ -2068,6 +2072,32 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
     const receiversText = (await page.locator('.overview-alert-receivers').textContent()) ?? '';
     assert.equal(receiversText.includes('ui-bearer-token'), false);
     assert.equal(receiversText.includes('ui-hmac-secret'), false);
+    await page.fill('#overview-receiver-name', 'oncall');
+    await page.fill('#overview-receiver-url', webhookUrl);
+    await page.selectOption('#overview-receiver-format', 'pagerduty');
+    await page.fill('#overview-receiver-token', 'ui-routing-key');
+    await page.click('#overview-receiver-form button[type="submit"]');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receivers-status');
+      return node !== null && (node.textContent ?? '').includes('3 receiver(s)');
+    });
+    const oncallRow = (await page.locator('#overview-receiver-rows tr[data-receiver-name="oncall"]').textContent()) ?? '';
+    assert.match(oncallRow, /oncall/);
+    assert.match(oncallRow, /pagerduty/);
+    assert.match(oncallRow, /Routing key/);
+    assert.equal(
+      ((await page.locator('.overview-alert-receivers').textContent()) ?? '').includes('ui-routing-key'),
+      false,
+    );
+    await page.click('#overview-receiver-rows button[data-overview-receiver-remove="oncall"]');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receivers-status');
+      return node !== null && (node.textContent ?? '').includes('2 receiver(s)');
+    });
     await page.click('#overview-receiver-rows button[data-overview-receiver-remove="pager"]');
     await page.waitForFunction(() => {
       const node = (

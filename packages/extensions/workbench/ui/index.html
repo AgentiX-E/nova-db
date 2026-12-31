@@ -170,7 +170,7 @@
           </div>
           <div class="overview-alert-receivers" aria-labelledby="overview-alert-receivers-heading">
             <h4 id="overview-alert-receivers-heading">Alert receivers</h4>
-            <p class="lede">Configured notification receivers with secrets exposed only as authentication and signing flags. Endpoints omit credentials, query strings and fragments, and counts summarize the route tree, inhibitions and root grouping. Adding, replacing or removing a receiver takes effect for the next delivery and persists under the data directory; receivers still referenced by the static route tree cannot be removed.</p>
+            <p class="lede">Configured notification receivers with secrets exposed only as authentication and signing flags. Endpoints omit credentials, query strings and fragments, and counts summarize the route tree, inhibitions and root grouping. Formats are json, slack, pagerduty and opsgenie; pagerduty receivers use the token as routing key and opsgenie receivers use it as GenieKey. Adding, replacing or removing a receiver takes effect for the next delivery and persists under the data directory; receivers still referenced by the static route tree cannot be removed.</p>
             <button id="overview-receivers-refresh" type="button">Refresh alert receivers</button>
             <p id="overview-receivers-status" role="status" aria-live="polite" data-state="idle">Alert receivers not loaded.</p>
             <div id="overview-receivers-error" role="alert" hidden></div>
@@ -210,10 +210,12 @@
                 <select id="overview-receiver-format" name="format">
                   <option value="json">json</option>
                   <option value="slack">slack</option>
+                  <option value="pagerduty">pagerduty</option>
+                  <option value="opsgenie">opsgenie</option>
                 </select>
               </div>
               <div class="field">
-                <label for="overview-receiver-token">Bearer token (optional)</label>
+                <label for="overview-receiver-token">Token (optional; routing key for pagerduty, GenieKey for opsgenie)</label>
                 <input id="overview-receiver-token" name="token" type="password" autocomplete="off">
               </div>
               <div class="field">
