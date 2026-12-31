@@ -13198,6 +13198,82 @@ document faces over committed ontology records, with an `ontology` startup block
   lines 99.83 / statements 99.83 / functions 99.96 / branches 99.33 percent, lint 475 modules clean,
   layout gate 11 packages with zero deviations and docs gate OK.
 
+## D-N12z corrections (directory jitter, failure backoff and staleness; byte and target metrics; HTTP request histograms)
+
+- **Surface.** `packages/node/src/http/cluster-replication-peers.ts` adds
+  `MAX_CLUSTER_REPLICATION_DIRECTORY_BACKOFF_MS` (300000),
+  `DEFAULT_CLUSTER_REPLICATION_DIRECTORY_JITTER_RATIO` (0.2), the options
+  `jitterRatio`, `staleAfterMs`, `maxBackoffMs` and `random`, and the status
+  fields `stale`, `ageMs`, `consecutiveFailures` and `nextRefreshAt`.
+  `packages/node/src/http/cluster-replication.ts` adds `bytes` to
+  `ClusterReplicationLedgerStats`, exports `ClusterReplicationTargetStats` and
+  adds `targetStats()`. `packages/node/src/http/cluster-replication-metrics.ts`
+  adds `targets` to the snapshot and `stale`, `ageMs`, `consecutiveFailures`
+  to the directory section, plus the Prometheus series
+  `novadb_cluster_replication_records_bytes`,
+  `novadb_cluster_replication_target_records{target}`,
+  `novadb_cluster_replication_target_bytes{target}`,
+  `novadb_cluster_replication_directory_stale`,
+  `novadb_cluster_replication_directory_age_seconds` and
+  `novadb_cluster_replication_directory_consecutive_failures`.
+  `packages/node/src/http/request-metrics.ts` exports
+  `HTTP_REQUEST_DURATION_BUCKETS_SECONDS` (5 ms through 10 s),
+  `HttpRequestCount`, `HttpRequestDuration`, `HttpRequestMetricsSnapshot`,
+  `EMPTY_HTTP_REQUEST_METRICS`, `HttpRequestMetrics` and
+  `formatHttpRequestMetricsPrometheus`. `packages/node/src/http/router.ts`
+  returns the matched `route` template in `RouteMatch`.
+  `packages/node/src/http/metrics.ts` and `server.ts` add the always-present
+  `http` section between storage events and run progress and record every
+  handled request except `GET /metrics` itself (`static` for browser assets,
+  `no-match` for unmatched paths and method misses). Workbench appends
+  ` (stale)` and `; consecutive failures N` to the peer directory line.
+  `@agentix-e/nl2charts-{core,openui,spec}` move from `1.0.0` to `1.1.0` in the
+  Workbench manifest, lockfile and release-age exclusions.
+- **Scheduling semantics.** A background delay is the refresh interval when no
+  round has fully failed, otherwise `min(interval * 2^consecutiveFailures,
+  maxBackoffMs)`, scaled by `1 + jitterRatio * (2 * random() - 1)` and rounded
+  with a floor of 1 ms; `random() = 0.5` applies no jitter. Only a round in
+  which every configured seed failed advances `consecutiveFailures` (a
+  seedless directory never fails), and any successful seed resets it. Status
+  `ageMs` is `null` before the first refresh and never negative when the clock
+  moves backwards; `stale` is `true` when staleness tracking is configured and
+  the view is missing or older than `staleAfterMs` (`ageMs > staleAfterMs`).
+  `staleAfterMs` defaults to twice the refresh interval when a background
+  interval is configured and `null` otherwise; `nextRefreshAt` is the scheduled
+  instant or `null` when idle or disposed. Invalid options raise `ConfigError`
+  with `clusterReplicationSync.jitterRatio: must be a number between 0 and 1`,
+  `clusterReplicationSync.staleAfterMs: must be a positive integer or null` or
+  `clusterReplicationSync.maxBackoffMs: must be a positive integer`.
+- **Metrics semantics.** Retained bytes sum `size` over retained entries; the
+  per-target breakdown is frozen, sorted by target name and omitted from
+  Prometheus when the register is empty. The HTTP request section counts
+  requests by `method`, matched route template and `status` and records
+  durations into fixed cumulative buckets with `+Inf`, `_sum` rounded to 1e-6
+  seconds and `_count`. Labels escape backslashes, quotes and line breaks.
+  `GET /metrics` is excluded from observation so repeated scrapes return the
+  same document; JSON snapshots expose the same data under `http`.
+- **Tests.** `cluster-replication-peers.test.ts` adds 3 tests (option
+  validation; staleness and age with derived default and disposal; deterministic
+  jitter, capped exponential backoff, seedless and success resets). New
+  `request-metrics.test.ts` adds 3 tests (empty family headers, bucket
+  boundaries and ordering, label escaping and short bucket padding).
+  `cluster-replication-metrics.test.ts`, `metrics.test.ts`, `router.test.ts`
+  and `workbench-browser.test.ts` assert the new series, snapshot fields,
+  route template and Workbench failure suffix. `npm run verify` exits 0 with
+  2183 tests (2182 pass, 1 `psql` skip, 0 fail), 207/207 files at or above 95
+  percent on all four dimensions (160 at 100 percent), total lines 99.84,
+  statements 99.84, functions 99.96, branches 99.36, `lint: 496 modules clean`
+  and `layout-gate: 11 documented packages checked, 0 known deviations`.
+- **Honest remaining.** Request metrics live only in process memory and reset
+  on restart; there are no latency histograms for query engine stages, storage
+  flush or replication exchanges, no byte counters for synced payloads, no
+  exemplars or OpenMetrics negotiation, no per-tenant label (to bound
+  cardinality) and no retention window by time. Directory backoff is per
+  directory rather than per seed, jitter is symmetric rather than full jitter,
+  and the directory state is still ephemeral (discovered peers are never
+  contacted or approved automatically). The unified `/metrics` document is
+  read-only and unauthenticated beyond the existing request handling.
+
 ## D-N12y corrections (expired replication cursors and unified Prometheus scrape endpoint)
 
 - **Surface.** `packages/node/src/errors.ts` adds
