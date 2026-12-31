@@ -13263,7 +13263,7 @@ document faces over committed ontology records, with an `ontology` startup block
   single `400` reset and repeated rejection; `404` legacy fallback, mid-page `404` failure and
   failing export; malformed response matrix, stale revisions, epoch churn and page budget
   exhaustion; persisted cursor/epoch validation matrix). `cluster-replication-peers.test.ts`
-  adds 7 tests (empty view; multi-seed merge, `via` union and first/last seen; failing-seed
+  adds 8 tests (empty view; multi-seed merge, `via` union and first/last seen; failing-seed
   retention, history reset and rejection shapes; cross-seed sorting; malformed listing matrix;
   real HTTP gating across three nodes; real discovery and failure retention).
   `workbench-browser.test.ts` updates the replication sync assertions for the cursor and peer
