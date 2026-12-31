@@ -15712,6 +15712,63 @@ document faces over committed ontology records, with an `ontology` startup block
   cross-node or cluster-scoped alerting. No new npm dependency, no linking and
   no API key was introduced; product code contains no evaluation logic.
 
+## D-N13l corrections (overview history aggregation and interactive chart)
+
+- **Aggregation model.** `packages/extensions/workbench/src/overview.ts`
+  exports `WORKBENCH_OVERVIEW_HISTORY_AGGREGATES` (`last`, `avg`, `min`, `max`)
+  and `WorkbenchOverviewHistoryAggregate`. `summarizeWorkbenchOverviewHistory`
+  accepts `aggregate` (default `last`), validates it with a `RangeError`, echoes
+  it on `query.aggregate`, and folds bucket gauges (`requests`, `queries`,
+  `rows`, `errors`, `pendingApprovals`) as the last value, the average rounded
+  to two decimals, the minimum or the maximum across samples in the bucket.
+  Deltas remain summed increments and `samples` counts folded samples; when
+  `step` is absent the aggregate is echoed but gauges stay per sample.
+- **Chart helpers.** `packages/extensions/workbench/src/overview-chart.ts`
+  exports `clampWorkbenchOverviewChartRatio`, `workbenchOverviewHistoryChartIndex`
+  (nearest index; `-1` for non-positive/non-integer counts, `0` for one point),
+  `brushWorkbenchOverviewHistory` (ordered inclusive indices and timestamps,
+  reversed drags normalized, `null` for fewer than two points, identical
+  indices or duplicate timestamps) and `workbenchOverviewHistoryBucketWindow`
+  (inclusive bucket bounds for drill-down, `null` for invalid steps).
+- **Gateway and storage.** `GET /workbench/overview/history` accepts the closed
+  query key `aggregate`; invalid values answer 422 `E_VIEW_BAD_INPUT`, and
+  `WorkbenchOverviewHistoryStore.query` forwards `aggregate ?? 'last'`. The
+  response uses `aggregate: 'last'` by default so existing clients keep their
+  shape apart from the additive field.
+- **Page.** The Workbench page adds a Bucket statistic selector
+  (`#overview-history-aggregate`), a Reset zoom button
+  (`#overview-history-reset-zoom`), a live point inspector
+  (`#overview-history-inspector`) and interactive SVG elements: crosshair,
+  tooltip and brush overlay. Hovering shows the nearest point; dragging across
+  the chart selects a span and reloads the server with `since`/`until`;
+  clicking an aggregated point requests the raw samples for that bucket and
+  appends `Drilled into bucket.` to the status; Reset zoom clears the window
+  and drill-down. Single-point charts render a point marker and keep click
+  drill-down working.
+- **Tests and verification.** `overview-chart.test.ts` adds 4 tests;
+  `overview.test.ts` covers avg/min/max aggregation, raw passthrough, invalid
+  aggregate `RangeError` and gateway 422; `workbench-overview-history.test.ts`
+  covers HTTP `aggregate=avg` and invalid rejection; the Chromium/axe overview
+  suite covers hover crosshair/tooltip/inspector, statistic selection, brush
+  zoom with server reload, reset and bucket drill-down. `npm run verify` exits
+  0 with **2281** tests (2280 pass, one `psql` skip, zero fail), **222/222**
+  files at or above 95 percent on all four dimensions (**175** at 100 percent;
+  `overview-chart.ts`, `overview.ts`, `gateway.ts` and
+  `workbench-overview-history.ts` at 100/100/100/100, `server.ts` at
+  99.31/99.31/100/97.91), total lines 99.85 percent, statements 99.85 percent,
+  functions 99.96 percent, branches 99.36 percent, `lint: 527 modules clean`,
+  `layout-gate: 11 documented packages checked, 0 known deviations` and
+  `release-gate: 11 packages checked, 0 violations, total tarball 1613426
+  bytes`.
+- **Honest remaining.** History remains node-local (no cross-node merged
+  history or cluster scatter), buckets expose only last/avg/min/max (no
+  percentile, rate, stddev or histogram functions), charts have no keyboard
+  point stepping, wheel/pinch zoom, legend toggles, annotations, saved views
+  or image export, and the page still cannot persist alert rules as chart
+  overlays. No new npm dependency, no linking, no API key and no evaluation
+  logic were introduced.
+
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
