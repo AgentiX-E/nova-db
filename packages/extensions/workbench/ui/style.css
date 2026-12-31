@@ -770,3 +770,29 @@ th[data-column] {
   color: #9a6700;
   font-weight: 600;
 }
+
+
+.overview-alert-silences,
+.overview-alert-deliveries {
+  margin-top: 20px;
+}
+
+.overview-alerts tr[data-delivery-state="delivered"] td[data-delivery-cell="state"] {
+  color: #1a7f37;
+  font-weight: 600;
+}
+
+.overview-alerts tr[data-delivery-state="dead"] td[data-delivery-cell="state"] {
+  color: #b42318;
+  font-weight: 600;
+}
+
+.overview-alerts tr[data-delivery-state="pending"] td[data-delivery-cell="state"] {
+  color: #9a6700;
+  font-weight: 600;
+}
+
+.overview-alerts tr[data-delivery-state="suppressed"] td[data-delivery-cell="state"] {
+  color: #57606a;
+  font-weight: 600;
+}

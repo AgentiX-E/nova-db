@@ -117,7 +117,10 @@ export interface WorkbenchOverviewAlertReport {
   readonly firing: number;
   readonly pending: number;
   readonly alerts: readonly WorkbenchOverviewAlertEvaluation[];
+  /** Retained transition log newest last, capped at the history limit. */
   readonly history: readonly WorkbenchOverviewAlertTransition[];
+  /** Transitions produced by this evaluation only; empty for stateless calls. */
+  readonly transitions: readonly WorkbenchOverviewAlertTransition[];
 }
 
 const RULE_KEYS: ReadonlySet<string> = new Set([
@@ -161,6 +164,11 @@ function isValidRuleId(value: unknown): value is string {
     value.length <= MAX_WORKBENCH_OVERVIEW_ALERT_ID_LENGTH &&
     ALERT_ID_PATTERN.test(value)
   );
+}
+
+/** Whether a value is a well-formed overview alert rule identifier. */
+export function isWorkbenchOverviewAlertId(value: unknown): value is string {
+  return isValidRuleId(value);
 }
 
 function parseRule(value: unknown, index: number): WorkbenchOverviewAlertRule {
@@ -433,6 +441,7 @@ export function evaluateWorkbenchOverviewAlerts(
     pending: pendingCount,
     alerts: Object.freeze(alerts),
     history: Object.freeze([]),
+    transitions: Object.freeze([]),
   });
 }
 
@@ -509,6 +518,7 @@ export class WorkbenchOverviewAlertTracker {
     let firing = 0;
     let pending = 0;
     const alerts: WorkbenchOverviewAlertEvaluation[] = [];
+    const transitions: WorkbenchOverviewAlertTransition[] = [];
     for (const rule of rules) {
       const value = metricValue(overview, rule.metric);
       const observed = compare(value, rule.comparator, rule.threshold);
@@ -523,7 +533,7 @@ export class WorkbenchOverviewAlertTracker {
       let since: number | null;
       if (!observed) {
         if (existing !== undefined) {
-          this.#record(rule, existing.state, 'inactive', value, now);
+          this.#record(rule, existing.state, 'inactive', value, now, transitions);
           this.#states.delete(rule.id);
         }
         state = 'inactive';
@@ -533,7 +543,7 @@ export class WorkbenchOverviewAlertTracker {
         since = existing.since;
       } else if (existing !== undefined) {
         if (now - existing.since >= rule.for) {
-          this.#record(rule, 'pending', 'firing', value, now);
+          this.#record(rule, 'pending', 'firing', value, now, transitions);
           this.#states.set(rule.id, { state: 'firing', since: now, condition });
           state = 'firing';
           since = now;
@@ -542,12 +552,12 @@ export class WorkbenchOverviewAlertTracker {
           since = existing.since;
         }
       } else if (rule.for === 0) {
-        this.#record(rule, 'inactive', 'firing', value, now);
+        this.#record(rule, 'inactive', 'firing', value, now, transitions);
         this.#states.set(rule.id, { state: 'firing', since: now, condition });
         state = 'firing';
         since = now;
       } else {
-        this.#record(rule, 'inactive', 'pending', value, now);
+        this.#record(rule, 'inactive', 'pending', value, now, transitions);
         this.#states.set(rule.id, { state: 'pending', since: now, condition });
         state = 'pending';
         since = now;
@@ -576,6 +586,7 @@ export class WorkbenchOverviewAlertTracker {
       pending,
       alerts: Object.freeze(alerts),
       history: Object.freeze([...this.#history]),
+      transitions: Object.freeze(transitions),
     });
   }
 
@@ -585,17 +596,18 @@ export class WorkbenchOverviewAlertTracker {
     to: WorkbenchOverviewAlertState,
     value: number,
     at: number,
+    transitions: WorkbenchOverviewAlertTransition[],
   ): void {
-    this.#history.push(
-      Object.freeze({
-        at,
-        ruleId: rule.id,
-        from,
-        to,
-        value,
-        severity: rule.severity,
-      }),
-    );
+    const transition = Object.freeze({
+      at,
+      ruleId: rule.id,
+      from,
+      to,
+      value,
+      severity: rule.severity,
+    });
+    this.#history.push(transition);
+    transitions.push(transition);
     if (this.#history.length > MAX_WORKBENCH_OVERVIEW_ALERT_HISTORY) {
       this.#history.shift();
     }

@@ -26,6 +26,11 @@ import {
   type WorkbenchOverviewAlertReport,
   type WorkbenchOverviewAlertRule,
 } from './overview-alerts.ts';
+import {
+  isWorkbenchOverviewAlertSilenceId,
+  parseWorkbenchOverviewAlertSilence,
+  type WorkbenchOverviewAlertSilence,
+} from './overview-alert-notifications.ts';
 import { WorkbenchService, type WorkbenchActionExecutionRequest } from './service.ts';
 import { WORKBENCH_STATE_FILENAME } from './state.ts';
 import { EXTENSION_REPLAY_STORE_FILENAME, ExtensionReplayStore } from './replay-store.ts';
@@ -236,6 +241,74 @@ export interface WorkbenchGatewayOptions {
    * directly; otherwise the gateway falls back to a stateless evaluation.
    */
   readonly evaluateOverviewAlerts?: () => WorkbenchOverviewAlertReport | null;
+  /**
+   * Optional host reader for active overview alert silences. Without it
+   * `GET /workbench/overview/alerts/silences` answers `null`.
+   */
+  readonly overviewAlertSilences?: (now: number) => readonly WorkbenchOverviewAlertSilence[];
+  /**
+   * Optional host writer appending one silence; without it
+   * `POST /workbench/overview/alerts/silences` answers 422 `E_VIEW_BAD_INPUT`.
+   */
+  readonly addOverviewAlertSilence?: (
+    silence: WorkbenchOverviewAlertSilence,
+    now: number,
+  ) => readonly WorkbenchOverviewAlertSilence[];
+  /**
+   * Optional host remover deleting one silence; without it
+   * `DELETE /workbench/overview/alerts/silences/:silenceId` answers 422.
+   */
+  readonly removeOverviewAlertSilence?: (silenceId: string, now: number) => boolean;
+  /**
+   * Optional host reader for the outbound alert delivery ledger. Without it
+   * `GET /workbench/overview/alerts/outbox` answers `null`.
+   */
+  readonly overviewAlertDeliveries?: (
+    state: WorkbenchOverviewAlertOutboxFilter,
+  ) => WorkbenchOverviewAlertOutboxView | null;
+  /**
+   * Optional host replay of one dead delivery; without it
+   * `POST /workbench/overview/alerts/outbox/:deliveryId/replay` answers 422.
+   */
+  readonly replayOverviewAlertDelivery?: (
+    deliveryId: string,
+  ) => WorkbenchOverviewAlertDeliveryView | null;
+}
+
+/** Listing filters accepted by the alert delivery ledger route. */
+export type WorkbenchOverviewAlertOutboxFilter =
+  | 'all'
+  | 'pending'
+  | 'delivered'
+  | 'dead'
+  | 'suppressed';
+
+/** One alert delivery entry as exposed by the Workbench route. */
+export interface WorkbenchOverviewAlertDeliveryView {
+  readonly deliveryId: string;
+  readonly ruleId: string;
+  readonly event: string;
+  readonly state: string;
+  readonly attempts: number;
+  readonly maxAttempts: number;
+  readonly body: string;
+  readonly createdAt: number;
+  readonly nextAttemptAt: number | null;
+  readonly lastAttemptAt: number | null;
+  readonly lastStatus: number | null;
+  readonly lastError: string | null;
+  readonly deliveredAt: number | null;
+}
+
+/** Delivery ledger page returned by the Workbench route. */
+export interface WorkbenchOverviewAlertOutboxView {
+  readonly entries: readonly WorkbenchOverviewAlertDeliveryView[];
+  readonly counts: {
+    readonly pending: number;
+    readonly delivered: number;
+    readonly dead: number;
+    readonly suppressed: number;
+  };
 }
 
 export interface WorkbenchGateway {
@@ -246,6 +319,15 @@ export interface WorkbenchGateway {
 }
 
 const NO_QUERY_KEYS: ReadonlySet<string> = new Set();
+
+const OVERVIEW_ALERT_OUTBOX_FILTERS: ReadonlySet<string> = new Set([
+  'all',
+  'pending',
+  'delivered',
+  'dead',
+  'suppressed',
+]);
+const OVERVIEW_ALERT_DELIVERY_ID_PATTERN = /^d[1-9][0-9]{0,9}$/;
 
 const EXTENSION_LIFECYCLE_ACTION_PATH = new RegExp(
   `^/workbench/extensions/slots/[^/]+/(?:${WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS.join('|')})$`,
@@ -461,6 +543,112 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         saveOverviewAlertRules(rules);
         return { status: 200, results: { rules, count: rules.length }, applied: lsn() };
       });
+
+      const readOverviewAlertSilences = options.overviewAlertSilences;
+      host.add('GET', '/workbench/overview/alerts/silences', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        const silences =
+          readOverviewAlertSilences === undefined
+            ? null
+            : readOverviewAlertSilences(Date.now());
+        return {
+          status: 200,
+          results: silences === null ? null : { silences, count: silences.length },
+          applied: lsn(),
+        };
+      });
+      host.add('POST', '/workbench/overview/alerts/silences', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        const addSilence = options.addOverviewAlertSilence;
+        if (addSilence === undefined) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'overview alert silences are not writable on this node',
+          );
+        }
+        const now = Date.now();
+        const silence = parseWorkbenchOverviewAlertSilence(ctx.body, now);
+        const silences = addSilence(silence, now);
+        return {
+          status: 201,
+          results: { silence, silences, count: silences.length },
+          applied: lsn(),
+        };
+      });
+      host.add('DELETE', '/workbench/overview/alerts/silences/:silenceId', (params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        const removeSilence = options.removeOverviewAlertSilence;
+        if (removeSilence === undefined) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'overview alert silences are not writable on this node',
+          );
+        }
+        const silenceId = params.silenceId!;
+        if (!isWorkbenchOverviewAlertSilenceId(silenceId)) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'silenceId must be a valid silence identifier',
+          );
+        }
+        if (!removeSilence(silenceId, Date.now())) {
+          throw new NovaError('E_VIEW_NOT_FOUND', `silence ${silenceId} is not configured`, {
+            silenceId,
+          });
+        }
+        return { status: 200, results: { removed: true, silenceId }, applied: lsn() };
+      });
+      const readOverviewAlertDeliveries = options.overviewAlertDeliveries;
+      host.add('GET', '/workbench/overview/alerts/outbox', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['state']));
+        const rawState = ctx.url.searchParams.get('state');
+        let state: WorkbenchOverviewAlertOutboxFilter = 'all';
+        if (rawState !== null) {
+          if (!OVERVIEW_ALERT_OUTBOX_FILTERS.has(rawState)) {
+            throw new NovaError(
+              'E_VIEW_BAD_INPUT',
+              `state must be one of ${[...OVERVIEW_ALERT_OUTBOX_FILTERS].join(', ')}`,
+            );
+          }
+          state = rawState as WorkbenchOverviewAlertOutboxFilter;
+        }
+        return {
+          status: 200,
+          results:
+            readOverviewAlertDeliveries === undefined
+              ? null
+              : readOverviewAlertDeliveries(state),
+          applied: lsn(),
+        };
+      });
+      host.add(
+        'POST',
+        '/workbench/overview/alerts/outbox/:deliveryId/replay',
+        (params, ctx) => {
+          checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+          const replayDelivery = options.replayOverviewAlertDelivery;
+          if (replayDelivery === undefined) {
+            throw new NovaError(
+              'E_VIEW_BAD_INPUT',
+              'overview alert notifications are not configured on this node',
+            );
+          }
+          const deliveryId = params.deliveryId!;
+          if (!OVERVIEW_ALERT_DELIVERY_ID_PATTERN.test(deliveryId)) {
+            throw new NovaError(
+              'E_VIEW_BAD_INPUT',
+              'deliveryId must be a valid alert delivery identifier',
+            );
+          }
+          const entry = replayDelivery(deliveryId);
+          if (entry === null) {
+            throw new NovaError('E_VIEW_NOT_FOUND', `alert delivery ${deliveryId} does not exist`, {
+              deliveryId,
+            });
+          }
+          return { status: 200, results: { entry }, applied: lsn() };
+        },
+      );
 
       const readExtensionObservation = (): WorkbenchExtensionObservation | null =>
         options.extensionObservation === undefined ? null : options.extensionObservation();

@@ -159,6 +159,74 @@
               <tbody id="overview-alert-history-rows"></tbody>
             </table>
           </div>
+          <div class="overview-alert-silences" aria-labelledby="overview-alert-silences-heading">
+            <h4 id="overview-alert-silences-heading">Alert silences</h4>
+            <p class="lede">Silence notifications for one rule or every rule during a bounded window. Firing and resolved events inside a silence are recorded as suppressed deliveries and are never sent.</p>
+            <button id="overview-silences-refresh" type="button">Refresh alert silences</button>
+            <p id="overview-silences-status" role="status" aria-live="polite" data-state="idle">Alert silences not loaded.</p>
+            <div id="overview-silences-error" role="alert" hidden></div>
+            <form id="overview-silence-form" class="extensions-action-form" aria-labelledby="overview-silence-form-heading" novalidate>
+              <h4 id="overview-silence-form-heading">Add alert silence</h4>
+              <div class="field">
+                <label for="overview-silence-id">Silence ID</label>
+                <input id="overview-silence-id" name="id" type="text" value="maintenance" required>
+              </div>
+              <div class="field">
+                <label for="overview-silence-rule">Rule (empty silences every rule)</label>
+                <input id="overview-silence-rule" name="ruleId" type="text" placeholder="all rules">
+              </div>
+              <div class="field">
+                <label for="overview-silence-duration">Duration (ms)</label>
+                <input id="overview-silence-duration" name="durationMs" type="number" min="1" max="2592000000" step="1" value="60000" required>
+              </div>
+              <div class="field">
+                <label for="overview-silence-reason">Reason</label>
+                <input id="overview-silence-reason" name="reason" type="text" value="planned maintenance">
+              </div>
+              <button type="submit">Add alert silence</button>
+            </form>
+            <div class="table-scroll" tabindex="0">
+              <table>
+                <caption>Active alert silences</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Silence</th>
+                    <th scope="col">Rule</th>
+                    <th scope="col">Starts at</th>
+                    <th scope="col">Ends at</th>
+                    <th scope="col">Reason</th>
+                    <th scope="col">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="overview-silence-rows"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="overview-alert-deliveries" aria-labelledby="overview-alert-deliveries-heading">
+            <h4 id="overview-alert-deliveries-heading">Alert notifications</h4>
+            <p class="lede">Firing and resolved alerts are delivered to the configured webhook with retries, dead-letter replay and optional signing. Deliveries are listed newest first.</p>
+            <button id="overview-deliveries-refresh" type="button">Refresh alert deliveries</button>
+            <p id="overview-deliveries-status" role="status" aria-live="polite" data-state="idle">Alert deliveries not loaded.</p>
+            <div id="overview-deliveries-error" role="alert" hidden></div>
+            <div class="table-scroll" tabindex="0">
+              <table>
+                <caption>Alert deliveries</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Delivery</th>
+                    <th scope="col">Rule</th>
+                    <th scope="col">Event</th>
+                    <th scope="col">State</th>
+                    <th scope="col">Attempts</th>
+                    <th scope="col">Last status</th>
+                    <th scope="col">Last error</th>
+                    <th scope="col">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="overview-delivery-rows"></tbody>
+              </table>
+            </div>
+          </div>
         </div>
         <div class="overview-cluster" aria-labelledby="overview-cluster-heading">
           <h3 id="overview-cluster-heading">Cluster overview</h3>

@@ -296,6 +296,16 @@ import {
   WorkbenchOverviewAlertStateStore,
 } from './workbench-overview-alert-state.ts';
 import {
+  WORKBENCH_OVERVIEW_ALERT_SILENCES_FILE,
+  WorkbenchOverviewAlertSilenceStore,
+} from './workbench-overview-alert-silences.ts';
+import {
+  WORKBENCH_OVERVIEW_ALERT_OUTBOX_FILE,
+  WorkbenchOverviewAlertOutbox,
+  parseWorkbenchOverviewAlertNotifyOptions,
+  type WorkbenchOverviewAlertNotifyOptions,
+} from './workbench-overview-alert-outbox.ts';
+import {
   CLUSTER_REPLICATION_METRICS_QUERY_KEYS,
   collectClusterReplicationMetrics,
   formatClusterReplicationMetricsPrometheus,
@@ -366,7 +376,9 @@ import {
 } from './storage-fleet-replication.ts';
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
+  buildWorkbenchOverviewAlertNotification,
   createWorkbenchGateway,
+  isWorkbenchOverviewAlertSilenced,
   summarizeWorkbenchOverview,
   WorkbenchOverviewAlertTracker,
   type WorkbenchAssetLoader,
@@ -1357,6 +1369,14 @@ export interface NovaServerOptions {
    * persist under `dataDir`.
    */
   readonly snapshotApprovals?: SnapshotApprovalsOptions;
+  /**
+   * Optional outbound webhook receiving Workbench overview alert
+   * notifications. When set, every transition into `firing` or back to
+   * `inactive` is queued in `dataDir/workbench-overview-alert-outbox.json`
+   * and delivered with bounded retries, exponential backoff, dead-letter
+   * replay and optional bearer token or HMAC-SHA256 signing.
+   */
+  readonly overviewAlertNotify?: WorkbenchOverviewAlertNotifyOptions;
   /** Optional tuning for the monitor metrics-index snapshot store. */
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
@@ -3475,6 +3495,20 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const overviewAlertStateStore = new WorkbenchOverviewAlertStateStore({
     filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_STATE_FILE),
   });
+  const overviewAlertSilences = new WorkbenchOverviewAlertSilenceStore({
+    filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_SILENCES_FILE),
+  });
+  const overviewAlertNotifyEndpoint =
+    options.overviewAlertNotify === undefined
+      ? null
+      : parseWorkbenchOverviewAlertNotifyOptions(options.overviewAlertNotify);
+  const overviewAlertOutbox =
+    overviewAlertNotifyEndpoint === null
+      ? null
+      : new WorkbenchOverviewAlertOutbox({
+          endpoint: overviewAlertNotifyEndpoint,
+          filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_OUTBOX_FILE),
+        });
   const recordOverviewRead = (): GlobalMetricsSnapshot => {
     const snapshot = collectMetricsSnapshot();
     overviewHistory.record(summarizeWorkbenchOverview(snapshot));
@@ -3488,12 +3522,27 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     overviewAlertStateStore.save(overviewAlertTracker.exportState());
   };
   const evaluateOverviewAlerts = () => {
+    const now = Date.now();
+    const rules = overviewAlertStore.list();
     const report = overviewAlertTracker.evaluate(
-      overviewAlertStore.list(),
+      rules,
       summarizeWorkbenchOverview(recordOverviewRead()),
-      Date.now(),
+      now,
     );
     persistOverviewAlertState();
+    if (overviewAlertOutbox !== null) {
+      const silences = overviewAlertSilences.list(now);
+      const ruleById = new Map(rules.map((rule) => [rule.id, rule]));
+      for (const transition of report.transitions) {
+        const rule = ruleById.get(transition.ruleId)!;
+        const notification = buildWorkbenchOverviewAlertNotification(rule, transition);
+        if (notification === null) continue;
+        overviewAlertOutbox.enqueue(notification, {
+          silenced: isWorkbenchOverviewAlertSilenced(silences, transition.ruleId, transition.at),
+        });
+      }
+      void overviewAlertOutbox.flush();
+    }
     return report;
   };
   let overviewSampler: WorkbenchOverviewSampler | null = null;
@@ -3515,6 +3564,21 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           overview: recordOverviewRead,
           overviewHistory: (query) => overviewHistory.query(query),
           evaluateOverviewAlerts,
+          overviewAlertSilences: (now) => overviewAlertSilences.list(now),
+          addOverviewAlertSilence: (silence, now) => overviewAlertSilences.add(silence, now),
+          removeOverviewAlertSilence: (silenceId, now) =>
+            overviewAlertSilences.remove(silenceId, now),
+          overviewAlertDeliveries: (state) => {
+            if (overviewAlertOutbox === null) return null;
+            void overviewAlertOutbox.flush();
+            return { entries: overviewAlertOutbox.list(state), counts: overviewAlertOutbox.counts() };
+          },
+          replayOverviewAlertDelivery: (deliveryId) => {
+            if (overviewAlertOutbox === null) return null;
+            const entry = overviewAlertOutbox.replay(deliveryId);
+            if (entry !== null) void overviewAlertOutbox.flush();
+            return entry;
+          },
           saveOverviewAlertRules: (rules) => {
             overviewAlertStore.replace(rules);
             overviewAlertTracker.reconcile(rules);

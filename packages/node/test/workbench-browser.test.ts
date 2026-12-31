@@ -1428,6 +1428,60 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
       return node !== null && (node.textContent ?? '').includes('0 of 0 rule');
     });
     assert.equal(await page.locator('#overview-alert-rows tr').count(), 0);
+
+    await page.click('#overview-silences-refresh');
+    await page.waitForSelector('#overview-silences-status[data-state="ready"]');
+    assert.equal(
+      await page.locator('#overview-silences-status').textContent(),
+      'Alert silences loaded: 0 active.',
+    );
+    assert.equal(
+      await page.locator('#overview-silence-rows tr').textContent(),
+      'No alert silences scheduled.',
+    );
+    await page.fill('#overview-silence-id', 'window-one');
+    await page.fill('#overview-silence-rule', 'slow-errors');
+    await page.fill('#overview-silence-duration', '60000');
+    await page.fill('#overview-silence-reason', 'ui window');
+    await page.click('#overview-silence-form button[type="submit"]');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-silences-status');
+      return node !== null && (node.textContent ?? '').includes('1 active');
+    });
+    assert.equal(await page.locator('#overview-silence-rows tr').count(), 1);
+    const silenceRow = (await page.locator('#overview-silence-rows tr').textContent()) ?? '';
+    assert.match(silenceRow, /window-one/);
+    assert.match(silenceRow, /slow-errors/);
+    assert.match(silenceRow, /ui window/);
+    assert.equal(
+      await page.locator('#overview-silence-rows button[data-overview-silence-remove="window-one"]').count(),
+      1,
+    );
+    await page.click('#overview-silence-rows button[data-overview-silence-remove="window-one"]');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-silences-status');
+      return node !== null && (node.textContent ?? '').includes('0 active');
+    });
+    assert.equal(
+      await page.locator('#overview-silence-rows tr').textContent(),
+      'No alert silences scheduled.',
+    );
+
+    await page.click('#overview-deliveries-refresh');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-deliveries-status');
+      return node !== null && (node.textContent ?? '').includes('not configured');
+    });
+    assert.equal(
+      await page.locator('#overview-deliveries-status').textContent(),
+      'Alert notifications are not configured on this node.',
+    );
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {

@@ -37,6 +37,19 @@ const overviewAlertThresholdEl = document.querySelector('#overview-alert-thresho
 const overviewAlertForEl = document.querySelector('#overview-alert-for');
 const overviewAlertSeverityEl = document.querySelector('#overview-alert-severity');
 const overviewAlertHistoryRowsEl = document.querySelector('#overview-alert-history-rows');
+const overviewSilencesRefreshEl = document.querySelector('#overview-silences-refresh');
+const overviewSilencesStatusEl = document.querySelector('#overview-silences-status');
+const overviewSilencesErrorEl = document.querySelector('#overview-silences-error');
+const overviewSilenceFormEl = document.querySelector('#overview-silence-form');
+const overviewSilenceIdEl = document.querySelector('#overview-silence-id');
+const overviewSilenceRuleEl = document.querySelector('#overview-silence-rule');
+const overviewSilenceDurationEl = document.querySelector('#overview-silence-duration');
+const overviewSilenceReasonEl = document.querySelector('#overview-silence-reason');
+const overviewSilenceRowsEl = document.querySelector('#overview-silence-rows');
+const overviewDeliveriesRefreshEl = document.querySelector('#overview-deliveries-refresh');
+const overviewDeliveriesStatusEl = document.querySelector('#overview-deliveries-status');
+const overviewDeliveriesErrorEl = document.querySelector('#overview-deliveries-error');
+const overviewDeliveryRowsEl = document.querySelector('#overview-delivery-rows');
 const storageRefreshEl = document.querySelector('#storage-refresh');
 const storageStatusEl = document.querySelector('#storage-status');
 const storageErrorEl = document.querySelector('#storage-error');
@@ -4253,6 +4266,232 @@ function removeAlertRule(event) {
   void saveAlerts(remaining);
 }
 
+function renderSilences(payload) {
+  if (payload === null || typeof payload !== 'object') {
+    overviewSilenceRowsEl.replaceChildren();
+    overviewSilencesStatusEl.dataset.state = 'idle';
+    overviewSilencesStatusEl.textContent = 'Alert silences are not available on this node.';
+    return;
+  }
+  const silences = Array.isArray(payload.silences) ? payload.silences : [];
+  if (silences.length === 0) {
+    const emptyRow = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 6;
+    cell.textContent = 'No alert silences scheduled.';
+    emptyRow.append(cell);
+    overviewSilenceRowsEl.replaceChildren(emptyRow);
+  } else {
+    const rows = silences.map((silence) => {
+      const row = document.createElement('tr');
+      row.dataset.silenceId = silence.id;
+      const cells = [
+        silence.id,
+        silence.ruleId === null ? 'All rules' : silence.ruleId,
+        new Date(silence.startsAt).toISOString(),
+        new Date(silence.endsAt).toISOString(),
+        silence.reason,
+      ];
+      for (const text of cells) {
+        const cell = document.createElement('td');
+        cell.textContent = text;
+        row.append(cell);
+      }
+      const action = document.createElement('td');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = 'Remove';
+      button.dataset.overviewSilenceRemove = silence.id;
+      button.setAttribute('aria-label', `Remove alert silence ${silence.id}`);
+      action.append(button);
+      row.append(action);
+      return row;
+    });
+    overviewSilenceRowsEl.replaceChildren(...rows);
+  }
+  overviewSilencesStatusEl.dataset.state = 'ready';
+  overviewSilencesStatusEl.textContent = `Alert silences loaded: ${silences.length} active.`;
+}
+
+async function loadSilences() {
+  overviewSilencesErrorEl.hidden = true;
+  overviewSilencesErrorEl.textContent = '';
+  overviewSilencesStatusEl.dataset.state = 'loading';
+  overviewSilencesStatusEl.textContent = 'Loading alert silences...';
+  try {
+    const response = await fetch('/workbench/overview/alerts/silences', {
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview alert silences request failed');
+    renderSilences(body.results ?? null);
+  } catch (error) {
+    overviewSilenceRowsEl.replaceChildren();
+    overviewSilencesStatusEl.dataset.state = 'error';
+    overviewSilencesStatusEl.textContent = 'Alert silences could not be loaded.';
+    overviewSilencesErrorEl.hidden = false;
+    overviewSilencesErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function addSilence(event) {
+  event.preventDefault();
+  overviewSilencesErrorEl.hidden = true;
+  overviewSilencesErrorEl.textContent = '';
+  overviewSilencesStatusEl.dataset.state = 'saving';
+  overviewSilencesStatusEl.textContent = 'Creating alert silence...';
+  try {
+    const durationText = overviewSilenceDurationEl.value.trim();
+    const startsAt = Date.now();
+    const endsAt = startsAt + Number(durationText);
+    const ruleText = overviewSilenceRuleEl.value.trim();
+    const response = await fetch('/workbench/overview/alerts/silences', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({
+        id: overviewSilenceIdEl.value.trim(),
+        ruleId: ruleText === '' ? null : ruleText,
+        startsAt,
+        endsAt,
+        reason: overviewSilenceReasonEl.value,
+      }),
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview alert silence creation failed');
+    await loadSilences();
+  } catch (error) {
+    overviewSilencesStatusEl.dataset.state = 'error';
+    overviewSilencesStatusEl.textContent = 'Alert silence could not be created.';
+    overviewSilencesErrorEl.hidden = false;
+    overviewSilencesErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function removeSilence(event) {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const silenceId = target.dataset.overviewSilenceRemove;
+  if (silenceId === undefined) return;
+  overviewSilencesErrorEl.hidden = true;
+  overviewSilencesErrorEl.textContent = '';
+  overviewSilencesStatusEl.dataset.state = 'saving';
+  overviewSilencesStatusEl.textContent = 'Removing alert silence...';
+  try {
+    const response = await fetch(
+      `/workbench/overview/alerts/silences/${encodeURIComponent(silenceId)}`,
+      { method: 'DELETE', headers: { accept: 'application/json' } },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview alert silence removal failed');
+    await loadSilences();
+  } catch (error) {
+    overviewSilencesStatusEl.dataset.state = 'error';
+    overviewSilencesStatusEl.textContent = 'Alert silence could not be removed.';
+    overviewSilencesErrorEl.hidden = false;
+    overviewSilencesErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+function renderDeliveries(payload) {
+  if (payload === null || typeof payload !== 'object') {
+    overviewDeliveryRowsEl.replaceChildren();
+    overviewDeliveriesStatusEl.dataset.state = 'idle';
+    overviewDeliveriesStatusEl.textContent = 'Alert notifications are not configured on this node.';
+    return;
+  }
+  const entries = Array.isArray(payload.entries) ? [...payload.entries].reverse() : [];
+  const counts = payload.counts !== null && typeof payload.counts === 'object' ? payload.counts : {};
+  if (entries.length === 0) {
+    const emptyRow = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 8;
+    cell.textContent = 'No alert deliveries recorded yet.';
+    emptyRow.append(cell);
+    overviewDeliveryRowsEl.replaceChildren(emptyRow);
+  } else {
+    const rows = entries.map((entry) => {
+      const row = document.createElement('tr');
+      row.dataset.deliveryId = entry.deliveryId;
+      row.dataset.deliveryState = entry.state;
+      const cells = [
+        entry.deliveryId,
+        entry.ruleId,
+        entry.event,
+        entry.state,
+        `${entry.attempts}/${entry.maxAttempts}`,
+        entry.lastStatus === null ? '-' : String(entry.lastStatus),
+        entry.lastError === null ? '-' : entry.lastError,
+      ];
+      for (let index = 0; index < cells.length; index += 1) {
+        const cell = document.createElement('td');
+        cell.textContent = cells[index];
+        if (index === 3) cell.dataset.deliveryCell = 'state';
+        row.append(cell);
+      }
+      const action = document.createElement('td');
+      if (entry.state === 'dead') {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = 'Replay';
+        button.dataset.overviewDeliveryReplay = entry.deliveryId;
+        button.setAttribute('aria-label', `Replay alert delivery ${entry.deliveryId}`);
+        action.append(button);
+      }
+      row.append(action);
+      return row;
+    });
+    overviewDeliveryRowsEl.replaceChildren(...rows);
+  }
+  overviewDeliveriesStatusEl.dataset.state = 'ready';
+  overviewDeliveriesStatusEl.textContent = `Alert deliveries: ${counts.pending ?? 0} pending, ${counts.delivered ?? 0} delivered, ${counts.dead ?? 0} dead, ${counts.suppressed ?? 0} suppressed.`;
+}
+
+async function loadDeliveries() {
+  overviewDeliveriesErrorEl.hidden = true;
+  overviewDeliveriesErrorEl.textContent = '';
+  overviewDeliveriesStatusEl.dataset.state = 'loading';
+  overviewDeliveriesStatusEl.textContent = 'Loading alert deliveries...';
+  try {
+    const response = await fetch('/workbench/overview/alerts/outbox', {
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview alert deliveries request failed');
+    renderDeliveries(body.results ?? null);
+  } catch (error) {
+    overviewDeliveryRowsEl.replaceChildren();
+    overviewDeliveriesStatusEl.dataset.state = 'error';
+    overviewDeliveriesStatusEl.textContent = 'Alert deliveries could not be loaded.';
+    overviewDeliveriesErrorEl.hidden = false;
+    overviewDeliveriesErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function replayDelivery(event) {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const deliveryId = target.dataset.overviewDeliveryReplay;
+  if (deliveryId === undefined) return;
+  overviewDeliveriesErrorEl.hidden = true;
+  overviewDeliveriesErrorEl.textContent = '';
+  overviewDeliveriesStatusEl.dataset.state = 'saving';
+  overviewDeliveriesStatusEl.textContent = 'Replaying alert delivery...';
+  try {
+    const response = await fetch(
+      `/workbench/overview/alerts/outbox/${encodeURIComponent(deliveryId)}/replay`,
+      { method: 'POST', headers: { accept: 'application/json' } },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview alert replay failed');
+    await loadDeliveries();
+  } catch (error) {
+    overviewDeliveriesStatusEl.dataset.state = 'error';
+    overviewDeliveriesStatusEl.textContent = 'Alert delivery could not be replayed.';
+    overviewDeliveriesErrorEl.hidden = false;
+    overviewDeliveriesErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
 async function loadClusterOverview() {
   overviewClusterErrorEl.hidden = true;
   overviewClusterErrorEl.textContent = '';
@@ -4360,6 +4599,15 @@ overviewAlertsRefreshEl.addEventListener('click', () => {
 });
 overviewAlertFormEl.addEventListener('submit', addAlertRule);
 overviewAlertRowsEl.addEventListener('click', removeAlertRule);
+overviewSilencesRefreshEl.addEventListener('click', () => {
+  void loadSilences();
+});
+overviewSilenceFormEl.addEventListener('submit', addSilence);
+overviewSilenceRowsEl.addEventListener('click', removeSilence);
+overviewDeliveriesRefreshEl.addEventListener('click', () => {
+  void loadDeliveries();
+});
+overviewDeliveryRowsEl.addEventListener('click', replayDelivery);
 for (const control of [
   overviewClusterFilterEl,
   overviewClusterSortEl,
@@ -5508,6 +5756,8 @@ loadManifest()
 renderStorageActivity();
 void loadOverview();
 void loadOverviewAlerts();
+void loadSilences();
+void loadDeliveries();
 void loadStorage();
 void loadStorageActivityMetrics();
 void loadExtensions();

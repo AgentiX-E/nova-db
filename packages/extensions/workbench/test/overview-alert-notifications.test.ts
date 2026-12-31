@@ -1,0 +1,511 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import type { WorkbenchConfig } from '@agentix-e/novadb-specs';
+import {
+  MAX_WORKBENCH_OVERVIEW_ALERT_SILENCES,
+  MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_WINDOW_MS,
+  NovaError,
+  WorkbenchOverviewAlertTracker,
+  buildWorkbenchOverviewAlertNotification,
+  createWorkbenchGateway,
+  evaluateWorkbenchOverviewAlerts,
+  isWorkbenchOverviewAlertSilenceActive,
+  isWorkbenchOverviewAlertSilenced,
+  isWorkbenchOverviewAlertSilenceId,
+  parseWorkbenchOverviewAlertRules,
+  parseWorkbenchOverviewAlertSilence,
+  parseWorkbenchOverviewAlertSilences,
+  parseWorkbenchOverviewAlertTrackerSnapshot,
+  summarizeWorkbenchOverview,
+  type WorkbenchGatewayHost,
+  type WorkbenchHttpContext,
+  type WorkbenchHttpReply,
+  type WorkbenchOverviewAlertSilence,
+  type WorkbenchOverviewAlertTransition,
+  type WorkbenchOverviewMetrics,
+} from '../src/index.ts';
+
+function workbenchConfig(): WorkbenchConfig {
+  return {
+    link: { maxHops: 4, channels: [] },
+    transports: { offered: [], accept: [], require: [], mode: 'strict' },
+    audit: { enabled: true },
+    persistence: { enabled: false },
+    overview: { sampleIntervalMs: 0, maxSamples: 120, persistence: false },
+    copy: { availableLocales: ['en'], defaultLocale: 'en', fallbackLocale: null, catalogs: {} },
+    supportedMajors: [1],
+    allowThirdPartyRenderers: false,
+    rendererDefaultPriority: 100,
+    actionForwarding: false,
+  };
+}
+
+function overviewWithErrorCount(error: number) {
+  const metrics: WorkbenchOverviewMetrics = {
+    replication: null,
+    storageEvents: { activeStreams: 0, openedStreams: 0, droppedFrames: 0 },
+    http: { requests: [] },
+    queries: { requests: [{ outcome: 'error', count: error }], rows: [] },
+    extensions: null,
+    runProgress: null,
+  };
+  return summarizeWorkbenchOverview(metrics);
+}
+
+function isBadInput(error: unknown): boolean {
+  return error instanceof NovaError && error.code === 'E_VIEW_BAD_INPUT' && error.status === 422;
+}
+
+function silenceInput(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: 'maintenance',
+    ruleId: 'errors',
+    startsAt: 1000,
+    endsAt: 2000,
+    reason: 'planned window',
+    ...overrides,
+  };
+}
+
+function storedSilence(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { ...silenceInput(), createdAt: 900, ...overrides };
+}
+
+test('parseWorkbenchOverviewAlertSilence validates and freezes one creation body', () => {
+  const parsed = parseWorkbenchOverviewAlertSilence(silenceInput(), 777);
+  assert.equal(Object.isFrozen(parsed), true);
+  assert.deepEqual(parsed, {
+    id: 'maintenance',
+    ruleId: 'errors',
+    startsAt: 1000,
+    endsAt: 2000,
+    reason: 'planned window',
+    createdAt: 777,
+  });
+
+  const allRules = parseWorkbenchOverviewAlertSilence(
+    { id: 'all', ruleId: null, startsAt: 0, endsAt: MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_WINDOW_MS },
+    5,
+  );
+  assert.equal(allRules.ruleId, null);
+  assert.equal(allRules.reason, '');
+  assert.equal(allRules.createdAt, 5);
+
+  const rejected: unknown[] = [
+    null,
+    'silence',
+    [],
+    silenceInput({ extra: 1 }),
+    { id: 'missing-rule', startsAt: 1, endsAt: 2 },
+    silenceInput({ id: '' }),
+    silenceInput({ id: 'BAD' }),
+    silenceInput({ id: 'a'.repeat(65) }),
+    silenceInput({ ruleId: 'BAD RULE' }),
+    silenceInput({ ruleId: 5 }),
+    silenceInput({ startsAt: -1 }),
+    silenceInput({ startsAt: 1.5 }),
+    silenceInput({ startsAt: '1' }),
+    silenceInput({ endsAt: 1000 }),
+    silenceInput({ endsAt: 999 }),
+    silenceInput({ endsAt: 1000 + MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_WINDOW_MS + 1 }),
+    silenceInput({ endsAt: '2000' }),
+    silenceInput({ reason: 5 }),
+    silenceInput({ reason: 'x'.repeat(201) }),
+    silenceInput({ reason: 'line\nbreak' }),
+  ];
+  for (const document of rejected) {
+    assert.throws(
+      () => parseWorkbenchOverviewAlertSilence(document, 1),
+      (error: unknown) => isBadInput(error),
+      JSON.stringify(document),
+    );
+  }
+
+  assert.equal(isWorkbenchOverviewAlertSilenceId('maintenance'), true);
+  assert.equal(isWorkbenchOverviewAlertSilenceId('a.b_c-1'), true);
+  assert.equal(isWorkbenchOverviewAlertSilenceId('BAD'), false);
+  assert.equal(isWorkbenchOverviewAlertSilenceId(''), false);
+  assert.equal(isWorkbenchOverviewAlertSilenceId('a'.repeat(65)), false);
+  assert.equal(isWorkbenchOverviewAlertSilenceId(5), false);
+});
+
+test('parseWorkbenchOverviewAlertSilences validates a stored document', () => {
+  const empty = parseWorkbenchOverviewAlertSilences({ silences: [] });
+  assert.equal(Object.isFrozen(empty), true);
+  assert.deepEqual(empty, []);
+
+  const parsed = parseWorkbenchOverviewAlertSilences({
+    silences: [storedSilence(), storedSilence({ id: 'all', ruleId: null })],
+  });
+  assert.equal(Object.isFrozen(parsed), true);
+  assert.equal(Object.isFrozen(parsed[0]), true);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0]?.createdAt, 900);
+  assert.equal(parsed[1]?.ruleId, null);
+
+  const tooMany = Array.from({ length: MAX_WORKBENCH_OVERVIEW_ALERT_SILENCES + 1 }, (_, index) => ({
+    ...storedSilence(),
+    id: `s${index}`,
+  }));
+  const rejected: unknown[] = [
+    null,
+    [],
+    { silences: [], extra: true },
+    { silences: 'none' },
+    { silences: tooMany },
+    { silences: [null] },
+    { silences: [{ ...storedSilence(), extra: true }] },
+    { silences: [{ ...storedSilence(), createdAt: undefined }] },
+    { silences: [storedSilence({ createdAt: -1 })] },
+    { silences: [storedSilence({ createdAt: 1.5 })] },
+    { silences: [storedSilence({ createdAt: '1' })] },
+    { silences: [storedSilence(), storedSilence()] },
+    { silences: [storedSilence({ endsAt: 1 })] },
+    { silences: [storedSilence({ reason: 'x'.repeat(201) })] },
+  ];
+  for (const document of rejected) {
+    assert.throws(
+      () => parseWorkbenchOverviewAlertSilences(document),
+      (error: unknown) => isBadInput(error),
+      JSON.stringify(document),
+    );
+  }
+});
+
+test('silence activity and matching honor inclusive starts, exclusive ends and rule scoping', () => {
+  const silences = parseWorkbenchOverviewAlertSilences({
+    silences: [
+      storedSilence({ id: 'specific', ruleId: 'errors' }),
+      storedSilence({ id: 'global', ruleId: null, startsAt: 5000, endsAt: 6000 }),
+    ],
+  });
+  const specific = silences[0]!;
+  assert.equal(isWorkbenchOverviewAlertSilenceActive(specific, 999), false);
+  assert.equal(isWorkbenchOverviewAlertSilenceActive(specific, 1000), true);
+  assert.equal(isWorkbenchOverviewAlertSilenceActive(specific, 1999), true);
+  assert.equal(isWorkbenchOverviewAlertSilenceActive(specific, 2000), false);
+
+  assert.equal(isWorkbenchOverviewAlertSilenced(silences, 'errors', 1500), true);
+  assert.equal(isWorkbenchOverviewAlertSilenced(silences, 'other', 1500), false);
+  assert.equal(isWorkbenchOverviewAlertSilenced(silences, 'other', 5500), true);
+  assert.equal(isWorkbenchOverviewAlertSilenced(silences, 'errors', 6500), false);
+  assert.equal(isWorkbenchOverviewAlertSilenced([], 'errors', 1500), false);
+});
+
+test('buildWorkbenchOverviewAlertNotification maps only firing and resolution transitions', () => {
+  const rule = { id: 'errors', metric: 'queries.errors', comparator: 'gt', threshold: 5 } as const;
+  const base: WorkbenchOverviewAlertTransition = {
+    at: 100,
+    ruleId: 'errors',
+    from: 'inactive',
+    to: 'firing',
+    value: 6,
+    severity: 'critical',
+  };
+  const firing = buildWorkbenchOverviewAlertNotification(rule, base);
+  assert.deepEqual(firing, {
+    event: 'firing',
+    ruleId: 'errors',
+    metric: 'queries.errors',
+    comparator: 'gt',
+    threshold: 5,
+    severity: 'critical',
+    value: 6,
+    at: 100,
+    firing: true,
+  });
+  assert.equal(Object.isFrozen(firing), true);
+
+  const firedFromPending = buildWorkbenchOverviewAlertNotification(rule, {
+    ...base,
+    from: 'pending',
+    to: 'firing',
+    severity: 'warning',
+  });
+  assert.equal(firedFromPending?.event, 'firing');
+  assert.equal(firedFromPending?.severity, 'warning');
+
+  const resolved = buildWorkbenchOverviewAlertNotification(rule, {
+    ...base,
+    from: 'firing',
+    to: 'inactive',
+    value: 0,
+  });
+  assert.equal(resolved?.event, 'resolved');
+  assert.equal(resolved?.firing, false);
+  assert.equal(resolved?.value, 0);
+
+  const nonEvents: WorkbenchOverviewAlertTransition[] = [
+    { ...base, from: 'inactive', to: 'pending' },
+    { ...base, from: 'pending', to: 'inactive' },
+    { ...base, from: 'firing', to: 'firing' },
+    { ...base, from: 'firing', to: 'pending' },
+  ];
+  for (const transition of nonEvents) {
+    assert.equal(buildWorkbenchOverviewAlertNotification(rule, transition), null, JSON.stringify(transition));
+  }
+  assert.equal(
+    buildWorkbenchOverviewAlertNotification(rule, { ...base, ruleId: 'other' }),
+    null,
+  );
+});
+
+test('tracker reports only transitions produced by the current evaluation', () => {
+  const rules = parseWorkbenchOverviewAlertRules({
+    rules: [{ id: 'errors', metric: 'queries.errors', comparator: 'gt', threshold: 3 }],
+  });
+  const on = overviewWithErrorCount(4);
+  const off = overviewWithErrorCount(0);
+  const stateless = evaluateWorkbenchOverviewAlerts(rules, on, 50);
+  assert.deepEqual(stateless.transitions, []);
+  assert.equal(Object.isFrozen(stateless.transitions), true);
+
+  const tracker = new WorkbenchOverviewAlertTracker();
+  const first = tracker.evaluate(rules, on, 100);
+  assert.equal(first.transitions.length, 1);
+  assert.deepEqual(first.transitions[0], {
+    at: 100,
+    ruleId: 'errors',
+    from: 'inactive',
+    to: 'firing',
+    value: 4,
+    severity: 'warning',
+  });
+  assert.equal(Object.isFrozen(first.transitions), true);
+  assert.equal(first.history.length, 1);
+
+  const steady = tracker.evaluate(rules, on, 200);
+  assert.deepEqual(steady.transitions, []);
+  assert.equal(steady.history.length, 1);
+
+  const resolved = tracker.evaluate(rules, off, 300);
+  assert.deepEqual(
+    resolved.transitions.map((transition) => [transition.from, transition.to]),
+    [['firing', 'inactive']],
+  );
+  assert.equal(resolved.history.length, 2);
+
+  const restored = new WorkbenchOverviewAlertTracker(
+    parseWorkbenchOverviewAlertTrackerSnapshot(tracker.exportState()),
+  );
+  const restoredEvaluation = restored.evaluate(rules, on, 400);
+  assert.equal(restoredEvaluation.transitions.length, 1);
+  assert.equal(restoredEvaluation.history.length, 3);
+});
+
+async function callRoute(
+  options: Record<string, unknown>,
+  method: string,
+  url: string,
+  body?: unknown,
+): Promise<WorkbenchHttpReply> {
+  const routes = new Map<
+    string,
+    (
+      params: Record<string, string>,
+      ctx: WorkbenchHttpContext,
+    ) => WorkbenchHttpReply | Promise<WorkbenchHttpReply>
+  >();
+  const assets = new Map<string, () => unknown>();
+  const host: WorkbenchGatewayHost = {
+    add(methodPattern, pattern, handler) {
+      routes.set(`${methodPattern} ${pattern}`, handler);
+    },
+    addStaticAsset(pathname, load) {
+      assets.set(pathname, load);
+    },
+    engine: {
+      execute: () => {
+        throw new Error('engine is not used by alert routes');
+      },
+    } as unknown as WorkbenchGatewayHost['engine'],
+    lsn: () => 7,
+  };
+  const gateway = createWorkbenchGateway({
+    workbench: workbenchConfig(),
+    dataDir: '/tmp/novadb-alert-notification-test',
+    ...options,
+  } as Parameters<typeof createWorkbenchGateway>[0]);
+  gateway.register(host);
+  const parsed = new URL(url);
+  const pathname = parsed.pathname;
+  for (const [key, handler] of routes) {
+    const [routeMethod, pattern = ''] = key.split(' ');
+    if (routeMethod !== method) continue;
+    const patternParts = pattern.split('/');
+    const pathParts = pathname.split('/');
+    if (patternParts.length !== pathParts.length) continue;
+    const params: Record<string, string> = {};
+    let matched = true;
+    for (let index = 0; index < patternParts.length; index += 1) {
+      const segment = patternParts[index]!;
+      const actual = pathParts[index]!;
+      if (segment.startsWith(':')) params[segment.slice(1)] = actual;
+      else if (segment !== actual) {
+        matched = false;
+        break;
+      }
+    }
+    if (!matched) continue;
+    return await handler(params, { url: parsed, body } as never);
+  }
+  throw new Error(`route ${method} ${pathname} not found`);
+}
+
+test('silence routes report unavailable sources and validate input', async () => {
+  const empty = await callRoute({}, 'GET', 'http://localhost/workbench/overview/alerts/silences');
+  assert.deepEqual(empty, { status: 200, results: null, applied: 7 });
+
+  await assert.rejects(
+    callRoute({}, 'GET', 'http://localhost/workbench/overview/alerts/silences?limit=1'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+  );
+  await assert.rejects(
+    callRoute({}, 'POST', 'http://localhost/workbench/overview/alerts/silences', silenceInput()),
+    (error: unknown) => isBadInput(error),
+  );
+  await assert.rejects(
+    callRoute({}, 'DELETE', 'http://localhost/workbench/overview/alerts/silences/maintenance'),
+    (error: unknown) => isBadInput(error),
+  );
+
+  const silences: WorkbenchOverviewAlertSilence[] = [];
+  const options = {
+    overviewAlertSilences: () => silences,
+    addOverviewAlertSilence: (silence: WorkbenchOverviewAlertSilence) => {
+      silences.push(silence);
+      return silences;
+    },
+    removeOverviewAlertSilence: (silenceId: string) => {
+      const index = silences.findIndex((entry) => entry.id === silenceId);
+      if (index === -1) return false;
+      silences.splice(index, 1);
+      return true;
+    },
+  };
+
+  const created = await callRoute(
+    options,
+    'POST',
+    'http://localhost/workbench/overview/alerts/silences',
+    silenceInput(),
+  );
+  assert.equal(created.status, 201);
+  assert.deepEqual(created.results, {
+    silence: {
+      id: 'maintenance',
+      ruleId: 'errors',
+      startsAt: 1000,
+      endsAt: 2000,
+      reason: 'planned window',
+      createdAt: (created.results as { silence: { createdAt: number } }).silence.createdAt,
+    },
+    silences,
+    count: 1,
+  });
+
+  await assert.rejects(
+    callRoute(options, 'POST', 'http://localhost/workbench/overview/alerts/silences', {
+      ...silenceInput(),
+      extra: true,
+    }),
+    (error: unknown) => isBadInput(error),
+  );
+
+  const listed = await callRoute(options, 'GET', 'http://localhost/workbench/overview/alerts/silences');
+  assert.equal(listed.status, 200);
+  assert.equal((listed.results as { count: number }).count, 1);
+
+  const removed = await callRoute(
+    options,
+    'DELETE',
+    'http://localhost/workbench/overview/alerts/silences/maintenance',
+  );
+  assert.deepEqual(removed, {
+    status: 200,
+    results: { removed: true, silenceId: 'maintenance' },
+    applied: 7,
+  });
+  await assert.rejects(
+    callRoute(options, 'DELETE', 'http://localhost/workbench/overview/alerts/silences/maintenance'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_VIEW_NOT_FOUND' && error.status === 404,
+  );
+  await assert.rejects(
+    callRoute(options, 'DELETE', 'http://localhost/workbench/overview/alerts/silences/BAD'),
+    (error: unknown) => isBadInput(error),
+  );
+});
+
+test('outbox routes filter states, replay dead deliveries and validate identifiers', async () => {
+  const empty = await callRoute({}, 'GET', 'http://localhost/workbench/overview/alerts/outbox');
+  assert.deepEqual(empty, { status: 200, results: null, applied: 7 });
+
+  const sample = {
+    entries: [],
+    counts: { pending: 0, delivered: 0, dead: 0, suppressed: 0 },
+  };
+  const seen: string[] = [];
+  const options = {
+    overviewAlertDeliveries: (state: string) => {
+      seen.push(state);
+      return sample;
+    },
+    replayOverviewAlertDelivery: (deliveryId: string) =>
+      deliveryId === 'd2'
+        ? {
+            deliveryId,
+            ruleId: 'errors',
+            event: 'firing',
+            state: 'pending',
+            attempts: 0,
+            maxAttempts: 2,
+            body: '{}',
+            createdAt: 1,
+            nextAttemptAt: 2,
+            lastAttemptAt: null,
+            lastStatus: null,
+            lastError: null,
+            deliveredAt: null,
+          }
+        : null,
+  };
+
+  const listed = await callRoute(options, 'GET', 'http://localhost/workbench/overview/alerts/outbox');
+  assert.deepEqual(listed, { status: 200, results: sample, applied: 7 });
+  const filtered = await callRoute(
+    options,
+    'GET',
+    'http://localhost/workbench/overview/alerts/outbox?state=dead',
+  );
+  assert.deepEqual(filtered, { status: 200, results: sample, applied: 7 });
+  assert.deepEqual(seen, ['all', 'dead']);
+
+  await assert.rejects(
+    callRoute(options, 'GET', 'http://localhost/workbench/overview/alerts/outbox?state=lost'),
+    (error: unknown) => isBadInput(error),
+  );
+  await assert.rejects(
+    callRoute(options, 'GET', 'http://localhost/workbench/overview/alerts/outbox?limit=1'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+  );
+
+  await assert.rejects(
+    callRoute({}, 'POST', 'http://localhost/workbench/overview/alerts/outbox/d1/replay'),
+    (error: unknown) => isBadInput(error),
+  );
+  await assert.rejects(
+    callRoute(options, 'POST', 'http://localhost/workbench/overview/alerts/outbox/bad/replay'),
+    (error: unknown) => isBadInput(error),
+  );
+  await assert.rejects(
+    callRoute(options, 'POST', 'http://localhost/workbench/overview/alerts/outbox/d1/replay'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_VIEW_NOT_FOUND',
+  );
+  const replayed = await callRoute(
+    options,
+    'POST',
+    'http://localhost/workbench/overview/alerts/outbox/d2/replay',
+  );
+  assert.equal(replayed.status, 200);
+  assert.equal((replayed.results as { entry: { state: string } }).entry.state, 'pending');
+});
