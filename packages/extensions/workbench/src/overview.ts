@@ -455,6 +455,18 @@ export const MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS = 1;
 /** Maximum aggregation bucket width accepted by the history route. */
 export const MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS = 86_400_000;
 
+/** Statistics supported for gauge fields inside one aggregated history bucket. */
+export const WORKBENCH_OVERVIEW_HISTORY_AGGREGATES = Object.freeze([
+  'last',
+  'avg',
+  'min',
+  'max',
+] as const);
+
+/** Gauge statistic selected by `aggregate` for aggregated history buckets. */
+export type WorkbenchOverviewHistoryAggregate =
+  (typeof WORKBENCH_OVERVIEW_HISTORY_AGGREGATES)[number];
+
 /** One timestamped overview observation retained by the host history store. */
 export interface WorkbenchOverviewSample {
   readonly at: number;
@@ -468,6 +480,8 @@ export interface WorkbenchOverviewHistoryQuery {
   readonly until?: number | null;
   /** Optional bucket width in milliseconds used to aggregate points. */
   readonly step?: number | null;
+  /** Gauge statistic inside each bucket; defaults to `last`. */
+  readonly aggregate?: WorkbenchOverviewHistoryAggregate;
 }
 
 /** One point of the bounded overview history series. */
@@ -503,6 +517,7 @@ export interface WorkbenchOverviewHistory {
     readonly since: number | null;
     readonly until: number | null;
     readonly step: number | null;
+    readonly aggregate: WorkbenchOverviewHistoryAggregate;
   };
   readonly points: readonly WorkbenchOverviewHistoryPoint[];
 }
@@ -519,27 +534,56 @@ function delta(current: number, previous: number | null): number {
   return current >= previous ? current - previous : 0;
 }
 
+const OVERVIEW_HISTORY_GAUGES = [
+  'requests',
+  'queries',
+  'rows',
+  'errors',
+  'pendingApprovals',
+] as const;
+
+type OverviewHistoryGauge = (typeof OVERVIEW_HISTORY_GAUGES)[number];
+
 interface OverviewHistoryBucket {
   last: WorkbenchOverviewHistoryPoint;
   samples: number;
-  requests: number;
-  queries: number;
-  rows: number;
+  deltaRequests: number;
+  deltaQueries: number;
+  deltaRows: number;
+  sum: Record<OverviewHistoryGauge, number>;
+  min: Record<OverviewHistoryGauge, number>;
+  max: Record<OverviewHistoryGauge, number>;
 }
 
-function finishBucket(bucket: OverviewHistoryBucket): WorkbenchOverviewHistoryPoint {
+function bucketGauge(
+  bucket: OverviewHistoryBucket,
+  aggregate: WorkbenchOverviewHistoryAggregate,
+  gauge: OverviewHistoryGauge,
+): number {
+  if (aggregate === 'avg') {
+    return Math.round((bucket.sum[gauge] / bucket.samples) * 100) / 100;
+  }
+  if (aggregate === 'min') return bucket.min[gauge];
+  if (aggregate === 'max') return bucket.max[gauge];
+  return bucket.last[gauge];
+}
+
+function finishBucket(
+  bucket: OverviewHistoryBucket,
+  aggregate: WorkbenchOverviewHistoryAggregate,
+): WorkbenchOverviewHistoryPoint {
   return Object.freeze({
     at: bucket.last.at,
     samples: bucket.samples,
-    requests: bucket.last.requests,
-    queries: bucket.last.queries,
-    rows: bucket.last.rows,
-    errors: bucket.last.errors,
-    pendingApprovals: bucket.last.pendingApprovals,
+    requests: bucketGauge(bucket, aggregate, 'requests'),
+    queries: bucketGauge(bucket, aggregate, 'queries'),
+    rows: bucketGauge(bucket, aggregate, 'rows'),
+    errors: bucketGauge(bucket, aggregate, 'errors'),
+    pendingApprovals: bucketGauge(bucket, aggregate, 'pendingApprovals'),
     deltas: Object.freeze({
-      requests: bucket.requests,
-      queries: bucket.queries,
-      rows: bucket.rows,
+      requests: bucket.deltaRequests,
+      queries: bucket.deltaQueries,
+      rows: bucket.deltaRows,
     }),
   });
 }
@@ -547,6 +591,7 @@ function finishBucket(bucket: OverviewHistoryBucket): WorkbenchOverviewHistoryPo
 function aggregateOverviewHistoryPoints(
   points: readonly WorkbenchOverviewHistoryPoint[],
   step: number,
+  aggregate: WorkbenchOverviewHistoryAggregate,
 ): WorkbenchOverviewHistoryPoint[] {
   const aggregated: WorkbenchOverviewHistoryPoint[] = [];
   let bucketKey: number | null = null;
@@ -554,24 +599,40 @@ function aggregateOverviewHistoryPoints(
   for (const point of points) {
     const key = Math.floor(point.at / step);
     if (bucket === null || key !== bucketKey) {
-      if (bucket !== null) aggregated.push(finishBucket(bucket));
+      if (bucket !== null) aggregated.push(finishBucket(bucket, aggregate));
       bucketKey = key;
+      const sum = {} as Record<OverviewHistoryGauge, number>;
+      const min = {} as Record<OverviewHistoryGauge, number>;
+      const max = {} as Record<OverviewHistoryGauge, number>;
+      for (const gauge of OVERVIEW_HISTORY_GAUGES) {
+        sum[gauge] = point[gauge];
+        min[gauge] = point[gauge];
+        max[gauge] = point[gauge];
+      }
       bucket = {
         last: point,
         samples: 1,
-        requests: point.deltas.requests,
-        queries: point.deltas.queries,
-        rows: point.deltas.rows,
+        deltaRequests: point.deltas.requests,
+        deltaQueries: point.deltas.queries,
+        deltaRows: point.deltas.rows,
+        sum,
+        min,
+        max,
       };
       continue;
     }
     bucket.last = point;
     bucket.samples += 1;
-    bucket.requests += point.deltas.requests;
-    bucket.queries += point.deltas.queries;
-    bucket.rows += point.deltas.rows;
+    bucket.deltaRequests += point.deltas.requests;
+    bucket.deltaQueries += point.deltas.queries;
+    bucket.deltaRows += point.deltas.rows;
+    for (const gauge of OVERVIEW_HISTORY_GAUGES) {
+      bucket.sum[gauge] += point[gauge];
+      bucket.min[gauge] = Math.min(bucket.min[gauge], point[gauge]);
+      bucket.max[gauge] = Math.max(bucket.max[gauge], point[gauge]);
+    }
   }
-  if (bucket !== null) aggregated.push(finishBucket(bucket));
+  if (bucket !== null) aggregated.push(finishBucket(bucket, aggregate));
   return aggregated;
 }
 
@@ -597,6 +658,12 @@ export function summarizeWorkbenchOverviewHistory(
   ) {
     throw new RangeError(
       `step must be an integer between ${MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS} and ${MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS}`,
+    );
+  }
+  const aggregate = input.aggregate ?? 'last';
+  if (!(WORKBENCH_OVERVIEW_HISTORY_AGGREGATES as readonly string[]).includes(aggregate)) {
+    throw new RangeError(
+      `aggregate must be one of ${WORKBENCH_OVERVIEW_HISTORY_AGGREGATES.join(', ')}`,
     );
   }
   const filtered = input.samples.filter(
@@ -625,13 +692,14 @@ export function summarizeWorkbenchOverviewHistory(
     points.push(point);
     previous = point;
   }
-  const output = step === null ? points : aggregateOverviewHistoryPoints(points, step);
+  const output =
+    step === null ? points : aggregateOverviewHistoryPoints(points, step, aggregate);
   return Object.freeze({
     total: input.total,
     dropped: input.dropped,
     matched: filtered.length,
     truncated: selected.length < input.total,
-    query: Object.freeze({ limit, since, until, step }),
+    query: Object.freeze({ limit, since, until, step, aggregate }),
     points: Object.freeze(output),
   });
 }

@@ -1335,6 +1335,109 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
       ).document.querySelector('#overview-history-status');
       return node !== null && (node.textContent ?? '').includes('recorded sample');
     });
+
+    const chartBox = await page.locator('#overview-history-chart svg').boundingBox();
+    assert.ok(chartBox !== null);
+    await page.mouse.move(chartBox.x + chartBox.width * 0.5, chartBox.y + chartBox.height * 0.5);
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-inspector');
+      return node !== null && (node.textContent ?? '').startsWith('Point ');
+    });
+    assert.match(
+      (await page.locator('#overview-history-inspector').textContent()) ?? '',
+      /requests \d+ \(\+\d+\), queries \d+ \(\+\d+\), rows \d+ \(\+\d+\), errors \d+, pending approvals \d+, samples \d+\.$/,
+    );
+    assert.equal(
+      await page.locator('#overview-history-chart [data-history-tooltip]').getAttribute('visibility'),
+      'visible',
+    );
+    assert.match(
+      (await page.locator('#overview-history-chart [data-history-tooltip] text').textContent()) ?? '',
+      /T\d{2}:\d{2}:\d{2}\.\d{3}Z \+req \d+ \+rows \d+/,
+    );
+
+    await page.selectOption('#overview-history-aggregate', 'avg');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { dataset?: Record<string, string> } | null } }
+      ).document.querySelector('#overview-history-chart');
+      return node !== null && node.dataset?.aggregate === 'avg';
+    });
+    await page.selectOption('#overview-history-aggregate', 'last');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { dataset?: Record<string, string> } | null } }
+      ).document.querySelector('#overview-history-chart');
+      return node !== null && node.dataset?.aggregate === 'last';
+    });
+
+    const beforeZoom = await page.locator('#overview-history-rows tr').count();
+    await page.mouse.move(chartBox.x + chartBox.width * 0.1, chartBox.y + chartBox.height * 0.5);
+    await page.mouse.down();
+    await page.mouse.move(chartBox.x + chartBox.width * 0.5, chartBox.y + chartBox.height * 0.5, {
+      steps: 4,
+    });
+    await page.mouse.up();
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { dataset?: Record<string, string> } | null } }
+      ).document.querySelector('#overview-history-chart');
+      return node !== null && node.dataset?.windowed === 'true';
+    });
+    const zoomedRows = await page.locator('#overview-history-rows tr').count();
+    assert.equal(zoomedRows < beforeZoom, true, `zoomed ${zoomedRows} of ${beforeZoom}`);
+    assert.equal(await page.locator('#overview-history-reset-zoom').isDisabled(), false);
+    await page.click('#overview-history-reset-zoom');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { dataset?: Record<string, string> } | null } }
+      ).document.querySelector('#overview-history-chart');
+      return node !== null && node.dataset?.windowed === 'false';
+    });
+    assert.equal(await page.locator('#overview-history-rows tr').count(), beforeZoom);
+    assert.equal(await page.locator('#overview-history-reset-zoom').isDisabled(), true);
+
+    await page.selectOption('#overview-history-step', '10000');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-status');
+      return node !== null && (node.textContent ?? '').includes('point(s) from');
+    });
+    const drillBox = await page.locator('#overview-history-chart svg').boundingBox();
+    assert.ok(drillBox !== null);
+    await page.mouse.click(drillBox.x + drillBox.width * 0.5, drillBox.y + drillBox.height * 0.5);
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-status');
+      return node !== null && (node.textContent ?? '').includes('Drilled into bucket.');
+    });
+    assert.equal(
+      await page.locator('#overview-history-chart').getAttribute('data-drilldown'),
+      'true',
+    );
+    assert.equal(await page.locator('#overview-history-reset-zoom').isDisabled(), false);
+    await page.click('#overview-history-reset-zoom');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-status');
+      return (
+        node !== null &&
+        (node.textContent ?? '').includes('point(s) from') &&
+        !(node.textContent ?? '').includes('Drilled into bucket.')
+      );
+    });
+    await page.selectOption('#overview-history-step', 'raw');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-status');
+      return node !== null && (node.textContent ?? '').includes('recorded sample');
+    });
     await page.click('#overview-alerts-refresh');
     await page.waitForSelector('#overview-alerts-status[data-state="ready"]');
     assert.equal(

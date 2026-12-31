@@ -68,7 +68,7 @@ test('WorkbenchOverviewHistoryStore records bounded samples with injected timest
   assert.equal(summary.truncated, true);
   assert.deepEqual(summary.points.map((point) => point.at), [2000, 3000]);
   assert.deepEqual(summary.points.map((point) => point.deltas.requests), [0, 3]);
-  assert.deepEqual(summary.query, { limit: 60, since: null, until: null, step: null });
+  assert.deepEqual(summary.query, { limit: 60, since: null, until: null, step: null, aggregate: 'last' });
 
   const limited = store.query({ limit: 1, since: 2000, until: 3000 });
   assert.equal(limited.points.length, 1);
@@ -85,6 +85,10 @@ test('WorkbenchOverviewHistoryStore validates its capacity and query bounds', ()
   const defaults = new WorkbenchOverviewHistoryStore();
   assert.equal(defaults.maxSamples, DEFAULT_WORKBENCH_OVERVIEW_HISTORY_SAMPLES);
   assert.equal(MAX_WORKBENCH_OVERVIEW_HISTORY_SAMPLES, 1000);
+  assert.throws(
+    () => defaults.query({ aggregate: 'median' as never }),
+    (error: unknown) => error instanceof RangeError,
+  );
 
   for (const maxSamples of [0, -1, 1.5, Number.NaN, MAX_WORKBENCH_OVERVIEW_HISTORY_SAMPLES + 1]) {
     assert.throws(
@@ -175,7 +179,7 @@ test('workbench overview history route records local reads and filters by bound'
     assert.equal(history.dropped, 0);
     assert.equal(history.matched, 3);
     assert.equal(history.truncated, false);
-    assert.deepEqual(history.query, { limit: 60, since: null, until: null, step: null });
+    assert.deepEqual(history.query, { limit: 60, since: null, until: null, step: null, aggregate: 'last' });
     assert.equal(history.points.length, 3);
     const times = history.points.map((point) => point.at);
     assert.equal(times.every((at) => Number.isSafeInteger(at) && at > 0), true);
@@ -191,7 +195,7 @@ test('workbench overview history route records local reads and filters by bound'
     assert.equal(limited.results.points.length, 1);
     assert.equal(limited.results.matched, 3);
     assert.equal(limited.results.truncated, true);
-    assert.deepEqual(limited.results.query, { limit: 1, since: null, until: null, step: null });
+    assert.deepEqual(limited.results.query, { limit: 1, since: null, until: null, step: null, aggregate: 'last' });
 
     const sinceFuture = times[2]! + 1;
     const emptyRangeResponse = await fetch(
@@ -207,12 +211,23 @@ test('workbench overview history route records local reads and filters by bound'
     const exactRange = (await exactRangeResponse.json()) as typeof historyBody;
     assert.equal(exactRange.results.matched >= 1, true);
 
+    const aggregateResponse = await fetch(
+      `${base}/workbench/overview/history?step=60000&aggregate=avg`,
+    );
+    assert.equal(aggregateResponse.status, 200);
+    const aggregateBody = (await aggregateResponse.json()) as typeof historyBody & {
+      results: { query: { aggregate: string; step: number } };
+    };
+    assert.equal(aggregateBody.results.query.aggregate, 'avg');
+    assert.equal(aggregateBody.results.query.step, 60000);
+
     for (const [path, code, status] of [
       ['/workbench/overview/history?limit=0', 'E_VIEW_BAD_INPUT', 422],
       ['/workbench/overview/history?limit=501', 'E_VIEW_BAD_INPUT', 422],
       ['/workbench/overview/history?since=abc', 'E_VIEW_BAD_INPUT', 422],
       ['/workbench/overview/history?since=200&until=100', 'E_VIEW_BAD_INPUT', 422],
       ['/workbench/overview/history?step=0', 'E_VIEW_BAD_INPUT', 422],
+      ['/workbench/overview/history?aggregate=median', 'E_VIEW_BAD_INPUT', 422],
       ['/workbench/overview/history?foo=1', 'E_VALIDATION_FAILED', 400],
     ] as const) {
       const response = await fetch(`${base}${path}`);

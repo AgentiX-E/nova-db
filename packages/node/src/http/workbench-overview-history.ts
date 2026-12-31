@@ -189,6 +189,7 @@ export class WorkbenchOverviewHistoryStore {
       since: query.since ?? null,
       until: query.until ?? null,
       step,
+      aggregate: query.aggregate ?? 'last',
     });
   }
 

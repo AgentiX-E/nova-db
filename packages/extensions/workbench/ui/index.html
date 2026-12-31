@@ -42,7 +42,7 @@
               <option value="15m">Last 15 minutes</option>
               <option value="60m">Last 60 minutes</option>
             </select>
-            <label for="overview-history-step">Aggregation</label>
+            <label for="overview-history-step">Bucket size</label>
             <select id="overview-history-step">
               <option value="raw">Raw samples</option>
               <option value="10000">10 second buckets</option>
@@ -50,11 +50,20 @@
               <option value="60000">1 minute buckets</option>
               <option value="300000">5 minute buckets</option>
             </select>
+            <label for="overview-history-aggregate">Bucket statistic</label>
+            <select id="overview-history-aggregate">
+              <option value="last">Last sample</option>
+              <option value="avg">Average</option>
+              <option value="min">Minimum</option>
+              <option value="max">Maximum</option>
+            </select>
             <button id="overview-history-refresh" type="button">Refresh overview history</button>
+            <button id="overview-history-reset-zoom" type="button" disabled>Reset zoom</button>
           </div>
           <p id="overview-history-status" role="status" aria-live="polite" data-state="idle">Overview history not loaded.</p>
           <div id="overview-history-error" role="alert" hidden></div>
           <div id="overview-history-chart" class="overview-history-chart"></div>
+          <p id="overview-history-inspector" role="status" aria-live="polite">Hover or click the chart to inspect a point; drag across the chart to zoom into a time window.</p>
           <div class="table-scroll" tabindex="0">
             <table>
               <caption>Overview samples</caption>

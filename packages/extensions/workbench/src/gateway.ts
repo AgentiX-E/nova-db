@@ -14,9 +14,11 @@ import {
   MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT,
   MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
   MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
+  WORKBENCH_OVERVIEW_HISTORY_AGGREGATES,
   summarizeWorkbenchOverview,
   type WorkbenchClusterOverview,
   type WorkbenchOverviewHistory,
+  type WorkbenchOverviewHistoryAggregate,
   type WorkbenchOverviewHistoryQuery,
   type WorkbenchOverviewMetrics,
 } from './overview.ts';
@@ -482,7 +484,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       }));
       const readOverviewHistory = options.overviewHistory;
       host.add('GET', '/workbench/overview/history', (_params, ctx) => {
-        checkQueryKeys(ctx.url, new Set(['limit', 'since', 'until', 'step']));
+        checkQueryKeys(ctx.url, new Set(['limit', 'since', 'until', 'step', 'aggregate']));
         const limit = parseBoundedInt(
           ctx.url,
           'limit',
@@ -502,6 +504,18 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
                 MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
                 MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
               );
+        const rawAggregate = ctx.url.searchParams.get('aggregate');
+        if (
+          rawAggregate !== null &&
+          !(WORKBENCH_OVERVIEW_HISTORY_AGGREGATES as readonly string[]).includes(rawAggregate)
+        ) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            `aggregate must be one of ${WORKBENCH_OVERVIEW_HISTORY_AGGREGATES.join(', ')}`,
+          );
+        }
+        const aggregate: WorkbenchOverviewHistoryAggregate =
+          rawAggregate === null ? 'last' : (rawAggregate as WorkbenchOverviewHistoryAggregate);
         if (since !== null && until !== null && since > until) {
           throw new NovaError('E_VIEW_BAD_INPUT', 'since must not be greater than until');
         }
@@ -510,7 +524,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           results:
             readOverviewHistory === undefined
               ? null
-              : readOverviewHistory({ limit, since, until, step }),
+              : readOverviewHistory({ limit, since, until, step, aggregate }),
           applied: lsn(),
         };
       });

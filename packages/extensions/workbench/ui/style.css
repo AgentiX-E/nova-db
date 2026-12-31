@@ -724,6 +724,46 @@ th[data-column] {
   stroke: var(--ok, #1a7f37);
 }
 
+.overview-history-chart .history-point-requests {
+  fill: var(--accent, #0969da);
+}
+
+.overview-history-chart .history-point-rows {
+  fill: var(--ok, #1a7f37);
+}
+
+.overview-history-chart .history-overlay {
+  fill: transparent;
+  pointer-events: all;
+  cursor: crosshair;
+}
+
+.overview-history-chart .history-crosshair {
+  stroke: var(--muted-foreground, #57606a);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  pointer-events: none;
+}
+
+.overview-history-chart .history-brush {
+  fill: rgba(9, 105, 218, 0.14);
+  stroke: var(--accent, #0969da);
+  stroke-width: 1;
+  pointer-events: none;
+}
+
+.overview-history-chart .history-tooltip rect {
+  fill: var(--card, #ffffff);
+  stroke: var(--border, #d0d7de);
+  stroke-width: 1;
+  pointer-events: none;
+}
+
+.overview-history-chart .history-tooltip text {
+  fill: currentColor;
+  pointer-events: none;
+}
+
 .overview-history .table-scroll {
   overflow-x: auto;
   max-width: 100%;

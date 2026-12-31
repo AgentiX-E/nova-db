@@ -16,10 +16,13 @@ const overviewClusterCardsEl = document.querySelector('#overview-cluster-cards')
 const overviewClusterNodesEl = document.querySelector('#overview-cluster-nodes');
 const overviewHistoryRangeEl = document.querySelector('#overview-history-range');
 const overviewHistoryStepEl = document.querySelector('#overview-history-step');
+const overviewHistoryAggregateEl = document.querySelector('#overview-history-aggregate');
 const overviewHistoryRefreshEl = document.querySelector('#overview-history-refresh');
+const overviewHistoryResetZoomEl = document.querySelector('#overview-history-reset-zoom');
 const overviewHistoryStatusEl = document.querySelector('#overview-history-status');
 const overviewHistoryErrorEl = document.querySelector('#overview-history-error');
 const overviewHistoryChartEl = document.querySelector('#overview-history-chart');
+const overviewHistoryInspectorEl = document.querySelector('#overview-history-inspector');
 const overviewHistoryRowsEl = document.querySelector('#overview-history-rows');
 const overviewClusterFilterEl = document.querySelector('#overview-cluster-filter');
 const overviewClusterSortEl = document.querySelector('#overview-cluster-sort');
@@ -3943,19 +3946,22 @@ function renderHistoryChart(points) {
   overviewHistoryChartEl.replaceChildren();
   const width = 560;
   const height = 120;
+  const plotLeft = 16;
+  const plotRight = width - 16;
   const svg = svgNode('svg', {
     viewBox: `0 0 ${width} ${height}`,
     role: 'img',
-    'aria-label': 'Requests and rows added per sample',
+    'aria-label':
+      'Requests and rows added per sample. Hover to inspect, drag to zoom, click to drill down.',
   });
-  if (points.length < 2) {
+  if (points.length === 0) {
     const note = svgNode('text', {
       x: '16',
       y: '64',
       'font-size': '12',
       fill: 'currentColor',
     });
-    note.textContent = 'At least two samples are needed to draw a trend.';
+    note.textContent = 'No samples are available to draw a trend.';
     svg.append(note);
     overviewHistoryChartEl.append(svg);
     return;
@@ -3964,15 +3970,30 @@ function renderHistoryChart(points) {
     1,
     ...points.map((point) => Math.max(point.deltas.requests, point.deltas.rows)),
   );
-  const stepX = (width - 32) / (points.length - 1);
+  const stepX = points.length > 1 ? (plotRight - plotLeft) / (points.length - 1) : 0;
+  const pointX = (index) =>
+    points.length > 1 ? plotLeft + index * stepX : (plotLeft + plotRight) / 2;
   const series = [
     ['history-series-requests', 'requests'],
     ['history-series-rows', 'rows'],
   ];
   for (const [className, key] of series) {
+    if (points.length === 1) {
+      const point = points[0];
+      const y = height - 16 - (point.deltas[key] / maxDelta) * (height - 32);
+      svg.append(
+        svgNode('circle', {
+          class: `history-point ${className}`,
+          cx: pointX(0).toFixed(1),
+          cy: y.toFixed(1),
+          r: '4',
+        }),
+      );
+      continue;
+    }
     const coordinates = points
       .map((point, index) => {
-        const x = 16 + index * stepX;
+        const x = pointX(index);
         const y = height - 16 - (point.deltas[key] / maxDelta) * (height - 32);
         return `${x.toFixed(1)},${y.toFixed(1)}`;
       })
@@ -3995,9 +4016,151 @@ function renderHistoryChart(points) {
   });
   legend.textContent = `Max new requests/rows per sample: ${maxDelta}`;
   svg.append(legend);
+  svg.append(
+    svgNode('rect', {
+      class: 'history-overlay',
+      x: plotLeft,
+      y: 20,
+      width: plotRight - plotLeft,
+      height: height - 28,
+    }),
+  );
+  const crosshair = svgNode('line', {
+    class: 'history-crosshair',
+    x1: plotLeft,
+    x2: plotLeft,
+    y1: 20,
+    y2: height - 8,
+    visibility: 'hidden',
+  });
+  svg.append(crosshair);
+  const brush = svgNode('rect', {
+    class: 'history-brush',
+    x: plotLeft,
+    y: 20,
+    width: 0,
+    height: height - 28,
+    visibility: 'hidden',
+  });
+  svg.append(brush);
+  const tooltip = svgNode('g', {
+    class: 'history-tooltip',
+    visibility: 'hidden',
+    'data-history-tooltip': 'true',
+  });
+  tooltip.append(svgNode('rect', { x: 250, y: 22, width: 294, height: 20, rx: 4 }));
+  const tooltipText = svgNode('text', { x: 256, y: 36, 'font-size': '10' });
+  tooltip.append(tooltipText);
+  svg.append(tooltip);
+
+  const ratioAt = (clientX) => {
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    const x = ((clientX - rect.left) / rect.width) * width;
+    const ratio = (x - plotLeft) / (plotRight - plotLeft);
+    return ratio <= 0 ? 0 : ratio >= 1 ? 1 : ratio;
+  };
+  const indexAt = (ratio) => Math.round(ratio * (points.length - 1));
+  const describePoint = (point, index) =>
+    `Point ${index + 1}/${points.length} at ${new Date(point.at).toISOString()}: requests ${point.requests} (+${point.deltas.requests}), queries ${point.queries} (+${point.deltas.queries}), rows ${point.rows} (+${point.deltas.rows}), errors ${point.errors}, pending approvals ${point.pendingApprovals}, samples ${point.samples ?? 1}.`;
+  const showHover = (index) => {
+    const point = points[index];
+    if (!point) return;
+    const x = pointX(index);
+    crosshair.setAttribute('x1', String(x));
+    crosshair.setAttribute('x2', String(x));
+    crosshair.setAttribute('visibility', 'visible');
+    tooltipText.textContent = `${new Date(point.at).toISOString()} +req ${point.deltas.requests} +rows ${point.deltas.rows}`;
+    tooltip.setAttribute('visibility', 'visible');
+    overviewHistoryInspectorEl.dataset.index = String(index);
+    overviewHistoryInspectorEl.dataset.at = String(point.at);
+    overviewHistoryInspectorEl.textContent = describePoint(point, index);
+  };
+  let brushStart = null;
+  const hideHover = () => {
+    crosshair.setAttribute('visibility', 'hidden');
+    if (brushStart === null) brush.setAttribute('visibility', 'hidden');
+    tooltip.setAttribute('visibility', 'hidden');
+  };
+  const updateBrush = (ratio) => {
+    if (brushStart === null) return;
+    const low = Math.min(indexAt(brushStart), indexAt(ratio));
+    const high = Math.max(indexAt(brushStart), indexAt(ratio));
+    const left = pointX(low);
+    const right = pointX(high);
+    brush.setAttribute('x', String(left));
+    brush.setAttribute('width', String(right - left));
+    brush.setAttribute('visibility', 'visible');
+  };
+  const drillDownAt = (ratio) => {
+    const index = indexAt(ratio);
+    const point = points[index];
+    if (!point) return;
+    showHover(index);
+    const stepValue =
+      historyCache !== null &&
+      historyCache.query !== null &&
+      typeof historyCache.query === 'object' &&
+      typeof historyCache.query.step === 'number'
+        ? historyCache.query.step
+        : null;
+    if (stepValue === null) {
+      historyDrilldown = false;
+      overviewHistoryResetZoomEl.disabled = historyWindow === null;
+      return;
+    }
+    const since = Math.floor(point.at / stepValue) * stepValue;
+    historyWindow = { since, until: since + stepValue - 1 };
+    historyForceRaw = true;
+    historyDrilldown = true;
+    overviewHistoryResetZoomEl.disabled = false;
+    void loadOverviewHistory();
+  };
+  svg.addEventListener('pointermove', (event) => {
+    const ratio = ratioAt(event.clientX);
+    if (brushStart !== null) {
+      updateBrush(ratio);
+      return;
+    }
+    showHover(indexAt(ratio));
+  });
+  svg.addEventListener('pointerdown', (event) => {
+    if (event.button !== undefined && event.button !== 0) return;
+    const ratio = ratioAt(event.clientX);
+    brushStart = ratio;
+    brush.setAttribute('x', String(pointX(indexAt(ratio))));
+    brush.setAttribute('width', '0');
+    brush.setAttribute('visibility', 'visible');
+    svg.setPointerCapture?.(event.pointerId);
+  });
+  svg.addEventListener('pointerup', (event) => {
+    if (brushStart === null) return;
+    const ratio = ratioAt(event.clientX);
+    const startIndex = indexAt(brushStart);
+    const endIndex = indexAt(ratio);
+    brushStart = null;
+    brush.setAttribute('visibility', 'hidden');
+    if (startIndex !== endIndex) {
+      const low = Math.min(startIndex, endIndex);
+      const high = Math.max(startIndex, endIndex);
+      historyWindow = { since: points[low].at, until: points[high].at };
+      historyForceRaw = false;
+      historyDrilldown = false;
+      overviewHistoryResetZoomEl.disabled = false;
+      void loadOverviewHistory();
+      return;
+    }
+    drillDownAt(ratio);
+  });
+  svg.addEventListener('pointercancel', () => {
+    brushStart = null;
+    brush.setAttribute('visibility', 'hidden');
+  });
+  svg.addEventListener('pointerleave', () => {
+    if (brushStart === null) hideHover();
+  });
   overviewHistoryChartEl.append(svg);
 }
-
 function renderHistoryRows(points) {
   const rows = points.slice(-20).map((point) => {
     const row = document.createElement('tr');
@@ -4022,6 +4185,9 @@ function renderHistoryRows(points) {
 }
 
 let historyCache = null;
+let historyWindow = null;
+let historyForceRaw = false;
+let historyDrilldown = false;
 
 function renderHistory(history) {
   if (history === null || typeof history !== 'object') {
@@ -4036,17 +4202,29 @@ function renderHistory(history) {
   const rangeMs = historyRangeMs(overviewHistoryRangeEl.value);
   const anchor = points.length === 0 ? null : points[points.length - 1].at;
   const visible =
-    rangeMs === null || anchor === null
+    historyWindow !== null || rangeMs === null || anchor === null
       ? points
       : points.filter((point) => point.at >= anchor - rangeMs);
+  const historyAggregate =
+    history.query !== null &&
+    typeof history.query === 'object' &&
+    typeof history.query.aggregate === 'string'
+      ? history.query.aggregate
+      : 'last';
+  overviewHistoryChartEl.dataset.aggregate = historyAggregate;
+  overviewHistoryChartEl.dataset.windowed = historyWindow === null ? 'false' : 'true';
+  overviewHistoryChartEl.dataset.drilldown = historyDrilldown ? 'true' : 'false';
   renderHistoryChart(visible);
   renderHistoryRows(visible);
   const aggregated = history.query !== null && typeof history.query === 'object' && history.query.step !== null && history.query.step !== undefined;
   const visibleSamples = visible.reduce((sum, point) => sum + (point.samples ?? 1), 0);
+  const suffix = historyDrilldown ? ' Drilled into bucket.' : '';
   overviewHistoryStatusEl.dataset.state = 'ready';
-  overviewHistoryStatusEl.textContent = aggregated
-    ? `Overview history loaded: ${visible.length} point(s) from ${visibleSamples} sample(s), ${history.dropped} evicted.`
-    : `Overview history loaded: ${visible.length} of ${history.total} recorded sample(s) shown, ${history.dropped} evicted.`;
+  overviewHistoryStatusEl.textContent =
+    (aggregated
+      ? `Overview history loaded: ${visible.length} point(s) from ${visibleSamples} sample(s), ${history.dropped} evicted.`
+      : `Overview history loaded: ${visible.length} of ${history.total} recorded sample(s) shown, ${history.dropped} evicted.`) +
+    suffix;
 }
 
 async function loadOverviewHistory() {
@@ -4056,7 +4234,16 @@ async function loadOverviewHistory() {
   overviewHistoryStatusEl.textContent = 'Loading overview history...';
   try {
     const params = new URLSearchParams({ limit: '60' });
-    if (overviewHistoryStepEl.value !== 'raw') params.set('step', overviewHistoryStepEl.value);
+    if (!historyForceRaw && overviewHistoryStepEl.value !== 'raw') {
+      params.set('step', overviewHistoryStepEl.value);
+    }
+    if (overviewHistoryAggregateEl.value !== 'last') {
+      params.set('aggregate', overviewHistoryAggregateEl.value);
+    }
+    if (historyWindow !== null) {
+      params.set('since', String(historyWindow.since));
+      params.set('until', String(historyWindow.until));
+    }
     const response = await fetch(`/workbench/overview/history?${params.toString()}`, {
       headers: { accept: 'application/json' },
     });
@@ -4597,6 +4784,20 @@ overviewHistoryRangeEl.addEventListener('change', () => {
   if (historyCache !== null) renderHistory(historyCache);
 });
 overviewHistoryStepEl.addEventListener('change', () => {
+  historyWindow = null;
+  historyForceRaw = false;
+  historyDrilldown = false;
+  overviewHistoryResetZoomEl.disabled = true;
+  void loadOverviewHistory();
+});
+overviewHistoryAggregateEl.addEventListener('change', () => {
+  void loadOverviewHistory();
+});
+overviewHistoryResetZoomEl.addEventListener('click', () => {
+  historyWindow = null;
+  historyForceRaw = false;
+  historyDrilldown = false;
+  overviewHistoryResetZoomEl.disabled = true;
   void loadOverviewHistory();
 });
 overviewAlertsRefreshEl.addEventListener('click', () => {
