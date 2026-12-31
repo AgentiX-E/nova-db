@@ -15867,6 +15867,55 @@ document faces over committed ontology records, with an `ontology` startup block
   new npm dependency, no linking, no API key and no evaluation logic were
   introduced.
 
+## D-N13o corrections (nested route trees with inherited constraints)
+
+- **Tree model.** `WorkbenchOverviewAlertRoute` gains `children: readonly
+  WorkbenchOverviewAlertRoute[]` and `receiver` becomes `string | null` (a `null`
+  receiver marks a grouping node that only dispatches to its children).
+  `MAX_WORKBENCH_OVERVIEW_ALERT_ROUTE_DEPTH` (4) bounds nesting. Existing flat
+  route objects remain valid because `children` defaults to an empty list.
+- **Evaluation.** `selectWorkbenchOverviewAlertReceivers` walks each sibling list
+  in order (Alertmanager route matching). A node applies only when its `ruleId`
+  (`alertname`), `severity` and label matchers hold; matching nodes evaluate
+  their children first, so children inherit the parent's constraints. When no
+  child selected a receiver, the node's own receiver applies if it names a
+  configured receiver; an unconfigured receiver selects nothing and evaluation
+  continues. The first matching sibling that produced a receiver stops the walk
+  unless it sets `continue: true`; continuation accumulates later siblings'
+  receivers in order without duplicates and applies per sibling level. Unmatched
+  events fall back to `default` (or no receivers when `default` is absent).
+- **Configuration.** `parseWorkbenchOverviewAlertNotifyOptions` accepts recursive
+  `children` arrays with exact `ConfigError` paths. `receiver` is optional only
+  when `children` is non-empty; every node still must constrain `ruleId`,
+  `severity` or `matchers`; the total node count across the tree is capped at
+  `MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES`; nesting beyond the depth cap is rejected
+  at the offending `...children` path; sibling duplicates are detected by full
+  subtree identity (receiver, selector, `continue` and children); unknown keys,
+  non-object children and unknown or invalid nested receivers are rejected.
+- **Composition.** `server.ts` needed no new call sites: it passes the resolved
+  route tree to `selectWorkbenchOverviewAlertReceivers`, so nested routing
+  applies to transitions and repeat notifications alike.
+- **Tests and verification.** `overview-alert-routing.test.ts` grows to 13 tests,
+  `workbench-overview-alert-outbox.test.ts` gains recursive parsing and
+  rejection cases, and `workbench-overview-alert-delivery-http.test.ts` grows to
+  11 real HTTP tests with a four-rule nested tree. `npm run verify` exits 0 with
+  **2301** tests (2300 pass, one `psql` skip, zero fail), **223/223** files at or
+  above 95 percent on all four dimensions (**176** at 100 percent;
+  `overview-alert-routing.ts` and `workbench-overview-alert-outbox.ts` at
+  100/100/100/100, `server.ts` at 99.31/99.31/100/97.91), statements 99.85
+  percent, branches 99.37 percent, functions 99.96 percent, lines 99.85 percent,
+  `lint: 529 modules clean`, `layout-gate: 11 documented packages checked, 0 known
+  deviations` and `release-gate: 11 packages checked, 0 violations, total tarball
+  1619543 bytes`.
+- **Honest remaining.** There is still no notification grouping or
+  `group_wait`/`group_interval` batching, no email/chat/PagerDuty transport, no
+  independent scheduler with delivery jitter, no receiver or silence management
+  API/UI, no silence ownership or RBAC, no key rotation and no cross-node
+  alerting. Route nodes do not carry per-route grouping or repeat settings, and
+  alert labels remain limited to the four rule-derived labels because the alert
+  model exposes no dynamic labels. No new npm dependency, no linking, no API key
+  and no evaluation logic were introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
