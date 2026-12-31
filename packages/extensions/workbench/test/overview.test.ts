@@ -254,6 +254,7 @@ test('Workbench cluster overview history route validates query bounds and awaits
     until: 3000,
     step: 1000,
     aggregate: 'p95',
+    before: null,
   });
   const results = (replied.reply as { results: WorkbenchClusterHistory }).results;
   assert.equal(results.scope, 'cluster');
@@ -263,10 +264,22 @@ test('Workbench cluster overview history route validates query bounds and awaits
   assert.equal(results.summary.failed, 1);
   assert.equal(results.query.aggregate, 'p95');
 
+  const paged = await routeReply(
+    { clusterHistory },
+    '/workbench/overview/history/cluster',
+    '/workbench/overview/history/cluster?limit=1&before=2000',
+  );
+  assert.equal(paged.reply.status, 200);
+  assert.equal(queries[1]?.before, 2000);
+  const pagedResults = (paged.reply as { results: WorkbenchClusterHistory }).results;
+  assert.deepEqual(pagedResults.points.map((point) => point.at), [1000]);
+  assert.equal(pagedResults.summary.nextBefore, null);
+
   for (const [url, code] of [
     ['/workbench/overview/history/cluster?limit=0', 'E_VIEW_BAD_INPUT'],
     ['/workbench/overview/history/cluster?aggregate=median', 'E_VIEW_BAD_INPUT'],
     ['/workbench/overview/history/cluster?since=2000&until=1000', 'E_VIEW_BAD_INPUT'],
+    ['/workbench/overview/history/cluster?before=abc', 'E_VIEW_BAD_INPUT'],
     ['/workbench/overview/history/cluster?foo=1', 'E_VALIDATION_FAILED'],
   ] as const) {
     await assert.rejects(
@@ -460,7 +473,7 @@ test('summarizeWorkbenchOverviewHistory filters, bounds and clamps deltas across
   assert.equal(full.dropped, 0);
   assert.equal(full.matched, 4);
   assert.equal(full.truncated, false);
-  assert.deepEqual(full.query, { limit: 60, since: null, until: null, step: null, aggregate: 'last' });
+  assert.deepEqual(full.query, { limit: 60, since: null, until: null, step: null, aggregate: 'last', before: null });
   assert.deepEqual(
     full.points.map((point) => ({
       at: point.at,
@@ -495,7 +508,7 @@ test('summarizeWorkbenchOverviewHistory filters, bounds and clamps deltas across
   assert.equal(bounded.dropped, 5);
   assert.equal(bounded.matched, 2);
   assert.equal(bounded.truncated, true);
-  assert.deepEqual(bounded.query, { limit: 1, since: 2000, until: 3000, step: null, aggregate: 'last' });
+  assert.deepEqual(bounded.query, { limit: 1, since: 2000, until: 3000, step: null, aggregate: 'last', before: null });
   assert.deepEqual(bounded.points.map((point) => point.at), [3000]);
   assert.deepEqual(bounded.points[0]?.deltas, { requests: 0, queries: 0, rows: 0 });
 
@@ -528,7 +541,7 @@ test('summarizeWorkbenchOverviewHistory aggregates points into fixed buckets whe
   assert.equal(Object.isFrozen(aggregated), true);
   assert.equal(Object.isFrozen(aggregated.points), true);
   assert.equal(Object.isFrozen(aggregated.query), true);
-  assert.deepEqual(aggregated.query, { limit: 60, since: null, until: null, step: 1000, aggregate: 'last' });
+  assert.deepEqual(aggregated.query, { limit: 60, since: null, until: null, step: 1000, aggregate: 'last', before: null });
   assert.equal(aggregated.matched, 5);
   assert.equal(aggregated.truncated, false);
   assert.deepEqual(
@@ -609,7 +622,7 @@ test('summarizeWorkbenchOverviewHistory aggregates bucket gauges with avg, min a
   ];
   const base = { samples, total: 4, dropped: 0, step: 1000 } as const;
   const avg = summarizeWorkbenchOverviewHistory({ ...base, aggregate: 'avg' });
-  assert.deepEqual(avg.query, { limit: 60, since: null, until: null, step: 1000, aggregate: 'avg' });
+  assert.deepEqual(avg.query, { limit: 60, since: null, until: null, step: 1000, aggregate: 'avg', before: null });
   assert.deepEqual(
     avg.points.map((point) => [point.at, point.samples, point.requests, point.queries, point.rows, point.errors, point.pendingApprovals]),
     [
@@ -760,7 +773,7 @@ test('Workbench overview history route validates bounds and delegates to the his
     '/workbench/overview/history',
   );
   assert.equal(defaulted.reply.status, 200);
-  assert.deepEqual(queries[0], { limit: 60, since: null, until: null, step: null, aggregate: 'last' });
+  assert.deepEqual(queries[0], { limit: 60, since: null, until: null, step: null, aggregate: 'last', before: null });
   assert.equal((defaulted.reply as { results: WorkbenchOverviewHistory }).results.points.length, 3);
 
   const bounded = await routeReply(
@@ -768,7 +781,7 @@ test('Workbench overview history route validates bounds and delegates to the his
     '/workbench/overview/history',
     '/workbench/overview/history?limit=1&since=1000&until=3000',
   );
-  assert.deepEqual(queries[1], { limit: 1, since: 1000, until: 3000, step: null, aggregate: 'last' });
+  assert.deepEqual(queries[1], { limit: 1, since: 1000, until: 3000, step: null, aggregate: 'last', before: null });
   assert.deepEqual(
     (bounded.reply as { results: WorkbenchOverviewHistory }).results.points.map((point) => point.at),
     [3000],
@@ -779,7 +792,7 @@ test('Workbench overview history route validates bounds and delegates to the his
     '/workbench/overview/history',
     '/workbench/overview/history?step=1000',
   );
-  assert.deepEqual(queries[2], { limit: 60, since: null, until: null, step: 1000, aggregate: 'last' });
+  assert.deepEqual(queries[2], { limit: 60, since: null, until: null, step: 1000, aggregate: 'last', before: null });
   assert.equal((stepped.reply as { results: WorkbenchOverviewHistory }).results.query.step, 1000);
   assert.equal((stepped.reply as { results: WorkbenchOverviewHistory }).results.points.length, 3);
 
@@ -788,7 +801,7 @@ test('Workbench overview history route validates bounds and delegates to the his
     '/workbench/overview/history',
     '/workbench/overview/history?since=2000&until=2000',
   );
-  assert.deepEqual(queries[3], { limit: 60, since: 2000, until: 2000, step: null, aggregate: 'last' });
+  assert.deepEqual(queries[3], { limit: 60, since: 2000, until: 2000, step: null, aggregate: 'last', before: null });
   assert.equal(
     (equalBounds.reply as { results: WorkbenchOverviewHistory }).results.points.length,
     1,
@@ -799,7 +812,7 @@ test('Workbench overview history route validates bounds and delegates to the his
     '/workbench/overview/history',
     '/workbench/overview/history?step=1000&aggregate=avg',
   );
-  assert.deepEqual(queries[4], { limit: 60, since: null, until: null, step: 1000, aggregate: 'avg' });
+  assert.deepEqual(queries[4], { limit: 60, since: null, until: null, step: 1000, aggregate: 'avg', before: null });
   assert.equal(
     (averaged.reply as { results: WorkbenchOverviewHistory }).results.query.aggregate,
     'avg',
@@ -810,7 +823,7 @@ test('Workbench overview history route validates bounds and delegates to the his
     '/workbench/overview/history',
     '/workbench/overview/history?step=1000&aggregate=p99',
   );
-  assert.deepEqual(queries[5], { limit: 60, since: null, until: null, step: 1000, aggregate: 'p99' });
+  assert.deepEqual(queries[5], { limit: 60, since: null, until: null, step: 1000, aggregate: 'p99', before: null });
   assert.equal(
     (percentile.reply as { results: WorkbenchOverviewHistory }).results.query.aggregate,
     'p99',
@@ -838,6 +851,147 @@ test('Workbench overview history route validates bounds and delegates to the his
         assert.equal((error as { code?: string }).code, code);
         return true;
       },
+    );
+  }
+});
+
+test('summarizeWorkbenchOverviewHistory pages older samples with the exclusive before cursor', () => {
+  const samples = [
+    sample(1000, 10, 5, 1),
+    sample(2000, 15, 7, 4),
+    sample(3000, 18, 8, 4),
+    sample(4000, 20, 9, 6),
+    sample(5000, 25, 10, 8),
+  ];
+  const first = summarizeWorkbenchOverviewHistory({ samples, total: 5, dropped: 0, limit: 2 });
+  assert.equal(first.matched, 5);
+  assert.equal(first.nextBefore, 4000);
+  assert.deepEqual(first.points.map((point) => point.at), [4000, 5000]);
+  assert.equal(first.points[0]?.deltas.requests, 0);
+
+  const second = summarizeWorkbenchOverviewHistory({
+    samples,
+    total: 5,
+    dropped: 0,
+    limit: 2,
+    before: first.nextBefore,
+  });
+  assert.equal(second.matched, 5);
+  assert.equal(second.query.before, 4000);
+  assert.equal(second.nextBefore, 2000);
+  assert.deepEqual(second.points.map((point) => point.at), [2000, 3000]);
+  assert.deepEqual(second.points[0]?.deltas, { requests: 0, queries: 0, rows: 0 });
+  assert.deepEqual(second.points[1]?.deltas, { requests: 3, queries: 1, rows: 0 });
+
+  const third = summarizeWorkbenchOverviewHistory({
+    samples,
+    total: 5,
+    dropped: 0,
+    limit: 2,
+    before: second.nextBefore,
+  });
+  assert.equal(third.nextBefore, null);
+  assert.deepEqual(third.points.map((point) => point.at), [1000]);
+  assert.equal(third.matched, 5);
+
+  const exhausted = summarizeWorkbenchOverviewHistory({
+    samples,
+    total: 5,
+    dropped: 0,
+    limit: 2,
+    before: 1000,
+  });
+  assert.deepEqual(exhausted.points, []);
+  assert.equal(exhausted.nextBefore, null);
+  assert.equal(exhausted.matched, 5);
+
+  const bounded = summarizeWorkbenchOverviewHistory({
+    samples,
+    total: 5,
+    dropped: 0,
+    limit: 5,
+    since: 2000,
+    until: 4000,
+    before: 4000,
+  });
+  assert.equal(bounded.matched, 3);
+  assert.equal(bounded.nextBefore, null);
+  assert.deepEqual(bounded.points.map((point) => point.at), [2000, 3000]);
+
+  const single = summarizeWorkbenchOverviewHistory({
+    samples,
+    total: 5,
+    dropped: 0,
+    limit: 1,
+    before: 3000,
+  });
+  assert.equal(single.matched, 5);
+  assert.equal(single.nextBefore, 2000);
+  assert.deepEqual(single.points.map((point) => point.at), [2000]);
+
+  const stepped = summarizeWorkbenchOverviewHistory({
+    samples,
+    total: 5,
+    dropped: 0,
+    limit: 1,
+    step: 1000,
+    before: 3000,
+  });
+  assert.equal(stepped.matched, 5);
+  assert.equal(stepped.nextBefore, 2000);
+  assert.deepEqual(stepped.points.map((point) => [point.at, point.samples]), [[2000, 1]]);
+
+  for (const before of [-1, 1.5, Number.NaN]) {
+    assert.throws(
+      () => summarizeWorkbenchOverviewHistory({ samples, total: 5, dropped: 0, before }),
+      (error: unknown) => error instanceof RangeError,
+    );
+  }
+});
+
+test('Workbench overview history route forwards the before cursor and rejects malformed cursors', async () => {
+  const summaries = [
+    sample(1000, 1, 0, 0),
+    sample(2000, 3, 2, 5),
+    sample(3000, 3, 3, 5),
+  ];
+  const queries: WorkbenchOverviewHistoryQuery[] = [];
+  const history = (query: WorkbenchOverviewHistoryQuery): WorkbenchOverviewHistory => {
+    queries.push(query);
+    return summarizeWorkbenchOverviewHistory({
+      samples: summaries,
+      total: 3,
+      dropped: 0,
+      ...query,
+    });
+  };
+  const paged = await routeReply(
+    { overviewHistory: history },
+    '/workbench/overview/history',
+    '/workbench/overview/history?limit=1&before=3000',
+  );
+  assert.equal(paged.reply.status, 200);
+  assert.deepEqual(queries[0], {
+    limit: 1,
+    since: null,
+    until: null,
+    step: null,
+    aggregate: 'last',
+    before: 3000,
+  });
+  const results = (paged.reply as { results: WorkbenchOverviewHistory }).results;
+  assert.deepEqual(results.points.map((point) => point.at), [2000]);
+  assert.equal(results.nextBefore, 2000);
+  assert.equal(results.matched, 3);
+
+  for (const url of [
+    '/workbench/overview/history?before=-1',
+    '/workbench/overview/history?before=abc',
+    '/workbench/overview/history?before=1.5',
+  ]) {
+    await assert.rejects(
+      () => routeReply({ overviewHistory: history }, '/workbench/overview/history', url),
+      (error: unknown) => (error as { code?: string }).code === 'E_VIEW_BAD_INPUT',
     );
   }
 });

@@ -521,6 +521,12 @@ export interface WorkbenchOverviewHistoryQuery {
   readonly step?: number | null;
   /** Gauge statistic inside each bucket; defaults to `last`. */
   readonly aggregate?: WorkbenchOverviewHistoryAggregate;
+  /**
+   * Optional exclusive upper cursor in epoch milliseconds. When set only
+   * samples strictly older than `before` are eligible, so clients walk the
+   * series backwards one bounded page at a time using `nextBefore`.
+   */
+  readonly before?: number | null;
 }
 
 /** One point of the bounded overview history series. */
@@ -557,12 +563,18 @@ export interface WorkbenchOverviewHistory {
   readonly matched: number;
   /** True when fewer points than recorded or matched samples are returned. */
   readonly truncated: boolean;
+  /**
+   * Exclusive cursor for the page of samples older than this one, or `null`
+   * when no older sample exists. Pass it back as `before` to load older pages.
+   */
+  readonly nextBefore: number | null;
   readonly query: {
     readonly limit: number;
     readonly since: number | null;
     readonly until: number | null;
     readonly step: number | null;
     readonly aggregate: WorkbenchOverviewHistoryAggregate;
+    readonly before: number | null;
   };
   readonly points: readonly WorkbenchOverviewHistoryPoint[];
 }
@@ -722,10 +734,13 @@ function aggregateOverviewHistoryPoints(
 
 /**
  * Summarize retained overview samples into a bounded, frozen series. Samples
- * outside the inclusive `since`/`until` bounds are excluded before the most
- * recent `limit` points are kept, so a long-running node always returns its
- * newest observations. Deltas are clamped at zero because a restarted node
- * resets its in-process counters.
+ * outside the inclusive `since`/`until` bounds are excluded before the
+ * optional exclusive `before` cursor and the most recent `limit` points are
+ * kept, so a long-running node always returns its newest observations and
+ * clients can walk older pages with `nextBefore`. `matched` counts the
+ * `since`/`until` matches only and is unaffected by the cursor or limit.
+ * Deltas are clamped at zero because a restarted node resets its in-process
+ * counters; the first point of a page has zero deltas.
  */
 export function summarizeWorkbenchOverviewHistory(
   input: WorkbenchOverviewHistoryInput,
@@ -734,6 +749,10 @@ export function summarizeWorkbenchOverviewHistory(
   const since = input.since ?? null;
   const until = input.until ?? null;
   const step = input.step ?? null;
+  const before = input.before ?? null;
+  if (before !== null && (!Number.isSafeInteger(before) || before < 0)) {
+    throw new RangeError('before must be a non-negative integer epoch millisecond cursor');
+  }
   if (
     step !== null &&
     (!Number.isSafeInteger(step) ||
@@ -754,7 +773,11 @@ export function summarizeWorkbenchOverviewHistory(
     (sample) =>
       (since === null || sample.at >= since) && (until === null || sample.at <= until),
   );
-  const selected = filtered.slice(-limit);
+  const eligible =
+    before === null ? filtered : filtered.filter((sample) => sample.at < before);
+  const selected = eligible.slice(-limit);
+  const nextBefore =
+    selected.length > 0 && eligible.length > selected.length ? selected[0]!.at : null;
   const points: WorkbenchOverviewHistoryPoint[] = [];
   let previous: WorkbenchOverviewHistoryPoint | null = null;
   for (const sample of selected) {
@@ -784,7 +807,8 @@ export function summarizeWorkbenchOverviewHistory(
     dropped: input.dropped,
     matched: filtered.length,
     truncated: selected.length < input.total,
-    query: Object.freeze({ limit, since, until, step, aggregate }),
+    nextBefore,
+    query: Object.freeze({ limit, since, until, step, aggregate, before }),
     points: Object.freeze(withOverviewHistoryRates(output)),
   });
 }
@@ -822,6 +846,11 @@ export interface WorkbenchClusterHistorySummary {
   /** Retained samples evicted by reachable node rings. */
   readonly dropped: number;
   readonly truncated: boolean;
+  /**
+   * Exclusive cursor for merged points older than this page, or `null` when
+   * no older merged point exists. Pass it back as `before` to load older pages.
+   */
+  readonly nextBefore: number | null;
 }
 
 /** Cluster-scoped merged overview history. */
@@ -878,6 +907,7 @@ export function parseWorkbenchOverviewHistory(value: unknown): WorkbenchOverview
     const since = historyNullableEpoch(query['since']);
     const until = historyNullableEpoch(query['until']);
     if (since !== null && until !== null && since > until) return null;
+    const before = query['before'] === undefined ? null : historyNullableEpoch(query['before']);
     const step = historyNullableStep(query['step']);
     const rawAggregate = query['aggregate'];
     if (
@@ -924,12 +954,19 @@ export function parseWorkbenchOverviewHistory(value: unknown): WorkbenchOverview
         }),
       );
     }
+    const nextBefore =
+      root['nextBefore'] === undefined ? null : historyNullableEpoch(root['nextBefore']);
+    if (nextBefore !== null) {
+      if (points.length === 0) return null;
+      if (nextBefore > points[0]!.at) return null;
+    }
     return Object.freeze({
       total,
       dropped,
       matched,
       truncated,
-      query: Object.freeze({ limit, since, until, step, aggregate }),
+      nextBefore,
+      query: Object.freeze({ limit, since, until, step, aggregate, before }),
       points: Object.freeze(points),
     });
   } catch {
@@ -1009,6 +1046,10 @@ export function summarizeWorkbenchClusterHistory(
   const until = query.until ?? null;
   if (since !== null && until !== null && since > until) {
     throw new RangeError('since must not be greater than until');
+  }
+  const before = query.before ?? null;
+  if (before !== null && (!Number.isSafeInteger(before) || before < 0)) {
+    throw new RangeError('before must be a non-negative integer epoch millisecond cursor');
   }
   const step = query.step ?? null;
   if (
@@ -1110,7 +1151,11 @@ export function summarizeWorkbenchClusterHistory(
     timeline.push({ at, samples, requests, queries, rows, errors, pendingApprovals });
   }
   const matched = timeline.length;
-  const limited = timeline.slice(-limit);
+  const eligible =
+    before === null ? timeline : timeline.filter((entry) => entry.at < before);
+  const limited = eligible.slice(-limit);
+  const nextBefore =
+    limited.length > 0 && eligible.length > limited.length ? limited[0]!.at : null;
   const points: WorkbenchOverviewHistoryPoint[] = [];
   let previous: WorkbenchOverviewHistoryPoint | null = null;
   for (const entry of limited) {
@@ -1146,8 +1191,9 @@ export function summarizeWorkbenchClusterHistory(
       matched,
       dropped,
       truncated: limited.length < matched || sourceTruncated,
+      nextBefore,
     }),
-    query: Object.freeze({ limit, since, until, step, aggregate }),
+    query: Object.freeze({ limit, since, until, step, aggregate, before }),
     points: Object.freeze(rated),
   });
 }

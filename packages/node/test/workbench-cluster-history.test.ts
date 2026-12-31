@@ -121,6 +121,7 @@ test('collectWorkbenchClusterHistory returns a local-only cluster without config
     matched: 2,
     dropped: 0,
     truncated: false,
+    nextBefore: null,
   });
   assert.deepEqual(cluster.points, local.points);
 });
@@ -370,6 +371,7 @@ test('workbench cluster overview history route merges a live peer node', async (
       until: null,
       step: null,
       aggregate: 'last',
+      before: null,
     });
 
     const localHistoryResponse = await fetch(`${baseA}/workbench/overview/history`, {
@@ -419,6 +421,7 @@ test('workbench cluster overview history route merges a live peer node', async (
       until: null,
       step: 60000,
       aggregate: 'p95',
+      before: null,
     });
     assert.equal(aggregated.points.length, 1);
     assert.equal(aggregated.summary.points, 1);

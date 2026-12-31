@@ -332,6 +332,7 @@ test('workbench overview history views route saves, lists, deletes and restores 
         until: null,
         step: 1000,
         aggregate: 'p95',
+        before: null,
       });
 
       for (const [method, path, body, status, code] of [

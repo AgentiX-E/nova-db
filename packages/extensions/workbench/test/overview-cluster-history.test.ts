@@ -69,7 +69,7 @@ test('summarizeWorkbenchClusterHistory mirrors the local projection for a single
     nodeId: 'node-a',
     local,
     peers: [],
-    query: { limit: 60, since: null, until: null, step: null, aggregate: 'last' },
+    query: { limit: 60, since: null, until: null, step: null, aggregate: 'last', before: null },
   });
   assert.equal(cluster.scope, 'cluster');
   assert.equal(cluster.nodeId, 'node-a');
@@ -93,6 +93,7 @@ test('summarizeWorkbenchClusterHistory mirrors the local projection for a single
     matched: 3,
     dropped: 0,
     truncated: false,
+    nextBefore: null,
   });
   assert.deepEqual(cluster.query, {
     limit: 60,
@@ -100,6 +101,7 @@ test('summarizeWorkbenchClusterHistory mirrors the local projection for a single
     until: null,
     step: null,
     aggregate: 'last',
+    before: null,
   });
   assert.deepEqual(cluster.points, local.points);
   assert.equal(Object.isFrozen(cluster), true);
@@ -121,6 +123,7 @@ test('summarizeWorkbenchClusterHistory mirrors the local projection for a single
     until: null,
     step: null,
     aggregate: 'last',
+    before: null,
   });
 });
 
@@ -165,6 +168,7 @@ test('summarizeWorkbenchClusterHistory merges peer timelines, collapses duplicat
     matched: 4,
     dropped: 3,
     truncated: true,
+    nextBefore: null,
   });
   assert.deepEqual(
     cluster.points.map((point) => [
@@ -240,6 +244,7 @@ test('summarizeWorkbenchClusterHistory merges peer timelines, collapses duplicat
     until: null,
     step: 1000,
     aggregate: 'avg',
+    before: null,
   });
   assert.deepEqual(
     averaged.points.map((point) => [
@@ -339,6 +344,21 @@ test('parseWorkbenchOverviewHistory validates, freezes and round-trips history d
 
   const emptyDoc = historyOf([], 0, 0);
   assert.deepEqual(parseWorkbenchOverviewHistory(emptyDoc), emptyDoc);
+  assert.equal(parseWorkbenchOverviewHistory({ ...emptyDoc, nextBefore: 1000 }), null);
+  const pagedDoc = historyOf(
+    [sample(1000, 1, 1, 1), sample(2000, 2, 2, 2), sample(3000, 3, 3, 3)],
+    3,
+    0,
+    { limit: 1 },
+  );
+  assert.equal(pagedDoc.nextBefore, 3000);
+  assert.deepEqual(parseWorkbenchOverviewHistory(pagedDoc), pagedDoc);
+  const legacy = structuredClone(pagedDoc) as unknown as Record<string, unknown>;
+  delete legacy['nextBefore'];
+  delete (legacy['query'] as Record<string, unknown>)['before'];
+  const parsedLegacy = parseWorkbenchOverviewHistory(legacy);
+  assert.equal(parsedLegacy?.nextBefore, null);
+  assert.equal(parsedLegacy?.query.before, null);
   const sinceOnly = historyOf([sample(1000, 1, 1, 1), sample(2000, 2, 2, 2)], 2, 0, {
     since: 1000,
   });
@@ -468,6 +488,15 @@ test('parseWorkbenchOverviewHistory validates, freezes and round-trips history d
     (doc) => {
       (point(doc, 0)['rates'] as Record<string, unknown>)['rows'] = Number.NaN;
     },
+    (doc) => {
+      doc['nextBefore'] = -1;
+    },
+    (doc) => {
+      doc['nextBefore'] = 2500;
+    },
+    (doc) => {
+      queryOf(doc)['before'] = 'bad';
+    },
   ];
   for (const mutate of mutations) {
     const doc = structuredClone(rawBase) as unknown as Record<string, unknown>;
@@ -477,4 +506,54 @@ test('parseWorkbenchOverviewHistory validates, freezes and round-trips history d
   assert.equal(parseWorkbenchOverviewHistory(null), null);
   assert.equal(parseWorkbenchOverviewHistory([]), null);
   assert.equal(parseWorkbenchOverviewHistory('x'), null);
+});
+
+test('summarizeWorkbenchClusterHistory pages merged points with before and reports nextBefore', () => {
+  const local = historyOf(
+    [
+      sample(1000, 10, 5, 1),
+      sample(2000, 20, 7, 3),
+      sample(3000, 20, 8, 3),
+      sample(4000, 25, 9, 4),
+    ],
+    4,
+    0,
+    { limit: 4 },
+  );
+  const peer = historyOf([sample(2500, 5, 1, 1)], 1, 0, { limit: 1 });
+  const merged = summarizeWorkbenchClusterHistory({
+    nodeId: 'node-a',
+    local,
+    peers: [okPeer('node-b', peer)],
+    query: { limit: 2 },
+  });
+  assert.deepEqual(merged.points.map((point) => point.at), [3000, 4000]);
+  assert.equal(merged.summary.matched, 5);
+  assert.equal(merged.summary.nextBefore, 3000);
+  assert.equal(merged.summary.truncated, true);
+
+  const second = summarizeWorkbenchClusterHistory({
+    nodeId: 'node-a',
+    local,
+    peers: [okPeer('node-b', peer)],
+    query: { limit: 2, before: merged.summary.nextBefore! },
+  });
+  assert.deepEqual(second.points.map((point) => point.at), [2000, 2500]);
+  assert.equal(second.summary.matched, 5);
+  assert.equal(second.summary.nextBefore, 2000);
+  assert.equal(second.query.before, 3000);
+
+  const last = summarizeWorkbenchClusterHistory({
+    nodeId: 'node-a',
+    local,
+    peers: [okPeer('node-b', peer)],
+    query: { limit: 2, before: second.summary.nextBefore! },
+  });
+  assert.deepEqual(last.points.map((point) => point.at), [1000]);
+  assert.equal(last.summary.nextBefore, null);
+
+  assert.throws(
+    () => summarizeWorkbenchClusterHistory({ nodeId: null, local, peers: [], query: { before: -1 } }),
+    (error: unknown) => error instanceof RangeError,
+  );
 });

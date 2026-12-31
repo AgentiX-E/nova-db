@@ -809,7 +809,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         return { status: 200, results: { removed: true, name }, applied: lsn() };
       });
       const parseHistoryQuery = (url: URL): WorkbenchOverviewHistoryQuery => {
-        checkQueryKeys(url, new Set(['limit', 'since', 'until', 'step', 'aggregate']));
+        checkQueryKeys(url, new Set(['limit', 'since', 'until', 'step', 'aggregate', 'before']));
         const limit = parseBoundedInt(
           url,
           'limit',
@@ -819,6 +819,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         );
         const since = parseOptionalEpoch(url, 'since');
         const until = parseOptionalEpoch(url, 'until');
+        const before = parseOptionalEpoch(url, 'before');
         const step =
           url.searchParams.get('step') === null
             ? null
@@ -844,7 +845,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         if (since !== null && until !== null && since > until) {
           throw new NovaError('E_VIEW_BAD_INPUT', 'since must not be greater than until');
         }
-        return { limit, since, until, step, aggregate };
+        return { limit, since, until, step, aggregate, before };
       };
       const readClusterHistory = options.clusterHistory;
       host.add('GET', '/workbench/overview/history/cluster', async (_params, ctx) => {

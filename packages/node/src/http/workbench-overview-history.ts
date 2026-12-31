@@ -181,6 +181,10 @@ export class WorkbenchOverviewHistoryStore {
         `step must be an integer between ${MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS} and ${MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS}`,
       );
     }
+    const before = query.before ?? null;
+    if (before !== null && (!Number.isSafeInteger(before) || before < 0)) {
+      throw new RangeError('before must be a non-negative integer epoch millisecond cursor');
+    }
     return summarizeWorkbenchOverviewHistory({
       samples: this.#samples,
       total: this.#total,
@@ -190,6 +194,7 @@ export class WorkbenchOverviewHistoryStore {
       until: query.until ?? null,
       step,
       aggregate: query.aggregate ?? 'last',
+      before,
     });
   }
 

@@ -1362,6 +1362,72 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
       return node !== null && (node.textContent ?? '').includes('recorded sample');
     });
 
+    assert.equal(await page.locator('#overview-history-older').isDisabled(), true);
+    const retainedSamples = Number(historyMatch[1]);
+    await page.fill('#overview-history-limit', '1');
+    await page.dispatchEvent('#overview-history-limit', 'change');
+    await page.waitForFunction(
+      (expected: string) => {
+        const node = (
+          globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+        ).document.querySelector('#overview-history-status');
+        return node !== null && (node.textContent ?? '') === expected;
+      },
+      `Overview history loaded: 1 of ${retainedSamples} recorded sample(s) shown, 0 evicted.`,
+    );
+    assert.equal(await page.locator('#overview-history-older').isDisabled(), false);
+    const firstCursor = await page.locator('#overview-history-older').getAttribute('data-next-before');
+    assert.ok(firstCursor !== null && /^\d+$/.test(firstCursor));
+    let olderLoads = 0;
+    while (!(await page.locator('#overview-history-older').isDisabled()) && olderLoads < 40) {
+      const previous = await page.locator('#overview-history-older').getAttribute('data-next-before');
+      await page.click('#overview-history-older');
+      await page.waitForFunction(
+        (before: string) => {
+          const node = (
+            globalThis as unknown as { document: { querySelector: (query: string) => { dataset?: Record<string, string> } | null } }
+          ).document.querySelector('#overview-history-older');
+          return node !== null && (node.dataset?.nextBefore ?? '') !== before;
+        },
+        previous ?? '',
+      );
+      olderLoads += 1;
+    }
+    assert.equal(olderLoads, retainedSamples - 1);
+    assert.equal(await page.locator('#overview-history-older').isDisabled(), true);
+    assert.equal(
+      await page.locator('#overview-history-status').textContent(),
+      `Overview history loaded: ${retainedSamples} of ${retainedSamples} recorded sample(s) shown, 0 evicted.`,
+    );
+    await page.evaluate(() => {
+      const chart = (
+        globalThis as unknown as {
+          document: { querySelector: (query: string) => { dataset: Record<string, string> } | null };
+        }
+      ).document.querySelector('#overview-history-chart');
+      if (chart !== null) chart.dataset.aggregate = 'pending-restore';
+    });
+    await page.fill('#overview-history-limit', '60');
+    await page.dispatchEvent('#overview-history-limit', 'change');
+    await page.waitForFunction(
+      (expected: string) => {
+        const scope = globalThis as unknown as {
+          document: {
+            querySelector: (query: string) => { dataset?: Record<string, string>; textContent?: string | null } | null;
+          };
+        };
+        const chart = scope.document.querySelector('#overview-history-chart');
+        const status = scope.document.querySelector('#overview-history-status');
+        return (
+          chart !== null &&
+          chart.dataset?.aggregate === 'last' &&
+          status !== null &&
+          (status.textContent ?? '') === expected
+        );
+      },
+      `Overview history loaded: ${retainedSamples} of ${retainedSamples} recorded sample(s) shown, 0 evicted.`,
+    );
+
     const chartBox = await page.locator('#overview-history-chart svg').boundingBox();
     assert.ok(chartBox !== null);
     await page.mouse.move(chartBox.x + chartBox.width * 0.5, chartBox.y + chartBox.height * 0.5);

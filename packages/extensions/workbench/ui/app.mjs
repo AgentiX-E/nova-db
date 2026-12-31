@@ -18,6 +18,7 @@ const overviewHistoryRangeEl = document.querySelector('#overview-history-range')
 const overviewHistoryStepEl = document.querySelector('#overview-history-step');
 const overviewHistoryAggregateEl = document.querySelector('#overview-history-aggregate');
 const overviewHistoryRefreshEl = document.querySelector('#overview-history-refresh');
+const overviewHistoryOlderEl = document.querySelector('#overview-history-older');
 const overviewHistoryResetZoomEl = document.querySelector('#overview-history-reset-zoom');
 const overviewHistoryStatusEl = document.querySelector('#overview-history-status');
 const overviewHistoryErrorEl = document.querySelector('#overview-history-error');
@@ -4309,11 +4310,16 @@ function renderHistory(history) {
     overviewHistoryChartEl.replaceChildren();
     overviewHistoryRowsEl.replaceChildren();
     renderClusterHistoryNodes([]);
+    overviewHistoryOlderEl.disabled = true;
+    overviewHistoryOlderEl.dataset.nextBefore = '';
     overviewHistoryStatusEl.dataset.state = 'idle';
     overviewHistoryStatusEl.textContent = 'Overview history is not available on this node.';
     return;
   }
   const points = Array.isArray(history.points) ? history.points : [];
+  const nextBefore = typeof history.nextBefore === 'number' ? history.nextBefore : null;
+  overviewHistoryOlderEl.dataset.nextBefore = nextBefore === null ? '' : String(nextBefore);
+  overviewHistoryOlderEl.disabled = nextBefore === null || history.scope === 'cluster';
   const rangeMs = historyRangeMs(overviewHistoryRangeEl.value);
   const anchor = points.length === 0 ? null : points[points.length - 1].at;
   const visible =
@@ -4391,8 +4397,67 @@ async function loadOverviewHistory() {
     overviewHistoryChartEl.replaceChildren();
     overviewHistoryRowsEl.replaceChildren();
     renderClusterHistoryNodes([]);
+    overviewHistoryOlderEl.disabled = true;
+    overviewHistoryOlderEl.dataset.nextBefore = '';
     overviewHistoryStatusEl.dataset.state = 'error';
     overviewHistoryStatusEl.textContent = 'Overview history could not be loaded.';
+    overviewHistoryErrorEl.hidden = false;
+    overviewHistoryErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function loadOlderHistory() {
+  if (historyCache === null || typeof historyCache !== 'object') return;
+  const nextBefore =
+    typeof historyCache.nextBefore === 'number' ? historyCache.nextBefore : null;
+  if (nextBefore === null || overviewHistoryScopeEl.value !== 'local') return;
+  overviewHistoryErrorEl.hidden = true;
+  overviewHistoryErrorEl.textContent = '';
+  overviewHistoryStatusEl.dataset.state = 'loading';
+  overviewHistoryStatusEl.textContent = 'Loading older overview samples...';
+  try {
+    const query =
+      historyCache.query !== null && typeof historyCache.query === 'object'
+        ? historyCache.query
+        : {};
+    const params = new URLSearchParams({
+      limit: String(historyLimitValue()),
+      before: String(nextBefore),
+    });
+    if (typeof query.step === 'number') params.set('step', String(query.step));
+    if (typeof query.aggregate === 'string' && query.aggregate !== 'last') {
+      params.set('aggregate', query.aggregate);
+    }
+    if (typeof query.since === 'number') params.set('since', String(query.since));
+    if (typeof query.until === 'number') params.set('until', String(query.until));
+    const response = await fetch(`/workbench/overview/history?${params.toString()}`, {
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview history request failed');
+    const older = body.results;
+    if (older === null || typeof older !== 'object') {
+      throw new Error('overview history is not available on this node');
+    }
+    const olderPoints = Array.isArray(older.points) ? older.points : [];
+    const currentPoints = Array.isArray(historyCache.points) ? historyCache.points : [];
+    historyCache = {
+      ...historyCache,
+      points: [...olderPoints, ...currentPoints],
+      nextBefore: typeof older.nextBefore === 'number' ? older.nextBefore : null,
+      dropped: typeof older.dropped === 'number' ? older.dropped : historyCache.dropped,
+      total: typeof older.total === 'number' ? older.total : historyCache.total,
+      matched: typeof older.matched === 'number' ? older.matched : historyCache.matched,
+    };
+    historyWindow = null;
+    historyDrilldown = false;
+    overviewHistoryResetZoomEl.disabled = true;
+    overviewHistoryRangeEl.value = 'all';
+    renderHistory(historyCache);
+  } catch (error) {
+    overviewHistoryOlderEl.disabled = true;
+    overviewHistoryStatusEl.dataset.state = 'error';
+    overviewHistoryStatusEl.textContent = 'Older overview samples could not be loaded.';
     overviewHistoryErrorEl.hidden = false;
     overviewHistoryErrorEl.textContent = error instanceof Error ? error.message : String(error);
   }
@@ -5598,6 +5663,9 @@ overviewClusterRefreshEl.addEventListener('click', () => {
 });
 overviewHistoryRefreshEl.addEventListener('click', () => {
   void loadOverviewHistory();
+});
+overviewHistoryOlderEl.addEventListener('click', () => {
+  void loadOlderHistory();
 });
 overviewHistoryRangeEl.addEventListener('change', () => {
   if (historyCache !== null) renderHistory(historyCache);
