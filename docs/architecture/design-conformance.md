@@ -15769,6 +15769,55 @@ document faces over committed ontology records, with an `ontology` startup block
   logic were introduced.
 
 
+## D-N13m corrections (overview alert label matchers)
+
+- **Matcher model.** `packages/extensions/workbench/src/overview-alert-matchers.ts`
+  exports the fixed label names (`alertname`, `metric`, `comparator`, `severity`),
+  the operators (`=`, `!=`, `=~`, `!~`), `MAX_WORKBENCH_OVERVIEW_ALERT_MATCHERS`
+  (16), `MAX_WORKBENCH_OVERVIEW_ALERT_MATCHER_VALUE_LENGTH` (128), strict
+  `isWorkbenchOverviewAlertMatcher` validation (exact keys, known label,
+  operator, non-empty printable value, anchored regex compilation for `=~`/`!~`),
+  `workbenchOverviewAlertLabels`, exact/anchored-regex matching,
+  `matchesWorkbenchOverviewAlertMatchers` and `parseWorkbenchOverviewAlertMatchers`
+  (422 `E_VIEW_BAD_INPUT` for non-arrays, oversized lists, invalid entries and
+  duplicates).
+- **Routes.** `WorkbenchOverviewAlertRoute` gains a frozen `matchers` list.
+  `selectWorkbenchOverviewAlertReceivers` now takes a complete label set; a route
+  matches when `ruleId` (against `alertname`), `severity` and every matcher hold,
+  preserving ordered accumulation, deduplication, unknown-receiver skipping and
+  `default` fallback. Startup parsing accepts `routes[].matchers` with exact
+  `ConfigError` paths, requires `ruleId`, `severity` or matchers, and treats
+  matcher details as part of the duplicate-route key.
+- **Silences.** `WorkbenchOverviewAlertSilence` gains `matchers` (default empty).
+  `parseWorkbenchOverviewAlertSilence` accepts optional `matchers` with 422
+  validation; `isWorkbenchOverviewAlertSilenced(silences, labels, at)` combines
+  rule scope (matched against `alertname`), every matcher and the active window.
+  The silence store writes schema 2 (`WORKBENCH_OVERVIEW_ALERT_SILENCES_LEGACY_SCHEMA`
+  = 1 still loads, matchers default to empty and are rewritten on the next save).
+- **Composition and page.** The server builds labels from every notification
+  (transitions and repeat firing alerts) before routing and silencing. The
+  Workbench silence form adds `#overview-silence-matchers`, parses comma-separated
+  matcher expressions client-side and displays matcher scopes in the active
+  silence table.
+- **Tests and verification.** New `overview-alert-matchers.test.ts` (7 tests);
+  expanded routing, notification, configuration, silence-store, HTTP delivery
+  and Chromium/axe tests. `npm run verify` exits 0 with **2293** tests (2292 pass,
+  one `psql` skip, zero fail), **223/223** files at or above 95 percent on all
+  four dimensions (**176** at 100 percent; `overview-alert-matchers.ts`,
+  `overview-alert-notifications.ts`, `overview-alert-routing.ts` and
+  `workbench-overview-alert-silences.ts` at 100/100/100/100, `server.ts` at
+  99.31/99.31/100/97.91), total statements 99.85 percent, branches 99.37
+  percent, functions 99.96 percent, lines 99.85 percent, `lint: 529 modules
+  clean`, `layout-gate: 11 documented packages checked, 0 known deviations` and
+  `release-gate: 11 packages checked, 0 violations, total tarball 1617064
+  bytes`.
+- **Honest remaining.** Matchers only cover the four fixed rule-derived labels;
+  inhibition remains exact rule-id pairs; routes still accumulate every match
+  and have no Alertmanager-style first-match `continue` or nested route tree;
+  there is no grouping/`group_wait` batching, email/chat transport, independent
+  scheduler, receiver management API/UI, key rotation or cross-node alerting.
+  No new npm dependency, no linking, no API key and no evaluation logic were
+  introduced.
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
