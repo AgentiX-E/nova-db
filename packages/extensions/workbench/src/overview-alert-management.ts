@@ -122,6 +122,22 @@ export function countWorkbenchOverviewAlertRoutes(
 }
 
 /**
+ * Whether any node of a route tree (at any nesting depth) names `receiver`.
+ * A referenced receiver cannot be removed from the runtime receiver store
+ * while the static route tree still dispatches to it.
+ */
+export function isWorkbenchOverviewAlertReceiverReferenced(
+  routes: readonly WorkbenchOverviewAlertRoute[],
+  receiver: string,
+): boolean {
+  for (const route of routes) {
+    if (route.receiver === receiver) return true;
+    if (isWorkbenchOverviewAlertReceiverReferenced(route.children, receiver)) return true;
+  }
+  return false;
+}
+
+/**
  * Build the frozen management view: sanitized receivers, total route node
  * count, inhibition count and the root grouping settings.
  */

@@ -44,6 +44,17 @@ const overviewReceiversRefreshEl = document.querySelector('#overview-receivers-r
 const overviewReceiversStatusEl = document.querySelector('#overview-receivers-status');
 const overviewReceiversErrorEl = document.querySelector('#overview-receivers-error');
 const overviewReceiverRowsEl = document.querySelector('#overview-receiver-rows');
+const overviewReceiverFormEl = document.querySelector('#overview-receiver-form');
+const overviewReceiverNameEl = document.querySelector('#overview-receiver-name');
+const overviewReceiverUrlEl = document.querySelector('#overview-receiver-url');
+const overviewReceiverFormatEl = document.querySelector('#overview-receiver-format');
+const overviewReceiverTokenEl = document.querySelector('#overview-receiver-token');
+const overviewReceiverSecretEl = document.querySelector('#overview-receiver-secret');
+const overviewReceiverTimeoutEl = document.querySelector('#overview-receiver-timeout');
+const overviewReceiverAttemptsEl = document.querySelector('#overview-receiver-attempts');
+const overviewReceiverBaseDelayEl = document.querySelector('#overview-receiver-base-delay');
+const overviewReceiverJitterEl = document.querySelector('#overview-receiver-jitter');
+const overviewReceiverRepeatEl = document.querySelector('#overview-receiver-repeat');
 const overviewSilencesRefreshEl = document.querySelector('#overview-silences-refresh');
 const overviewSilencesStatusEl = document.querySelector('#overview-silences-status');
 const overviewSilencesErrorEl = document.querySelector('#overview-silences-error');
@@ -4469,7 +4480,7 @@ function renderReceivers(payload) {
   if (receivers.length === 0) {
     const emptyRow = document.createElement('tr');
     const cell = document.createElement('td');
-    cell.colSpan = 10;
+    cell.colSpan = 11;
     cell.textContent = 'No alert receivers configured.';
     emptyRow.append(cell);
     overviewReceiverRowsEl.replaceChildren(emptyRow);
@@ -4494,6 +4505,14 @@ function renderReceivers(payload) {
         cell.textContent = text;
         row.append(cell);
       }
+      const action = document.createElement('td');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = 'Remove';
+      button.dataset.overviewReceiverRemove = receiver.name;
+      button.setAttribute('aria-label', `Remove alert receiver ${receiver.name}`);
+      action.append(button);
+      row.append(action);
       return row;
     });
     overviewReceiverRowsEl.replaceChildren(...rows);
@@ -4518,6 +4537,84 @@ async function loadReceivers() {
     overviewReceiverRowsEl.replaceChildren();
     overviewReceiversStatusEl.dataset.state = 'error';
     overviewReceiversStatusEl.textContent = 'Alert receivers could not be loaded.';
+    overviewReceiversErrorEl.hidden = false;
+    overviewReceiversErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+function optionalReceiverNumber(element, field, payload) {
+  const raw = element.value.trim();
+  if (raw === '') return;
+  const value = Number(raw);
+  if (!Number.isInteger(value)) {
+    throw new Error(`${field} must be an integer.`);
+  }
+  payload[field] = value;
+}
+
+async function addReceiver(event) {
+  event.preventDefault();
+  overviewReceiversErrorEl.hidden = true;
+  overviewReceiversErrorEl.textContent = '';
+  overviewReceiversStatusEl.dataset.state = 'saving';
+  overviewReceiversStatusEl.textContent = 'Creating alert receiver...';
+  try {
+    const payload = {
+      name: overviewReceiverNameEl.value.trim(),
+      url: overviewReceiverUrlEl.value.trim(),
+      format: overviewReceiverFormatEl.value,
+    };
+    const token = overviewReceiverTokenEl.value.trim();
+    if (token !== '') payload.token = token;
+    const secret = overviewReceiverSecretEl.value.trim();
+    if (secret !== '') payload.secret = secret;
+    optionalReceiverNumber(overviewReceiverTimeoutEl, 'timeoutMs', payload);
+    optionalReceiverNumber(overviewReceiverAttemptsEl, 'maxAttempts', payload);
+    optionalReceiverNumber(overviewReceiverBaseDelayEl, 'baseDelayMs', payload);
+    optionalReceiverNumber(overviewReceiverJitterEl, 'retryJitterMs', payload);
+    optionalReceiverNumber(overviewReceiverRepeatEl, 'repeatIntervalMs', payload);
+    const response = await fetch('/workbench/overview/alerts/receivers', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview alert receiver creation failed');
+    overviewReceiverNameEl.value = '';
+    overviewReceiverUrlEl.value = '';
+    overviewReceiverTokenEl.value = '';
+    overviewReceiverSecretEl.value = '';
+    await loadReceivers();
+  } catch (error) {
+    overviewReceiversStatusEl.dataset.state = 'error';
+    overviewReceiversStatusEl.textContent = 'Alert receiver could not be created.';
+    overviewReceiversErrorEl.hidden = false;
+    overviewReceiversErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function removeReceiver(event) {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const button = target.closest('button[data-overview-receiver-remove]');
+  if (!(button instanceof HTMLElement)) return;
+  const name = button.dataset.overviewReceiverRemove;
+  if (name === undefined) return;
+  overviewReceiversErrorEl.hidden = true;
+  overviewReceiversErrorEl.textContent = '';
+  overviewReceiversStatusEl.dataset.state = 'saving';
+  overviewReceiversStatusEl.textContent = 'Removing alert receiver...';
+  try {
+    const response = await fetch(
+      `/workbench/overview/alerts/receivers/${encodeURIComponent(name)}`,
+      { method: 'DELETE', headers: { accept: 'application/json' } },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview alert receiver removal failed');
+    await loadReceivers();
+  } catch (error) {
+    overviewReceiversStatusEl.dataset.state = 'error';
+    overviewReceiversStatusEl.textContent = 'Alert receiver could not be removed.';
     overviewReceiversErrorEl.hidden = false;
     overviewReceiversErrorEl.textContent = error instanceof Error ? error.message : String(error);
   }
@@ -4566,6 +4663,13 @@ function renderSilences(payload) {
         row.append(cell);
       }
       const action = document.createElement('td');
+      const extend = document.createElement('button');
+      extend.type = 'button';
+      extend.textContent = 'Extend';
+      extend.dataset.overviewSilenceExtend = silence.id;
+      extend.dataset.overviewSilenceEndsAt = String(silence.endsAt);
+      extend.setAttribute('aria-label', `Extend alert silence ${silence.id} by one hour`);
+      action.append(extend);
       const button = document.createElement('button');
       button.type = 'button';
       button.textContent = 'Remove';
@@ -4643,6 +4747,38 @@ async function addSilence(event) {
   } catch (error) {
     overviewSilencesStatusEl.dataset.state = 'error';
     overviewSilencesStatusEl.textContent = 'Alert silence could not be created.';
+    overviewSilencesErrorEl.hidden = false;
+    overviewSilencesErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function extendSilence(event) {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const button = target.closest('button[data-overview-silence-extend]');
+  if (!(button instanceof HTMLElement)) return;
+  const silenceId = button.dataset.overviewSilenceExtend;
+  const endsAt = Number(button.dataset.overviewSilenceEndsAt);
+  if (silenceId === undefined || !Number.isSafeInteger(endsAt)) return;
+  overviewSilencesErrorEl.hidden = true;
+  overviewSilencesErrorEl.textContent = '';
+  overviewSilencesStatusEl.dataset.state = 'saving';
+  overviewSilencesStatusEl.textContent = 'Extending alert silence...';
+  try {
+    const response = await fetch(
+      `/workbench/overview/alerts/silences/${encodeURIComponent(silenceId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ endsAt: endsAt + 3_600_000 }),
+      },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview alert silence update failed');
+    await loadSilences();
+  } catch (error) {
+    overviewSilencesStatusEl.dataset.state = 'error';
+    overviewSilencesStatusEl.textContent = 'Alert silence could not be extended.';
     overviewSilencesErrorEl.hidden = false;
     overviewSilencesErrorEl.textContent = error instanceof Error ? error.message : String(error);
   }
@@ -4907,10 +5043,13 @@ overviewAlertRowsEl.addEventListener('click', removeAlertRule);
 overviewReceiversRefreshEl.addEventListener('click', () => {
   void loadReceivers();
 });
+overviewReceiverFormEl.addEventListener('submit', addReceiver);
+overviewReceiverRowsEl.addEventListener('click', removeReceiver);
 overviewSilencesRefreshEl.addEventListener('click', () => {
   void loadSilences();
 });
 overviewSilenceFormEl.addEventListener('submit', addSilence);
+overviewSilenceRowsEl.addEventListener('click', extendSilence);
 overviewSilenceRowsEl.addEventListener('click', removeSilence);
 overviewDeliveriesRefreshEl.addEventListener('click', () => {
   void loadDeliveries();

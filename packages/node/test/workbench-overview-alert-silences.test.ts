@@ -205,3 +205,43 @@ test('WorkbenchOverviewAlertSilenceStore tolerates blocked parents and rename fa
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('WorkbenchOverviewAlertSilenceStore replaces existing silences and ignores missing ids', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-alert-silences-update-'));
+  try {
+    const filePath = join(dir, WORKBENCH_OVERVIEW_ALERT_SILENCES_FILE);
+    const store = new WorkbenchOverviewAlertSilenceStore({ filePath });
+    const original = parseWorkbenchOverviewAlertSilence(
+      { id: 'maintenance', ruleId: 'errors', startsAt: 1000, endsAt: 2000, reason: 'first' },
+      500,
+      'alice@ops',
+    );
+    store.add(original, 100);
+    const storedOriginal = store.update(original, 900);
+    assert.deepEqual(storedOriginal, original);
+    assert.deepEqual(store.list(900), [original]);
+
+    const updated = parseWorkbenchOverviewAlertSilence(
+      { id: 'maintenance', ruleId: null, startsAt: 1000, endsAt: 9000, reason: 'extended' },
+      500,
+      'alice@ops',
+    );
+    const stored = store.update(updated, 1000);
+    assert.deepEqual(stored, updated);
+    assert.deepEqual(store.list(1000), [updated]);
+    const restored = new WorkbenchOverviewAlertSilenceStore({ filePath });
+    assert.deepEqual(restored.list(1000), [updated]);
+
+    const missing = parseWorkbenchOverviewAlertSilence(
+      { id: 'missing', ruleId: null, startsAt: 1000, endsAt: 9000, reason: 'nope' },
+      500,
+    );
+    assert.equal(store.update(missing, 1000), null);
+
+    // Expired silences are pruned before the lookup, so updating them returns null.
+    assert.equal(store.list(9000).length, 0);
+    assert.equal(store.update(updated, 9000), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

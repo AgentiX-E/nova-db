@@ -153,4 +153,23 @@ export class WorkbenchOverviewAlertSilenceStore {
     this.#save();
     return true;
   }
+
+  /**
+   * Replace one existing silence (same identifier) after pruning expired
+   * entries. Returns the stored silence, or `null` when no silence carries the
+   * identifier.
+   */
+  update(
+    silence: WorkbenchOverviewAlertSilence,
+    now: number,
+  ): WorkbenchOverviewAlertSilence | null {
+    this.#prune(now);
+    const index = this.#silences.findIndex((entry) => entry.id === silence.id);
+    if (index === -1) return null;
+    const next = [...this.#silences];
+    next[index] = silence;
+    this.#silences = Object.freeze(next);
+    this.#save();
+    return silence;
+  }
 }

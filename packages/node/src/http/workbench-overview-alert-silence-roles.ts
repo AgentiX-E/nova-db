@@ -1,11 +1,15 @@
 /**
- * Validation for the `overviewAlertSilenceRoles` server option.
+ * Validation for the overview alert role options.
  *
- * The option lists the roles permitted to create and delete Workbench
- * overview alert silences. An absent option leaves silence mutations open to
- * any caller; a present list must name 1..8 distinct printable role names of
- * at most 64 characters each. Invalid values are rejected with `ConfigError`
- * at startup.
+ * `overviewAlertSilenceRoles` lists the roles permitted to create, edit and
+ * delete Workbench overview alert silences, `overviewAlertReceiverRoles`
+ * lists the roles permitted to create, replace and remove runtime alert
+ * receivers, and `overviewAlertReadRoles` lists the roles permitted to read
+ * alert rules, silences, receivers and deliveries (including replaying dead
+ * deliveries). An absent option leaves the guarded operations open to any
+ * caller; a present list must name 1..8 distinct printable role names of at
+ * most 64 characters each. Invalid values are rejected with `ConfigError` at
+ * startup.
  */
 import {
   MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_ROLES,
@@ -16,22 +20,23 @@ import { ConfigError } from '../errors.ts';
 const ROLE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@-]*$/;
 
 /**
- * Validate the optional `overviewAlertSilenceRoles` server option. Returns a
+ * Validate one optional role list server option named `option`. Returns a
  * frozen role list or `null` when the option is absent.
  */
-export function parseWorkbenchOverviewAlertSilenceRoles(
+export function parseWorkbenchOverviewAlertRoles(
   value: unknown,
+  option: string,
 ): readonly string[] | null {
   if (value === undefined) return null;
   if (!Array.isArray(value)) {
-    throw new ConfigError('overviewAlertSilenceRoles', 'must be an array of role names');
+    throw new ConfigError(option, 'must be an array of role names');
   }
   if (value.length === 0) {
-    throw new ConfigError('overviewAlertSilenceRoles', 'must contain at least one role');
+    throw new ConfigError(option, 'must contain at least one role');
   }
   if (value.length > MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_ROLES) {
     throw new ConfigError(
-      'overviewAlertSilenceRoles',
+      option,
       `must contain at most ${MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_ROLES} roles`,
     );
   }
@@ -45,15 +50,25 @@ export function parseWorkbenchOverviewAlertSilenceRoles(
       !ROLE_PATTERN.test(role)
     ) {
       throw new ConfigError(
-        `overviewAlertSilenceRoles[${index}]`,
+        `${option}[${index}]`,
         `must be a role name of at most ${MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_ROLE_LENGTH} printable characters`,
       );
     }
     if (seen.has(role)) {
-      throw new ConfigError(`overviewAlertSilenceRoles[${index}]`, 'duplicates an earlier role');
+      throw new ConfigError(`${option}[${index}]`, 'duplicates an earlier role');
     }
     seen.add(role);
     roles.push(role);
   }
   return Object.freeze(roles);
+}
+
+/**
+ * Validate the optional `overviewAlertSilenceRoles` server option. Returns a
+ * frozen role list or `null` when the option is absent.
+ */
+export function parseWorkbenchOverviewAlertSilenceRoles(
+  value: unknown,
+): readonly string[] | null {
+  return parseWorkbenchOverviewAlertRoles(value, 'overviewAlertSilenceRoles');
 }

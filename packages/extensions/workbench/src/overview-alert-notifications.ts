@@ -84,6 +84,13 @@ const SILENCE_INPUT_KEYS: ReadonlySet<string> = new Set([
   'endsAt',
   'reason',
 ]);
+const SILENCE_UPDATE_KEYS: ReadonlySet<string> = new Set([
+  'ruleId',
+  'matchers',
+  'startsAt',
+  'endsAt',
+  'reason',
+]);
 const SILENCE_KEYS: ReadonlySet<string> = new Set([...SILENCE_INPUT_KEYS, 'createdAt', 'createdBy']);
 const SILENCE_DOCUMENT_KEYS: ReadonlySet<string> = new Set(['silences']);
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
@@ -202,6 +209,48 @@ export function parseWorkbenchOverviewAlertSilence(
     createdAt,
     parseSilenceOwner(createdBy, 'createdBy'),
   );
+}
+
+/**
+ * Validate an untrusted silence update body against an existing silence and
+ * return the merged, frozen silence. Only `ruleId`, `matchers`, `startsAt`,
+ * `endsAt` and `reason` may be updated, at least one of them is required, and
+ * the update body cannot change `id`, `createdAt` or `createdBy` (those keys
+ * are rejected as unsupported). Extending a silence is an `endsAt` update and
+ * still obeys the longest-window bound. The merged result is re-validated
+ * with the same rules as a newly created silence.
+ */
+export function parseWorkbenchOverviewAlertSilenceUpdate(
+  value: unknown,
+  existing: WorkbenchOverviewAlertSilence,
+): WorkbenchOverviewAlertSilence {
+  if (!isRecord(value)) reject('body must be a JSON object');
+  let updated = false;
+  for (const key of Object.keys(value)) {
+    if (!SILENCE_UPDATE_KEYS.has(key)) reject(`body.${key} is not a supported field`);
+    updated = true;
+  }
+  if (!updated) reject('body must update at least one field');
+  const merged: Record<string, unknown> = {
+    id: existing.id,
+    ruleId: value['ruleId'] !== undefined ? value['ruleId'] : existing.ruleId,
+    matchers: value['matchers'] !== undefined ? value['matchers'] : existing.matchers,
+    startsAt: value['startsAt'] !== undefined ? value['startsAt'] : existing.startsAt,
+    endsAt: value['endsAt'] !== undefined ? value['endsAt'] : existing.endsAt,
+    reason: value['reason'] !== undefined ? value['reason'] : existing.reason,
+  };
+  return parseSilenceFields(merged, 'body', existing.createdAt, existing.createdBy);
+}
+
+/**
+ * Whether `principal` created `silence`. An empty principal never owns a
+ * silence, including legacy silences whose `createdBy` is empty.
+ */
+export function isWorkbenchOverviewAlertSilenceOwnedBy(
+  silence: WorkbenchOverviewAlertSilence,
+  principal: string,
+): boolean {
+  return principal.length > 0 && silence.createdBy === principal;
 }
 
 /**

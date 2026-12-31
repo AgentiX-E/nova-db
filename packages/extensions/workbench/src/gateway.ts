@@ -30,10 +30,18 @@ import {
 } from './overview-alerts.ts';
 import {
   isWorkbenchOverviewAlertSilenceId,
+  isWorkbenchOverviewAlertSilenceOwnedBy,
   parseWorkbenchOverviewAlertSilence,
+  parseWorkbenchOverviewAlertSilenceUpdate,
   type WorkbenchOverviewAlertSilence,
 } from './overview-alert-notifications.ts';
-import type { WorkbenchOverviewAlertManagementView } from './overview-alert-management.ts';
+import {
+  isWorkbenchOverviewAlertReceiverName,
+} from './overview-alert-routing.ts';
+import type {
+  WorkbenchOverviewAlertManagementView,
+  WorkbenchOverviewAlertReceiverView,
+} from './overview-alert-management.ts';
 import { WorkbenchService, type WorkbenchActionExecutionRequest } from './service.ts';
 import { WORKBENCH_STATE_FILENAME } from './state.ts';
 import { EXTENSION_REPLAY_STORE_FILENAME, ExtensionReplayStore } from './replay-store.ts';
@@ -270,6 +278,67 @@ export interface WorkbenchGatewayOptions {
    */
   readonly overviewAlertSilenceRoles?: readonly string[];
   /**
+   * Roles allowed to create, replace and remove runtime overview alert
+   * receivers. An empty or absent list permits any caller; otherwise the
+   * caller must present one of these roles in `x-novadb-roles`.
+   */
+  readonly overviewAlertReceiverRoles?: readonly string[];
+  /**
+   * Roles allowed to read overview alert rules, silences, receiver inventory
+   * and delivery ledger and to replay dead deliveries. An empty or absent
+   * list leaves reads open; otherwise a caller without one of these roles is
+   * rejected with 403 `E_VIEW_FORBIDDEN`.
+   */
+  readonly overviewAlertReadRoles?: readonly string[];
+  /**
+   * Whether a silence creator may edit or delete the silences they created
+   * even without one of `overviewAlertSilenceRoles`. Owner actions never
+   * apply to legacy silences whose creator is empty.
+   */
+  readonly overviewAlertSilenceOwnerActions?: boolean;
+  /**
+   * Optional host writer replacing one existing silence (matched by the
+   * updated silence's identifier). Without it
+   * `PATCH /workbench/overview/alerts/silences/:silenceId` answers 422
+   * `E_VIEW_BAD_INPUT`; returning `null` answers 404 `E_VIEW_NOT_FOUND`.
+   */
+  readonly updateOverviewAlertSilence?: (
+    silence: WorkbenchOverviewAlertSilence,
+    now: number,
+  ) => WorkbenchOverviewAlertSilence | null;
+  /**
+   * Optional host writer creating one runtime alert receiver and returning
+   * its sanitized view together with the refreshed management view. Without
+   * it `POST /workbench/overview/alerts/receivers` answers 422
+   * `E_VIEW_BAD_INPUT`.
+   */
+  readonly createOverviewAlertReceiver?: (body: unknown) => {
+    readonly receiver: WorkbenchOverviewAlertReceiverView;
+    readonly management: WorkbenchOverviewAlertManagementView;
+  };
+  /**
+   * Optional host writer replacing the runtime alert receiver named in the
+   * path, returning the sanitized view and refreshed management view, or
+   * `null` when no receiver carries that name. Without it `PUT` answers 422
+   * `E_VIEW_BAD_INPUT`.
+   */
+  readonly replaceOverviewAlertReceiver?: (
+    name: string,
+    body: unknown,
+  ) => {
+    readonly receiver: WorkbenchOverviewAlertReceiverView;
+    readonly management: WorkbenchOverviewAlertManagementView;
+  } | null;
+  /**
+   * Optional host writer removing the runtime alert receiver named in the
+   * path and returning the refreshed management view, or `null` when no
+   * receiver carries that name. Without it `DELETE` answers 422
+   * `E_VIEW_BAD_INPUT`.
+   */
+  readonly removeOverviewAlertReceiver?: (
+    name: string,
+  ) => WorkbenchOverviewAlertManagementView | null;
+  /**
    * Optional host reader for the sanitized alert management view: receiver
    * inventory with secrets reduced to flags, route node count, inhibition
    * count and root grouping settings. Without it
@@ -424,17 +493,32 @@ function parseRolesHeader(headers: IncomingMessage['headers']): readonly string[
         .filter((role) => role.length > 0);
 }
 
+function hasAllowedRole(
+  headers: IncomingMessage['headers'],
+  allowed: readonly string[],
+): boolean {
+  if (allowed.length === 0) return true;
+  const roles = parseRolesHeader(headers ?? {});
+  return roles.some((role) => allowed.includes(role));
+}
+
+function requireRoles(
+  headers: IncomingMessage['headers'],
+  allowed: readonly string[],
+  action: string,
+): void {
+  if (hasAllowedRole(headers, allowed)) return;
+  throw new NovaError(
+    'E_VIEW_FORBIDDEN',
+    `${action} requires one of the roles: ${allowed.join(', ')}`,
+  );
+}
+
 function requireSilenceRole(
   headers: IncomingMessage['headers'],
   allowed: readonly string[],
 ): void {
-  if (allowed.length === 0) return;
-  const roles = parseRolesHeader(headers ?? {});
-  if (roles.some((role) => allowed.includes(role))) return;
-  throw new NovaError(
-    'E_VIEW_FORBIDDEN',
-    `creating or removing alert silences requires one of the roles: ${allowed.join(', ')}`,
-  );
+  requireRoles(headers, allowed, 'creating or removing alert silences');
 }
 
 /**
@@ -561,8 +645,13 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
 
       const readOverviewAlertRules = options.overviewAlertRules;
       const evaluateOverviewAlerts = options.evaluateOverviewAlerts;
+      const alertReadRoles = options.overviewAlertReadRoles ?? [];
+      const requireAlertRead = (headers: IncomingMessage['headers']): void => {
+        requireRoles(headers, alertReadRoles, 'reading overview alert state');
+      };
       host.add('GET', '/workbench/overview/alerts', (_params, ctx) => {
         checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        requireAlertRead(ctx.headers);
         const source = options.overview;
         const results =
           evaluateOverviewAlerts !== undefined
@@ -593,6 +682,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       const readOverviewAlertSilences = options.overviewAlertSilences;
       host.add('GET', '/workbench/overview/alerts/silences', (_params, ctx) => {
         checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        requireAlertRead(ctx.headers);
         const silences =
           readOverviewAlertSilences === undefined
             ? null
@@ -604,6 +694,18 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         };
       });
       const silenceRoles = options.overviewAlertSilenceRoles ?? [];
+      const silenceOwnerActions = options.overviewAlertSilenceOwnerActions === true;
+      const authorizeSilenceMutation = (
+        ctx: WorkbenchHttpContext,
+        target: WorkbenchOverviewAlertSilence | null,
+      ): void => {
+        const principal = ctx.principal ?? '';
+        const ownerAllowed =
+          silenceOwnerActions &&
+          target !== null &&
+          isWorkbenchOverviewAlertSilenceOwnedBy(target, principal);
+        if (!ownerAllowed) requireSilenceRole(ctx.headers, silenceRoles);
+      };
       host.add('POST', '/workbench/overview/alerts/silences', (_params, ctx) => {
         checkQueryKeys(ctx.url, NO_QUERY_KEYS);
         requireSilenceRole(ctx.headers, silenceRoles);
@@ -623,9 +725,47 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           applied: lsn(),
         };
       });
+      host.add('PATCH', '/workbench/overview/alerts/silences/:silenceId', (params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        const updateSilence = options.updateOverviewAlertSilence;
+        if (updateSilence === undefined || readOverviewAlertSilences === undefined) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'overview alert silences are not writable on this node',
+          );
+        }
+        const silenceId = params.silenceId!;
+        if (!isWorkbenchOverviewAlertSilenceId(silenceId)) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'silenceId must be a valid silence identifier',
+          );
+        }
+        const now = Date.now();
+        const existing =
+          readOverviewAlertSilences(now).find((silence) => silence.id === silenceId) ?? null;
+        authorizeSilenceMutation(ctx, existing);
+        if (existing === null) {
+          throw new NovaError('E_VIEW_NOT_FOUND', `silence ${silenceId} is not configured`, {
+            silenceId,
+          });
+        }
+        const updated = parseWorkbenchOverviewAlertSilenceUpdate(ctx.body, existing);
+        const stored = updateSilence(updated, now);
+        if (stored === null) {
+          throw new NovaError('E_VIEW_NOT_FOUND', `silence ${silenceId} is not configured`, {
+            silenceId,
+          });
+        }
+        const silences = readOverviewAlertSilences(now);
+        return {
+          status: 200,
+          results: { silence: stored, silences, count: silences.length },
+          applied: lsn(),
+        };
+      });
       host.add('DELETE', '/workbench/overview/alerts/silences/:silenceId', (params, ctx) => {
         checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-        requireSilenceRole(ctx.headers, silenceRoles);
         const removeSilence = options.removeOverviewAlertSilence;
         if (removeSilence === undefined) {
           throw new NovaError(
@@ -640,7 +780,14 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             'silenceId must be a valid silence identifier',
           );
         }
-        if (!removeSilence(silenceId, Date.now())) {
+        const now = Date.now();
+        const listed =
+          readOverviewAlertSilences === undefined ? null : readOverviewAlertSilences(now);
+        const target = listed === null
+          ? null
+          : listed.find((silence) => silence.id === silenceId) ?? null;
+        authorizeSilenceMutation(ctx, target);
+        if (!removeSilence(silenceId, now)) {
           throw new NovaError('E_VIEW_NOT_FOUND', `silence ${silenceId} is not configured`, {
             silenceId,
           });
@@ -650,15 +797,84 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       const readOverviewAlertManagement = options.overviewAlertManagement;
       host.add('GET', '/workbench/overview/alerts/receivers', (_params, ctx) => {
         checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        requireAlertRead(ctx.headers);
         return {
           status: 200,
           results: readOverviewAlertManagement === undefined ? null : readOverviewAlertManagement(),
           applied: lsn(),
         };
       });
+      const receiverRoles = options.overviewAlertReceiverRoles ?? [];
+      const createOverviewAlertReceiver = options.createOverviewAlertReceiver;
+      host.add('POST', '/workbench/overview/alerts/receivers', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        requireRoles(ctx.headers, receiverRoles, 'changing overview alert receivers');
+        if (createOverviewAlertReceiver === undefined) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'overview alert receivers are not writable on this node',
+          );
+        }
+        return { status: 201, results: createOverviewAlertReceiver(ctx.body), applied: lsn() };
+      });
+      const replaceOverviewAlertReceiver = options.replaceOverviewAlertReceiver;
+      host.add('PUT', '/workbench/overview/alerts/receivers/:name', (params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        requireRoles(ctx.headers, receiverRoles, 'changing overview alert receivers');
+        if (replaceOverviewAlertReceiver === undefined) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'overview alert receivers are not writable on this node',
+          );
+        }
+        const name = params.name!;
+        if (!isWorkbenchOverviewAlertReceiverName(name)) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'name must be a lowercase receiver name of at most 32 characters',
+          );
+        }
+        const replaced = replaceOverviewAlertReceiver(name, ctx.body);
+        if (replaced === null) {
+          throw new NovaError('E_VIEW_NOT_FOUND', `alert receiver ${name} is not configured`, {
+            name,
+          });
+        }
+        return { status: 200, results: replaced, applied: lsn() };
+      });
+      const removeOverviewAlertReceiver = options.removeOverviewAlertReceiver;
+      host.add('DELETE', '/workbench/overview/alerts/receivers/:name', (params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        requireRoles(ctx.headers, receiverRoles, 'changing overview alert receivers');
+        if (removeOverviewAlertReceiver === undefined) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'overview alert receivers are not writable on this node',
+          );
+        }
+        const name = params.name!;
+        if (!isWorkbenchOverviewAlertReceiverName(name)) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'name must be a lowercase receiver name of at most 32 characters',
+          );
+        }
+        const management = removeOverviewAlertReceiver(name);
+        if (management === null) {
+          throw new NovaError('E_VIEW_NOT_FOUND', `alert receiver ${name} is not configured`, {
+            name,
+          });
+        }
+        return {
+          status: 200,
+          results: { removed: true, name, management },
+          applied: lsn(),
+        };
+      });
       const readOverviewAlertDeliveries = options.overviewAlertDeliveries;
       host.add('GET', '/workbench/overview/alerts/outbox', (_params, ctx) => {
         checkQueryKeys(ctx.url, new Set(['state']));
+        requireAlertRead(ctx.headers);
         const rawState = ctx.url.searchParams.get('state');
         let state: WorkbenchOverviewAlertOutboxFilter = 'all';
         if (rawState !== null) {
@@ -684,6 +900,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         '/workbench/overview/alerts/outbox/:deliveryId/replay',
         (params, ctx) => {
           checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+          requireAlertRead(ctx.headers);
           const replayDelivery = options.replayOverviewAlertDelivery;
           if (replayDelivery === undefined) {
             throw new NovaError(

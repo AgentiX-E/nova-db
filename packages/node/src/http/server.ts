@@ -309,7 +309,14 @@ import {
   WorkbenchOverviewAlertScheduler,
   parseWorkbenchOverviewAlertDeliveryIntervalMs,
 } from './workbench-overview-alert-scheduler.ts';
-import { parseWorkbenchOverviewAlertSilenceRoles } from './workbench-overview-alert-silence-roles.ts';
+import {
+  WORKBENCH_OVERVIEW_ALERT_RECEIVERS_FILE,
+  WorkbenchOverviewAlertReceiverStore,
+} from './workbench-overview-alert-receivers.ts';
+import {
+  parseWorkbenchOverviewAlertRoles,
+  parseWorkbenchOverviewAlertSilenceRoles,
+} from './workbench-overview-alert-silence-roles.ts';
 import {
   CLUSTER_REPLICATION_METRICS_QUERY_KEYS,
   collectClusterReplicationMetrics,
@@ -383,9 +390,11 @@ import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-pl
 import {
   buildWorkbenchOverviewAlertManagementView,
   buildWorkbenchOverviewAlertNotification,
+  buildWorkbenchOverviewAlertReceiverView,
   buildWorkbenchOverviewAlertRepeatNotification,
   createWorkbenchGateway,
   isWorkbenchOverviewAlertInhibited,
+  isWorkbenchOverviewAlertReceiverReferenced,
   isWorkbenchOverviewAlertSilenced,
   selectWorkbenchOverviewAlertDeliveryTargets,
   workbenchOverviewAlertLabels,
@@ -1403,13 +1412,30 @@ export interface NovaServerOptions {
    */
   readonly overviewAlertDeliveryIntervalMs?: number;
   /**
-   * Optional roles permitted to create and delete overview alert silences,
-   * read from the `x-novadb-roles` request header. Absent leaves silence
-   * mutations open to any caller; a present list must name 1..8 distinct
-   * printable role names and callers without one of them are rejected with
-   * 403 `E_VIEW_FORBIDDEN`.
+   * Optional roles permitted to create, edit and delete overview alert
+   * silences, read from the `x-novadb-roles` request header. Absent leaves
+   * silence mutations open to any caller; a present list must name 1..8
+   * distinct printable role names and callers without one of them are
+   * rejected with 403 `E_VIEW_FORBIDDEN`.
    */
   readonly overviewAlertSilenceRoles?: readonly string[];
+  /**
+   * Whether a silence creator (matching `x-novadb-principal`) may edit or
+   * delete the silences they created without holding one of
+   * `overviewAlertSilenceRoles`. Defaults to `false`; legacy silences without
+   * a creator never qualify.
+   */
+  readonly overviewAlertSilenceOwnerActions?: boolean;
+  /**
+   * Optional roles permitted to create, replace and remove runtime alert
+   * receivers. Absent leaves receiver management open to any caller.
+   */
+  readonly overviewAlertReceiverRoles?: readonly string[];
+  /**
+   * Optional roles permitted to read alert rules, silences, receivers and
+   * deliveries (and to replay dead deliveries). Absent leaves reads open.
+   */
+  readonly overviewAlertReadRoles?: readonly string[];
   /** Optional tuning for the monitor metrics-index snapshot store. */
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
@@ -1665,6 +1691,26 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const overviewAlertSilenceRoles = parseWorkbenchOverviewAlertSilenceRoles(
     options.overviewAlertSilenceRoles,
   );
+  const overviewAlertReceiverRoles = parseWorkbenchOverviewAlertRoles(
+    options.overviewAlertReceiverRoles,
+    'overviewAlertReceiverRoles',
+  );
+  const overviewAlertReadRoles = parseWorkbenchOverviewAlertRoles(
+    options.overviewAlertReadRoles,
+    'overviewAlertReadRoles',
+  );
+  const rawOverviewAlertSilenceOwnerActions: unknown =
+    options.overviewAlertSilenceOwnerActions;
+  if (
+    rawOverviewAlertSilenceOwnerActions !== undefined &&
+    typeof rawOverviewAlertSilenceOwnerActions !== 'boolean'
+  ) {
+    throw new ConfigError(
+      'overviewAlertSilenceOwnerActions',
+      'must be a boolean',
+    );
+  }
+  const overviewAlertSilenceOwnerActions = rawOverviewAlertSilenceOwnerActions ?? false;
   if (
     overviewAlertDeliveryIntervalMs !== null &&
     options.overviewAlertNotify === undefined
@@ -3551,16 +3597,81 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     options.overviewAlertNotify === undefined
       ? null
       : parseWorkbenchOverviewAlertNotifyOptions(options.overviewAlertNotify);
-  const overviewAlertNotify =
+  const overviewAlertReceiverStore = new WorkbenchOverviewAlertReceiverStore({
+    baselines: overviewAlertNotifyEndpoint === null ? [] : overviewAlertNotifyEndpoint.receivers,
+    filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_RECEIVERS_FILE),
+  });
+  const initialAlertEndpoint =
     overviewAlertNotifyEndpoint === null
       ? null
+      : Object.freeze({
+          ...overviewAlertNotifyEndpoint,
+          receivers: overviewAlertReceiverStore.list(),
+        });
+  const overviewAlertNotify =
+    initialAlertEndpoint === null
+      ? null
       : {
-          endpoint: overviewAlertNotifyEndpoint,
+          endpoint: initialAlertEndpoint,
           outbox: new WorkbenchOverviewAlertOutbox({
-            endpoint: overviewAlertNotifyEndpoint,
+            endpoint: initialAlertEndpoint,
             filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_OUTBOX_FILE),
           }),
         };
+  type OverviewAlertNotify = NonNullable<typeof overviewAlertNotify>;
+  const alertManagementView = (
+    endpoint: OverviewAlertNotify['endpoint'],
+  ) =>
+    buildWorkbenchOverviewAlertManagementView({
+      receivers: endpoint.receivers,
+      routes: endpoint.routes,
+      inhibitionCount: endpoint.inhibitions.length,
+      grouping: endpoint.grouping,
+    });
+  const overviewAlertManagementView = () =>
+    overviewAlertNotify === null ? null : alertManagementView(overviewAlertNotify.endpoint);
+  const overviewAlertReceiverManagement =
+    overviewAlertNotify === null
+      ? {}
+      : (() => {
+          const notify = overviewAlertNotify;
+          const refresh = (): void => {
+            const receivers = overviewAlertReceiverStore.list();
+            notify.endpoint = Object.freeze({ ...notify.endpoint, receivers });
+            notify.outbox.updateReceivers(receivers);
+          };
+          return {
+            createOverviewAlertReceiver: (body: unknown) => {
+              const receiver = overviewAlertReceiverStore.create(body);
+              refresh();
+              return {
+                receiver: buildWorkbenchOverviewAlertReceiverView(receiver),
+                management: alertManagementView(notify.endpoint),
+              };
+            },
+            replaceOverviewAlertReceiver: (name: string, body: unknown) => {
+              const receiver = overviewAlertReceiverStore.replace(name, body);
+              if (receiver === null) return null;
+              refresh();
+              return {
+                receiver: buildWorkbenchOverviewAlertReceiverView(receiver),
+                management: alertManagementView(notify.endpoint),
+              };
+            },
+            removeOverviewAlertReceiver: (name: string) => {
+              if (isWorkbenchOverviewAlertReceiverReferenced(notify.endpoint.routes, name)) {
+                throw new NovaError(
+                  'E_VIEW_REFERENCED',
+                  `alert receiver ${name} is referenced by a route`,
+                  { name },
+                );
+              }
+              if (!overviewAlertReceiverStore.remove(name)) return null;
+              refresh();
+              return alertManagementView(notify.endpoint);
+            },
+          };
+        })();
   const recordOverviewRead = (): GlobalMetricsSnapshot => {
     const snapshot = collectMetricsSnapshot();
     overviewHistory.record(summarizeWorkbenchOverview(snapshot));
@@ -3717,18 +3828,16 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           evaluateOverviewAlerts,
           overviewAlertSilences: (now) => overviewAlertSilences.list(now),
           addOverviewAlertSilence: (silence, now) => overviewAlertSilences.add(silence, now),
+          updateOverviewAlertSilence: (silence, now) =>
+            overviewAlertSilences.update(silence, now),
           removeOverviewAlertSilence: (silenceId, now) =>
             overviewAlertSilences.remove(silenceId, now),
           ...(overviewAlertSilenceRoles === null ? {} : { overviewAlertSilenceRoles }),
-          overviewAlertManagement: () =>
-            overviewAlertNotifyEndpoint === null
-              ? null
-              : buildWorkbenchOverviewAlertManagementView({
-                  receivers: overviewAlertNotifyEndpoint.receivers,
-                  routes: overviewAlertNotifyEndpoint.routes,
-                  inhibitionCount: overviewAlertNotifyEndpoint.inhibitions.length,
-                  grouping: overviewAlertNotifyEndpoint.grouping,
-                }),
+          ...(overviewAlertReceiverRoles === null ? {} : { overviewAlertReceiverRoles }),
+          ...(overviewAlertReadRoles === null ? {} : { overviewAlertReadRoles }),
+          overviewAlertSilenceOwnerActions,
+          ...overviewAlertReceiverManagement,
+          overviewAlertManagement: overviewAlertManagementView,
           overviewAlertDeliveries: (state) => {
             if (overviewAlertNotify === null) return null;
             void flushOverviewAlertOutbox(overviewAlertNotify);

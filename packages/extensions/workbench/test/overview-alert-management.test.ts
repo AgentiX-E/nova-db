@@ -7,6 +7,7 @@ import {
   buildWorkbenchOverviewAlertManagementView,
   buildWorkbenchOverviewAlertReceiverView,
   countWorkbenchOverviewAlertRoutes,
+  isWorkbenchOverviewAlertReceiverReferenced,
   sanitizeWorkbenchOverviewAlertEndpoint,
   type WorkbenchOverviewAlertReceiverDetails,
   type WorkbenchOverviewAlertRoute,
@@ -124,4 +125,26 @@ test('buildWorkbenchOverviewAlertManagementView freezes receivers, counts and gr
   });
   assert.equal(MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_ROLES, 8);
   assert.equal(MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_ROLE_LENGTH, 64);
+});
+
+test('isWorkbenchOverviewAlertReceiverReferenced walks nested route trees', () => {
+  const child: WorkbenchOverviewAlertRoute = { ...route(), receiver: 'ops', children: [] };
+  const tree: readonly WorkbenchOverviewAlertRoute[] = [
+    route([child, route([route([{ ...route(), receiver: 'pager', children: [] }])])]),
+  ];
+  assert.equal(isWorkbenchOverviewAlertReceiverReferenced([], 'default'), false);
+  assert.equal(isWorkbenchOverviewAlertReceiverReferenced(tree, 'default'), true);
+  assert.equal(isWorkbenchOverviewAlertReceiverReferenced(tree, 'ops'), true);
+  assert.equal(isWorkbenchOverviewAlertReceiverReferenced(tree, 'pager'), true);
+  assert.equal(isWorkbenchOverviewAlertReceiverReferenced(tree, 'missing'), false);
+  const groupingOnly: readonly WorkbenchOverviewAlertRoute[] = [
+    { ...route([route()]), receiver: null },
+  ];
+  assert.equal(isWorkbenchOverviewAlertReceiverReferenced(groupingOnly, 'default'), true);
+  assert.equal(isWorkbenchOverviewAlertReceiverReferenced(groupingOnly, 'other'), false);
+
+  const noChildren: readonly WorkbenchOverviewAlertRoute[] = [
+    { ...route(), receiver: 'ops' },
+  ];
+  assert.equal(isWorkbenchOverviewAlertReceiverReferenced(noChildren, 'ops'), true);
 });

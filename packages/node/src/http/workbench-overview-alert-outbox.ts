@@ -654,65 +654,80 @@ function parseReceiverFormat(
   return value;
 }
 
-function parseReceiver(value: unknown, index: number): WorkbenchOverviewAlertReceiver {
-  const base = `overviewAlertNotify.receivers[${index}]`;
+/**
+ * Validate one receiver configuration object or management request body.
+ * Accepts exactly the receiver keys (`name`, `url`, optional `token`,
+ * `secret`, `timeoutMs`, `maxAttempts`, `baseDelayMs`, `retryJitterMs`,
+ * `format` and `repeatIntervalMs`) and rejects unknown keys, non-HTTP(S)
+ * URLs with embedded credentials, empty or whitespace credentials, invalid
+ * receiver names and out-of-range budgets with `ConfigError` naming `path`.
+ * The returned receiver is frozen.
+ */
+export function parseWorkbenchOverviewAlertReceiver(
+  value: unknown,
+  path: string,
+): WorkbenchOverviewAlertReceiver {
   if (!isPlainObject(value)) {
-    throw new ConfigError(base, 'must be an object');
+    throw new ConfigError(path, 'must be an object');
   }
   for (const key of Object.keys(value)) {
     if (!RECEIVER_KEYS.has(key)) {
-      throw new ConfigError(base, `option ${key} is not supported`);
+      throw new ConfigError(path, `option ${key} is not supported`);
     }
   }
   const name = value['name'];
   if (!isWorkbenchOverviewAlertReceiverName(name)) {
     throw new ConfigError(
-      `${base}.name`,
+      `${path}.name`,
       `must be a lowercase name of at most ${MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVER_NAME_LENGTH} characters`,
     );
   }
   return Object.freeze({
     name,
-    url: parseNotifyUrl(value['url'], `${base}.url`),
-    token: parseCredential(value['token'], `${base}.token`),
-    secret: parseCredential(value['secret'], `${base}.secret`),
+    url: parseNotifyUrl(value['url'], `${path}.url`),
+    token: parseCredential(value['token'], `${path}.token`),
+    secret: parseCredential(value['secret'], `${path}.secret`),
     timeoutMs: parseBoundedInteger(
       value['timeoutMs'],
-      `${base}.timeoutMs`,
+      `${path}.timeoutMs`,
       DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
       MIN_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
       MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
     ),
     maxAttempts: parseBoundedInteger(
       value['maxAttempts'],
-      `${base}.maxAttempts`,
+      `${path}.maxAttempts`,
       DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
       1,
       MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
     ),
     baseDelayMs: parseBoundedInteger(
       value['baseDelayMs'],
-      `${base}.baseDelayMs`,
+      `${path}.baseDelayMs`,
       DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
       MIN_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
       MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
     ),
     retryJitterMs: parseBoundedInteger(
       value['retryJitterMs'],
-      `${base}.retryJitterMs`,
+      `${path}.retryJitterMs`,
       DEFAULT_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS,
       0,
       MAX_WORKBENCH_OVERVIEW_ALERT_RETRY_JITTER_MS,
     ),
-    format: parseReceiverFormat(value['format'], `${base}.format`),
+    format: parseReceiverFormat(value['format'], `${path}.format`),
     repeatIntervalMs: parseBoundedInteger(
       value['repeatIntervalMs'],
-      `${base}.repeatIntervalMs`,
+      `${path}.repeatIntervalMs`,
       0,
       0,
       MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS,
     ),
   });
+}
+
+function parseReceiver(value: unknown, index: number): WorkbenchOverviewAlertReceiver {
+  return parseWorkbenchOverviewAlertReceiver(value, `overviewAlertNotify.receivers[${index}]`);
 }
 
 function parseNotifyMatchers(
@@ -1529,7 +1544,7 @@ interface DeliveryOutcome {
 
 /** Durable, bounded outbox that delivers alert notifications over HTTP. */
 export class WorkbenchOverviewAlertOutbox {
-  readonly #receivers: ReadonlyMap<string, WorkbenchOverviewAlertReceiver>;
+  #receivers: ReadonlyMap<string, WorkbenchOverviewAlertReceiver>;
   readonly #filePath: string | null;
   readonly #fetch: typeof fetch;
   readonly #now: () => number;
@@ -1880,6 +1895,15 @@ export class WorkbenchOverviewAlertOutbox {
   /** Frozen buffered alert groups in creation order. */
   listGroups(): readonly WorkbenchOverviewAlertGroup[] {
     return Object.freeze([...this.#groups]);
+  }
+
+  /**
+   * Replace the receiver set used by subsequent enqueues, group dispatches
+   * and delivery attempts. Pending entries whose receiver was removed stay in
+   * the ledger and fail delivery until replayed after the receiver returns.
+   */
+  updateReceivers(receivers: readonly WorkbenchOverviewAlertReceiver[]): void {
+    this.#receivers = new Map(receivers.map((receiver) => [receiver.name, receiver]));
   }
 
   /** Delivery counts per state. */

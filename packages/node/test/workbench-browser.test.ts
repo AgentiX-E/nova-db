@@ -1544,6 +1544,14 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
       await page.locator('#overview-receivers-status').textContent(),
       'Alert receivers are not configured on this node.',
     );
+    await page.fill('#overview-receiver-name', 'pager');
+    await page.fill('#overview-receiver-url', 'https://hooks.example.test/alerts');
+    await page.click('#overview-receiver-form button[type="submit"]');
+    await page.waitForSelector('#overview-receivers-error:not([hidden])');
+    assert.match(
+      (await page.locator('#overview-receivers-status').textContent()) ?? '',
+      /Alert receiver could not be created\./,
+    );
     await page.click('#overview-silences-refresh');
     await page.waitForSelector('#overview-silences-status[data-state="ready"]');
     assert.equal(
@@ -1575,6 +1583,30 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
       await page.locator('#overview-silence-rows button[data-overview-silence-remove="window-one"]').count(),
       1,
     );
+    assert.equal(
+      await page.locator('#overview-silence-rows button[data-overview-silence-extend="window-one"]').count(),
+      1,
+    );
+    const beforeEndsAt = await page
+      .locator('#overview-silence-rows button[data-overview-silence-extend="window-one"]')
+      .getAttribute('data-overview-silence-ends-at');
+    await page.click('#overview-silence-rows button[data-overview-silence-extend="window-one"]');
+    await page.waitForFunction((previous) => {
+      const node = (
+        globalThis as unknown as {
+          document: {
+            querySelector: (query: string) => { getAttribute: (name: string) => string | null } | null;
+          };
+        }
+      ).document.querySelector(
+        '#overview-silence-rows button[data-overview-silence-extend="window-one"]',
+      );
+      return node !== null && node.getAttribute('data-overview-silence-ends-at') !== previous;
+    }, beforeEndsAt);
+    const afterEndsAt = await page
+      .locator('#overview-silence-rows button[data-overview-silence-extend="window-one"]')
+      .getAttribute('data-overview-silence-ends-at');
+    assert.equal(Number(afterEndsAt) - Number(beforeEndsAt), 3_600_000);
     await page.click('#overview-silence-rows button[data-overview-silence-remove="window-one"]');
     await page.waitForFunction(() => {
       const node = (
@@ -2002,6 +2034,7 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
       'Retry base',
       'Jitter',
       'Repeat',
+      'Action',
     ]);
     const receiverRow = (await page.locator('#overview-receiver-rows tr').textContent()) ?? '';
     assert.match(receiverRow, /default/);
@@ -2010,6 +2043,39 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
     assert.match(receiverRow, /None/);
     assert.match(receiverRow, /800 ms/);
     assert.match(receiverRow, /20 ms/);
+    assert.equal(
+      await page.locator('#overview-receiver-rows button[data-overview-receiver-remove="default"]').count(),
+      1,
+    );
+    await page.fill('#overview-receiver-name', 'pager');
+    await page.fill('#overview-receiver-url', webhookUrl);
+    await page.selectOption('#overview-receiver-format', 'slack');
+    await page.fill('#overview-receiver-token', 'ui-bearer-token');
+    await page.fill('#overview-receiver-secret', 'ui-hmac-secret');
+    await page.click('#overview-receiver-form button[type="submit"]');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receivers-status');
+      return node !== null && (node.textContent ?? '').includes('2 receiver(s)');
+    });
+    assert.equal(await page.locator('#overview-receiver-rows tr').count(), 2);
+    const pagerRow = (await page.locator('#overview-receiver-rows tr[data-receiver-name="pager"]').textContent()) ?? '';
+    assert.match(pagerRow, /pager/);
+    assert.match(pagerRow, /slack/);
+    assert.match(pagerRow, /Bearer token/);
+    assert.match(pagerRow, /HMAC-SHA256/);
+    const receiversText = (await page.locator('.overview-alert-receivers').textContent()) ?? '';
+    assert.equal(receiversText.includes('ui-bearer-token'), false);
+    assert.equal(receiversText.includes('ui-hmac-secret'), false);
+    await page.click('#overview-receiver-rows button[data-overview-receiver-remove="pager"]');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receivers-status');
+      return node !== null && (node.textContent ?? '').includes('1 receiver(s)');
+    });
+    assert.equal(await page.locator('#overview-receiver-rows tr').count(), 1);
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {

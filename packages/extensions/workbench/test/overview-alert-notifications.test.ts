@@ -10,10 +10,12 @@ import {
   createWorkbenchGateway,
   evaluateWorkbenchOverviewAlerts,
   isWorkbenchOverviewAlertSilenceActive,
+  isWorkbenchOverviewAlertSilenceOwnedBy,
   isWorkbenchOverviewAlertSilenced,
   isWorkbenchOverviewAlertSilenceId,
   parseWorkbenchOverviewAlertRules,
   parseWorkbenchOverviewAlertSilence,
+  parseWorkbenchOverviewAlertSilenceUpdate,
   parseWorkbenchOverviewAlertSilences,
   parseWorkbenchOverviewAlertTrackerSnapshot,
   summarizeWorkbenchOverview,
@@ -703,4 +705,412 @@ test('outbox routes filter states, replay dead deliveries and validate identifie
   );
   assert.equal(replayed.status, 200);
   assert.equal((replayed.results as { entry: { state: string } }).entry.state, 'pending');
+});
+
+test('parseWorkbenchOverviewAlertSilenceUpdate merges allowed fields and keeps identity', () => {
+  const existing = parseWorkbenchOverviewAlertSilence(
+    silenceInput({ matchers: [{ label: 'severity', operator: '=', value: 'critical' }] }),
+    1000,
+    'alice@ops',
+  );
+
+  const extended = parseWorkbenchOverviewAlertSilenceUpdate({ endsAt: 5000 }, existing);
+  assert.equal(Object.isFrozen(extended), true);
+  assert.deepEqual(extended, {
+    id: 'maintenance',
+    ruleId: 'errors',
+    matchers: [{ label: 'severity', operator: '=', value: 'critical' }],
+    startsAt: 1000,
+    endsAt: 5000,
+    reason: 'planned window',
+    createdAt: 1000,
+    createdBy: 'alice@ops',
+  });
+
+  const rescheduled = parseWorkbenchOverviewAlertSilenceUpdate(
+    {
+      ruleId: null,
+      matchers: [{ label: 'metric', operator: '=~', value: 'queries\\..*' }],
+      startsAt: 1200,
+      endsAt: 2400,
+      reason: 'updated window',
+    },
+    existing,
+  );
+  assert.deepEqual(rescheduled, {
+    id: 'maintenance',
+    ruleId: null,
+    matchers: [{ label: 'metric', operator: '=~', value: 'queries\\..*' }],
+    startsAt: 1200,
+    endsAt: 2400,
+    reason: 'updated window',
+    createdAt: 1000,
+    createdBy: 'alice@ops',
+  });
+
+  const cleared = parseWorkbenchOverviewAlertSilenceUpdate({ matchers: [] }, existing);
+  assert.deepEqual(cleared.matchers, []);
+
+  const rejected: unknown[] = [
+    null,
+    'endsAt',
+    [],
+    {},
+    { endsAt: 2000, createdAt: 1 },
+    { id: 'other' },
+    { createdBy: 'mallory@ops' },
+    { unknown: true },
+    { endsAt: 1000 },
+    { endsAt: 999 },
+    { startsAt: 3000 },
+    { endsAt: 1000 + MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_WINDOW_MS + 1 },
+    { reason: 5 },
+    { reason: 'bad\u0000reason' },
+    { ruleId: 'BAD ID' },
+    { matchers: 'severity=critical' },
+    { matchers: [{ label: 'severity', operator: '=', value: 'critical' }, { label: 'severity', operator: '=', value: 'critical' }] },
+    { endsAt: 5000.5 },
+  ];
+  for (const body of rejected) {
+    assert.throws(
+      () => parseWorkbenchOverviewAlertSilenceUpdate(body, existing),
+      (error: unknown) => isBadInput(error),
+      JSON.stringify(body),
+    );
+  }
+});
+
+test('isWorkbenchOverviewAlertSilenceOwnedBy requires a non-empty matching principal', () => {
+  const owned = parseWorkbenchOverviewAlertSilence(silenceInput(), 1000, 'alice@ops');
+  const legacy = parseWorkbenchOverviewAlertSilence(silenceInput(), 1000);
+  assert.equal(isWorkbenchOverviewAlertSilenceOwnedBy(owned, 'alice@ops'), true);
+  assert.equal(isWorkbenchOverviewAlertSilenceOwnedBy(owned, 'bob@ops'), false);
+  assert.equal(isWorkbenchOverviewAlertSilenceOwnedBy(owned, ''), false);
+  assert.equal(isWorkbenchOverviewAlertSilenceOwnedBy(legacy, ''), false);
+  assert.equal(isWorkbenchOverviewAlertSilenceOwnedBy(legacy, 'alice@ops'), false);
+});
+
+test('silence updates patch fields, enforce owners and report missing sources', async () => {
+  const base = 'http://localhost/workbench/overview/alerts/silences';
+  const existing = parseWorkbenchOverviewAlertSilence(silenceInput(), 1000, 'alice@ops');
+  const forbidden = (error: unknown): boolean =>
+    error instanceof NovaError && error.code === 'E_VIEW_FORBIDDEN' && error.status === 403;
+  const notFound = (error: unknown): boolean =>
+    error instanceof NovaError && error.code === 'E_VIEW_NOT_FOUND' && error.status === 404;
+
+  await assert.rejects(
+    callRoute({}, 'PATCH', `${base}/maintenance`, { endsAt: 5000 }),
+    (error: unknown) => isBadInput(error),
+  );
+  await assert.rejects(
+    callRoute(
+      { updateOverviewAlertSilence: () => null },
+      'PATCH',
+      `${base}/BAD`,
+      { endsAt: 5000 },
+    ),
+    (error: unknown) => isBadInput(error),
+  );
+
+  const silences: WorkbenchOverviewAlertSilence[] = [existing];
+  const options = {
+    overviewAlertSilences: () => silences,
+    updateOverviewAlertSilence: (silence: WorkbenchOverviewAlertSilence) => {
+      const index = silences.findIndex((entry) => entry.id === silence.id);
+      if (index === -1) return null;
+      silences[index] = silence;
+      return silence;
+    },
+  };
+  await assert.rejects(
+    callRoute(options, 'PATCH', `${base}/missing`, { endsAt: 5000 }),
+    (error: unknown) => notFound(error),
+  );
+  await assert.rejects(
+    callRoute(options, 'PATCH', `${base}/maintenance`, {}),
+    (error: unknown) => isBadInput(error),
+  );
+
+  const patched = await callRoute(options, 'PATCH', `${base}/maintenance`, {
+    endsAt: 5000,
+    reason: 'extended window',
+  });
+  assert.equal(patched.status, 200);
+  assert.equal((patched.results as { silence: WorkbenchOverviewAlertSilence }).silence.endsAt, 5000);
+  assert.equal((patched.results as { silences: WorkbenchOverviewAlertSilence[] }).silences[0]?.reason, 'extended window');
+
+  // A writer that reports the silence vanished between read and update answers 404.
+  await assert.rejects(
+    callRoute(
+      { overviewAlertSilences: () => silences, updateOverviewAlertSilence: () => null },
+      'PATCH',
+      `${base}/maintenance`,
+      { endsAt: 6000 },
+    ),
+    (error: unknown) => notFound(error),
+  );
+
+  // A writer without a readable silence list is treated as unavailable.
+  await assert.rejects(
+    callRoute(
+      {
+        updateOverviewAlertSilence: (silence: WorkbenchOverviewAlertSilence) => silence,
+      },
+      'PATCH',
+      `${base}/maintenance`,
+      { endsAt: 5000 },
+    ),
+    (error: unknown) => isBadInput(error),
+  );
+  // Deleting works without a readable list because no owner lookup is possible.
+  const orphan = await callRoute(
+    { removeOverviewAlertSilence: () => true },
+    'DELETE',
+    `${base}/maintenance`,
+  );
+  assert.equal(orphan.status, 200);
+});
+
+test('silence writes honor owner exceptions and reject non-owners and legacy silences', async () => {
+  const base = 'http://localhost/workbench/overview/alerts/silences';
+  const owned = parseWorkbenchOverviewAlertSilence(silenceInput(), 1000, 'alice@ops');
+  const legacy = parseWorkbenchOverviewAlertSilence(
+    { ...silenceInput(), id: 'legacy' },
+    1000,
+  );
+  const forbidden = (error: unknown): boolean =>
+    error instanceof NovaError && error.code === 'E_VIEW_FORBIDDEN' && error.status === 403;
+
+  const makeOptions = (
+    silences: WorkbenchOverviewAlertSilence[],
+  ): Record<string, unknown> => ({
+    overviewAlertSilenceRoles: ['alert-admin'],
+    overviewAlertSilenceOwnerActions: true,
+    overviewAlertSilences: () => silences,
+    updateOverviewAlertSilence: (silence: WorkbenchOverviewAlertSilence) => silence,
+    removeOverviewAlertSilence: (silenceId: string) => {
+      const index = silences.findIndex((entry) => entry.id === silenceId);
+      if (index === -1) return false;
+      silences.splice(index, 1);
+      return true;
+    },
+  });
+
+  const silences: WorkbenchOverviewAlertSilence[] = [owned, legacy];
+  const options = makeOptions(silences);
+
+  await assert.rejects(
+    callRoute(options, 'PATCH', `${base}/maintenance`, { endsAt: 5000 }),
+    (error: unknown) => forbidden(error),
+  );
+  await assert.rejects(
+    callRoute(options, 'PATCH', `${base}/maintenance`, { endsAt: 5000 }, { principal: 'bob@ops' }),
+    (error: unknown) => forbidden(error),
+  );
+  await assert.rejects(
+    callRoute(options, 'DELETE', `${base}/legacy`, undefined, { principal: 'alice@ops' }),
+    (error: unknown) => forbidden(error),
+  );
+
+  // The owner edits and removes their own silence without a role.
+  const ownPatch = await callRoute(
+    options,
+    'PATCH',
+    `${base}/maintenance`,
+    { endsAt: 5000 },
+    { principal: 'alice@ops' },
+  );
+  assert.equal(ownPatch.status, 200);
+  assert.equal((ownPatch.results as { silence: WorkbenchOverviewAlertSilence }).silence.createdBy, 'alice@ops');
+  const ownDelete = await callRoute(options, 'DELETE', `${base}/maintenance`, undefined, {
+    principal: 'alice@ops',
+  });
+  assert.equal(ownDelete.status, 200);
+  assert.equal(silences.length, 1);
+
+  // Owner exceptions never apply when disabled.
+  await assert.rejects(
+    callRoute(
+      { ...options, overviewAlertSilenceOwnerActions: false },
+      'DELETE',
+      `${base}/legacy`,
+      undefined,
+      { principal: 'alice@ops' },
+    ),
+    (error: unknown) => forbidden(error),
+  );
+  // A principal-free caller never owns a legacy silence with an empty creator.
+  await assert.rejects(
+    callRoute(options, 'DELETE', `${base}/legacy`),
+    (error: unknown) => forbidden(error),
+  );
+  // Owner exceptions never authorize an edit when the target silence is absent.
+  await assert.rejects(
+    callRoute(options, 'PATCH', `${base}/missing`, { endsAt: 5000 }, { principal: 'alice@ops' }),
+    (error: unknown) => forbidden(error),
+  );
+  await assert.rejects(
+    callRoute(options, 'PATCH', `${base}/missing`, { endsAt: 5000 }, {
+      headers: { 'x-novadb-roles': 'alert-admin' },
+    }),
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === 'E_VIEW_NOT_FOUND' &&
+      error.status === 404,
+  );
+  await assert.rejects(
+    callRoute(options, 'DELETE', `${base}/missing`, undefined, {
+      headers: { 'x-novadb-roles': 'alert-admin' },
+    }),
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === 'E_VIEW_NOT_FOUND' &&
+      error.status === 404,
+  );
+  // A privileged role can still remove legacy silences.
+  const adminDelete = await callRoute(options, 'DELETE', `${base}/legacy`, undefined, {
+    headers: { 'x-novadb-roles': 'alert-admin' },
+  });
+  assert.equal(adminDelete.status, 200);
+});
+
+test('runtime receiver routes validate names, reject missing writers and expose the management view', async () => {
+  const base = 'http://localhost/workbench/overview/alerts/receivers';
+  const view = {
+    receivers: [],
+    receiverCount: 0,
+    routeCount: 0,
+    inhibitionCount: 0,
+    grouping: {
+      groupBy: [],
+      groupWaitMs: 0,
+      groupIntervalMs: 0,
+      repeatIntervalMs: 0,
+    },
+  };
+  const management = { ...view, receiverCount: 1 } as never;
+  const forbidden = (error: unknown): boolean =>
+    error instanceof NovaError && error.code === 'E_VIEW_FORBIDDEN' && error.status === 403;
+  const notFound = (error: unknown): boolean =>
+    error instanceof NovaError && error.code === 'E_VIEW_NOT_FOUND' && error.status === 404;
+
+  await assert.rejects(
+    callRoute({}, 'POST', base, { name: 'ops', url: 'https://x.test' }),
+    (error: unknown) => isBadInput(error),
+  );
+  await assert.rejects(
+    callRoute({}, 'PUT', `${base}/ops`, { url: 'https://x.test' }),
+    (error: unknown) => isBadInput(error),
+  );
+  await assert.rejects(
+    callRoute({}, 'DELETE', `${base}/ops`),
+    (error: unknown) => isBadInput(error),
+  );
+
+  const writer = {
+    overviewAlertReceiverRoles: ['alert-admin'],
+    createOverviewAlertReceiver: () => ({ receiver: view, management }),
+    replaceOverviewAlertReceiver: (name: string) =>
+      name === 'ops' ? { receiver: view, management } : null,
+    removeOverviewAlertReceiver: (name: string) => (name === 'ops' ? management : null),
+  };
+
+  await assert.rejects(
+    callRoute(writer, 'POST', base, { name: 'ops', url: 'https://x.test' }),
+    (error: unknown) => forbidden(error),
+  );
+  await assert.rejects(
+    callRoute(writer, 'PUT', `${base}/ops`, { url: 'https://x.test' }),
+    (error: unknown) => forbidden(error),
+  );
+  await assert.rejects(
+    callRoute(writer, 'DELETE', `${base}/ops`),
+    (error: unknown) => forbidden(error),
+  );
+
+  const admin = { headers: { 'x-novadb-roles': 'alert-admin' } };
+  const created = await callRoute(writer, 'POST', base, { name: 'ops', url: 'https://x.test' }, admin);
+  assert.equal(created.status, 201);
+  assert.deepEqual(created.results, { receiver: view, management });
+
+  await assert.rejects(
+    callRoute(writer, 'PUT', `${base}/BAD`, { url: 'https://x.test' }, admin),
+    (error: unknown) => isBadInput(error),
+  );
+  await assert.rejects(
+    callRoute(writer, 'PUT', `${base}/missing`, { url: 'https://x.test' }, admin),
+    (error: unknown) => notFound(error),
+  );
+  const replaced = await callRoute(
+    writer,
+    'PUT',
+    `${base}/ops`,
+    { url: 'https://x.test' },
+    admin,
+  );
+  assert.equal(replaced.status, 200);
+  assert.deepEqual(replaced.results, { receiver: view, management });
+
+  await assert.rejects(
+    callRoute(writer, 'DELETE', `${base}/BAD`, undefined, admin),
+    (error: unknown) => isBadInput(error),
+  );
+  await assert.rejects(
+    callRoute(writer, 'DELETE', `${base}/missing`, undefined, admin),
+    (error: unknown) => notFound(error),
+  );
+  const removed = await callRoute(writer, 'DELETE', `${base}/ops`, undefined, admin);
+  assert.equal(removed.status, 200);
+  assert.deepEqual(removed.results, { removed: true, name: 'ops', management });
+
+  // Query parameters are rejected on receiver mutations.
+  await assert.rejects(
+    callRoute(writer, 'DELETE', `${base}/ops?force=1`, undefined, admin),
+    (error: unknown) =>
+      error instanceof NovaError && error.code === 'E_VALIDATION_FAILED' && error.status === 400,
+  );
+});
+
+test('overview alert read routes enforce configured read roles', async () => {
+  const forbidden = (error: unknown): boolean =>
+    error instanceof NovaError && error.code === 'E_VIEW_FORBIDDEN' && error.status === 403;
+  const options = { overviewAlertReadRoles: ['alert-viewer'] };
+  const allowed = { headers: { 'x-novadb-roles': 'alert-viewer' } };
+
+  const reads: [string, string, unknown?][] = [
+    ['GET', 'http://localhost/workbench/overview/alerts'],
+    ['GET', 'http://localhost/workbench/overview/alerts/silences'],
+    ['GET', 'http://localhost/workbench/overview/alerts/receivers'],
+    ['GET', 'http://localhost/workbench/overview/alerts/outbox'],
+    ['POST', 'http://localhost/workbench/overview/alerts/outbox/d1/replay'],
+  ];
+  for (const [method, url, body] of reads) {
+    await assert.rejects(
+      callRoute(options, method, url, body),
+      (error: unknown) => forbidden(error),
+      `${method} ${url}`,
+    );
+    await assert.rejects(
+      callRoute(options, method, url, body, { headers: { 'x-novadb-roles': 'viewer' } }),
+      (error: unknown) => forbidden(error),
+      `${method} ${url} wrong role`,
+    );
+  }
+
+  const alerts = await callRoute(options, 'GET', reads[0]![1], undefined, allowed);
+  assert.deepEqual(alerts, { status: 200, results: null, applied: 7 });
+  const silences = await callRoute(options, 'GET', reads[1]![1], undefined, allowed);
+  assert.deepEqual(silences, { status: 200, results: null, applied: 7 });
+  const receivers = await callRoute(options, 'GET', reads[2]![1], undefined, allowed);
+  assert.deepEqual(receivers, { status: 200, results: null, applied: 7 });
+  const outbox = await callRoute(options, 'GET', reads[3]![1], undefined, allowed);
+  assert.deepEqual(outbox, { status: 200, results: null, applied: 7 });
+  await assert.rejects(
+    callRoute(options, 'POST', reads[4]![1], undefined, allowed),
+    (error: unknown) => isBadInput(error),
+  );
+
+  // Alert reads stay open when no read roles are configured.
+  const open = await callRoute({}, 'GET', reads[0]![1]);
+  assert.equal(open.status, 200);
 });

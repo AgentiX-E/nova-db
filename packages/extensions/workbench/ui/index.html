@@ -170,7 +170,7 @@
           </div>
           <div class="overview-alert-receivers" aria-labelledby="overview-alert-receivers-heading">
             <h4 id="overview-alert-receivers-heading">Alert receivers</h4>
-            <p class="lede">Configured notification receivers with secrets exposed only as authentication and signing flags. Endpoints omit credentials, query strings and fragments, and counts summarize the route tree, inhibitions and root grouping.</p>
+            <p class="lede">Configured notification receivers with secrets exposed only as authentication and signing flags. Endpoints omit credentials, query strings and fragments, and counts summarize the route tree, inhibitions and root grouping. Adding, replacing or removing a receiver takes effect for the next delivery and persists under the data directory; receivers still referenced by the static route tree cannot be removed.</p>
             <button id="overview-receivers-refresh" type="button">Refresh alert receivers</button>
             <p id="overview-receivers-status" role="status" aria-live="polite" data-state="idle">Alert receivers not loaded.</p>
             <div id="overview-receivers-error" role="alert" hidden></div>
@@ -189,15 +189,63 @@
                     <th scope="col">Retry base</th>
                     <th scope="col">Jitter</th>
                     <th scope="col">Repeat</th>
+                    <th scope="col">Action</th>
                   </tr>
                 </thead>
                 <tbody id="overview-receiver-rows"></tbody>
               </table>
             </div>
+            <form id="overview-receiver-form" class="extensions-action-form" aria-labelledby="overview-receiver-form-heading" novalidate>
+              <h4 id="overview-receiver-form-heading">Add alert receiver</h4>
+              <div class="field">
+                <label for="overview-receiver-name">Receiver name</label>
+                <input id="overview-receiver-name" name="name" type="text" placeholder="pager" required>
+              </div>
+              <div class="field">
+                <label for="overview-receiver-url">Endpoint URL</label>
+                <input id="overview-receiver-url" name="url" type="url" placeholder="https://hooks.example.test/alerts" required>
+              </div>
+              <div class="field">
+                <label for="overview-receiver-format">Format</label>
+                <select id="overview-receiver-format" name="format">
+                  <option value="json">json</option>
+                  <option value="slack">slack</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="overview-receiver-token">Bearer token (optional)</label>
+                <input id="overview-receiver-token" name="token" type="password" autocomplete="off">
+              </div>
+              <div class="field">
+                <label for="overview-receiver-secret">HMAC secret (optional)</label>
+                <input id="overview-receiver-secret" name="secret" type="password" autocomplete="off">
+              </div>
+              <div class="field">
+                <label for="overview-receiver-timeout">Timeout (ms)</label>
+                <input id="overview-receiver-timeout" name="timeoutMs" type="number" min="100" max="30000" step="1" value="5000">
+              </div>
+              <div class="field">
+                <label for="overview-receiver-attempts">Attempts</label>
+                <input id="overview-receiver-attempts" name="maxAttempts" type="number" min="1" max="10" step="1" value="5">
+              </div>
+              <div class="field">
+                <label for="overview-receiver-base-delay">Retry base delay (ms)</label>
+                <input id="overview-receiver-base-delay" name="baseDelayMs" type="number" min="10" max="60000" step="1" value="1000">
+              </div>
+              <div class="field">
+                <label for="overview-receiver-jitter">Retry jitter (ms)</label>
+                <input id="overview-receiver-jitter" name="retryJitterMs" type="number" min="0" max="60000" step="1" value="0">
+              </div>
+              <div class="field">
+                <label for="overview-receiver-repeat">Repeat interval (ms)</label>
+                <input id="overview-receiver-repeat" name="repeatIntervalMs" type="number" min="0" max="604800000" step="1" value="0">
+              </div>
+              <button type="submit">Add alert receiver</button>
+            </form>
           </div>
           <div class="overview-alert-silences" aria-labelledby="overview-alert-silences-heading">
             <h4 id="overview-alert-silences-heading">Alert silences</h4>
-            <p class="lede">Silence notifications for one rule or every rule during a bounded window. Firing and resolved events inside a silence are recorded as suppressed deliveries and are never sent. Each silence records the principal that created it, and mutations may be restricted to configured roles.</p>
+            <p class="lede">Silence notifications for one rule or every rule during a bounded window. Firing and resolved events inside a silence are recorded as suppressed deliveries and are never sent. Each silence records the principal that created it, and mutations may be restricted to configured roles. Extend pushes the window one hour past its current end; edits and removals persist under the data directory.</p>
             <button id="overview-silences-refresh" type="button">Refresh alert silences</button>
             <p id="overview-silences-status" role="status" aria-live="polite" data-state="idle">Alert silences not loaded.</p>
             <div id="overview-silences-error" role="alert" hidden></div>
