@@ -15594,7 +15594,15 @@ document faces over committed ontology records, with an `ontology` startup block
   percent, statements 99.85 percent, functions 99.96 percent, branches 99.36
   percent, `lint: 523 modules clean`, `layout-gate: 11 documented packages
   checked, 0 known deviations` and `release-gate: 11 packages checked, 0
-  violations, total tarball 1604141 bytes`.
+  violations, total tarball 1604141 bytes`. The first CI run of the D-N13j
+  documentation commit failed only on the pre-existing heartbeat test in
+  `snapshot-schedule-runs.test.ts`: a fixed 400 ms sleep past a 300 ms lease let
+  a stalled CI scheduler expire the claim before any renewal fired. The test now
+  uses a 1,200 ms lease with a 20 ms heartbeat and waits until the lease file
+  shows renewals more than 200 ms past the initial expiry (`waitFor`, 3,000 ms
+  budget) while keeping every assertion: the claim is not lost, the same holder
+  extends `expiresAt` and fencing advances to token 2 after release. No product
+  code changed and the coverage and gate figures above are unchanged.
 - **Honest remaining.** Delivery targets one global webhook: there is no
   per-rule or per-severity routing, no email or chat transports, no
   `group_wait`/`group_interval` batching or inhibition, no repeat interval while
