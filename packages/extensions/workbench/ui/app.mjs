@@ -67,6 +67,11 @@ const overviewReceiverEmailPasswordEl = document.querySelector('#overview-receiv
 const overviewReceiverEmailCaEl = document.querySelector('#overview-receiver-email-ca');
 const overviewReceiverEmailSubjectPrefixEl = document.querySelector('#overview-receiver-email-subject-prefix');
 const overviewReceiverEmailHeloEl = document.querySelector('#overview-receiver-email-helo');
+const overviewReceiverRotatedEl = document.querySelector('#overview-receiver-rotated');
+const overviewReceiverRotatedSecretEl = document.querySelector('#overview-receiver-rotated-secret');
+const overviewReceiverAuditStatusEl = document.querySelector('#overview-receiver-audit-status');
+const overviewReceiverAuditErrorEl = document.querySelector('#overview-receiver-audit-error');
+const overviewReceiverAuditRowsEl = document.querySelector('#overview-receiver-audit-rows');
 const overviewSilencesRefreshEl = document.querySelector('#overview-silences-refresh');
 const overviewSilencesStatusEl = document.querySelector('#overview-silences-status');
 const overviewSilencesErrorEl = document.querySelector('#overview-silences-error');
@@ -4527,6 +4532,14 @@ function renderReceivers(payload) {
         row.append(cell);
       }
       const action = document.createElement('td');
+      if (receiver.signed) {
+        const rotate = document.createElement('button');
+        rotate.type = 'button';
+        rotate.textContent = 'Rotate secret';
+        rotate.dataset.overviewReceiverRotate = receiver.name;
+        rotate.setAttribute('aria-label', `Rotate signing secret for alert receiver ${receiver.name}`);
+        action.append(rotate);
+      }
       const button = document.createElement('button');
       button.type = 'button';
       button.textContent = 'Remove';
@@ -4554,10 +4567,116 @@ async function loadReceivers() {
     const body = await readResponseBody(response);
     if (!response.ok) throw responseError(response, body, 'overview alert receivers request failed');
     renderReceivers(body.results ?? null);
+    await loadReceiverAudit();
   } catch (error) {
     overviewReceiverRowsEl.replaceChildren();
     overviewReceiversStatusEl.dataset.state = 'error';
     overviewReceiversStatusEl.textContent = 'Alert receivers could not be loaded.';
+    overviewReceiversErrorEl.hidden = false;
+    overviewReceiversErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+function renderReceiverAudit(payload) {
+  if (payload === null || typeof payload !== 'object') {
+    overviewReceiverAuditRowsEl.replaceChildren();
+    overviewReceiverAuditStatusEl.dataset.state = 'idle';
+    overviewReceiverAuditStatusEl.textContent = 'Receiver audit is not available on this node.';
+    return;
+  }
+  const events = Array.isArray(payload.events) ? payload.events : [];
+  if (events.length === 0) {
+    const emptyRow = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 7;
+    cell.textContent = 'No receiver mutations recorded.';
+    emptyRow.append(cell);
+    overviewReceiverAuditRowsEl.replaceChildren(emptyRow);
+  } else {
+    const rows = events.map((event, index) => {
+      const row = document.createElement('tr');
+      row.dataset.auditSequence = String(event.sequence ?? index);
+      const changed = Array.isArray(event.changedFields) && event.changedFields.length > 0
+        ? event.changedFields.join(', ')
+        : 'None';
+      const actor = typeof event.actor === 'string' && event.actor !== '' ? event.actor : 'Unknown';
+      const cells = [
+        String(event.sequence ?? ''),
+        String(event.at ?? ''),
+        String(event.action ?? ''),
+        String(event.receiver ?? ''),
+        String(event.format ?? ''),
+        actor,
+        changed,
+      ];
+      for (const text of cells) {
+        const cell = document.createElement('td');
+        cell.textContent = text;
+        row.append(cell);
+      }
+      return row;
+    });
+    overviewReceiverAuditRowsEl.replaceChildren(...rows);
+  }
+  overviewReceiverAuditStatusEl.dataset.state = 'ready';
+  overviewReceiverAuditStatusEl.textContent = `Receiver audit loaded: ${events.length} event(s).`;
+}
+
+async function loadReceiverAudit() {
+  overviewReceiverAuditErrorEl.hidden = true;
+  overviewReceiverAuditErrorEl.textContent = '';
+  overviewReceiverAuditStatusEl.dataset.state = 'loading';
+  overviewReceiverAuditStatusEl.textContent = 'Loading receiver audit...';
+  try {
+    const response = await fetch('/workbench/overview/alerts/audit?limit=20', {
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview alert receiver audit request failed');
+    renderReceiverAudit(body.results ?? null);
+  } catch (error) {
+    overviewReceiverAuditRowsEl.replaceChildren();
+    overviewReceiverAuditStatusEl.dataset.state = 'error';
+    overviewReceiverAuditStatusEl.textContent = 'Receiver audit could not be loaded.';
+    overviewReceiverAuditErrorEl.hidden = false;
+    overviewReceiverAuditErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function rotateReceiver(event) {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const button = target.closest('button[data-overview-receiver-rotate]');
+  if (!(button instanceof HTMLElement)) return;
+  const name = button.dataset.overviewReceiverRotate;
+  if (name === undefined) return;
+  overviewReceiversErrorEl.hidden = true;
+  overviewReceiversErrorEl.textContent = '';
+  overviewReceiverRotatedEl.hidden = true;
+  overviewReceiverRotatedSecretEl.textContent = '';
+  overviewReceiversStatusEl.dataset.state = 'saving';
+  overviewReceiversStatusEl.textContent = 'Rotating alert receiver secret...';
+  try {
+    const response = await fetch(
+      `/workbench/overview/alerts/receivers/${encodeURIComponent(name)}/rotate-secret`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: '{}',
+      },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) {
+      throw responseError(response, body, 'overview alert receiver secret rotation failed');
+    }
+    const result = body.results ?? {};
+    overviewReceiverRotatedSecretEl.textContent =
+      typeof result.secret === 'string' ? result.secret : '';
+    overviewReceiverRotatedEl.hidden = false;
+    await loadReceivers();
+  } catch (error) {
+    overviewReceiversStatusEl.dataset.state = 'error';
+    overviewReceiversStatusEl.textContent = 'Alert receiver secret could not be rotated.';
     overviewReceiversErrorEl.hidden = false;
     overviewReceiversErrorEl.textContent = error instanceof Error ? error.message : String(error);
   }
@@ -5109,6 +5228,7 @@ overviewReceiversRefreshEl.addEventListener('click', () => {
 overviewReceiverFormatEl.addEventListener('change', syncReceiverFormatFields);
 syncReceiverFormatFields();
 overviewReceiverFormEl.addEventListener('submit', addReceiver);
+overviewReceiverRowsEl.addEventListener('click', rotateReceiver);
 overviewReceiverRowsEl.addEventListener('click', removeReceiver);
 overviewSilencesRefreshEl.addEventListener('click', () => {
   void loadSilences();

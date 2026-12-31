@@ -2072,6 +2072,50 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
     const receiversText = (await page.locator('.overview-alert-receivers').textContent()) ?? '';
     assert.equal(receiversText.includes('ui-bearer-token'), false);
     assert.equal(receiversText.includes('ui-hmac-secret'), false);
+    assert.equal(
+      await page
+        .locator('#overview-receiver-rows button[data-overview-receiver-rotate="default"]')
+        .count(),
+      0,
+    );
+    assert.equal(
+      await page
+        .locator('#overview-receiver-rows button[data-overview-receiver-rotate="pager"]')
+        .count(),
+      1,
+    );
+    await page.waitForSelector('#overview-receiver-audit-status[data-state="ready"]');
+    assert.equal(
+      await page.locator('#overview-receiver-audit-status').textContent(),
+      'Receiver audit loaded: 1 event(s).',
+    );
+    assert.equal(await page.locator('#overview-receiver-audit-rows tr').count(), 1);
+    const createdAuditRow =
+      (await page.locator('#overview-receiver-audit-rows tr').first().textContent()) ?? '';
+    assert.match(createdAuditRow, /receiver\.created/);
+    assert.match(createdAuditRow, /pager/);
+    assert.match(createdAuditRow, /slack/);
+    await page.click('#overview-receiver-rows button[data-overview-receiver-rotate="pager"]');
+    await page.waitForSelector('#overview-receiver-rotated:not([hidden])');
+    const rotatedSecret =
+      (await page.locator('#overview-receiver-rotated-secret').textContent()) ?? '';
+    assert.match(rotatedSecret, /^whsec_[0-9a-f]{48}$/);
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receiver-audit-status');
+      return node !== null && (node.textContent ?? '').includes('2 event(s)');
+    });
+    const auditRows = page.locator('#overview-receiver-audit-rows tr');
+    assert.equal(await auditRows.count(), 2);
+    const rotatedAuditRow = (await auditRows.nth(0).textContent()) ?? '';
+    assert.match(rotatedAuditRow, /receiver\.secret-rotated/);
+    assert.match(rotatedAuditRow, /pager/);
+    assert.match(rotatedAuditRow, /secret/);
+    const auditPanelText = (await page.locator('.overview-receiver-audit').textContent()) ?? '';
+    assert.equal(auditPanelText.includes(rotatedSecret), false);
+    assert.equal(auditPanelText.includes('ui-hmac-secret'), false);
+    assert.equal(await page.locator('#overview-receiver-rows tr').count(), 2);
     await page.fill('#overview-receiver-name', 'mailer');
     await page.selectOption('#overview-receiver-format', 'email');
     const toggled = await page.evaluate(() => {

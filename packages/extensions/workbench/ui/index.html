@@ -170,7 +170,7 @@
           </div>
           <div class="overview-alert-receivers" aria-labelledby="overview-alert-receivers-heading">
             <h4 id="overview-alert-receivers-heading">Alert receivers</h4>
-            <p class="lede">Configured notification receivers with secrets exposed only as authentication and signing flags. Endpoints omit credentials, query strings and fragments, and counts summarize the route tree, inhibitions and root grouping. Formats are json, slack, pagerduty, opsgenie and email; pagerduty receivers use the token as routing key and opsgenie receivers use it as GenieKey, while email receivers deliver plain-text SMTP mail from the configured host, security mode, sender and recipients. Adding, replacing or removing a receiver takes effect for the next delivery and persists under the data directory; receivers still referenced by the static route tree cannot be removed.</p>
+            <p class="lede">Configured notification receivers with secrets exposed only as authentication and signing flags. Endpoints omit credentials, query strings and fragments, and counts summarize the route tree, inhibitions and root grouping. Formats are json, slack, pagerduty, opsgenie and email; pagerduty receivers use the token as routing key and opsgenie receivers use it as GenieKey, while email receivers deliver plain-text SMTP mail from the configured host, security mode, sender and recipients. Adding, replacing or removing a receiver takes effect for the next delivery and persists under the data directory; receivers still referenced by the static route tree cannot be removed. Receivers that sign deliveries with an HMAC secret can rotate that secret: the new secret is shown once, while the replaced secret keeps signing deliveries during a bounded rotation window. Every mutation is recorded in the sanitized audit trail below.</p>
             <button id="overview-receivers-refresh" type="button">Refresh alert receivers</button>
             <p id="overview-receivers-status" role="status" aria-live="polite" data-state="idle">Alert receivers not loaded.</p>
             <div id="overview-receivers-error" role="alert" hidden></div>
@@ -293,6 +293,33 @@
               </div>
               <button type="submit">Add alert receiver</button>
             </form>
+            <div id="overview-receiver-rotated" role="status" aria-live="polite" hidden>
+              <p>New HMAC signing secret (shown once; the replaced secret keeps signing deliveries during the rotation window):</p>
+              <code id="overview-receiver-rotated-secret"></code>
+            </div>
+          </div>
+          <div class="overview-receiver-audit" aria-labelledby="overview-receiver-audit-heading">
+            <h4 id="overview-receiver-audit-heading">Receiver audit trail</h4>
+            <p class="lede">Sanitized receiver mutations, most recent first. Events record the action, receiver, format, acting principal, changed receiver field names and the end of a rotation window, never secret, token or password values.</p>
+            <p id="overview-receiver-audit-status" role="status" aria-live="polite" data-state="idle">Receiver audit not loaded.</p>
+            <div id="overview-receiver-audit-error" role="alert" hidden></div>
+            <div class="table-scroll" tabindex="0">
+              <table>
+                <caption>Alert receiver audit trail</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Sequence</th>
+                    <th scope="col">At</th>
+                    <th scope="col">Action</th>
+                    <th scope="col">Receiver</th>
+                    <th scope="col">Format</th>
+                    <th scope="col">Actor</th>
+                    <th scope="col">Changed fields</th>
+                  </tr>
+                </thead>
+                <tbody id="overview-receiver-audit-rows"></tbody>
+              </table>
+            </div>
           </div>
           <div class="overview-alert-silences" aria-labelledby="overview-alert-silences-heading">
             <h4 id="overview-alert-silences-heading">Alert silences</h4>

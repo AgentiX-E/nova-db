@@ -51,8 +51,10 @@
  * save. A malformed or unreadable document loads as an empty outbox instead of
  * failing startup. Bodies are rendered once and replayed verbatim so a
  * receiver can deduplicate on the `x-nova-alert-delivery` header, and an
- * optional receiver secret signs the exact body with HMAC-SHA256. Tokens and
- * secrets never appear in entries, errors or logs.
+ * optional receiver secret signs the exact body with HMAC-SHA256. A previous
+ * signing secret retained by a rotation still at the outbox clock is sent as
+ * a second `x-nova-alert-signature-previous` signature until its window ends.
+ * Tokens and secrets never appear in entries, errors or logs.
  */
 import { createHmac, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -204,6 +206,10 @@ export const WORKBENCH_OVERVIEW_ALERT_EVENT_HEADER = 'x-nova-alert-event';
 
 /** Header carrying the optional HMAC-SHA256 body signature. */
 export const WORKBENCH_OVERVIEW_ALERT_SIGNATURE_HEADER = 'x-nova-alert-signature';
+
+/** Header carrying the previous HMAC-SHA256 body signature during secret rotation. */
+export const WORKBENCH_OVERVIEW_ALERT_SIGNATURE_PREVIOUS_HEADER =
+  'x-nova-alert-signature-previous';
 
 /** Largest stored body accepted when loading a document. */
 export const MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_BODY_LENGTH = 32_768;
@@ -454,6 +460,13 @@ export interface WorkbenchOverviewAlertReceiver {
   readonly repeatIntervalMs: number;
 }
 
+/** Previous HMAC signing secret still accepted for one receiver until `expiresAt`. */
+export interface WorkbenchOverviewAlertSecretRotation {
+  readonly receiver: string;
+  readonly previousSecret: string;
+  readonly expiresAt: number;
+}
+
 /** Validated, frozen notification configuration. */
 export interface ResolvedWorkbenchOverviewAlertNotifyOptions {
   readonly receivers: readonly WorkbenchOverviewAlertReceiver[];
@@ -539,6 +552,8 @@ export interface WorkbenchOverviewAlertOutboxOptions {
   readonly filePath?: string;
   readonly fetch?: typeof fetch;
   readonly now?: () => number;
+  /** Previous signing secrets still accepted for rotated receivers. */
+  readonly secretRotations?: readonly WorkbenchOverviewAlertSecretRotation[];
 }
 
 function isNonNegativeInteger(value: unknown): value is number {
@@ -1694,6 +1709,7 @@ function batchDeliveryBody(
 /** Durable, bounded outbox that delivers alert notifications over HTTP. */
 export class WorkbenchOverviewAlertOutbox {
   #receivers: ReadonlyMap<string, WorkbenchOverviewAlertReceiver>;
+  #secretRotations: ReadonlyMap<string, WorkbenchOverviewAlertSecretRotation>;
   readonly #filePath: string | null;
   readonly #fetch: typeof fetch;
   readonly #now: () => number;
@@ -1705,6 +1721,9 @@ export class WorkbenchOverviewAlertOutbox {
   constructor(options: WorkbenchOverviewAlertOutboxOptions) {
     this.#receivers = new Map(
       options.endpoint.receivers.map((receiver) => [receiver.name, receiver]),
+    );
+    this.#secretRotations = new Map(
+      (options.secretRotations ?? []).map((rotation) => [rotation.receiver, rotation]),
     );
     this.#filePath = options.filePath ?? null;
     this.#fetch = options.fetch ?? globalThis.fetch;
@@ -2049,6 +2068,17 @@ export class WorkbenchOverviewAlertOutbox {
     this.#receivers = new Map(receivers.map((receiver) => [receiver.name, receiver]));
   }
 
+  /**
+   * Replace the previous signing secrets kept for rotated receivers. A
+   * rotation whose `expiresAt` is not after the outbox clock stops signing
+   * deliveries with the previous secret.
+   */
+  updateSecretRotations(rotations: readonly WorkbenchOverviewAlertSecretRotation[]): void {
+    this.#secretRotations = new Map(
+      rotations.map((rotation) => [rotation.receiver, rotation]),
+    );
+  }
+
   /** Delivery counts per state. */
   counts(): WorkbenchOverviewAlertOutboxCounts {
     let pending = 0;
@@ -2291,6 +2321,11 @@ export class WorkbenchOverviewAlertOutbox {
     if (receiver.secret !== null) {
       headers[WORKBENCH_OVERVIEW_ALERT_SIGNATURE_HEADER] =
         `sha256=${createHmac('sha256', receiver.secret).update(entry.body).digest('hex')}`;
+      const rotation = this.#secretRotations.get(receiver.name);
+      if (rotation !== undefined && rotation.expiresAt > this.#now()) {
+        headers[WORKBENCH_OVERVIEW_ALERT_SIGNATURE_PREVIOUS_HEADER] =
+          `sha256=${createHmac('sha256', rotation.previousSecret).update(entry.body).digest('hex')}`;
+      }
     }
     const url =
       receiver.format === 'opsgenie' && entry.event === 'resolved'

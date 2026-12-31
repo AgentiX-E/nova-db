@@ -10,8 +10,10 @@
  * inventory with 422 `E_VIEW_BAD_INPUT`, and malformed bodies with 422
  * `E_VIEW_BAD_INPUT`; a failed write leaves memory unchanged and raises 500
  * `E_WORKBENCH_STATE_PERSIST_FAILED` so a management caller never sees a
- * success that was not persisted. Secrets live only in the `0600` document
- * and in this store; management views expose them as booleans.
+ * success that was not persisted. Signing secrets rotate in place through
+ * `replaceSecret`, which re-validates the full receiver. Secrets live only in
+ * the `0600` document and in this store; management views expose them as
+ * booleans.
  */
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -214,6 +216,35 @@ export class WorkbenchOverviewAlertReceiverStore {
     const index = this.#receivers.findIndex((entry) => entry.name === name);
     if (index === -1) return null;
     const receiver = this.#parse(value, name);
+    const next = [...this.#receivers];
+    next[index] = receiver;
+    const frozen = Object.freeze(next);
+    this.#persist(frozen);
+    this.#receivers = frozen;
+    return receiver;
+  }
+
+  /**
+   * Replace the HMAC signing secret of one receiver in place, re-validating
+   * the full receiver through the shared parser. Returns the updated receiver
+   * or `null` when no receiver carries the name; a secret the parser rejects
+   * raises 422 `E_VIEW_BAD_INPUT` and leaves the inventory untouched. A failed
+   * write raises 500 `E_WORKBENCH_STATE_PERSIST_FAILED` and leaves memory
+   * unchanged.
+   */
+  replaceSecret(name: string, secret: string): WorkbenchOverviewAlertReceiver | null {
+    const index = this.#receivers.findIndex((entry) => entry.name === name);
+    if (index === -1) return null;
+    const existing = this.#receivers[index]!;
+    let receiver: WorkbenchOverviewAlertReceiver;
+    try {
+      receiver = parseWorkbenchOverviewAlertReceiver(
+        { ...serializeReceiver(existing), secret },
+        'body',
+      );
+    } catch (cause) {
+      throw new NovaError('E_VIEW_BAD_INPUT', (cause as Error).message);
+    }
     const next = [...this.#receivers];
     next[index] = receiver;
     const frozen = Object.freeze(next);

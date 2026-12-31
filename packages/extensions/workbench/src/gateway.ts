@@ -38,6 +38,11 @@ import {
 import {
   isWorkbenchOverviewAlertReceiverName,
 } from './overview-alert-routing.ts';
+import {
+  DEFAULT_WORKBENCH_OVERVIEW_ALERT_AUDIT_LIMIT,
+  MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_EVENTS,
+  type WorkbenchOverviewAlertAuditEvent,
+} from './overview-alert-audit.ts';
 import type {
   WorkbenchOverviewAlertManagementView,
   WorkbenchOverviewAlertReceiverView,
@@ -308,11 +313,15 @@ export interface WorkbenchGatewayOptions {
   ) => WorkbenchOverviewAlertSilence | null;
   /**
    * Optional host writer creating one runtime alert receiver and returning
-   * its sanitized view together with the refreshed management view. Without
-   * it `POST /workbench/overview/alerts/receivers` answers 422
+   * its sanitized view together with the refreshed management view. The
+   * acting principal is recorded in the receiver audit trail. Without it
+   * `POST /workbench/overview/alerts/receivers` answers 422
    * `E_VIEW_BAD_INPUT`.
    */
-  readonly createOverviewAlertReceiver?: (body: unknown) => {
+  readonly createOverviewAlertReceiver?: (
+    body: unknown,
+    actor: string,
+  ) => {
     readonly receiver: WorkbenchOverviewAlertReceiverView;
     readonly management: WorkbenchOverviewAlertManagementView;
   };
@@ -325,6 +334,7 @@ export interface WorkbenchGatewayOptions {
   readonly replaceOverviewAlertReceiver?: (
     name: string,
     body: unknown,
+    actor: string,
   ) => {
     readonly receiver: WorkbenchOverviewAlertReceiverView;
     readonly management: WorkbenchOverviewAlertManagementView;
@@ -337,7 +347,35 @@ export interface WorkbenchGatewayOptions {
    */
   readonly removeOverviewAlertReceiver?: (
     name: string,
+    actor: string,
   ) => WorkbenchOverviewAlertManagementView | null;
+  /**
+   * Optional host writer rotating the HMAC signing secret of the runtime
+   * receiver named in the path. It returns the new secret exactly once
+   * together with the ISO end of the window in which the replaced secret is
+   * still accepted, the sanitized receiver view and the refreshed management
+   * view, or `null` when no receiver carries that name. Without it
+   * `POST /workbench/overview/alerts/receivers/:name/rotate-secret` answers
+   * 422 `E_VIEW_BAD_INPUT`.
+   */
+  readonly rotateOverviewAlertReceiverSecret?: (
+    name: string,
+    body: unknown,
+    actor: string,
+  ) => {
+    readonly secret: string;
+    readonly expiresAt: string;
+    readonly receiver: WorkbenchOverviewAlertReceiverView;
+    readonly management: WorkbenchOverviewAlertManagementView;
+  } | null;
+  /**
+   * Optional host reader for the sanitized receiver mutation audit trail,
+   * most recent first and limited to `limit` events. Without it
+   * `GET /workbench/overview/alerts/audit` answers `null`.
+   */
+  readonly overviewAlertAudit?: (
+    limit: number,
+  ) => readonly WorkbenchOverviewAlertAuditEvent[] | null;
   /**
    * Optional host reader for the sanitized alert management view: receiver
    * inventory with secrets reduced to flags, route node count, inhibition
@@ -815,7 +853,11 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             'overview alert receivers are not writable on this node',
           );
         }
-        return { status: 201, results: createOverviewAlertReceiver(ctx.body), applied: lsn() };
+        return {
+          status: 201,
+          results: createOverviewAlertReceiver(ctx.body, ctx.principal),
+          applied: lsn(),
+        };
       });
       const replaceOverviewAlertReceiver = options.replaceOverviewAlertReceiver;
       host.add('PUT', '/workbench/overview/alerts/receivers/:name', (params, ctx) => {
@@ -834,7 +876,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             'name must be a lowercase receiver name of at most 32 characters',
           );
         }
-        const replaced = replaceOverviewAlertReceiver(name, ctx.body);
+        const replaced = replaceOverviewAlertReceiver(name, ctx.body, ctx.principal);
         if (replaced === null) {
           throw new NovaError('E_VIEW_NOT_FOUND', `alert receiver ${name} is not configured`, {
             name,
@@ -859,7 +901,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             'name must be a lowercase receiver name of at most 32 characters',
           );
         }
-        const management = removeOverviewAlertReceiver(name);
+        const management = removeOverviewAlertReceiver(name, ctx.principal);
         if (management === null) {
           throw new NovaError('E_VIEW_NOT_FOUND', `alert receiver ${name} is not configured`, {
             name,
@@ -868,6 +910,53 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         return {
           status: 200,
           results: { removed: true, name, management },
+          applied: lsn(),
+        };
+      });
+      const rotateOverviewAlertReceiverSecret = options.rotateOverviewAlertReceiverSecret;
+      host.add(
+        'POST',
+        '/workbench/overview/alerts/receivers/:name/rotate-secret',
+        (params, ctx) => {
+          checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+          requireRoles(ctx.headers, receiverRoles, 'changing overview alert receivers');
+          if (rotateOverviewAlertReceiverSecret === undefined) {
+            throw new NovaError(
+              'E_VIEW_BAD_INPUT',
+              'overview alert receivers are not writable on this node',
+            );
+          }
+          const name = params.name!;
+          if (!isWorkbenchOverviewAlertReceiverName(name)) {
+            throw new NovaError(
+              'E_VIEW_BAD_INPUT',
+              'name must be a lowercase receiver name of at most 32 characters',
+            );
+          }
+          const rotated = rotateOverviewAlertReceiverSecret(name, ctx.body, ctx.principal);
+          if (rotated === null) {
+            throw new NovaError('E_VIEW_NOT_FOUND', `alert receiver ${name} is not configured`, {
+              name,
+            });
+          }
+          return { status: 200, results: rotated, applied: lsn() };
+        },
+      );
+      const readOverviewAlertAudit = options.overviewAlertAudit;
+      host.add('GET', '/workbench/overview/alerts/audit', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['limit']));
+        requireAlertRead(ctx.headers);
+        const limit = parseBoundedInt(
+          ctx.url,
+          'limit',
+          DEFAULT_WORKBENCH_OVERVIEW_ALERT_AUDIT_LIMIT,
+          1,
+          MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_EVENTS,
+        );
+        const events = readOverviewAlertAudit === undefined ? null : readOverviewAlertAudit(limit);
+        return {
+          status: 200,
+          results: events === null ? null : { events },
           applied: lsn(),
         };
       });

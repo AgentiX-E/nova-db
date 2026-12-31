@@ -1,4 +1,4 @@
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -314,6 +314,14 @@ import {
   WorkbenchOverviewAlertReceiverStore,
 } from './workbench-overview-alert-receivers.ts';
 import {
+  WORKBENCH_OVERVIEW_ALERT_AUDIT_FILE,
+  WorkbenchOverviewAlertAuditStore,
+} from './workbench-overview-alert-audit.ts';
+import {
+  WORKBENCH_OVERVIEW_ALERT_ROTATIONS_FILE,
+  WorkbenchOverviewAlertSecretRotationStore,
+} from './workbench-overview-alert-rotations.ts';
+import {
   parseWorkbenchOverviewAlertRoles,
   parseWorkbenchOverviewAlertSilenceRoles,
 } from './workbench-overview-alert-silence-roles.ts';
@@ -393,6 +401,8 @@ import {
   buildWorkbenchOverviewAlertReceiverView,
   buildWorkbenchOverviewAlertRepeatNotification,
   createWorkbenchGateway,
+  parseWorkbenchOverviewAlertSecretRotationWindowMs,
+  workbenchOverviewAlertReceiverChangedFields,
   isWorkbenchOverviewAlertInhibited,
   isWorkbenchOverviewAlertReceiverReferenced,
   isWorkbenchOverviewAlertSilenced,
@@ -401,6 +411,8 @@ import {
   summarizeWorkbenchOverview,
   WorkbenchOverviewAlertTracker,
   type WorkbenchAssetLoader,
+  type WorkbenchOverviewAlertAuditAction,
+  type WorkbenchOverviewAlertAuditReceiverField,
   type WorkbenchOverviewAlertLabels,
   type WorkbenchOverviewAlertNotification,
   type WorkbenchExtensionLifecycleAction,
@@ -3603,6 +3615,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     baselines: overviewAlertNotifyEndpoint === null ? [] : overviewAlertNotifyEndpoint.receivers,
     filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_RECEIVERS_FILE),
   });
+  const overviewAlertAudit = new WorkbenchOverviewAlertAuditStore({
+    filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_AUDIT_FILE),
+  });
+  const overviewAlertRotations = new WorkbenchOverviewAlertSecretRotationStore({
+    filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_ROTATIONS_FILE),
+  });
   const initialAlertEndpoint =
     overviewAlertNotifyEndpoint === null
       ? null
@@ -3618,6 +3636,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           outbox: new WorkbenchOverviewAlertOutbox({
             endpoint: initialAlertEndpoint,
             filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_OUTBOX_FILE),
+            secretRotations: overviewAlertRotations.list(Date.now()),
           }),
         };
   type OverviewAlertNotify = NonNullable<typeof overviewAlertNotify>;
@@ -3641,26 +3660,56 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             const receivers = overviewAlertReceiverStore.list();
             notify.endpoint = Object.freeze({ ...notify.endpoint, receivers });
             notify.outbox.updateReceivers(receivers);
+            notify.outbox.updateSecretRotations(overviewAlertRotations.list(Date.now()));
+          };
+          const recordAudit = (
+            action: WorkbenchOverviewAlertAuditAction,
+            receiver: { readonly name: string; readonly format: string },
+            actor: string,
+            changedFields: readonly WorkbenchOverviewAlertAuditReceiverField[],
+            expiresAt: string | null,
+          ): void => {
+            overviewAlertAudit.record(
+              {
+                action,
+                receiver: receiver.name,
+                format: receiver.format,
+                actor,
+                changedFields,
+                expiresAt,
+              },
+              Date.now(),
+            );
           };
           return {
-            createOverviewAlertReceiver: (body: unknown) => {
+            createOverviewAlertReceiver: (body: unknown, actor: string) => {
               const receiver = overviewAlertReceiverStore.create(body);
+              recordAudit('receiver.created', receiver, actor, [], null);
               refresh();
               return {
                 receiver: buildWorkbenchOverviewAlertReceiverView(receiver),
                 management: alertManagementView(notify.endpoint),
               };
             },
-            replaceOverviewAlertReceiver: (name: string, body: unknown) => {
+            replaceOverviewAlertReceiver: (name: string, body: unknown, actor: string) => {
+              const before = overviewAlertReceiverStore.list().find((entry) => entry.name === name);
               const receiver = overviewAlertReceiverStore.replace(name, body);
               if (receiver === null) return null;
+              overviewAlertRotations.remove(name, Date.now());
+              recordAudit(
+                'receiver.replaced',
+                receiver,
+                actor,
+                workbenchOverviewAlertReceiverChangedFields(before!, receiver),
+                null,
+              );
               refresh();
               return {
                 receiver: buildWorkbenchOverviewAlertReceiverView(receiver),
                 management: alertManagementView(notify.endpoint),
               };
             },
-            removeOverviewAlertReceiver: (name: string) => {
+            removeOverviewAlertReceiver: (name: string, actor: string) => {
               if (isWorkbenchOverviewAlertReceiverReferenced(notify.endpoint.routes, name)) {
                 throw new NovaError(
                   'E_VIEW_REFERENCED',
@@ -3668,9 +3717,54 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                   { name },
                 );
               }
+              const before = overviewAlertReceiverStore.list().find((entry) => entry.name === name);
               if (!overviewAlertReceiverStore.remove(name)) return null;
+              overviewAlertRotations.remove(name, Date.now());
+              recordAudit('receiver.deleted', before!, actor, [], null);
               refresh();
               return alertManagementView(notify.endpoint);
+            },
+            rotateOverviewAlertReceiverSecret: (name: string, body: unknown, actor: string) => {
+              const receiver = overviewAlertReceiverStore
+                .list()
+                .find((entry) => entry.name === name);
+              if (receiver === undefined) return null;
+              if (receiver.secret === null) {
+                throw new NovaError(
+                  'E_VIEW_BAD_INPUT',
+                  `alert receiver ${name} does not sign deliveries with a secret`,
+                );
+              }
+              const request = body === undefined ? {} : body;
+              if (!isPlainObject(request)) {
+                throw new NovaError('E_VIEW_BAD_INPUT', 'body must be a JSON object');
+              }
+              for (const key of Object.keys(request)) {
+                if (key !== 'windowMs') {
+                  throw new NovaError('E_VIEW_BAD_INPUT', `body.${key} is not a supported field`);
+                }
+              }
+              const windowMs = parseWorkbenchOverviewAlertSecretRotationWindowMs(
+                request['windowMs'],
+              );
+              const now = Date.now();
+              const previousSecret = receiver.secret;
+              const secret = `whsec_${randomBytes(24).toString('hex')}`;
+              const expiresAtMs = now + windowMs;
+              const updated = overviewAlertReceiverStore.replaceSecret(name, secret)!;
+              overviewAlertRotations.set(
+                { receiver: name, previousSecret, expiresAt: expiresAtMs },
+                now,
+              );
+              const expiresAt = new Date(expiresAtMs).toISOString();
+              recordAudit('receiver.secret-rotated', updated, actor, ['secret'], expiresAt);
+              refresh();
+              return {
+                secret,
+                expiresAt,
+                receiver: buildWorkbenchOverviewAlertReceiverView(updated),
+                management: alertManagementView(notify.endpoint),
+              };
             },
           };
         })();
@@ -3840,6 +3934,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           overviewAlertSilenceOwnerActions,
           ...overviewAlertReceiverManagement,
           overviewAlertManagement: overviewAlertManagementView,
+          overviewAlertAudit: (limit) =>
+            overviewAlertNotify === null ? null : overviewAlertAudit.list(limit),
           overviewAlertDeliveries: (state) => {
             if (overviewAlertNotify === null) return null;
             void flushOverviewAlertOutbox(overviewAlertNotify);
