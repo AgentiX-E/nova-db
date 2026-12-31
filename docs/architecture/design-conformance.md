@@ -15008,6 +15008,69 @@ document faces over committed ontology records, with an `ontology` startup block
   multipart/conditional PUT, zstd/CDC benchmarks, real-endpoint ablations, protocol E2E CI gates, RIF
   entailment, G8 leaderboards and npm publication remain open.
 
+## D-N13b corrections (Workbench system overview, section navigation and on-demand refresh)
+
+- **Surface.** New `packages/extensions/workbench/src/overview.ts` exports
+  `WorkbenchOverviewReplicationInput`, `WorkbenchOverviewMetrics`,
+  `WorkbenchOverviewReplication`, `WorkbenchOverview` and
+  `summarizeWorkbenchOverview`, re-exported from the package index.
+  `WorkbenchGatewayOptions` adds optional `overview?: () => WorkbenchOverviewMetrics`
+  and `createWorkbenchGateway` registers `GET /workbench/overview` answering
+  `{ status: 200, results, applied }`. `packages/node/src/http/server.ts`
+  extracts its `/metrics` snapshot construction into one
+  `collectMetricsSnapshot()` closure and injects it into the Workbench gateway
+  as `overview`. `packages/extensions/workbench/ui/index.html` adds a sticky
+  `nav.workbench-nav` with ten section links, a System overview section
+  (`#overview-section`, `#overview-refresh`, `#overview-status`, `#overview-error`,
+  `#overview-cards`) and section ids for Layout, View, Event stream and Compiled
+  program; `ui/style.css` styles the navigation and the six-card grid;
+  `ui/app.mjs` renders the projection and loads it on startup and on refresh.
+- **Projection semantics.** `summarizeWorkbenchOverview` reads only counters and
+  status fields from its injected input. Replication is `null` when the node
+  has no replication register, in which case `configured` is false, `nodeId` is
+  `null` and every counter is zero; otherwise records, bytes and conflicts are
+  copied, synchronizer peers are counted as `healthy`, `degraded` or `down`
+  (every state other than `healthy` and `degraded` counts as `down`) with
+  `configured` false when no synchronizer exists, and directory `seeds` maps
+  the configured seed count with `discovered` and `stale` (`false` when absent).
+  Request totals sum route counts and report the number of routes. Query
+  counts sum every outcome for the total, split `ok` and `error`, and sum rows;
+  other outcomes count only toward the total. `extensions` and `runProgress`
+  report `configured: false` with zero counters when their inputs are `null`.
+  Every section object and the root summary are frozen.
+- **Route and page semantics.** `GET /workbench/overview` returns
+  `results: null` when the gateway has no `overview` reader and otherwise the
+  frozen summary; the response carries the current applied LSN. Both the
+  Workbench route and `GET /metrics` call the same `collectMetricsSnapshot()`
+  closure, so their numbers agree within one snapshot. The reference page loads
+  the overview on startup and on every Refresh overview click with an
+  `application/json` `accept` header, shows `Overview loaded.` with six cards
+  on success, clears the cards and reports `Overview is not available on this
+  node.` for a `null` projection, and reports fetch or HTTP failures inline
+  through `#overview-error` with a `data-state="error"` status. All navigation
+  links point at section ids present in the document.
+- **Tests.** New `overview.test.ts` adds 5 tests (full projection with
+  synchronized peer state counting and freeze assertions; unconfigured
+  sections; replication-only input with `sync: null` and a fresh directory;
+  gateway route returning `null` without a source; gateway route returning the
+  summary with an injected source). `workbench-browser.test.ts` adds 1 test
+  covering live overview rendering, six cards, ten navigation anchors,
+  on-demand refresh after a second replicated record, zero axe violations and
+  zero page errors. `npm run verify` exits 0 with 2198 tests (2197 pass, 1
+  `psql` skip, 0 fail), 212/212 files at or above 95 percent on all four
+  dimensions (165 at 100 percent), total lines 99.84, statements 99.84,
+  functions 99.96, branches 99.36, `lint: 504 modules clean` and
+  `layout-gate: 11 documented packages checked, 0 known deviations`.
+- **Honest remaining.** The overview is a point-in-time snapshot refreshed only
+  by page load or button click; there is no live stream, no historical chart
+  and no per-tenant breakdown, and it shows only the local node's metrics. The
+  navigation uses in-page anchors without scroll-spy or collapsed sections, the
+  cards are plain lists without drill-down links into the detailed panels, and
+  a `null` projection is the only unavailability signal (no partial-section
+  degradation notice). Extension and run-progress cards are hidden behind
+  `configured: false` whenever the node lacks those features rather than
+  explained inline.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
