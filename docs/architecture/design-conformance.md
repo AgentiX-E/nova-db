@@ -15818,6 +15818,55 @@ document faces over committed ontology records, with an `ontology` startup block
   scheduler, receiver management API/UI, key rotation or cross-node alerting.
   No new npm dependency, no linking, no API key and no evaluation logic were
   introduced.
+## D-N13n corrections (route first-match continuation and matcher inhibitions)
+
+- **Route continuation.** `WorkbenchOverviewAlertRoute` gains `continue: boolean`.
+  `selectWorkbenchOverviewAlertReceivers` evaluates routes in order and stops at the
+  first matching route unless `continue` is true; continued routes accumulate
+  receivers in order without duplicates, a matching route naming an unconfigured
+  receiver is ignored without stopping evaluation, and unmatched events still fall
+  back to `default`. This replaces the accumulate-all route behavior recorded for
+  D-N13k. `parseWorkbenchOverviewAlertNotifyOptions` accepts the boolean `continue`
+  option (default `false`, `ConfigError` otherwise) and includes it in the
+  duplicate-route key.
+- **Inhibition labels.** `WorkbenchOverviewAlertInhibition` is now
+  `{ sourceMatchers, targetMatchers, equalLabels }`. Equal labels come from
+  `WORKBENCH_OVERVIEW_ALERT_INHIBITION_EQUAL_LABELS` (`metric`, `comparator`,
+  `severity`). `isWorkbenchOverviewAlertInhibited(inhibitions, targetLabels, event,
+  firingLabels)` suppresses firing events only when a firing alert of a different
+  rule (`alertname` differs, so no alert inhibits itself) matches the source
+  matchers, agrees with the target on every equal label, and the target matches the
+  target matchers; resolved events stay deliverable. Legacy
+  `{ sourceRuleId, targetRuleId }` configuration normalizes to `alertname`
+  equality matchers with no equal labels. Startup parsing rejects mixed legacy and
+  matcher keys, non-array or oversized matcher lists, invalid or duplicate
+  matchers, invalid or duplicate equal labels, empty source and target matcher
+  lists, equal exact `alertname` matchers on both sides and duplicate normalized
+  inhibitions with `ConfigError`.
+- **Composition.** `server.ts` builds frozen label sets for every firing alert in
+  the current report and passes them to the inhibition helper for each transition
+  and repeat notification.
+- **Tests and verification.** `overview-alert-routing.test.ts` grows to 10 tests,
+  `workbench-overview-alert-outbox.test.ts` gains route `continue` and
+  matcher-inhibition option cases, and `workbench-overview-alert-delivery-http.test.ts`
+  grows to 10 real HTTP tests with a continued-route fan-out and a matcher
+  inhibition. `npm run verify` exits 0 with **2297** tests (2296 pass, one `psql`
+  skip, zero fail), **223/223** files at or above 95 percent on all four dimensions
+  (**176** at 100 percent; `overview-alert-routing.ts`,
+  `workbench-overview-alert-outbox.ts` and `overview-alert-matchers.ts` at
+  100/100/100/100, `server.ts` at 99.31/99.31/100/97.91), statements 99.85 percent,
+  branches 99.37 percent, functions 99.96 percent, lines 99.85 percent, `lint: 529
+  modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`
+  and `release-gate: 11 packages checked, 0 violations, total tarball 1618520
+  bytes`.
+- **Honest remaining.** Routes are still one flat ordered list with no nested route
+  tree; there is no grouping or `group_wait`/`group_interval` batching, no
+  email/chat transport, no independent scheduler, no receiver management API or
+  UI, no key rotation and no cross-node alerting. Equal labels are limited to the
+  three rule-derived labels because the alert model exposes no dynamic labels. No
+  new npm dependency, no linking, no API key and no evaluation logic were
+  introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
