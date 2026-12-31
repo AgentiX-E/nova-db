@@ -15424,7 +15424,7 @@ document faces over committed ontology records, with an `ontology` startup block
   `server.ts` at 99.3/99.3/100/97.97), total lines 99.84 percent, statements 99.84
   percent, functions 99.96 percent, branches 99.36 percent, `lint: 514 modules
   clean`, `layout-gate: 11 documented packages checked, 0 known deviations` and
-  `release-gate: 11 packages checked, 0 violations, total tarball 1586431 bytes`.
+  `release-gate: 11 packages checked, 0 violations, total tarball 1586429 bytes`.
 - **Honest remaining.** Rules evaluate only the latest live overview on read; there
   is no scheduler, no sustained-duration (`for`) or cool-down state, no alert
   transition history, no notification/webhook delivery, no silence/snooze and no
