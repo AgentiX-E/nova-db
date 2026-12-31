@@ -15619,6 +15619,99 @@ document faces over committed ontology records, with an `ontology` startup block
   alerting. No new npm dependency, no linking and no API key was introduced;
   product code contains no evaluation logic.
 
+## D-N13k corrections (overview alert routing, inhibition and repeat notifications)
+
+- **Routing model.** `packages/extensions/workbench/src/overview-alert-routing.ts`
+  exports `MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVERS` (16),
+  `MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES` (64),
+  `MAX_WORKBENCH_OVERVIEW_ALERT_INHIBITIONS` (32),
+  `MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVER_NAME_LENGTH` (32),
+  `MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS` (604,800,000),
+  `DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER` (`default`),
+  `isWorkbenchOverviewAlertReceiverName` (lowercase slug, at most 32 characters),
+  `selectWorkbenchOverviewAlertReceivers` (all receivers without routes; matching
+  routes applied in order and deduplicated with `ruleId`/`severity` null as
+  wildcards; unknown receivers ignored; unmatched events fall back to `default`
+  when present), `isWorkbenchOverviewAlertInhibited` (only `firing` events of a
+  target rule whose configured source rule is firing in the same evaluation;
+  resolved events stay deliverable) and
+  `buildWorkbenchOverviewAlertRepeatNotification`.
+- **Configuration.** `parseWorkbenchOverviewAlertNotifyOptions` still accepts the
+  legacy single-webhook `{ url, token?, secret?, timeoutMs?, maxAttempts?,
+  baseDelayMs? }` shape and now also accepts the grouped `{ receivers, routes?,
+  inhibitions? }` shape (the two cannot be mixed). Receivers require a
+  lowercase name unique in the list and an http/https URL without embedded
+  credentials, accept the same optional bearer token and HMAC secret, timeout
+  100..30000 ms (default 5000), attempts 1..10 (default 5), base delay
+  10..60000 ms (default 1000) and `repeatIntervalMs` 0..604800000 (default 0,
+  disabled). Routes take `{ receiver, ruleId?, severity? }`, must constrain
+  `ruleId` and/or `severity`, must reference a configured receiver, cannot
+  repeat identically, are capped at 64, and require a `default` receiver when
+  non-empty. Inhibitions take `{ sourceRuleId, targetRuleId }`, must be two
+  distinct valid rule ids, cannot repeat, and are capped at 32. Every rejection
+  is a `ConfigError` at startup.
+- **Outbox schema 2.** `workbench-overview-alert-outbox.ts` writes schema 2
+  entries carrying `receiver` and `suppressedBy` (`silence` or `inhibition`;
+  `silence` wins when both apply; `null` for delivered, pending and dead
+  entries). Schema 1 documents still load: entries become `default` receivers
+  with `silence` as the reason for suppressed entries and are rewritten as
+  schema 2 on the next save. Deliveries use the entry's receiver URL, token,
+  secret, timeout and attempt budget; a restored entry whose receiver is no
+  longer configured fails with `receiver <name> is not configured` without any
+  fetch and retries with the default base delay until dead-lettered.
+  `lastFiringNotificationAt(ruleId, receiver)` returns the creation time of the
+  newest firing entry for that rule and receiver in the bounded ledger.
+  Enqueueing for an unknown receiver is rejected with 422 `E_VIEW_BAD_INPUT`.
+- **Composition.** `server.ts` accepts the union input type
+  (`WorkbenchOverviewAlertNotifyInput`). On every evaluation it computes the
+  firing rule ids, enqueues each firing/resolved transition for every receiver
+  selected by the routes with `silenced` and `inhibited` flags (silence matching
+  at the transition instant, inhibition against the firing set), then repeats a
+  sustained firing notification for each selected receiver whose
+  `repeatIntervalMs` is non-zero and whose last firing entry is older than the
+  interval, and flushes asynchronously. The Workbench delivery ledger exposes
+  `receiver` and `suppressedBy`; the page adds a Receiver column and renders
+  `suppressed (silence)` or `suppressed (inhibition)` in the State column.
+- **Tests and verification.** `overview-alert-routing.test.ts` adds 6 tests
+  covering limits, receiver-name validation, route selection, inhibition and
+  repeat payloads. `workbench-overview-alert-outbox.test.ts` grows to 14 tests
+  (grouped option validation with 44 rejected inputs, receiver-scoped entries
+  and suppression precedence, `lastFiringNotificationAt`, two real local HTTP
+  webhooks with per-receiver credentials and an independent dead letter,
+  restored entries with a removed receiver, schema 1 migration and schema 2
+  terminal entries). `workbench-overview-alert-delivery-http.test.ts` grows to
+  7 real server tests (severity routes with per-receiver credentials, inhibition
+  with a suppressed firing and a delivered resolved event, an 80 ms repeat
+  interval with a new delivery identity, and a repeat after the outbox ledger
+  file is removed while the firing state was persisted). The Chromium/axe suite adds a
+  delivery-panel test asserting the Receiver column, a delivered entry and a
+  `suppressed (inhibition)` entry with zero axe violations. `npm run verify`
+  exits 0 with **2276** tests (2275 pass, one `psql` skip, zero fail),
+  **221/221** files at or above 95 percent on all four dimensions (**174** at
+  100 percent; `overview-alert-routing.ts`, `workbench-overview-alert-outbox.ts`,
+  `overview-alert-notifications.ts`, `overview-alerts.ts`,
+  `workbench-overview-alert-silences.ts` and `gateway.ts` at
+  100/100/100/100, `server.ts` at 99.31/99.31/100/97.91), total lines 99.85
+  percent, statements 99.85 percent, functions 99.96 percent, branches 99.36
+  percent, `lint: 525 modules clean`, `layout-gate: 11 documented packages
+  checked, 0 known deviations` and `release-gate: 11 packages checked, 0
+  violations, total tarball 1609821 bytes`.
+- **Honest remaining.** Routing matches exact rule ids and severities only:
+  there is no label/regex matcher language, no grouping or `group_wait`
+  batching, no email or chat transports, no per-route continuation semantics
+  beyond notifying every matching receiver, and no per-receiver delivery jitter
+  or cross-process outbox lock. Inhibitions cover `sourceRuleId`/`targetRuleId`
+  pairs only without label equality matchers and never suppress resolved
+  events. Repeat intervals are evaluated only when alert evaluation runs
+  (reads and the overview sampler; still no dedicated scheduler) and use the
+  bounded 128-entry outbox ledger as their clock, so an evicted entry makes
+  the next evaluation repeat immediately. There is no receiver management UI or
+  API (configuration is server options only), no key id or rotation for
+  secrets, no per-creator silence attribution or RBAC, no re-delivery of
+  events suppressed while a silence or inhibition was active, and still no
+  cross-node or cluster-scoped alerting. No new npm dependency, no linking and
+  no API key was introduced; product code contains no evaluation logic.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
