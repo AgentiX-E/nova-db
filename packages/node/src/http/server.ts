@@ -303,7 +303,7 @@ import {
   WORKBENCH_OVERVIEW_ALERT_OUTBOX_FILE,
   WorkbenchOverviewAlertOutbox,
   parseWorkbenchOverviewAlertNotifyOptions,
-  type WorkbenchOverviewAlertNotifyOptions,
+  type WorkbenchOverviewAlertNotifyInput,
 } from './workbench-overview-alert-outbox.ts';
 import {
   CLUSTER_REPLICATION_METRICS_QUERY_KEYS,
@@ -377,11 +377,15 @@ import {
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
   buildWorkbenchOverviewAlertNotification,
+  buildWorkbenchOverviewAlertRepeatNotification,
   createWorkbenchGateway,
+  isWorkbenchOverviewAlertInhibited,
   isWorkbenchOverviewAlertSilenced,
+  selectWorkbenchOverviewAlertReceivers,
   summarizeWorkbenchOverview,
   WorkbenchOverviewAlertTracker,
   type WorkbenchAssetLoader,
+  type WorkbenchOverviewAlertNotification,
   type WorkbenchExtensionLifecycleAction,
   type WorkbenchExtensionLifecycleControl,
   type WorkbenchExtensionLifecycleControlResult,
@@ -1370,13 +1374,18 @@ export interface NovaServerOptions {
    */
   readonly snapshotApprovals?: SnapshotApprovalsOptions;
   /**
-   * Optional outbound webhook receiving Workbench overview alert
-   * notifications. When set, every transition into `firing` or back to
-   * `inactive` is queued in `dataDir/workbench-overview-alert-outbox.json`
-   * and delivered with bounded retries, exponential backoff, dead-letter
-   * replay and optional bearer token or HMAC-SHA256 signing.
+   * Optional outbound webhook configuration receiving Workbench overview
+   * alert notifications. Accepts either the single-webhook shape (`url` with
+   * optional token, secret and budgets) or the grouped shape (`receivers`
+   * with optional `routes` and `inhibitions`). When set, every transition
+   * into `firing` or back to `inactive` is queued per selected receiver in
+   * `dataDir/workbench-overview-alert-outbox.json` and delivered with bounded
+   * retries, exponential backoff, dead-letter replay and optional per-receiver
+   * bearer token or HMAC-SHA256 signing. Inhibitions suppress firing events
+   * while a source rule is firing, and receivers with a repeat interval
+   * re-notify sustained firing rules.
    */
-  readonly overviewAlertNotify?: WorkbenchOverviewAlertNotifyOptions;
+  readonly overviewAlertNotify?: WorkbenchOverviewAlertNotifyInput;
   /** Optional tuning for the monitor metrics-index snapshot store. */
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
@@ -3502,13 +3511,16 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     options.overviewAlertNotify === undefined
       ? null
       : parseWorkbenchOverviewAlertNotifyOptions(options.overviewAlertNotify);
-  const overviewAlertOutbox =
+  const overviewAlertNotify =
     overviewAlertNotifyEndpoint === null
       ? null
-      : new WorkbenchOverviewAlertOutbox({
+      : {
           endpoint: overviewAlertNotifyEndpoint,
-          filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_OUTBOX_FILE),
-        });
+          outbox: new WorkbenchOverviewAlertOutbox({
+            endpoint: overviewAlertNotifyEndpoint,
+            filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_OUTBOX_FILE),
+          }),
+        };
   const recordOverviewRead = (): GlobalMetricsSnapshot => {
     const snapshot = collectMetricsSnapshot();
     overviewHistory.record(summarizeWorkbenchOverview(snapshot));
@@ -3530,18 +3542,67 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       now,
     );
     persistOverviewAlertState();
-    if (overviewAlertOutbox !== null) {
+    if (overviewAlertNotify !== null) {
+      const { endpoint, outbox } = overviewAlertNotify;
       const silences = overviewAlertSilences.list(now);
       const ruleById = new Map(rules.map((rule) => [rule.id, rule]));
+      const receiverNames = endpoint.receivers.map((receiver) => receiver.name);
+      const receiverByName = new Map(
+        endpoint.receivers.map((receiver) => [receiver.name, receiver]),
+      );
+      const firingRuleIds = new Set(
+        report.alerts.filter((alert) => alert.state === 'firing').map((alert) => alert.id),
+      );
+      const enqueue = (
+        notification: WorkbenchOverviewAlertNotification,
+        receiverName: string,
+        at: number,
+      ): void => {
+        outbox.enqueue(notification, {
+          receiver: receiverName,
+          silenced: isWorkbenchOverviewAlertSilenced(silences, notification.ruleId, at),
+          inhibited: isWorkbenchOverviewAlertInhibited(
+            endpoint.inhibitions,
+            notification.ruleId,
+            notification.event,
+            firingRuleIds,
+          ),
+        });
+      };
       for (const transition of report.transitions) {
         const rule = ruleById.get(transition.ruleId)!;
         const notification = buildWorkbenchOverviewAlertNotification(rule, transition);
         if (notification === null) continue;
-        overviewAlertOutbox.enqueue(notification, {
-          silenced: isWorkbenchOverviewAlertSilenced(silences, transition.ruleId, transition.at),
-        });
+        for (const receiverName of selectWorkbenchOverviewAlertReceivers(
+          receiverNames,
+          endpoint.routes,
+          transition.ruleId,
+          transition.severity,
+        )) {
+          enqueue(notification, receiverName, transition.at);
+        }
       }
-      void overviewAlertOutbox.flush();
+      for (const alert of report.alerts) {
+        if (alert.state !== 'firing') continue;
+        const rule = ruleById.get(alert.id)!;
+        for (const receiverName of selectWorkbenchOverviewAlertReceivers(
+          receiverNames,
+          endpoint.routes,
+          alert.id,
+          alert.severity,
+        )) {
+          const receiver = receiverByName.get(receiverName)!;
+          if (receiver.repeatIntervalMs === 0) continue;
+          const last = outbox.lastFiringNotificationAt(alert.id, receiverName);
+          if (last !== null && now - last < receiver.repeatIntervalMs) continue;
+          enqueue(
+            buildWorkbenchOverviewAlertRepeatNotification(rule, alert.value, now),
+            receiverName,
+            now,
+          );
+        }
+      }
+      void outbox.flush();
     }
     return report;
   };
@@ -3569,14 +3630,17 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           removeOverviewAlertSilence: (silenceId, now) =>
             overviewAlertSilences.remove(silenceId, now),
           overviewAlertDeliveries: (state) => {
-            if (overviewAlertOutbox === null) return null;
-            void overviewAlertOutbox.flush();
-            return { entries: overviewAlertOutbox.list(state), counts: overviewAlertOutbox.counts() };
+            if (overviewAlertNotify === null) return null;
+            void overviewAlertNotify.outbox.flush();
+            return {
+              entries: overviewAlertNotify.outbox.list(state),
+              counts: overviewAlertNotify.outbox.counts(),
+            };
           },
           replayOverviewAlertDelivery: (deliveryId) => {
-            if (overviewAlertOutbox === null) return null;
-            const entry = overviewAlertOutbox.replay(deliveryId);
-            if (entry !== null) void overviewAlertOutbox.flush();
+            if (overviewAlertNotify === null) return null;
+            const entry = overviewAlertNotify.outbox.replay(deliveryId);
+            if (entry !== null) void overviewAlertNotify.outbox.flush();
             return entry;
           },
           saveOverviewAlertRules: (rules) => {

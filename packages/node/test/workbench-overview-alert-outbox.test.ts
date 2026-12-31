@@ -14,8 +14,13 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { WorkbenchOverviewAlertNotification } from '@agentix-e/novadb-extension-workbench';
-import { ConfigError } from '../src/errors.ts';
+import {
+  MAX_WORKBENCH_OVERVIEW_ALERT_INHIBITIONS,
+  MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVERS,
+  MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES,
+  type WorkbenchOverviewAlertNotification,
+} from '@agentix-e/novadb-extension-workbench';
+import { ConfigError, NovaError } from '../src/errors.ts';
 import {
   DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
   DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
@@ -47,6 +52,14 @@ function delay(ms: number): Promise<void> {
 }
 
 function endpoint(overrides: Record<string, unknown> = {}) {
+  if ('receivers' in overrides) {
+    return parseWorkbenchOverviewAlertNotifyOptions({
+      maxAttempts: 2,
+      baseDelayMs: 20,
+      timeoutMs: 500,
+      ...overrides,
+    });
+  }
   return parseWorkbenchOverviewAlertNotifyOptions({
     url: 'http://127.0.0.1:9/hook',
     maxAttempts: 2,
@@ -110,13 +123,25 @@ test('parseWorkbenchOverviewAlertNotifyOptions validates endpoint, credentials a
   const defaults = parseWorkbenchOverviewAlertNotifyOptions({ url: 'http://127.0.0.1:9/hook' });
   assert.equal(Object.isFrozen(defaults), true);
   assert.deepEqual(defaults, {
-    url: 'http://127.0.0.1:9/hook',
-    token: null,
-    secret: null,
-    timeoutMs: DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
-    maxAttempts: DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
-    baseDelayMs: DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
+    receivers: [
+      {
+        name: 'default',
+        url: 'http://127.0.0.1:9/hook',
+        token: null,
+        secret: null,
+        timeoutMs: DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
+        maxAttempts: DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
+        baseDelayMs: DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
+        repeatIntervalMs: 0,
+      },
+    ],
+    routes: [],
+    inhibitions: [],
   });
+  assert.equal(Object.isFrozen(defaults.receivers), true);
+  assert.equal(Object.isFrozen(defaults.receivers[0]), true);
+  assert.equal(Object.isFrozen(defaults.routes), true);
+  assert.equal(Object.isFrozen(defaults.inhibitions), true);
 
   const explicit = parseWorkbenchOverviewAlertNotifyOptions({
     url: 'https://alerts.example.test/hook',
@@ -127,12 +152,20 @@ test('parseWorkbenchOverviewAlertNotifyOptions validates endpoint, credentials a
     baseDelayMs: 10,
   });
   assert.deepEqual(explicit, {
-    url: 'https://alerts.example.test/hook',
-    token: 'bearer-token',
-    secret: 'shared-secret',
-    timeoutMs: 100,
-    maxAttempts: 1,
-    baseDelayMs: 10,
+    receivers: [
+      {
+        name: 'default',
+        url: 'https://alerts.example.test/hook',
+        token: 'bearer-token',
+        secret: 'shared-secret',
+        timeoutMs: 100,
+        maxAttempts: 1,
+        baseDelayMs: 10,
+        repeatIntervalMs: 0,
+      },
+    ],
+    routes: [],
+    inhibitions: [],
   });
 
   const rejected: [unknown, string][] = [
@@ -199,6 +232,8 @@ test('WorkbenchOverviewAlertOutbox enqueues, lists, counts and restores deliveri
       lastStatus: null,
       lastError: null,
       deliveredAt: null,
+      receiver: 'default',
+      suppressedBy: null,
     });
 
     now = 1010;
@@ -207,6 +242,7 @@ test('WorkbenchOverviewAlertOutbox enqueues, lists, counts and restores deliveri
       { silenced: true },
     );
     assert.equal(suppressed.state, 'suppressed');
+    assert.equal(suppressed.suppressedBy, 'silence');
     assert.equal(suppressed.nextAttemptAt, null);
     assert.equal(suppressed.createdAt, 1010);
     assert.equal(JSON.parse(suppressed.body).event, 'resolved');
@@ -283,13 +319,30 @@ test('WorkbenchOverviewAlertOutbox ignores malformed documents', () => {
   };
   const suppressed = { ...pending, state: 'suppressed', nextAttemptAt: null };
   const document = (entries: unknown[], sequence = 2) => ({ schema: 1, sequence, entries });
+  const v2Pending = { ...pending, receiver: 'default', suppressedBy: null };
+  const v2Document = (entries: unknown[], sequence = 2) => ({ schema: 2, sequence, entries });
   const withEntry = (overrides: Record<string, unknown>, sequence = 1) =>
     document([{ ...pending, ...overrides }], sequence);
+  const withV2Entry = (overrides: Record<string, unknown>, sequence = 1) =>
+    v2Document([{ ...v2Pending, ...overrides }], sequence);
   const malformed: unknown[] = [
     'not-json',
     null,
     [],
-    { schema: 2, sequence: 0, entries: [] },
+    { schema: 3, sequence: 0, entries: [] },
+    { schema: 0, sequence: 0, entries: [] },
+    { schema: 2, sequence: 1, entries: [{ ...pending }] },
+    withEntry({ receiver: 'default' }),
+    withV2Entry({ receiver: 'BAD' }),
+    withV2Entry({ receiver: 5 }),
+    withV2Entry({ receiver: 'x'.repeat(33) }),
+    withV2Entry({ suppressedBy: 'nope' }),
+    withV2Entry({ suppressedBy: 5 }),
+    withV2Entry({ suppressedBy: 'silence' }),
+    withV2Entry({ suppressedBy: 'inhibition' }),
+    withV2Entry({ state: 'suppressed', nextAttemptAt: null, suppressedBy: null }),
+    withV2Entry({ state: 'delivered', attempts: 1, nextAttemptAt: null, deliveredAt: 5, lastStatus: 200, suppressedBy: 'silence' }),
+    v2Document([{ ...v2Pending, extra: true }]),
     { schema: 1, sequence: 0, entries: [], extra: true },
     { schema: 1, sequence: -1, entries: [] },
     { schema: 1, sequence: 1.5, entries: [] },
@@ -379,6 +432,23 @@ test('WorkbenchOverviewAlertOutbox ignores malformed documents', () => {
     const loaded = new WorkbenchOverviewAlertOutbox({ endpoint: endpoint(), filePath });
     assert.deepEqual(loaded.list().map((entry) => entry.state), ['delivered', 'dead', 'suppressed']);
     assert.deepEqual(loaded.counts(), { pending: 0, delivered: 1, dead: 1, suppressed: 1 });
+    assert.deepEqual(
+      loaded.list().map((entry) => [entry.receiver, entry.suppressedBy]),
+      [['default', null], ['default', null], ['default', 'silence']],
+    );
+    loaded.enqueue(NOTIFICATION);
+    const migrated = JSON.parse(readFileSync(filePath, 'utf8')) as {
+      schema: number;
+      entries: { receiver: string; suppressedBy: string | null }[];
+    };
+    assert.equal(migrated.schema, WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA);
+    assert.deepEqual(migrated.entries[3] && [migrated.entries[3]!.receiver, migrated.entries[3]!.suppressedBy], ['default', null]);
+
+    writeFileSync(filePath, JSON.stringify(v2Document([{ ...v2Pending, receiver: 'ops' }], 1)));
+    const loadedV2 = new WorkbenchOverviewAlertOutbox({ endpoint: endpoint(), filePath });
+    assert.equal(loadedV2.list().length, 1);
+    assert.equal(loadedV2.list()[0]?.receiver, 'ops');
+    assert.equal(loadedV2.list()[0]?.suppressedBy, null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -659,6 +729,468 @@ test('WorkbenchOverviewAlertOutbox tolerates blocked parents and rename failures
     renameFailing.enqueue(NOTIFICATION);
     assert.deepEqual(readdirSync(dir).sort(), ['blocked', 'target-is-directory']);
     assert.equal(readdirSync(targetDirectory).length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseWorkbenchOverviewAlertNotifyOptions validates receivers, routes and inhibitions', () => {
+  const parsed = parseWorkbenchOverviewAlertNotifyOptions({
+    receivers: [
+      { name: 'default', url: 'http://127.0.0.1:9/hook' },
+      {
+        name: 'ops',
+        url: 'https://ops.example.test/hook',
+        token: 'tok',
+        secret: 'sec',
+        timeoutMs: 100,
+        maxAttempts: 1,
+        baseDelayMs: 10,
+        repeatIntervalMs: 500,
+      },
+    ],
+    routes: [
+      { receiver: 'ops', ruleId: 'errors' },
+      { receiver: 'default', severity: 'critical' },
+    ],
+    inhibitions: [{ sourceRuleId: 'down', targetRuleId: 'errors' }],
+  });
+  assert.deepEqual(parsed.receivers, [
+    {
+      name: 'default',
+      url: 'http://127.0.0.1:9/hook',
+      token: null,
+      secret: null,
+      timeoutMs: DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
+      maxAttempts: DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
+      baseDelayMs: DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
+      repeatIntervalMs: 0,
+    },
+    {
+      name: 'ops',
+      url: 'https://ops.example.test/hook',
+      token: 'tok',
+      secret: 'sec',
+      timeoutMs: 100,
+      maxAttempts: 1,
+      baseDelayMs: 10,
+      repeatIntervalMs: 500,
+    },
+  ]);
+  assert.deepEqual(parsed.routes, [
+    { receiver: 'ops', ruleId: 'errors', severity: null },
+    { receiver: 'default', ruleId: null, severity: 'critical' },
+  ]);
+  assert.deepEqual(parsed.inhibitions, [{ sourceRuleId: 'down', targetRuleId: 'errors' }]);
+  assert.equal(Object.isFrozen(parsed.receivers), true);
+  assert.equal(Object.isFrozen(parsed.receivers[0]), true);
+  assert.equal(Object.isFrozen(parsed.routes), true);
+  assert.equal(Object.isFrozen(parsed.routes[0]), true);
+  assert.equal(Object.isFrozen(parsed.inhibitions), true);
+  assert.equal(Object.isFrozen(parsed.inhibitions[0]), true);
+
+  const minimal = parseWorkbenchOverviewAlertNotifyOptions({
+    receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+  });
+  assert.deepEqual(minimal.routes, []);
+  assert.deepEqual(minimal.inhibitions, []);
+
+  const rejected: [unknown, string][] = [
+    [{ receivers: 'nope' }, 'overviewAlertNotify.receivers'],
+    [{ receivers: [] }, 'overviewAlertNotify.receivers'],
+    [
+      {
+        receivers: Array.from({ length: MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVERS + 1 }, (_, index) => ({
+          name: `r${index}`,
+          url: 'http://127.0.0.1:9/hook',
+        })),
+      },
+      'overviewAlertNotify.receivers',
+    ],
+    [{ receivers: [null] }, 'overviewAlertNotify.receivers[0]'],
+    [{ receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook', extra: true }] }, 'overviewAlertNotify.receivers[0]'],
+    [{ receivers: [{ name: 'Default', url: 'http://127.0.0.1:9/hook' }] }, 'overviewAlertNotify.receivers[0].name'],
+    [{ receivers: [{ name: 'a b', url: 'http://127.0.0.1:9/hook' }] }, 'overviewAlertNotify.receivers[0].name'],
+    [{ receivers: [{ name: 5, url: 'http://127.0.0.1:9/hook' }] }, 'overviewAlertNotify.receivers[0].name'],
+    [
+      {
+        receivers: [
+          { name: 'ops', url: 'http://127.0.0.1:9/hook' },
+          { name: 'ops', url: 'http://127.0.0.1:9/hook' },
+        ],
+      },
+      'overviewAlertNotify.receivers[1].name',
+    ],
+    [{ receivers: [{ name: 'default', url: 'ftp://127.0.0.1/hook' }] }, 'overviewAlertNotify.receivers[0].url'],
+    [{ receivers: [{ name: 'default' }] }, 'overviewAlertNotify.receivers[0].url'],
+    [{ receivers: [{ name: 'default', url: 'http://user:pass@127.0.0.1/hook' }] }, 'overviewAlertNotify.receivers[0].url'],
+    [{ receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook', token: 'a b' }] }, 'overviewAlertNotify.receivers[0].token'],
+    [{ receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook', secret: '' }] }, 'overviewAlertNotify.receivers[0].secret'],
+    [{ receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook', timeoutMs: 99 }] }, 'overviewAlertNotify.receivers[0].timeoutMs'],
+    [{ receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook', maxAttempts: 11 }] }, 'overviewAlertNotify.receivers[0].maxAttempts'],
+    [{ receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook', baseDelayMs: 9 }] }, 'overviewAlertNotify.receivers[0].baseDelayMs'],
+    [{ receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook', repeatIntervalMs: -1 }] }, 'overviewAlertNotify.receivers[0].repeatIntervalMs'],
+    [{ receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook', repeatIntervalMs: 604_800_001 }] }, 'overviewAlertNotify.receivers[0].repeatIntervalMs'],
+    [{ receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook', repeatIntervalMs: 1.5 }] }, 'overviewAlertNotify.receivers[0].repeatIntervalMs'],
+    [{ url: 'http://127.0.0.1:9/hook', receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }] }, 'overviewAlertNotify'],
+    [{ receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], routes: 'nope' }, 'overviewAlertNotify.routes'],
+    [{ receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], routes: [null] }, 'overviewAlertNotify.routes[0]'],
+    [
+      { receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], routes: [{ receiver: 'ghost', ruleId: 'errors' }] },
+      'overviewAlertNotify.routes[0].receiver',
+    ],
+    [
+      { receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], routes: [{ receiver: 5, ruleId: 'errors' }] },
+      'overviewAlertNotify.routes[0].receiver',
+    ],
+    [
+      { receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], routes: [{ receiver: 'default', ruleId: 'BAD RULE' }] },
+      'overviewAlertNotify.routes[0].ruleId',
+    ],
+    [
+      { receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], routes: [{ receiver: 'default', ruleId: 5 }] },
+      'overviewAlertNotify.routes[0].ruleId',
+    ],
+    [
+      { receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], routes: [{ receiver: 'default', severity: 'info' }] },
+      'overviewAlertNotify.routes[0].severity',
+    ],
+    [{ receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], routes: [{ receiver: 'default' }] }, 'overviewAlertNotify.routes[0]'],
+    [
+      { receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], routes: [{ receiver: 'default', ruleId: 'errors', extra: true }] },
+      'overviewAlertNotify.routes[0]',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        routes: [
+          { receiver: 'default', ruleId: 'errors' },
+          { receiver: 'default', ruleId: 'errors' },
+        ],
+      },
+      'overviewAlertNotify.routes[1]',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        routes: Array.from({ length: MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES + 1 }, (_, index) => ({
+          receiver: 'default',
+          ruleId: `r${index}`,
+        })),
+      },
+      'overviewAlertNotify.routes',
+    ],
+    [
+      { receivers: [{ name: 'ops', url: 'http://127.0.0.1:9/hook' }], routes: [{ receiver: 'ops', ruleId: 'errors' }] },
+      'overviewAlertNotify.routes',
+    ],
+    [{ receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], inhibitions: 'nope' }, 'overviewAlertNotify.inhibitions'],
+    [{ receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], inhibitions: [null] }, 'overviewAlertNotify.inhibitions[0]'],
+    [
+      { receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], inhibitions: [{ sourceRuleId: 'down', targetRuleId: 'down' }] },
+      'overviewAlertNotify.inhibitions[0]',
+    ],
+    [
+      { receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], inhibitions: [{ sourceRuleId: 'BAD', targetRuleId: 'errors' }] },
+      'overviewAlertNotify.inhibitions[0].sourceRuleId',
+    ],
+    [
+      { receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], inhibitions: [{ sourceRuleId: 'down', targetRuleId: 'BAD' }] },
+      'overviewAlertNotify.inhibitions[0].targetRuleId',
+    ],
+    [
+      { receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], inhibitions: [{ sourceRuleId: 5, targetRuleId: 'errors' }] },
+      'overviewAlertNotify.inhibitions[0].sourceRuleId',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        inhibitions: [{ sourceRuleId: 'down', targetRuleId: 'errors', extra: true }],
+      },
+      'overviewAlertNotify.inhibitions[0]',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        inhibitions: [
+          { sourceRuleId: 'down', targetRuleId: 'errors' },
+          { sourceRuleId: 'down', targetRuleId: 'errors' },
+        ],
+      },
+      'overviewAlertNotify.inhibitions[1]',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        inhibitions: Array.from({ length: MAX_WORKBENCH_OVERVIEW_ALERT_INHIBITIONS + 1 }, (_, index) => ({
+          sourceRuleId: `s${index}`,
+          targetRuleId: 'errors',
+        })),
+      },
+      'overviewAlertNotify.inhibitions',
+    ],
+  ];
+  for (const [value, path] of rejected) {
+    assert.throws(
+      () => parseWorkbenchOverviewAlertNotifyOptions(value),
+      (error: unknown) => isConfigError(error, path),
+      JSON.stringify(value),
+    );
+  }
+});
+
+test('WorkbenchOverviewAlertOutbox tracks receivers, suppression reasons and last firing notices', () => {
+  const outbox = new WorkbenchOverviewAlertOutbox({
+    endpoint: parseWorkbenchOverviewAlertNotifyOptions({
+      receivers: [
+        { name: 'default', url: 'http://127.0.0.1:9/hook', maxAttempts: 2, baseDelayMs: 20 },
+        { name: 'ops', url: 'http://127.0.0.1:9/ops', maxAttempts: 3, baseDelayMs: 30 },
+        { name: 'pager', url: 'http://127.0.0.1:9/pager', repeatIntervalMs: 120 },
+      ],
+      routes: [{ receiver: 'ops', ruleId: 'errors' }],
+    }),
+    now: () => 1000,
+  });
+  const first = outbox.enqueue(NOTIFICATION);
+  assert.equal(first.receiver, 'default');
+  assert.equal(first.suppressedBy, null);
+  assert.equal(first.maxAttempts, 2);
+
+  const inhibited = outbox.enqueue(NOTIFICATION, { receiver: 'ops', inhibited: true });
+  assert.equal(inhibited.state, 'suppressed');
+  assert.equal(inhibited.suppressedBy, 'inhibition');
+  assert.equal(inhibited.receiver, 'ops');
+  assert.equal(inhibited.maxAttempts, 3);
+  assert.equal(inhibited.attempts, 0);
+  assert.equal(inhibited.nextAttemptAt, null);
+
+  const both = outbox.enqueue(NOTIFICATION, { receiver: 'ops', silenced: true, inhibited: true });
+  assert.equal(both.state, 'suppressed');
+  assert.equal(both.suppressedBy, 'silence');
+
+  assert.throws(
+    () => outbox.enqueue(NOTIFICATION, { receiver: 'ghost' }),
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === 'E_VIEW_BAD_INPUT' &&
+      error.message.includes('ghost'),
+  );
+
+  assert.equal(outbox.lastFiringNotificationAt('errors', 'default'), 1000);
+  assert.equal(outbox.lastFiringNotificationAt('errors', 'ops'), 1000);
+  assert.equal(outbox.lastFiringNotificationAt('errors', 'pager'), null);
+  assert.equal(outbox.lastFiringNotificationAt('latency', 'default'), null);
+
+  const later = new WorkbenchOverviewAlertOutbox({
+    endpoint: parseWorkbenchOverviewAlertNotifyOptions({
+      receivers: [
+        { name: 'default', url: 'http://127.0.0.1:9/hook' },
+        { name: 'ops', url: 'http://127.0.0.1:9/ops' },
+      ],
+    }),
+    now: () => 2000,
+  });
+  later.enqueue({ ...NOTIFICATION, event: 'resolved', firing: false });
+  assert.equal(later.lastFiringNotificationAt('errors', 'default'), null);
+  later.enqueue(NOTIFICATION, { receiver: 'ops', inhibited: true });
+  assert.equal(later.lastFiringNotificationAt('errors', 'ops'), 2000);
+  const latest = new WorkbenchOverviewAlertOutbox({
+    endpoint: parseWorkbenchOverviewAlertNotifyOptions({
+      receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+    }),
+    now: () => 3000,
+  });
+  latest.enqueue(NOTIFICATION);
+  assert.equal(latest.lastFiringNotificationAt('errors', 'default'), 3000);
+});
+
+test('WorkbenchOverviewAlertOutbox delivers each receiver with its own URL, credentials and budget', async () => {
+  const opsHook = await startWebhook(() => ({ status: 202, body: 'ops accepted' }));
+  const pagerHook = await startWebhook(() => ({ status: 500, body: 'pager down' }));
+  try {
+    const outbox = new WorkbenchOverviewAlertOutbox({
+      endpoint: parseWorkbenchOverviewAlertNotifyOptions({
+        receivers: [
+          { name: 'default', url: 'http://127.0.0.1:9/hook', maxAttempts: 1 },
+          {
+            name: 'ops',
+            url: opsHook.url,
+            token: 'ops-token',
+            secret: 'ops-secret',
+            timeoutMs: 500,
+            maxAttempts: 2,
+            baseDelayMs: 20,
+          },
+          { name: 'pager', url: pagerHook.url, timeoutMs: 500, maxAttempts: 1, baseDelayMs: 10 },
+        ],
+      }),
+      now: () => 5000,
+    });
+    const opsEntry = outbox.enqueue(NOTIFICATION, { receiver: 'ops' });
+    await outbox.flush();
+    assert.equal(opsHook.requests.length, 1);
+    assert.equal(opsHook.requests[0]?.headers['authorization'], 'Bearer ops-token');
+    assert.equal(
+      opsHook.requests[0]?.headers[WORKBENCH_OVERVIEW_ALERT_SIGNATURE_HEADER],
+      `sha256=${createHmac('sha256', 'ops-secret').update(opsEntry.body).digest('hex')}`,
+    );
+    assert.equal(opsHook.requests[0]?.headers[WORKBENCH_OVERVIEW_ALERT_DELIVERY_HEADER], opsEntry.deliveryId);
+    assert.equal(opsHook.requests[0]?.body, opsEntry.body);
+    const delivered = outbox.list('delivered');
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0]?.receiver, 'ops');
+    assert.equal(delivered[0]?.attempts, 1);
+    assert.equal(delivered[0]?.lastStatus, 202);
+
+    const pagerEntry = outbox.enqueue(NOTIFICATION, { receiver: 'pager' });
+    await outbox.flush();
+    assert.equal(pagerHook.requests.length, 1);
+    assert.equal(pagerHook.requests[0]?.headers['authorization'], undefined);
+    assert.equal(pagerHook.requests[0]?.headers[WORKBENCH_OVERVIEW_ALERT_SIGNATURE_HEADER], undefined);
+    assert.equal(pagerHook.requests[0]?.body, pagerEntry.body);
+    const dead = outbox.list('dead');
+    assert.equal(dead.length, 1);
+    assert.equal(dead[0]?.receiver, 'pager');
+    assert.equal(dead[0]?.attempts, 1);
+    assert.equal(dead[0]?.maxAttempts, 1);
+    assert.equal(dead[0]?.lastStatus, 500);
+    assert.equal(dead[0]?.lastError, 'webhook responded 500: pager down');
+  } finally {
+    await opsHook.close();
+    await pagerHook.close();
+  }
+});
+
+test('WorkbenchOverviewAlertOutbox retries restored deliveries whose receiver is no longer configured', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-alert-outbox-receiver-gone-'));
+  const filePath = join(dir, WORKBENCH_OVERVIEW_ALERT_OUTBOX_FILE);
+  let now = 1000;
+  let fetches = 0;
+  try {
+    const original = new WorkbenchOverviewAlertOutbox({
+      endpoint: parseWorkbenchOverviewAlertNotifyOptions({
+        receivers: [{ name: 'ops', url: 'http://127.0.0.1:9/ops', maxAttempts: 2, baseDelayMs: 20 }],
+      }),
+      filePath,
+      now: () => now,
+    });
+    const entry = original.enqueue(NOTIFICATION, { receiver: 'ops' });
+    assert.equal(entry.receiver, 'ops');
+
+    const restored = new WorkbenchOverviewAlertOutbox({
+      endpoint: endpoint(),
+      filePath,
+      now: () => now,
+      fetch: () => {
+        fetches += 1;
+        return Promise.resolve(new Response('unexpected', { status: 200 }));
+      },
+    });
+    assert.equal(restored.list()[0]?.receiver, 'ops');
+    await restored.flush();
+    const afterFirst = restored.list()[0]!;
+    assert.equal(afterFirst.state, 'pending');
+    assert.equal(afterFirst.attempts, 1);
+    assert.equal(afterFirst.lastStatus, null);
+    assert.equal(afterFirst.lastError, 'receiver ops is not configured');
+    assert.equal(
+      afterFirst.nextAttemptAt,
+      1000 + DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
+    );
+    assert.equal(fetches, 0);
+
+    now = afterFirst.nextAttemptAt!;
+    await restored.flush();
+    const afterSecond = restored.list()[0]!;
+    assert.equal(afterSecond.state, 'dead');
+    assert.equal(afterSecond.attempts, 2);
+    assert.equal(afterSecond.lastError, 'receiver ops is not configured');
+    assert.equal(afterSecond.nextAttemptAt, null);
+    assert.equal(fetches, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkbenchOverviewAlertOutbox restores schema 2 terminal entries with receivers and suppression reasons', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-alert-outbox-schema2-'));
+  const filePath = join(dir, WORKBENCH_OVERVIEW_ALERT_OUTBOX_FILE);
+  const base = {
+    ruleId: 'errors',
+    event: 'firing',
+    maxAttempts: 2,
+    createdAt: 1,
+    lastAttemptAt: 3,
+  };
+  const document = {
+    schema: 2,
+    sequence: 3,
+    entries: [
+      {
+        ...base,
+        deliveryId: 'd1',
+        state: 'delivered',
+        attempts: 1,
+        body: '{"deliveryId":"d1"}',
+        nextAttemptAt: null,
+        lastStatus: 200,
+        lastError: null,
+        deliveredAt: 5,
+        receiver: 'ops',
+        suppressedBy: null,
+      },
+      {
+        ...base,
+        deliveryId: 'd2',
+        state: 'dead',
+        attempts: 2,
+        body: '{"deliveryId":"d2"}',
+        nextAttemptAt: null,
+        lastStatus: 503,
+        lastError: 'webhook responded 503',
+        deliveredAt: null,
+        receiver: 'default',
+        suppressedBy: null,
+      },
+      {
+        ...base,
+        deliveryId: 'd3',
+        state: 'suppressed',
+        attempts: 0,
+        body: '{"deliveryId":"d3"}',
+        nextAttemptAt: null,
+        lastStatus: null,
+        lastError: null,
+        deliveredAt: null,
+        receiver: 'pager',
+        suppressedBy: 'inhibition',
+      },
+    ],
+  };
+  try {
+    writeFileSync(filePath, JSON.stringify(document));
+    const loaded = new WorkbenchOverviewAlertOutbox({ endpoint: endpoint(), filePath });
+    assert.deepEqual(
+      loaded.list().map((entry) => [entry.deliveryId, entry.state, entry.receiver, entry.suppressedBy]),
+      [
+        ['d1', 'delivered', 'ops', null],
+        ['d2', 'dead', 'default', null],
+        ['d3', 'suppressed', 'pager', 'inhibition'],
+      ],
+    );
+    const replayed = loaded.replay('d2');
+    assert.equal(replayed?.state, 'pending');
+    assert.equal(replayed?.receiver, 'default');
+    assert.equal(replayed?.suppressedBy, null);
+    loaded.enqueue(NOTIFICATION);
+    const saved = JSON.parse(readFileSync(filePath, 'utf8')) as {
+      schema: number;
+      entries: { deliveryId: string; receiver: string; suppressedBy: string | null }[];
+    };
+    assert.equal(saved.schema, WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA);
+    assert.equal(saved.entries[3]?.deliveryId, 'd4');
+    assert.equal(saved.entries[0]?.suppressedBy, null);
+    assert.equal(saved.entries[2]?.suppressedBy, 'inhibition');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

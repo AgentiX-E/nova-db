@@ -141,6 +141,8 @@ type DeliveryEntryBody = {
   lastStatus: number | null;
   lastError: string | null;
   deliveredAt: number | null;
+  receiver: string;
+  suppressedBy: string | null;
 };
 
 type OutboxBody = {
@@ -581,6 +583,350 @@ test('workbench overview alert dead letters can be replayed over HTTP with the s
     assert.equal(replayAgain.body.code, 'E_VIEW_BAD_INPUT');
   } finally {
     await server.server.close();
+    await webhook.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('workbench overview alert routes deliver to matching receivers with per-receiver credentials', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-alert-routed-http-'));
+  const opsHook = await startWebhook(() => ({ status: 202, body: 'ops accepted' }));
+  const defaultHook = await startWebhook(() => ({ status: 200, body: 'default accepted' }));
+  const server = await startServer(dir, {
+    overviewAlertNotify: {
+      receivers: [
+        { name: 'default', url: defaultHook.url, maxAttempts: 1, baseDelayMs: 20, timeoutMs: 800 },
+        {
+          name: 'ops',
+          url: opsHook.url,
+          token: 'ops-token',
+          secret: 'ops-secret',
+          maxAttempts: 2,
+          baseDelayMs: 20,
+          timeoutMs: 800,
+        },
+      ],
+      routes: [
+        { receiver: 'ops', severity: 'critical' },
+        { receiver: 'default', severity: 'warning' },
+      ],
+    },
+  });
+  try {
+    const put = await jsonRequest(server.base, 'PUT', '/workbench/overview/alerts', {
+      rules: [
+        {
+          id: 'crit-rule',
+          metric: 'requests.total',
+          comparator: 'gte',
+          threshold: 0,
+          severity: 'critical',
+        },
+        {
+          id: 'warn-rule',
+          metric: 'requests.total',
+          comparator: 'gte',
+          threshold: 0,
+          severity: 'warning',
+        },
+      ],
+    });
+    assert.equal(put.status, 200);
+    const evaluation = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts');
+    assert.equal((evaluation.body.results as { firing: number }).firing, 2);
+
+    const opsRequest = await waitFor('routed ops webhook', () =>
+      Promise.resolve(opsHook.requests[0] ?? null),
+    );
+    assert.equal(JSON.parse(opsRequest.body).ruleId, 'crit-rule');
+    assert.equal(JSON.parse(opsRequest.body).event, 'firing');
+    assert.equal(opsRequest.headers['authorization'], 'Bearer ops-token');
+    assert.equal(
+      opsRequest.headers[WORKBENCH_OVERVIEW_ALERT_SIGNATURE_HEADER],
+      `sha256=${createHmac('sha256', 'ops-secret').update(opsRequest.body).digest('hex')}`,
+    );
+
+    const defaultRequest = await waitFor('routed default webhook', () =>
+      Promise.resolve(defaultHook.requests[0] ?? null),
+    );
+    assert.equal(JSON.parse(defaultRequest.body).ruleId, 'warn-rule');
+    assert.equal(defaultRequest.headers['authorization'], undefined);
+    assert.equal(defaultRequest.headers[WORKBENCH_OVERVIEW_ALERT_SIGNATURE_HEADER], undefined);
+
+    const outbox = await waitFor('routed entries delivered', async () => {
+      const response = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts/outbox');
+      const body = response.body.results as OutboxBody;
+      return body.counts.delivered === 2 ? body : null;
+    });
+    assert.deepEqual(
+      outbox.entries.map((entry) => [entry.deliveryId, entry.ruleId, entry.receiver, entry.suppressedBy]),
+      [
+        ['d1', 'crit-rule', 'ops', null],
+        ['d2', 'warn-rule', 'default', null],
+      ],
+    );
+    assert.equal(opsHook.requests.length, 1);
+    assert.equal(defaultHook.requests.length, 1);
+  } finally {
+    await server.server.close();
+    await defaultHook.close();
+    await opsHook.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workbench overview alert inhibitions suppress target firing events and keep resolved events', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-alert-inhibit-http-'));
+  const webhook = await startWebhook(() => ({ status: 200, body: 'ok' }));
+  const server = await startServer(dir, {
+    overviewAlertNotify: {
+      receivers: [
+        { name: 'default', url: webhook.url, maxAttempts: 1, baseDelayMs: 20, timeoutMs: 800 },
+      ],
+      inhibitions: [{ sourceRuleId: 'source-down', targetRuleId: 'target-errors' }],
+    },
+  });
+  try {
+    const overview = await jsonRequest(server.base, 'GET', '/workbench/overview');
+    const total = (overview.body.results as { requests: { total: number } }).requests.total;
+    const threshold = total + 20;
+    const put = await jsonRequest(server.base, 'PUT', '/workbench/overview/alerts', {
+      rules: [
+        {
+          id: 'source-down',
+          metric: 'requests.total',
+          comparator: 'gte',
+          threshold: 0,
+          severity: 'critical',
+        },
+        {
+          id: 'target-errors',
+          metric: 'requests.total',
+          comparator: 'lt',
+          threshold,
+          severity: 'warning',
+        },
+      ],
+    });
+    assert.equal(put.status, 200);
+    const evaluation = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts');
+    assert.equal((evaluation.body.results as { firing: number }).firing, 2);
+
+    const suppressedOutbox = await waitFor('inhibited outbox', async () => {
+      const response = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts/outbox');
+      const body = response.body.results as OutboxBody;
+      return body.counts.delivered === 1 && body.counts.suppressed === 1 ? body : null;
+    });
+    assert.deepEqual(
+      suppressedOutbox.entries.map((entry) => [
+        entry.deliveryId,
+        entry.ruleId,
+        entry.event,
+        entry.state,
+        entry.suppressedBy,
+      ]),
+      [
+        ['d1', 'source-down', 'firing', 'delivered', null],
+        ['d2', 'target-errors', 'firing', 'suppressed', 'inhibition'],
+      ],
+    );
+    assert.equal(webhook.requests.length, 1);
+    assert.equal(JSON.parse(webhook.requests[0]!.body).ruleId, 'source-down');
+
+    await waitFor('requests to cross the threshold', async () => {
+      const response = await jsonRequest(server.base, 'GET', '/workbench/overview');
+      const current = (response.body.results as { requests: { total: number } }).requests.total;
+      return current >= threshold ? true : null;
+    });
+    const resolved = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts');
+    const resolvedReport = resolved.body.results as {
+      firing: number;
+      alerts: { id: string; state: string }[];
+    };
+    assert.equal(resolvedReport.firing, 1);
+    assert.deepEqual(
+      resolvedReport.alerts.map((alert) => [alert.id, alert.state]),
+      [
+        ['source-down', 'firing'],
+        ['target-errors', 'inactive'],
+      ],
+    );
+
+    const resolvedRequest = await waitFor('resolved target webhook', () =>
+      Promise.resolve(webhook.requests[1] ?? null),
+    );
+    const resolvedPayload = JSON.parse(resolvedRequest.body) as {
+      event: string;
+      ruleId: string;
+      firing: boolean;
+    };
+    assert.equal(resolvedPayload.ruleId, 'target-errors');
+    assert.equal(resolvedPayload.event, 'resolved');
+    assert.equal(resolvedPayload.firing, false);
+
+    const finalOutbox = await waitFor('three settled entries', async () => {
+      const response = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts/outbox');
+      const body = response.body.results as OutboxBody;
+      return body.counts.delivered === 2 && body.counts.suppressed === 1 ? body : null;
+    });
+    assert.deepEqual(
+      finalOutbox.entries.map((entry) => [entry.deliveryId, entry.ruleId, entry.event, entry.state, entry.suppressedBy]),
+      [
+        ['d1', 'source-down', 'firing', 'delivered', null],
+        ['d2', 'target-errors', 'firing', 'suppressed', 'inhibition'],
+        ['d3', 'target-errors', 'resolved', 'delivered', null],
+      ],
+    );
+  } finally {
+    await server.server.close();
+    await webhook.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workbench overview alert receivers repeat sustained firing notifications by interval', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-alert-repeat-http-'));
+  const webhook = await startWebhook(() => ({ status: 200, body: 'ok' }));
+  const server = await startServer(dir, {
+    overviewAlertNotify: {
+      receivers: [
+        {
+          name: 'default',
+          url: webhook.url,
+          maxAttempts: 1,
+          baseDelayMs: 20,
+          timeoutMs: 800,
+          repeatIntervalMs: 80,
+        },
+      ],
+    },
+  });
+  try {
+    const put = await jsonRequest(server.base, 'PUT', '/workbench/overview/alerts', {
+      rules: [
+        {
+          id: 'always-on',
+          metric: 'requests.total',
+          comparator: 'gte',
+          threshold: 0,
+          severity: 'critical',
+        },
+      ],
+    });
+    assert.equal(put.status, 200);
+    const evaluation = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts');
+    assert.equal((evaluation.body.results as { firing: number }).firing, 1);
+
+    const first = await waitFor('first firing webhook', () =>
+      Promise.resolve(webhook.requests[0] ?? null),
+    );
+    assert.equal(first.headers[WORKBENCH_OVERVIEW_ALERT_EVENT_HEADER], 'firing');
+    assert.equal(first.headers[WORKBENCH_OVERVIEW_ALERT_DELIVERY_HEADER], 'd1');
+    const afterFirst = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts/outbox');
+    assert.equal((afterFirst.body.results as OutboxBody).entries.length, 1);
+
+    await waitFor('repeat firing webhook', async () => {
+      await jsonRequest(server.base, 'GET', '/workbench/overview/alerts');
+      const firing = webhook.requests.filter(
+        (request) => request.headers[WORKBENCH_OVERVIEW_ALERT_EVENT_HEADER] === 'firing',
+      );
+      return firing.length >= 2 ? firing[1]! : null;
+    }, 5_000);
+    const firingRequests = webhook.requests.filter(
+      (request) => request.headers[WORKBENCH_OVERVIEW_ALERT_EVENT_HEADER] === 'firing',
+    );
+    assert.equal(firingRequests[0]?.headers[WORKBENCH_OVERVIEW_ALERT_DELIVERY_HEADER], 'd1');
+    assert.equal(firingRequests[1]?.headers[WORKBENCH_OVERVIEW_ALERT_DELIVERY_HEADER], 'd2');
+    assert.notEqual(firingRequests[0]?.body, firingRequests[1]?.body);
+    assert.equal(JSON.parse(firingRequests[1]!.body).event, 'firing');
+    assert.equal(JSON.parse(firingRequests[1]!.body).ruleId, 'always-on');
+    assert.equal(JSON.parse(firingRequests[1]!.body).value >= 0, true);
+
+    const repeatOutbox = await waitFor('repeated entries delivered', async () => {
+      const response = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts/outbox');
+      const body = response.body.results as OutboxBody;
+      return body.counts.delivered >= 2 ? body : null;
+    }, 5_000);
+    assert.equal(repeatOutbox.entries[0]?.deliveryId, 'd1');
+    assert.equal(repeatOutbox.entries[1]?.deliveryId, 'd2');
+    assert.equal(repeatOutbox.entries[0]?.receiver, 'default');
+    assert.equal(repeatOutbox.entries[1]?.receiver, 'default');
+  } finally {
+    await server.server.close();
+    await webhook.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workbench overview alert repeat re-notifies a sustained firing rule after the outbox ledger is gone', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-alert-repeat-restart-'));
+  const webhook = await startWebhook(() => ({ status: 200, body: 'ok' }));
+  const options = {
+    overviewAlertNotify: {
+      receivers: [
+        {
+          name: 'default',
+          url: webhook.url,
+          maxAttempts: 1,
+          baseDelayMs: 20,
+          timeoutMs: 800,
+          repeatIntervalMs: 80,
+        },
+      ],
+    },
+  };
+  try {
+    const first = await startServer(dir, options);
+    try {
+      const put = await jsonRequest(first.base, 'PUT', '/workbench/overview/alerts', {
+        rules: [
+          {
+            id: 'always-on',
+            metric: 'requests.total',
+            comparator: 'gte',
+            threshold: 0,
+            severity: 'warning',
+          },
+        ],
+      });
+      assert.equal(put.status, 200);
+      const evaluation = await jsonRequest(first.base, 'GET', '/workbench/overview/alerts');
+      assert.equal((evaluation.body.results as { firing: number }).firing, 1);
+      await waitFor('first firing webhook', () => Promise.resolve(webhook.requests[0] ?? null));
+    } finally {
+      await first.server.close();
+    }
+    assert.equal(webhook.requests.length, 1);
+    rmSync(join(dir, WORKBENCH_OVERVIEW_ALERT_OUTBOX_FILE));
+
+    const second = await startServer(dir, options);
+    try {
+      const evaluation = await jsonRequest(second.base, 'GET', '/workbench/overview/alerts');
+      const report = evaluation.body.results as {
+        firing: number;
+        transitions: unknown[];
+      };
+      assert.equal(report.firing, 1);
+      assert.deepEqual(report.transitions, []);
+      const repeatRequest = await waitFor('repeat after ledger loss', () =>
+        Promise.resolve(webhook.requests[1] ?? null),
+      );
+      assert.equal(repeatRequest.headers[WORKBENCH_OVERVIEW_ALERT_EVENT_HEADER], 'firing');
+      assert.equal(repeatRequest.headers[WORKBENCH_OVERVIEW_ALERT_DELIVERY_HEADER], 'd1');
+      assert.equal(JSON.parse(repeatRequest.body).ruleId, 'always-on');
+      const outbox = await waitFor('renotified entry delivered', async () => {
+        const response = await jsonRequest(second.base, 'GET', '/workbench/overview/alerts/outbox');
+        const body = response.body.results as OutboxBody;
+        return body.counts.delivered === 1 ? body : null;
+      });
+      assert.equal(outbox.entries.length, 1);
+      assert.equal(outbox.entries[0]?.event, 'firing');
+      assert.equal(outbox.entries[0]?.receiver, 'default');
+    } finally {
+      await second.server.close();
+    }
+  } finally {
     await webhook.close();
     rmSync(dir, { recursive: true, force: true });
   }

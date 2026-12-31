@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1717,6 +1718,133 @@ test('workbench overview summarizes live metrics, exposes section navigation and
   } finally {
     await browser.close();
     await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('workbench overview alert deliveries panel shows receivers and suppression reasons', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-alert-deliveries-'));
+  const requests: string[] = [];
+  const hook = createServer((req, res) => {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk: string) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      requests.push(body);
+      res.statusCode = 200;
+      res.end('ok');
+    });
+  });
+  await new Promise<void>((resolve) => hook.listen(0, '127.0.0.1', resolve));
+  const address = hook.address();
+  if (address === null || typeof address === 'string') throw new Error('expected a TCP address');
+  const webhookUrl = `http://127.0.0.1:${address.port}/hook`;
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+    workbench: { overview: { sampleIntervalMs: 0 } },
+  });
+  const server = createNovaServer(config, {
+    overviewAlertNotify: {
+      receivers: [
+        { name: 'default', url: webhookUrl, maxAttempts: 1, baseDelayMs: 20, timeoutMs: 800 },
+      ],
+      inhibitions: [{ sourceRuleId: 'source-down', targetRuleId: 'target-errors' }],
+    },
+  });
+  const { host, port } = await server.listen();
+  const base = `http://${host}:${port}`;
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const put = await api(base, 'PUT', '/workbench/overview/alerts', {
+      rules: [
+        {
+          id: 'source-down',
+          metric: 'requests.total',
+          comparator: 'gte',
+          threshold: 0,
+          severity: 'critical',
+        },
+        {
+          id: 'target-errors',
+          metric: 'requests.total',
+          comparator: 'gte',
+          threshold: 0,
+          severity: 'warning',
+        },
+      ],
+    });
+    assert.equal(put, 200);
+    const evaluated = await fetch(`${base}/workbench/overview/alerts`);
+    assert.equal(evaluated.status, 200);
+    await evaluated.text();
+    const deadline = Date.now() + 4000;
+    let settled = false;
+    while (Date.now() < deadline) {
+      const outbox = await fetch(`${base}/workbench/overview/alerts/outbox`);
+      const payload = (await outbox.json()) as {
+        results: { counts: { delivered: number; suppressed: number } };
+      };
+      if (payload.results.counts.delivered === 1 && payload.results.counts.suppressed === 1) {
+        settled = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(settled, true);
+    assert.equal(requests.length, 1);
+
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => {
+      pageErrors.push(error.message);
+    });
+    await page.goto(`${base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    await page.waitForSelector('#overview-deliveries-status[data-state="ready"]');
+    const runAxe = await attachAxe(page);
+    assert.equal(
+      await page.locator('#overview-deliveries-status').textContent(),
+      'Alert deliveries: 0 pending, 1 delivered, 0 dead, 1 suppressed.',
+    );
+    const headers = await page.locator('.overview-alert-deliveries thead th').allTextContents();
+    assert.deepEqual(headers, [
+      'Delivery',
+      'Rule',
+      'Receiver',
+      'Event',
+      'State',
+      'Attempts',
+      'Last status',
+      'Last error',
+      'Action',
+    ]);
+    const rows = page.locator('#overview-delivery-rows tr');
+    assert.equal(await rows.count(), 2);
+    const firstRow = (await rows.nth(0).textContent()) ?? '';
+    assert.match(firstRow, /d2/);
+    assert.match(firstRow, /target-errors/);
+    assert.match(firstRow, /default/);
+    assert.match(firstRow, /suppressed \(inhibition\)/);
+    const secondRow = (await rows.nth(1).textContent()) ?? '';
+    assert.match(secondRow, /d1/);
+    assert.match(secondRow, /source-down/);
+    assert.match(secondRow, /delivered/);
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    hook.closeAllConnections();
+    await new Promise<void>((resolve) => hook.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }
 });

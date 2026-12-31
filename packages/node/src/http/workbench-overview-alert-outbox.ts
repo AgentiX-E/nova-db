@@ -2,30 +2,50 @@
  * Durable webhook outbox for Workbench overview alert notifications.
  *
  * When the composition root configures `overviewAlertNotify`, every alert
- * transition into `firing` or back to `inactive` becomes a delivery entry:
- * silenced events are recorded as `suppressed` without an attempt, while
- * other events start `pending` and are attempted immediately. Failed attempts
- * stay pending with an exponentially growing `nextAttemptAt` until the
- * configured attempt budget is spent and the entry becomes a dead letter.
- * Dead entries can be replayed explicitly; successful deliveries become
- * `delivered`.
+ * transition into `firing` or back to `inactive` becomes a delivery entry per
+ * selected receiver: silenced or inhibited events are recorded as `suppressed`
+ * with the reason and without an attempt, while other events start `pending`
+ * and are attempted immediately. Failed attempts stay pending with an
+ * exponentially growing `nextAttemptAt` until the configured attempt budget is
+ * spent and the entry becomes a dead letter. Dead entries can be replayed
+ * explicitly; successful deliveries become `delivered`.
  *
- * The outbox is one atomically replaced schema document (`0600`) under
- * `dataDir`, guarded by an insertion sequence and bounded entry cap. A
- * malformed or unreadable document loads as an empty outbox instead of
- * failing startup. Bodies are rendered once and replayed verbatim so a
- * receiver can deduplicate on the `x-nova-alert-delivery` header, and an
- * optional shared secret signs the exact body with HMAC-SHA256. Tokens and
- * secrets never appear in entries, errors or logs.
+ * Receivers carry their own URL, optional credentials, timeout, attempt budget,
+ * base delay and repeat interval. Entries remember their receiver name so a
+ * restored ledger keeps routing after a restart; deliveries whose receiver is
+ * no longer configured keep retrying with an explanatory error until they are
+ * dead-lettered. Routes, inhibitions and repeat decisions are made by the
+ * composition root from the pure routing helpers.
+ *
+ * The outbox is one atomically replaced schema 2 document (`0600`) under
+ * `dataDir`, guarded by an insertion sequence and bounded entry cap. Schema 1
+ * documents (single webhook, no receiver or suppression reason) still load and
+ * are rewritten as schema 2 on the next save. A malformed or unreadable
+ * document loads as an empty outbox instead of failing startup. Bodies are
+ * rendered once and replayed verbatim so a receiver can deduplicate on the
+ * `x-nova-alert-delivery` header, and an optional receiver secret signs the
+ * exact body with HMAC-SHA256. Tokens and secrets never appear in entries,
+ * errors or logs.
  */
 import { createHmac, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
+  DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER,
+  MAX_WORKBENCH_OVERVIEW_ALERT_INHIBITIONS,
+  MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVER_NAME_LENGTH,
+  MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVERS,
+  MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS,
+  MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES,
   WORKBENCH_OVERVIEW_ALERT_NOTIFICATION_EVENTS,
+  WORKBENCH_OVERVIEW_ALERT_SEVERITIES,
   isWorkbenchOverviewAlertId,
+  isWorkbenchOverviewAlertReceiverName,
+  type WorkbenchOverviewAlertInhibition,
   type WorkbenchOverviewAlertNotification,
   type WorkbenchOverviewAlertNotificationEvent,
+  type WorkbenchOverviewAlertRoute,
+  type WorkbenchOverviewAlertSeverity,
 } from '@agentix-e/novadb-extension-workbench';
 import { isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError } from '../errors.ts';
@@ -34,7 +54,10 @@ import { ConfigError, NovaError } from '../errors.ts';
 export const WORKBENCH_OVERVIEW_ALERT_OUTBOX_FILE = 'workbench-overview-alert-outbox.json';
 
 /** Schema version written to the outbox document. */
-export const WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA = 1;
+export const WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA = 2;
+
+/** Earlier schema accepted on load and rewritten as the current schema. */
+export const WORKBENCH_OVERVIEW_ALERT_OUTBOX_LEGACY_SCHEMA = 1;
 
 /** Upper bound on delivery entries kept in one outbox. */
 export const MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_ENTRIES = 128;
@@ -54,6 +77,12 @@ export const WORKBENCH_OVERVIEW_ALERT_OUTBOX_LIST_STATES = Object.freeze([
   'delivered',
   'dead',
   'suppressed',
+] as const);
+
+/** Reasons an event was recorded as suppressed. */
+export const WORKBENCH_OVERVIEW_ALERT_SUPPRESSION_REASONS = Object.freeze([
+  'silence',
+  'inhibition',
 ] as const);
 
 /** Default timeout of one webhook attempt in ms. */
@@ -99,7 +128,7 @@ export const MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_BODY_LENGTH = 4_096;
 export const MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_ERROR_LENGTH = 512;
 
 const DELIVERY_ID_PATTERN = /^d[1-9][0-9]{0,9}$/;
-const ENTRY_KEYS: ReadonlySet<string> = new Set([
+const ENTRY_KEYS_V1: ReadonlySet<string> = new Set([
   'deliveryId',
   'ruleId',
   'event',
@@ -114,6 +143,11 @@ const ENTRY_KEYS: ReadonlySet<string> = new Set([
   'lastError',
   'deliveredAt',
 ]);
+const ENTRY_KEYS_V2: ReadonlySet<string> = new Set([
+  ...ENTRY_KEYS_V1,
+  'receiver',
+  'suppressedBy',
+]);
 const DOCUMENT_KEYS: ReadonlySet<string> = new Set(['schema', 'sequence', 'entries']);
 const NOTIFY_KEYS: ReadonlySet<string> = new Set([
   'url',
@@ -123,6 +157,19 @@ const NOTIFY_KEYS: ReadonlySet<string> = new Set([
   'maxAttempts',
   'baseDelayMs',
 ]);
+const NOTIFY_GROUP_KEYS: ReadonlySet<string> = new Set(['receivers', 'routes', 'inhibitions']);
+const RECEIVER_KEYS: ReadonlySet<string> = new Set([
+  'name',
+  'url',
+  'token',
+  'secret',
+  'timeoutMs',
+  'maxAttempts',
+  'baseDelayMs',
+  'repeatIntervalMs',
+]);
+const ROUTE_KEYS: ReadonlySet<string> = new Set(['receiver', 'ruleId', 'severity']);
+const INHIBITION_KEYS: ReadonlySet<string> = new Set(['sourceRuleId', 'targetRuleId']);
 const MAX_NOTIFY_URL_LENGTH = 2_048;
 const MAX_NOTIFY_CREDENTIAL_LENGTH = 512;
 
@@ -134,8 +181,12 @@ export type WorkbenchOverviewAlertDeliveryState =
 export type WorkbenchOverviewAlertOutboxListState =
   (typeof WORKBENCH_OVERVIEW_ALERT_OUTBOX_LIST_STATES)[number];
 
-/** Outbound webhook configuration accepted by the server options. */
-export interface WorkbenchOverviewAlertNotifyOptions {
+/** Reason a delivery entry was recorded as suppressed. */
+export type WorkbenchOverviewAlertSuppressionReason =
+  (typeof WORKBENCH_OVERVIEW_ALERT_SUPPRESSION_REASONS)[number];
+
+/** Legacy single-webhook configuration accepted by the server options. */
+export interface WorkbenchOverviewAlertWebhookOptions {
   readonly url: string;
   readonly token?: string;
   readonly secret?: string;
@@ -144,14 +195,60 @@ export interface WorkbenchOverviewAlertNotifyOptions {
   readonly baseDelayMs?: number;
 }
 
-/** Validated, frozen webhook configuration. */
-export interface ResolvedWorkbenchOverviewAlertNotifyOptions {
+/** Receiver entry accepted in the grouped configuration. */
+export interface WorkbenchOverviewAlertReceiverOptions {
+  readonly name: string;
+  readonly url: string;
+  readonly token?: string;
+  readonly secret?: string;
+  readonly timeoutMs?: number;
+  readonly maxAttempts?: number;
+  readonly baseDelayMs?: number;
+  readonly repeatIntervalMs?: number;
+}
+
+/** Route entry accepted in the grouped configuration. */
+export interface WorkbenchOverviewAlertRouteOptions {
+  readonly receiver: string;
+  readonly ruleId?: string | null;
+  readonly severity?: WorkbenchOverviewAlertSeverity | null;
+}
+
+/** Inhibition entry accepted in the grouped configuration. */
+export interface WorkbenchOverviewAlertInhibitionOptions {
+  readonly sourceRuleId: string;
+  readonly targetRuleId: string;
+}
+
+/** Grouped receiver, route and inhibition configuration. */
+export interface WorkbenchOverviewAlertNotifyOptions {
+  readonly receivers: readonly WorkbenchOverviewAlertReceiverOptions[];
+  readonly routes?: readonly WorkbenchOverviewAlertRouteOptions[];
+  readonly inhibitions?: readonly WorkbenchOverviewAlertInhibitionOptions[];
+}
+
+/** Configuration shape accepted by the `overviewAlertNotify` server option. */
+export type WorkbenchOverviewAlertNotifyInput =
+  | WorkbenchOverviewAlertWebhookOptions
+  | WorkbenchOverviewAlertNotifyOptions;
+
+/** Validated, frozen receiver configuration. */
+export interface WorkbenchOverviewAlertReceiver {
+  readonly name: string;
   readonly url: string;
   readonly token: string | null;
   readonly secret: string | null;
   readonly timeoutMs: number;
   readonly maxAttempts: number;
   readonly baseDelayMs: number;
+  readonly repeatIntervalMs: number;
+}
+
+/** Validated, frozen notification configuration. */
+export interface ResolvedWorkbenchOverviewAlertNotifyOptions {
+  readonly receivers: readonly WorkbenchOverviewAlertReceiver[];
+  readonly routes: readonly WorkbenchOverviewAlertRoute[];
+  readonly inhibitions: readonly WorkbenchOverviewAlertInhibition[];
 }
 
 /** Persisted outbox delivery entry. */
@@ -169,6 +266,8 @@ export interface WorkbenchOverviewAlertDeliveryEntry {
   readonly lastStatus: number | null;
   readonly lastError: string | null;
   readonly deliveredAt: number | null;
+  readonly receiver: string;
+  readonly suppressedBy: WorkbenchOverviewAlertSuppressionReason | null;
 }
 
 /** Delivery counts per state. */
@@ -221,32 +320,11 @@ function parseCredential(value: unknown, path: string): string | null {
   return value;
 }
 
-/**
- * Validate the `overviewAlertNotify` server option. Rejects unknown fields,
- * non-HTTP(S) URLs, embedded credentials, empty or whitespace credentials and
- * out-of-range budgets with `ConfigError` at startup instead of on the first
- * alert.
- */
-export function parseWorkbenchOverviewAlertNotifyOptions(
-  value: unknown,
-): ResolvedWorkbenchOverviewAlertNotifyOptions {
-  if (!isPlainObject(value)) {
-    throw new ConfigError('overviewAlertNotify', 'must be an object');
-  }
-  for (const key of Object.keys(value)) {
-    if (!NOTIFY_KEYS.has(key)) {
-      throw new ConfigError('overviewAlertNotify', `option ${key} is not supported`);
-    }
-  }
-  const rawUrl = value['url'];
+function parseNotifyUrl(value: unknown, path: string): string {
   let parsedUrl: URL | null = null;
-  if (
-    typeof rawUrl === 'string' &&
-    rawUrl.length > 0 &&
-    rawUrl.length <= MAX_NOTIFY_URL_LENGTH
-  ) {
+  if (typeof value === 'string' && value.length > 0 && value.length <= MAX_NOTIFY_URL_LENGTH) {
     try {
-      parsedUrl = new URL(rawUrl);
+      parsedUrl = new URL(value);
     } catch {
       parsedUrl = null;
     }
@@ -256,39 +334,279 @@ export function parseWorkbenchOverviewAlertNotifyOptions(
     (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') ||
     parsedUrl.hostname.length === 0
   ) {
-    throw new ConfigError('overviewAlertNotify.url', 'must be an http or https URL');
+    throw new ConfigError(path, 'must be an http or https URL');
   }
   if (parsedUrl.username !== '' || parsedUrl.password !== '') {
-    throw new ConfigError('overviewAlertNotify.url', 'must not embed credentials');
+    throw new ConfigError(path, 'must not embed credentials');
   }
-  const timeoutMs = parseBoundedInteger(
-    value['timeoutMs'],
-    'overviewAlertNotify.timeoutMs',
-    DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
-    MIN_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
-    MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
-  );
-  const maxAttempts = parseBoundedInteger(
-    value['maxAttempts'],
-    'overviewAlertNotify.maxAttempts',
-    DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
-    1,
-    MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
-  );
-  const baseDelayMs = parseBoundedInteger(
-    value['baseDelayMs'],
-    'overviewAlertNotify.baseDelayMs',
-    DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
-    MIN_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
-    MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
-  );
+  return value as string;
+}
+
+function parseReceiver(value: unknown, index: number): WorkbenchOverviewAlertReceiver {
+  const base = `overviewAlertNotify.receivers[${index}]`;
+  if (!isPlainObject(value)) {
+    throw new ConfigError(base, 'must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!RECEIVER_KEYS.has(key)) {
+      throw new ConfigError(base, `option ${key} is not supported`);
+    }
+  }
+  const name = value['name'];
+  if (!isWorkbenchOverviewAlertReceiverName(name)) {
+    throw new ConfigError(
+      `${base}.name`,
+      `must be a lowercase name of at most ${MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVER_NAME_LENGTH} characters`,
+    );
+  }
   return Object.freeze({
-    url: rawUrl as string,
+    name,
+    url: parseNotifyUrl(value['url'], `${base}.url`),
+    token: parseCredential(value['token'], `${base}.token`),
+    secret: parseCredential(value['secret'], `${base}.secret`),
+    timeoutMs: parseBoundedInteger(
+      value['timeoutMs'],
+      `${base}.timeoutMs`,
+      DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
+      MIN_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
+      MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
+    ),
+    maxAttempts: parseBoundedInteger(
+      value['maxAttempts'],
+      `${base}.maxAttempts`,
+      DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
+      1,
+      MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
+    ),
+    baseDelayMs: parseBoundedInteger(
+      value['baseDelayMs'],
+      `${base}.baseDelayMs`,
+      DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
+      MIN_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
+      MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
+    ),
+    repeatIntervalMs: parseBoundedInteger(
+      value['repeatIntervalMs'],
+      `${base}.repeatIntervalMs`,
+      0,
+      0,
+      MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS,
+    ),
+  });
+}
+
+function parseRoute(
+  value: unknown,
+  index: number,
+  receiverNames: ReadonlySet<string>,
+): WorkbenchOverviewAlertRoute {
+  const base = `overviewAlertNotify.routes[${index}]`;
+  if (!isPlainObject(value)) {
+    throw new ConfigError(base, 'must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!ROUTE_KEYS.has(key)) {
+      throw new ConfigError(base, `option ${key} is not supported`);
+    }
+  }
+  const receiver = value['receiver'];
+  if (typeof receiver !== 'string' || !receiverNames.has(receiver)) {
+    throw new ConfigError(`${base}.receiver`, 'must reference a configured receiver');
+  }
+  const ruleIdRaw = value['ruleId'] === undefined ? null : value['ruleId'];
+  if (ruleIdRaw !== null && !isWorkbenchOverviewAlertId(ruleIdRaw)) {
+    throw new ConfigError(`${base}.ruleId`, 'must be null or a valid alert rule identifier');
+  }
+  const severityRaw = value['severity'] === undefined ? null : value['severity'];
+  if (
+    severityRaw !== null &&
+    !(WORKBENCH_OVERVIEW_ALERT_SEVERITIES as readonly unknown[]).includes(severityRaw)
+  ) {
+    throw new ConfigError(
+      `${base}.severity`,
+      `must be one of ${WORKBENCH_OVERVIEW_ALERT_SEVERITIES.join(', ')}`,
+    );
+  }
+  if (ruleIdRaw === null && severityRaw === null) {
+    throw new ConfigError(base, 'must constrain ruleId or severity');
+  }
+  return Object.freeze({
+    receiver,
+    ruleId: ruleIdRaw as string | null,
+    severity: severityRaw as WorkbenchOverviewAlertSeverity | null,
+  });
+}
+
+function parseInhibition(value: unknown, index: number): WorkbenchOverviewAlertInhibition {
+  const base = `overviewAlertNotify.inhibitions[${index}]`;
+  if (!isPlainObject(value)) {
+    throw new ConfigError(base, 'must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!INHIBITION_KEYS.has(key)) {
+      throw new ConfigError(base, `option ${key} is not supported`);
+    }
+  }
+  const sourceRuleId = value['sourceRuleId'];
+  if (!isWorkbenchOverviewAlertId(sourceRuleId)) {
+    throw new ConfigError(`${base}.sourceRuleId`, 'must be a valid alert rule identifier');
+  }
+  const targetRuleId = value['targetRuleId'];
+  if (!isWorkbenchOverviewAlertId(targetRuleId)) {
+    throw new ConfigError(`${base}.targetRuleId`, 'must be a valid alert rule identifier');
+  }
+  if (sourceRuleId === targetRuleId) {
+    throw new ConfigError(base, 'sourceRuleId and targetRuleId must differ');
+  }
+  return Object.freeze({ sourceRuleId, targetRuleId });
+}
+
+function parseGroupedNotifyOptions(
+  value: Record<string, unknown>,
+): ResolvedWorkbenchOverviewAlertNotifyOptions {
+  for (const key of Object.keys(value)) {
+    if (!NOTIFY_GROUP_KEYS.has(key)) {
+      throw new ConfigError('overviewAlertNotify', `option ${key} is not supported`);
+    }
+  }
+  const rawReceivers = value['receivers'];
+  if (!Array.isArray(rawReceivers)) {
+    throw new ConfigError('overviewAlertNotify.receivers', 'must be an array');
+  }
+  if (rawReceivers.length === 0 || rawReceivers.length > MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVERS) {
+    throw new ConfigError(
+      'overviewAlertNotify.receivers',
+      `must contain between 1 and ${MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVERS} receivers`,
+    );
+  }
+  const receivers: WorkbenchOverviewAlertReceiver[] = [];
+  const receiverNames = new Set<string>();
+  for (let index = 0; index < rawReceivers.length; index += 1) {
+    const receiver = parseReceiver(rawReceivers[index], index);
+    if (receiverNames.has(receiver.name)) {
+      throw new ConfigError(
+        `overviewAlertNotify.receivers[${index}].name`,
+        `duplicates receiver ${receiver.name}`,
+      );
+    }
+    receiverNames.add(receiver.name);
+    receivers.push(receiver);
+  }
+
+  const rawRoutes = value['routes'] === undefined ? [] : value['routes'];
+  if (!Array.isArray(rawRoutes)) {
+    throw new ConfigError('overviewAlertNotify.routes', 'must be an array');
+  }
+  if (rawRoutes.length > MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES) {
+    throw new ConfigError(
+      'overviewAlertNotify.routes',
+      `must contain at most ${MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES} routes`,
+    );
+  }
+  const routes: WorkbenchOverviewAlertRoute[] = [];
+  const seenRoutes = new Set<string>();
+  for (let index = 0; index < rawRoutes.length; index += 1) {
+    const route = parseRoute(rawRoutes[index], index, receiverNames);
+    const key = `${route.receiver}\u0000${route.ruleId ?? ''}\u0000${route.severity ?? ''}`;
+    if (seenRoutes.has(key)) {
+      throw new ConfigError(`overviewAlertNotify.routes[${index}]`, 'duplicates an earlier route');
+    }
+    seenRoutes.add(key);
+    routes.push(route);
+  }
+  if (routes.length > 0 && !receiverNames.has(DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER)) {
+    throw new ConfigError(
+      'overviewAlertNotify.routes',
+      `requires a receiver named ${DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER}`,
+    );
+  }
+
+  const rawInhibitions = value['inhibitions'] === undefined ? [] : value['inhibitions'];
+  if (!Array.isArray(rawInhibitions)) {
+    throw new ConfigError('overviewAlertNotify.inhibitions', 'must be an array');
+  }
+  if (rawInhibitions.length > MAX_WORKBENCH_OVERVIEW_ALERT_INHIBITIONS) {
+    throw new ConfigError(
+      'overviewAlertNotify.inhibitions',
+      `must contain at most ${MAX_WORKBENCH_OVERVIEW_ALERT_INHIBITIONS} inhibitions`,
+    );
+  }
+  const inhibitions: WorkbenchOverviewAlertInhibition[] = [];
+  const seenInhibitions = new Set<string>();
+  for (let index = 0; index < rawInhibitions.length; index += 1) {
+    const inhibition = parseInhibition(rawInhibitions[index], index);
+    const key = `${inhibition.sourceRuleId}\u0000${inhibition.targetRuleId}`;
+    if (seenInhibitions.has(key)) {
+      throw new ConfigError(
+        `overviewAlertNotify.inhibitions[${index}]`,
+        'duplicates an earlier inhibition',
+      );
+    }
+    seenInhibitions.add(key);
+    inhibitions.push(inhibition);
+  }
+
+  return Object.freeze({
+    receivers: Object.freeze(receivers),
+    routes: Object.freeze(routes),
+    inhibitions: Object.freeze(inhibitions),
+  });
+}
+
+/**
+ * Validate the `overviewAlertNotify` server option. Accepts either the legacy
+ * single-webhook shape (`url` with optional token, secret and budgets) or the
+ * grouped shape (`receivers` with optional `routes` and `inhibitions`).
+ * Unknown fields, non-HTTP(S) URLs, embedded credentials, empty or whitespace
+ * credentials, invalid or duplicate receiver names, routes referencing unknown
+ * receivers, routes without a rule or severity constraint, routes without a
+ * `default` receiver, self or duplicate inhibitions and out-of-range budgets
+ * are rejected with `ConfigError` at startup instead of on the first alert.
+ */
+export function parseWorkbenchOverviewAlertNotifyOptions(
+  value: unknown,
+): ResolvedWorkbenchOverviewAlertNotifyOptions {
+  if (!isPlainObject(value)) {
+    throw new ConfigError('overviewAlertNotify', 'must be an object');
+  }
+  if ('receivers' in value) return parseGroupedNotifyOptions(value);
+  for (const key of Object.keys(value)) {
+    if (!NOTIFY_KEYS.has(key)) {
+      throw new ConfigError('overviewAlertNotify', `option ${key} is not supported`);
+    }
+  }
+  const receiver = Object.freeze({
+    name: DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER,
+    url: parseNotifyUrl(value['url'], 'overviewAlertNotify.url'),
     token: parseCredential(value['token'], 'overviewAlertNotify.token'),
     secret: parseCredential(value['secret'], 'overviewAlertNotify.secret'),
-    timeoutMs,
-    maxAttempts,
-    baseDelayMs,
+    timeoutMs: parseBoundedInteger(
+      value['timeoutMs'],
+      'overviewAlertNotify.timeoutMs',
+      DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
+      MIN_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
+      MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_TIMEOUT_MS,
+    ),
+    maxAttempts: parseBoundedInteger(
+      value['maxAttempts'],
+      'overviewAlertNotify.maxAttempts',
+      DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
+      1,
+      MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_MAX_ATTEMPTS,
+    ),
+    baseDelayMs: parseBoundedInteger(
+      value['baseDelayMs'],
+      'overviewAlertNotify.baseDelayMs',
+      DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
+      MIN_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
+      MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS,
+    ),
+    repeatIntervalMs: 0,
+  });
+  return Object.freeze({
+    receivers: Object.freeze([receiver]),
+    routes: Object.freeze([]),
+    inhibitions: Object.freeze([]),
   });
 }
 
@@ -297,10 +615,14 @@ function nullableBoundedInteger(value: unknown, min: number, max: number): value
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
 }
 
-function decodeEntry(value: unknown): WorkbenchOverviewAlertDeliveryEntry | null {
+function decodeEntry(
+  value: unknown,
+  schema: number,
+): WorkbenchOverviewAlertDeliveryEntry | null {
   if (!isPlainObject(value)) return null;
+  const allowedKeys = schema === WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA ? ENTRY_KEYS_V2 : ENTRY_KEYS_V1;
   for (const key of Object.keys(value)) {
-    if (!ENTRY_KEYS.has(key)) return null;
+    if (!allowedKeys.has(key)) return null;
   }
   const deliveryId = value['deliveryId'];
   if (typeof deliveryId !== 'string' || !DELIVERY_ID_PATTERN.test(deliveryId)) return null;
@@ -352,13 +674,42 @@ function decodeEntry(value: unknown): WorkbenchOverviewAlertDeliveryEntry | null
   }
   const deliveredAt = value['deliveredAt'];
   if (!nullableBoundedInteger(deliveredAt, 0, Number.MAX_SAFE_INTEGER)) return null;
+  let receiver: string;
+  let suppressedBy: WorkbenchOverviewAlertSuppressionReason | null;
+  if (schema === WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA) {
+    const rawReceiver = value['receiver'];
+    if (!isWorkbenchOverviewAlertReceiverName(rawReceiver)) return null;
+    receiver = rawReceiver;
+    const rawSuppressedBy = value['suppressedBy'];
+    if (
+      rawSuppressedBy !== null &&
+      !(WORKBENCH_OVERVIEW_ALERT_SUPPRESSION_REASONS as readonly unknown[]).includes(rawSuppressedBy)
+    ) {
+      return null;
+    }
+    suppressedBy = rawSuppressedBy as WorkbenchOverviewAlertSuppressionReason | null;
+  } else {
+    receiver = DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER;
+    suppressedBy = state === 'suppressed' ? 'silence' : null;
+  }
   if (state === 'pending') {
-    if (attempts >= maxAttempts || nextAttemptAt === null || deliveredAt !== null) return null;
+    if (attempts >= maxAttempts || nextAttemptAt === null || deliveredAt !== null || suppressedBy !== null) {
+      return null;
+    }
   } else if (state === 'delivered') {
-    if (attempts < 1 || nextAttemptAt !== null || deliveredAt === null) return null;
+    if (attempts < 1 || nextAttemptAt !== null || deliveredAt === null || suppressedBy !== null) {
+      return null;
+    }
   } else if (state === 'dead') {
-    if (attempts !== maxAttempts || nextAttemptAt !== null || deliveredAt !== null) return null;
-  } else if (attempts !== 0 || nextAttemptAt !== null || deliveredAt !== null) {
+    if (
+      attempts !== maxAttempts ||
+      nextAttemptAt !== null ||
+      deliveredAt !== null ||
+      suppressedBy !== null
+    ) {
+      return null;
+    }
+  } else if (attempts !== 0 || nextAttemptAt !== null || deliveredAt !== null || suppressedBy === null) {
     return null;
   }
   return Object.freeze({
@@ -375,6 +726,8 @@ function decodeEntry(value: unknown): WorkbenchOverviewAlertDeliveryEntry | null
     lastStatus,
     lastError,
     deliveredAt,
+    receiver,
+    suppressedBy,
   });
 }
 
@@ -388,7 +741,13 @@ function decodeDocument(value: unknown): DecodedOutboxDocument | null {
   for (const key of Object.keys(value)) {
     if (!DOCUMENT_KEYS.has(key)) return null;
   }
-  if (value['schema'] !== WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA) return null;
+  const schema = value['schema'];
+  if (
+    schema !== WORKBENCH_OVERVIEW_ALERT_OUTBOX_LEGACY_SCHEMA &&
+    schema !== WORKBENCH_OVERVIEW_ALERT_OUTBOX_SCHEMA
+  ) {
+    return null;
+  }
   const sequence = value['sequence'];
   if (!isNonNegativeInteger(sequence)) return null;
   const rawEntries = value['entries'];
@@ -397,7 +756,7 @@ function decodeDocument(value: unknown): DecodedOutboxDocument | null {
   const entries: WorkbenchOverviewAlertDeliveryEntry[] = [];
   let previous = 0;
   for (const raw of rawEntries) {
-    const entry = decodeEntry(raw);
+    const entry = decodeEntry(raw, schema);
     if (entry === null) return null;
     const numericId = Number(entry.deliveryId.slice(1));
     if (numericId <= previous || numericId > sequence) return null;
@@ -415,7 +774,7 @@ interface DeliveryOutcome {
 
 /** Durable, bounded outbox that delivers alert notifications over HTTP. */
 export class WorkbenchOverviewAlertOutbox {
-  readonly #endpoint: ResolvedWorkbenchOverviewAlertNotifyOptions;
+  readonly #receivers: ReadonlyMap<string, WorkbenchOverviewAlertReceiver>;
   readonly #filePath: string | null;
   readonly #fetch: typeof fetch;
   readonly #now: () => number;
@@ -424,7 +783,9 @@ export class WorkbenchOverviewAlertOutbox {
   #chain: Promise<void> = Promise.resolve();
 
   constructor(options: WorkbenchOverviewAlertOutboxOptions) {
-    this.#endpoint = options.endpoint;
+    this.#receivers = new Map(
+      options.endpoint.receivers.map((receiver) => [receiver.name, receiver]),
+    );
     this.#filePath = options.filePath ?? null;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#now = options.now ?? (() => Date.now());
@@ -473,33 +834,53 @@ export class WorkbenchOverviewAlertOutbox {
   }
 
   /**
-   * Append one notification delivery. `silenced: true` records the event as
-   * `suppressed` without scheduling an attempt. When the entry cap is reached
-   * the oldest non-pending entry is evicted first (or the oldest entry when
-   * every entry is pending).
+   * Append one notification delivery for `receiver` (the `default` receiver
+   * when omitted). `silenced: true` records a `suppressed` entry reason
+   * `silence`; otherwise `inhibited: true` records reason `inhibition`; both
+   * prefer `silence`. Suppressed entries never schedule an attempt. When the
+   * entry cap is reached the oldest non-pending entry is evicted first (or the
+   * oldest entry when every entry is pending). An unknown receiver name is
+   * rejected with 422 `E_VIEW_BAD_INPUT`.
    */
   enqueue(
     notification: WorkbenchOverviewAlertNotification,
-    options: { readonly silenced?: boolean } = {},
+    options: {
+      readonly receiver?: string;
+      readonly silenced?: boolean;
+      readonly inhibited?: boolean;
+    } = {},
   ): WorkbenchOverviewAlertDeliveryEntry {
+    const receiverName = options.receiver ?? DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER;
+    const receiver = this.#receivers.get(receiverName);
+    if (receiver === undefined) {
+      throw new NovaError('E_VIEW_BAD_INPUT', `alert receiver ${receiverName} is not configured`);
+    }
     const createdAt = this.#now();
     this.#sequence += 1;
     const deliveryId = `d${this.#sequence}`;
     const silenced = options.silenced === true;
+    const inhibited = options.inhibited === true;
+    const suppressedBy: WorkbenchOverviewAlertSuppressionReason | null = silenced
+      ? 'silence'
+      : inhibited
+        ? 'inhibition'
+        : null;
     const entry: WorkbenchOverviewAlertDeliveryEntry = Object.freeze({
       deliveryId,
       ruleId: notification.ruleId,
       event: notification.event,
-      state: silenced ? 'suppressed' : 'pending',
+      state: suppressedBy === null ? 'pending' : 'suppressed',
       attempts: 0,
-      maxAttempts: this.#endpoint.maxAttempts,
+      maxAttempts: receiver.maxAttempts,
       body: JSON.stringify({ deliveryId, ...notification }),
       createdAt,
-      nextAttemptAt: silenced ? null : createdAt,
+      nextAttemptAt: suppressedBy === null ? createdAt : null,
       lastAttemptAt: null,
       lastStatus: null,
       lastError: null,
       deliveredAt: null,
+      receiver: receiverName,
+      suppressedBy,
     });
     while (this.#entries.length >= MAX_WORKBENCH_OVERVIEW_ALERT_OUTBOX_ENTRIES) {
       const index = this.#entries.findIndex((candidate) => candidate.state !== 'pending');
@@ -534,6 +915,25 @@ export class WorkbenchOverviewAlertOutbox {
       else suppressed += 1;
     }
     return Object.freeze({ pending, delivered, dead, suppressed });
+  }
+
+  /**
+   * Creation time of the most recent firing entry recorded for `ruleId` and
+   * `receiver`, or `null` when none is retained in the bounded ledger. Repeat
+   * intervals use this clock regardless of the entry's delivery state.
+   */
+  lastFiringNotificationAt(ruleId: string, receiver: string): number | null {
+    for (let index = this.#entries.length - 1; index >= 0; index -= 1) {
+      const entry = this.#entries[index]!;
+      if (
+        entry.ruleId === ruleId &&
+        entry.receiver === receiver &&
+        entry.event === 'firing'
+      ) {
+        return entry.createdAt;
+      }
+    }
+    return null;
   }
 
   /**
@@ -589,8 +989,13 @@ export class WorkbenchOverviewAlertOutbox {
           deliveredAt: null,
         });
       } else {
+        const receiver = this.#receivers.get(entry.receiver);
+        const baseDelayMs =
+          receiver === undefined
+            ? DEFAULT_WORKBENCH_OVERVIEW_ALERT_NOTIFY_BASE_DELAY_MS
+            : receiver.baseDelayMs;
         const delay = Math.min(
-          this.#endpoint.baseDelayMs * 2 ** (attempts - 1),
+          baseDelayMs * 2 ** (attempts - 1),
           MAX_WORKBENCH_OVERVIEW_ALERT_NOTIFY_RETRY_DELAY_MS,
         );
         updated = Object.freeze({
@@ -610,24 +1015,32 @@ export class WorkbenchOverviewAlertOutbox {
   }
 
   async #deliver(entry: WorkbenchOverviewAlertDeliveryEntry): Promise<DeliveryOutcome> {
+    const receiver = this.#receivers.get(entry.receiver);
+    if (receiver === undefined) {
+      return {
+        ok: false,
+        status: null,
+        error: `receiver ${entry.receiver} is not configured`,
+      };
+    }
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       [WORKBENCH_OVERVIEW_ALERT_DELIVERY_HEADER]: entry.deliveryId,
       [WORKBENCH_OVERVIEW_ALERT_EVENT_HEADER]: entry.event,
     };
-    if (this.#endpoint.token !== null) {
-      headers['authorization'] = `Bearer ${this.#endpoint.token}`;
+    if (receiver.token !== null) {
+      headers['authorization'] = `Bearer ${receiver.token}`;
     }
-    if (this.#endpoint.secret !== null) {
+    if (receiver.secret !== null) {
       headers[WORKBENCH_OVERVIEW_ALERT_SIGNATURE_HEADER] =
-        `sha256=${createHmac('sha256', this.#endpoint.secret).update(entry.body).digest('hex')}`;
+        `sha256=${createHmac('sha256', receiver.secret).update(entry.body).digest('hex')}`;
     }
     try {
-      const response = await this.#fetch(this.#endpoint.url, {
+      const response = await this.#fetch(receiver.url, {
         method: 'POST',
         headers,
         body: entry.body,
-        signal: AbortSignal.timeout(this.#endpoint.timeoutMs),
+        signal: AbortSignal.timeout(receiver.timeoutMs),
       });
       const text = await response.text();
       if (response.ok) {

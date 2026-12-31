@@ -298,6 +298,8 @@ export interface WorkbenchOverviewAlertDeliveryView {
   readonly lastStatus: number | null;
   readonly lastError: string | null;
   readonly deliveredAt: number | null;
+  readonly receiver: string;
+  readonly suppressedBy: string | null;
 }
 
 /** Delivery ledger page returned by the Workbench route. */
