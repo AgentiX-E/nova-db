@@ -16197,6 +16197,71 @@ document faces over committed ontology records, with an `ontology` startup block
   the four rule-derived labels and no new npm dependency, linking, API key or
   evaluation logic was introduced.
 
+## D-N13t corrections (PagerDuty and Opsgenie receiver formats)
+
+- **Formats and pure formatters.** `packages/extensions/workbench/src/overview-alert-chat.ts`
+  adds `pagerduty` and `opsgenie` to `WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMATS`, the
+  constants `MAX_WORKBENCH_OVERVIEW_ALERT_PAGERDUTY_SUMMARY_LENGTH` (1024),
+  `MAX_WORKBENCH_OVERVIEW_ALERT_PAGERDUTY_DEDUP_KEY_LENGTH` (255),
+  `MAX_WORKBENCH_OVERVIEW_ALERT_OPSGENIE_MESSAGE_LENGTH` (130) and
+  `MAX_WORKBENCH_OVERVIEW_ALERT_OPSGENIE_ALIAS_LENGTH` (512), and the pure
+  functions `workbenchOverviewAlertPagerDutyRuleDedupKey`,
+  `workbenchOverviewAlertPagerDutyGroupDedupKey`,
+  `formatWorkbenchOverviewAlertPagerDutyNotification`,
+  `formatWorkbenchOverviewAlertPagerDutyBatch`,
+  `workbenchOverviewAlertOpsgenieRuleAlias`,
+  `workbenchOverviewAlertOpsgenieGroupAlias`,
+  `formatWorkbenchOverviewAlertOpsgenieNotification`,
+  `formatWorkbenchOverviewAlertOpsgenieBatch` and
+  `workbenchOverviewAlertOpsgenieDeliveryUrl`. PagerDuty firing and mixed deliveries
+  send `trigger` with a payload and resolved deliveries send `resolve` with the
+  dedup key and no payload; Opsgenie firing and mixed deliveries send create
+  bodies (`P1` critical, `P3` warning) and resolved deliveries send the close body
+  `{"source":"nova-db"}` to the alias close endpoint.
+- **Receiver validation and legacy shape.** `parseWorkbenchOverviewAlertReceiver`
+  requires a `token` for `pagerduty` and `opsgenie` receivers (`ConfigError` naming
+  `<path>.token`, mapped to 422 `E_VIEW_BAD_INPUT` for runtime management). The
+  legacy single-webhook `overviewAlertNotify` parser now delegates to the same
+  receiver parser instead of duplicating field validation, so the legacy shape
+  enforces the token requirement and shares default handling.
+- **Outbox delivery.** `singleDeliveryBody` and `batchDeliveryBody` dispatch by
+  format; `#deliver` sends `Authorization: GenieKey <token>` for opsgenie, no
+  Authorization header for pagerduty and `Bearer <token>` for json and slack,
+  keeps the optional HMAC-SHA256 `x-nova-alert-signature` header for every
+  format, and posts resolved opsgenie deliveries to
+  `<url>/<encoded alias>/close?identifierType=alias` while other deliveries keep
+  the configured URL.
+- **UI.** The receiver format selector lists `json`, `slack`, `pagerduty` and
+  `opsgenie`; the token field is labelled per format; the Authentication column
+  shows `Routing key` for pagerduty, `GenieKey` for opsgenie and `Bearer token`
+  otherwise; credentials remain password inputs and are never echoed.
+- **Tests and verification.** New
+  `packages/node/test/workbench-overview-alert-oncall.test.ts` adds 4 real HTTP
+  tests (token validation for legacy and grouped shapes; PagerDuty trigger/resolve
+  without bearer header; Opsgenie create and alias close with `GenieKey`; grouped
+  firing and resolved batches for both formats); `overview-alert-chat.test.ts` adds
+  7 tests (11 total); browser tests assert the new selector options, a PagerDuty
+  receiver row and credential masking. `npm run verify` exits 0 with **2389**
+  tests (2388 pass, one `psql` skip), **230/230** files at or above 95 percent on
+  all four dimensions (**182** at 100 percent; `overview-alert-chat.ts` and
+  `workbench-overview-alert-outbox.ts` at 100/100/100/100, workbench `gateway.ts`,
+  `overview-alert-management.ts` and `overview-alert-notifications.ts` at
+  100/100/100/100, `workbench-overview-alert-receivers.ts` at 100/100/100/98.5,
+  `server.ts` at 99.33/99.33/100/97.97), total statements **99.85** percent,
+  branches **99.37** percent, functions **99.96** percent, lines **99.85** percent,
+  `lint: 548 modules clean`, `layout-gate: 11 documented packages checked, 0 known
+  deviations` and `release-gate: 11 packages checked, 0 violations, total tarball
+  1646711 bytes`.
+- **Honest remaining.** There is still no SMTP email transport, no credential or
+  signing-key rotation, no external audit stream for receiver changes, no
+  cross-node receiver synchronization, alert history aggregation, delivery history
+  merge or scheduler leader election; PagerDuty and Opsgenie payloads are outbound
+  only and no inbound acknowledgement or webhook feedback loop exists, and no live
+  service credentials were used (tests run against local HTTP receivers). Group and
+  delivery state remains node-local, alert labels remain limited to the four
+  rule-derived labels and no new npm dependency, linking, API key or evaluation
+  logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
