@@ -15208,7 +15208,7 @@ document faces over committed ontology records, with an `ontology` startup block
   aggregate cards (fleet reachability, HTTP requests, queries, extensions, storage events, run
   progress) and a per-node table showing local/peer status, latency and node-local counters.
   Peer headers and base URLs are not included in the response.
-- **Tests and verification.** `packages/extensions/workbench/test/overview.test.ts` adds 6 tests
+- **Tests and verification.** `packages/extensions/workbench/test/overview.test.ts` adds 3 tests
   (8 total) for parser round-trip and malformed documents, cluster summation, failure exclusion
   and the cluster route with and without an injected source.
   `packages/node/test/workbench-cluster-overview.test.ts` adds 4 real HTTP tests: local-only
