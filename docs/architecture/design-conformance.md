@@ -15499,6 +15499,118 @@ document faces over committed ontology records, with an `ontology` startup block
   closed metrics. No new npm dependency, no linking and no API key was introduced;
   product code contains no evaluation logic.
 
+## D-N13j corrections (overview alert silences and durable webhook notification outbox)
+
+- **Notification model.** `packages/extensions/workbench/src/overview-alert-notifications.ts`
+  is pure. It exports `WORKBENCH_OVERVIEW_ALERT_NOTIFICATION_EVENTS` (`firing`,
+  `resolved`), `MAX_WORKBENCH_OVERVIEW_ALERT_SILENCES` (32),
+  `MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_ID_LENGTH` (64),
+  `MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_REASON_LENGTH` (200) and
+  `MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_WINDOW_MS` (2,592,000,000).
+  `parseWorkbenchOverviewAlertSilence` validates one creation body (required
+  `id`, `ruleId` as a rule id or `null`, `startsAt`, `endsAt`; optional `reason`
+  defaulting to `''`; no control characters; `endsAt > startsAt`; window at most
+  30 days) and stamps `createdAt`; `parseWorkbenchOverviewAlertSilences`
+  validates the stored `{ silences }` document with `createdAt`, unique ids and
+  the 32-entry ceiling. `isWorkbenchOverviewAlertSilenceActive` treats the start
+  as inclusive and the end as exclusive; `isWorkbenchOverviewAlertSilenced`
+  matches a named rule or a global (`ruleId: null`) silence.
+  `buildWorkbenchOverviewAlertNotification` maps only transitions into `firing`
+  (from any other state) and from `firing` to `inactive`; pending entries,
+  cancelled pending rules and transitions for another rule return `null`.
+- **Evaluation events.** `overview-alerts.ts` adds a frozen `transitions` array
+  to `WorkbenchOverviewAlertReport` containing only transitions produced by the
+  current `evaluate` call; stateless evaluation returns an empty array and
+  restored tracker history is not replayed as new events. The module also
+  exports `isWorkbenchOverviewAlertId`.
+- **Routes.** `gateway.ts` adds `GET /workbench/overview/alerts/silences`
+  (`{ silences, count }` or `null` without a host reader),
+  `POST /workbench/overview/alerts/silences` (201 `{ silence, silences, count }`,
+  422 when unwritable or invalid), `DELETE /workbench/overview/alerts/silences/:silenceId`
+  (200 `{ removed: true, silenceId }`, 422 invalid id, 404 `E_VIEW_NOT_FOUND`
+  when absent), `GET /workbench/overview/alerts/outbox?state=` filtered by
+  `all|pending|delivered|dead|suppressed` (`null` without a host reader) and
+  `POST /workbench/overview/alerts/outbox/:deliveryId/replay` (200 `{ entry }`,
+  422 invalid id or non-dead state, 404 unknown delivery). Unknown query keys
+  remain 400 `E_VALIDATION_FAILED`.
+- **Silence storage.** `packages/node/src/http/workbench-overview-alert-silences.ts`
+  exports `WorkbenchOverviewAlertSilenceStore` for schema 1
+  `{ schema, silences }` documents named `workbench-overview-alert-silences.json`
+  under `dataDir`. Malformed, unreadable or missing documents load as empty;
+  expired silences (`endsAt <= now`) are pruned on read and mutation; adding a
+  duplicate id answers 409 `E_VIEW_ALREADY_EXISTS` and exceeding the ceiling
+  answers 422 `E_VIEW_BAD_INPUT`; writes use a `0600` temporary sibling plus
+  rename and swallow failures without leaving a temp file.
+- **Notification outbox.** `packages/node/src/http/workbench-overview-alert-outbox.ts`
+  exports `WorkbenchOverviewAlertOutbox` and
+  `parseWorkbenchOverviewAlertNotifyOptions` (`ConfigError` paths under
+  `overviewAlertNotify`: URL must be http/https without embedded credentials at
+  most 2048 characters; optional `token`/`secret` are non-empty strings without
+  whitespace of at most 512 characters; `timeoutMs` 100..30000 default 5000;
+  `maxAttempts` 1..10 default 5; `baseDelayMs` 10..60000 default 1000). The
+  outbox persists schema 1 `{ schema, sequence, entries }` in
+  `workbench-overview-alert-outbox.json` with at most 128 entries and states
+  `pending`, `delivered`, `dead` and `suppressed`. Enqueue renders the body once
+  (`{ deliveryId, ...notification }`) and stores the stable `d<number>`
+  identity; silenced events are stored as `suppressed` with no attempt. Flushes
+  are serialized through a promise chain, attempt every due pending entry
+  (`nextAttemptAt <= now`), send `content-type: application/json`,
+  `x-nova-alert-delivery`, `x-nova-alert-event`, optional
+  `Authorization: Bearer` and optional `x-nova-alert-signature: sha256=<hmac>`
+  over the exact body, mark 2xx responses `delivered`, and otherwise increment
+  `attempts` with `nextAttemptAt = attemptAt + min(baseDelayMs * 2^(attempts-1),
+  3600000)` until `attempts >= maxAttempts` turns the entry `dead`. Only dead
+  entries can be replayed; replay resets attempts, status, error and delivery
+  time and schedules the entry immediately. At capacity the oldest non-pending
+  entry is evicted before pending ones. Malformed documents load as an empty
+  outbox; write failures are swallowed and leave no temp file; the sequence
+  survives restart so delivery identities are never reused.
+- **Composition.** `server.ts` accepts `overviewAlertNotify` in
+  `NovaServerOptions`, parses it with `ConfigError`, and builds one outbox from
+  `WORKBENCH_OVERVIEW_ALERT_OUTBOX_FILE`. `evaluateOverviewAlerts` enqueues one
+  delivery per firing/resolved transition (looking up the rule for
+  metric/comparator/threshold), marks it `suppressed` when an active silence
+  matches its rule at the transition instant, and starts an asynchronous flush;
+  the overview sampler and alert reads drive evaluation, retries and persistence.
+  `GET` on the outbox also triggers a flush, and replay triggers an immediate
+  flush. The page adds Alert silences (create, list, remove) and Alert
+  notifications (delivery table newest first, Replay for dead entries) panels
+  with status lines `Alert silences loaded: N active.` and
+  `Alert deliveries: P pending, D delivered, X dead, S suppressed.`.
+- **Tests and verification.** `overview-alert-notifications.test.ts` adds 7
+  tests, `workbench-overview-alert-silences.test.ts` adds 5,
+  `workbench-overview-alert-outbox.test.ts` adds 9 (real local HTTP webhook,
+  signature verification, backoff, timeout, dead letter, replay, eviction and
+  63 malformed documents), and `workbench-overview-alert-delivery-http.test.ts`
+  adds 3 real server tests (firing/resolved delivery and restart, silence
+  suppression and CRUD, dead-letter replay with the same delivery identity).
+  The two-node Chromium/axe test adds silence creation/removal through the UI,
+  the unconfigured notifications status and zero axe violations. `npm run verify`
+  exits 0 with **2260** tests (2259 pass, one `psql` skip, zero fail),
+  **220/220** files at or above 95 percent on all four dimensions (**173** at
+  100 percent; `overview-alert-notifications.ts`, `workbench-overview-alert-outbox.ts`,
+  `workbench-overview-alert-silences.ts`, `overview-alerts.ts` and `gateway.ts`
+  at 100/100/100/100, `server.ts` at 99.31/99.31/100/97.89), total lines 99.85
+  percent, statements 99.85 percent, functions 99.96 percent, branches 99.36
+  percent, `lint: 523 modules clean`, `layout-gate: 11 documented packages
+  checked, 0 known deviations` and `release-gate: 11 packages checked, 0
+  violations, total tarball 1604141 bytes`.
+- **Honest remaining.** Delivery targets one global webhook: there is no
+  per-rule or per-severity routing, no email or chat transports, no
+  `group_wait`/`group_interval` batching or inhibition, no repeat interval while
+  a rule keeps firing, no delivery jitter, no outbox cross-process lock and no
+  explicit dead-letter retention beyond the bounded 128-entry ledger (oldest
+  non-pending entries are evicted). Silences cover rule scope and a time window
+  only: temporal silence previews, acceptance of future windows exists through
+  the API but the page always starts at the current time, there is no matcher
+  language, no per-creator attribution/RBAC and no re-delivery of events that
+  were suppressed when a silence is removed. Alert evaluation remains driven by
+  reads and the overview sampler rather than a dedicated scheduler, responses
+  are not stored beyond status plus a truncated error, signature keys carry no
+  key id or rotation, and there is still no cross-node or cluster-scoped
+  alerting. No new npm dependency, no linking and no API key was introduced;
+  product code contains no evaluation logic.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
