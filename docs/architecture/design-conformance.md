@@ -15141,6 +15141,46 @@ document faces over committed ontology records, with an `ontology` startup block
   scanning of transitive dependencies, tarball signature or independent package
   versioning at the gate.
 
+## D-N13d corrections (reasoning-aware benchmark harness, paired weak/strong comparison and cost ledger)
+
+- **Harness contract.** `.github/scripts/run_benchmark.py` adds `ReasoningConfig`, `PriceTable`,
+  `build_payload`, `parse_provider_response`, `compute_cost`, `score` with `numeric_last`,
+  `ProviderClient` and `run_arm`. `build_payload` mirrors the AI extension `toWireBody`:
+  `deepseek` sends `thinking` (`enabled`/`disabled`) and `reasoning_effort` only when enabled,
+  `generic` sends `reasoning_effort` only when enabled, `none` sends the plain payload, and
+  temperature is omitted while reasoning is enabled. Reports add reasoning configuration, prompt
+  and completion tokens, reasoning tokens and characters, `answer_chars`, per-item and mean
+  latency, finish reason and price basis; answers are retained up to 1000 characters for audit.
+- **Paired comparison.** `.github/scripts/compare_models.py` runs a weak and a strong arm over one
+  suite under a shared `BENCH_BUDGET_CNY` ceiling, writes `compare-report.json` and a Markdown job
+  summary, and computes per-arm metrics, per-category breakdown, paired outcome counts, accuracy
+  delta, exact McNemar two-sided p-value, cost per correct answer and cost ratios. Exit codes keep
+  budget exhaustion (3) and provider errors (4) distinct from success.
+- **Suites and tests.** `docs/benchmarks/reasoning-suite.json` adds 45 items (32 hand-authored
+  deterministic items plus 13 verbatim GSM8K test items pinned to file sha
+  `e4c2ff4942b9a78bd74f04141224c11e28d12dc9`, MIT). `.github/scripts/test_benchmark_harness.py`
+  adds 15 real local-HTTP tests and `docs-gate` now runs the Python helper suite (26 tests with
+  `test_retry_policy.py`) and compiles the new scripts. The validator checks both suites and the
+  four match modes.
+- **Empirical reading (Tier A, three independent workflow runs).** At commit `7fdad962`
+  (`sota-benchmarks` runs 52915805168, 52916178679, 52916400169), weak `deepseek-flash` with
+  `thinking: disabled` and temperature 0 scored 42/45 (93.33%) and strong `deepseek-flash` with
+  `thinking: enabled` at effort `high` scored 45/45 (100%) in every run, both with `max_tokens`
+  2048. Paired outcomes were identical across runs: 42 both pass, 0 weak-only, 3 strong-only
+  (`arith-6`, `logic-2`, `inst-4`), 0 both fail, +6.67 points, exact McNemar two-sided p = 0.25.
+  Median cost was CNY 0.020100 weak and CNY 0.033120 strong (total 0.05314; strong/weak 1.6543;
+  cost-per-correct 1.543). A discarded exploratory run with a 64-token weak cap truncated 11/13
+  GSM8K answers and was replaced by equal budgets; the product AI extension wire contract was
+  already covered by its own tests and is unchanged.
+- **Honest remaining.** The reading covers one model family (`deepseek-flash`) and 45 items, giving
+  low statistical power (3 discordant pairs, p = 0.25); competitor harness runs (for example
+  PostgreSQL AI extensions or managed database AI gateways) under fixed DeepSeek were not executed,
+  so no comparative or SOTA claim is made. Prices are a pinned peak upper bound without cache-hit
+  accounting; latency is a single mean on shared GitHub runners without CV; reasoning_content is
+  counted but not stored; tool-call, streaming, self-consistency and multi-run per-item determinism
+  are not evaluated; Zhipu remains an embedding-only probe; routing and budget policy effects are
+  not measured.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

@@ -38,7 +38,12 @@ Reference configurations include DeepSeek (`llm.reasoningStyle: deepseek`) and a
 OpenAI-compatible gateway. A user-supplied provider is accepted by implementing the same
 provider interface; no kernel code branches on vendor identity. Weak and strong models
 are both supported: the contract's deterministic paths work with a weak model, and richer
-reasoning styles improve results with a strong model without changing the API.
+reasoning styles improve results with a strong model without changing the API. A paired Tier A reading on `reasoning-v1` (45 items) under fixed `deepseek-flash`
+measured 42/45 (93.33%) with `thinking` disabled versus 45/45 (100%) with `thinking`
+enabled at effort `high` (three identical runs; +6.67 points, three strong-only and no
+weak-only items, exact McNemar p = 0.25; median cost CNY 0.020100 versus 0.033120). The
+benchmark scripts mirror `toWireBody` and live outside the published packages; the
+product contract itself is covered by the AI extension tests.
 
 ### 2.2 Embeddings
 
