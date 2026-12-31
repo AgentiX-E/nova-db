@@ -257,10 +257,12 @@ import {
   type ClusterSessionOptions,
 } from './cluster-session.ts';
 import {
+  CLUSTER_REPLICATION_CHANGES_QUERY_KEYS,
   CLUSTER_REPLICATION_CONFLICT_QUERY_KEYS,
   CLUSTER_REPLICATION_FILE,
   CLUSTER_REPLICATION_LIST_QUERY_KEYS,
   ClusterReplicationLedger,
+  parseClusterReplicationChangesQuery,
   parseClusterReplicationConflictId,
   parseClusterReplicationConflictQuery,
   parseClusterReplicationListQuery,
@@ -278,6 +280,7 @@ import {
   parseClusterReplicationSyncTickQuery,
   type ClusterReplicationSyncOptions,
 } from './cluster-replication-sync.ts';
+import { ClusterReplicationPeerDirectory } from './cluster-replication-peers.ts';
 import {
   CLUSTER_REPLICATION_STREAM_QUERY_KEYS,
   parseClusterReplicationStreamRequest,
@@ -1634,6 +1637,18 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           stateFile:
             clusterReplicationSyncOptions.stateFile ??
             join(config.dataDir, CLUSTER_REPLICATION_SYNC_FILE),
+        });
+  const clusterReplicationDirectory =
+    clusterReplicationSyncOptions === null || clusterReplication === null
+      ? null
+      : new ClusterReplicationPeerDirectory({
+          nodeId: clusterReplication.nodeId,
+          peers: clusterReplicationSyncOptions.peers,
+          timeoutMs: clusterReplicationSyncOptions.timeoutMs,
+          now: clusterReplicationSyncOptions.now,
+          ...(clusterReplicationSyncOptions.fetch === undefined
+            ? {}
+            : { fetch: clusterReplicationSyncOptions.fetch }),
         });
   const fleetReplicator =
     storageFleetReplication === null
@@ -4823,6 +4838,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 200, results: ledger.export(), applied: engine.lsn };
   });
 
+  router.add('GET', '/cluster/replication/changes', (_params, ctx) => {
+    checkQueryKeys(ctx.url, CLUSTER_REPLICATION_CHANGES_QUERY_KEYS);
+    const ledger = requireClusterReplication();
+    const query = parseClusterReplicationChangesQuery(ctx.url);
+    return { status: 200, results: ledger.changes(query), applied: engine.lsn };
+  });
+
   router.add('POST', '/cluster/replication/merge', (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const ledger = requireClusterReplication();
@@ -4896,6 +4918,27 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         pipeClusterReplicationStream(source, request, res);
       },
     };
+  });
+
+  const requireClusterReplicationDirectory = (): ClusterReplicationPeerDirectory => {
+    if (clusterReplicationDirectory === null) {
+      throw new NovaError('E_NOT_FOUND', 'cluster replication sync is not configured');
+    }
+    return clusterReplicationDirectory;
+  };
+
+  router.add('GET', '/cluster/replication/peers', (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    const directory = requireClusterReplicationDirectory();
+    return { status: 200, results: directory.status(), applied: engine.lsn };
+  });
+
+  router.add('POST', '/cluster/replication/peers/refresh', async (_params, ctx) => {
+    checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+    requireEmptyBody(ctx.body);
+    const directory = requireClusterReplicationDirectory();
+    const results = await directory.refresh();
+    return { status: 200, results, applied: engine.lsn };
   });
 
   const requireObjectWriteLedger = (): ObjectWriteLedger => {

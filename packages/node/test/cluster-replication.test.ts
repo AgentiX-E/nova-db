@@ -925,7 +925,7 @@ test('cluster replication ledger persists, validates documents and keeps failed 
     assert.equal(firstDoc['schema'], CLUSTER_REPLICATION_SCHEMA);
     assert.equal(firstDoc['nodeId'], 'node-p');
     assert.equal(firstDoc['nextConflictSeq'], 1);
-    assert.deepEqual(firstDoc['records'], [local.record]);
+    assert.deepEqual(firstDoc['records'], [{ ...local.record, revision: 1 }]);
     assert.deepEqual(firstDoc['conflicts'], []);
 
     const remoteQ = record({
@@ -941,7 +941,7 @@ test('cluster replication ledger persists, validates documents and keeps failed 
     assert.deepEqual(merged.conflicts, ['c1']);
     const secondDoc = JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, unknown>;
     assert.equal(secondDoc['nextConflictSeq'], 2);
-    assert.deepEqual(secondDoc['records'], [remoteQ]);
+    assert.deepEqual(secondDoc['records'], [{ ...remoteQ, revision: 2 }]);
     const persistedConflicts = secondDoc['conflicts'] as Record<string, unknown>[];
     assert.equal(persistedConflicts.length, 1);
     assert.equal(persistedConflicts[0]!['id'], 'c1');

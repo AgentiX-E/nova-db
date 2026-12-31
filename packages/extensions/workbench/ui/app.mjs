@@ -3890,6 +3890,7 @@ const replicationLiveEl = document.querySelector('#replication-live');
 const replicationSyncNowEl = document.querySelector('#replication-sync-now');
 const replicationSyncEl = document.querySelector('#replication-sync');
 const replicationSyncStatusEl = document.querySelector('#replication-sync-status');
+const replicationPeersEl = document.querySelector('#replication-peers');
 const replicationStatusEl = document.querySelector('#replication-status');
 const replicationErrorEl = document.querySelector('#replication-error');
 const replicationSummaryEl = document.querySelector('#replication-summary');
@@ -4029,17 +4030,19 @@ async function loadReplication() {
   replicationStatusEl.dataset.state = 'loading';
   replicationStatusEl.textContent = 'Loading replication...';
   try {
-    const [recordsResponse, conflictsResponse, resolutionsResponse, syncResponse] = await Promise.all([
+    const [recordsResponse, conflictsResponse, resolutionsResponse, syncResponse, peersResponse] = await Promise.all([
       fetch('/cluster/replication/records?limit=50', { headers }),
       fetch('/cluster/replication/conflicts?limit=50', { headers }),
       fetch('/cluster/replication/resolutions?limit=50', { headers }),
       fetch('/cluster/replication/sync', { headers }),
+      fetch('/cluster/replication/peers', { headers }),
     ]);
-    const [recordsBody, conflictsBody, resolutionsBody, syncBody] = await Promise.all([
+    const [recordsBody, conflictsBody, resolutionsBody, syncBody, peersBody] = await Promise.all([
       readResponseBody(recordsResponse),
       readResponseBody(conflictsResponse),
       readResponseBody(resolutionsResponse),
       readResponseBody(syncResponse),
+      readResponseBody(peersResponse),
     ]);
     if (sequence !== replicationLoadSequence) return;
     if (
@@ -4054,6 +4057,7 @@ async function loadReplication() {
       replicationSyncNowEl.hidden = true;
       replicationSyncStatusEl.textContent = '';
       replicationSyncEl.textContent = 'Replication sync is not configured.';
+      replicationPeersEl.textContent = 'Peer discovery is not configured.';
       replicationStatusEl.dataset.state = 'idle';
       replicationStatusEl.textContent = 'Cluster replication is not configured.';
       return;
@@ -4083,6 +4087,7 @@ async function loadReplication() {
     const conflicts = conflictsBody?.results ?? {};
     const resolutions = resolutionsBody?.results ?? {};
     renderReplicationSync(syncResponse, syncBody);
+    renderReplicationDirectory(peersResponse, peersBody);
     presentReplicationObservation(records, conflicts, resolutions);
   } catch (error) {
     replicationStatusEl.dataset.state = 'error';
@@ -4116,7 +4121,9 @@ function renderReplicationSyncStatus(status) {
   const parts = peers.map((peer) => {
     const name = String(peer.peerId ?? 'peer');
     const health = String(peer.state ?? 'unknown');
-    return `${name} ${health} (pulled ${Number(peer.pulled ?? 0)}, pushed ${Number(peer.pushed ?? 0)}, conflicts ${Number(peer.conflicts ?? 0)})`;
+    const cursor =
+      peer.pullCursor === null || peer.pullCursor === undefined ? 'none' : String(peer.pullCursor);
+    return `${name} ${health} (pulled ${Number(peer.pulled ?? 0)}, pushed ${Number(peer.pushed ?? 0)}, conflicts ${Number(peer.conflicts ?? 0)}, cursor ${cursor})`;
   });
   const interval =
     status.intervalMs === null || status.intervalMs === undefined
@@ -4140,6 +4147,34 @@ function renderReplicationSync(response, body) {
   }
   replicationSyncEl.textContent = `Replication sync status unavailable (HTTP ${response.status}).`;
   replicationSyncNowEl.hidden = true;
+}
+
+function renderReplicationDirectory(response, body) {
+  if (response.ok) {
+    const results = body?.results ?? {};
+    const configured = Array.isArray(results.configured) ? results.configured : [];
+    const discovered = Array.isArray(results.discovered) ? results.discovered : [];
+    const discoveredText =
+      discovered.length === 0
+        ? 'none'
+        : discovered
+            .map((entry) => {
+              const via = Array.isArray(entry.via) ? entry.via.join(', ') : 'unknown';
+              return `${String(entry.peerId ?? 'peer')} via ${via}`;
+            })
+            .join('; ');
+    const refreshed =
+      results.refreshedAt === null || results.refreshedAt === undefined
+        ? 'never'
+        : String(results.refreshedAt);
+    replicationPeersEl.textContent = `Peer directory: ${configured.length} configured, discovered ${discoveredText}; refreshed ${refreshed}.`;
+    return;
+  }
+  if (response.status === 404 && body?.detail === 'cluster replication sync is not configured') {
+    replicationPeersEl.textContent = 'Peer discovery is not configured.';
+    return;
+  }
+  replicationPeersEl.textContent = `Peer discovery unavailable (HTTP ${response.status}).`;
 }
 
 async function triggerReplicationSync() {

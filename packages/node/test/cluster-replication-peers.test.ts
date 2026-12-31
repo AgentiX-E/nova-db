@@ -1,0 +1,710 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { parseUserConfig } from '../src/config.ts';
+import { createNovaServer } from '../src/http/server.ts';
+import {
+  ClusterReplicationPeerDirectory,
+  MAX_CLUSTER_REPLICATION_DIRECTORY_ENTRIES,
+  MAX_CLUSTER_REPLICATION_PEER_URL_LENGTH,
+  type ClusterReplicationDirectorySeed,
+  type ClusterReplicationPeerDirectoryStatus,
+} from '../src/http/cluster-replication-peers.ts';
+import type { ClusterReplicationOptions } from '../src/http/cluster-replication.ts';
+import type { ClusterReplicationSyncOptions } from '../src/http/cluster-replication-sync.ts';
+
+const BASE_MS = Date.parse('2026-12-31T00:00:00.000Z');
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function scriptedFetch(
+  handler: (url: string, init?: RequestInit) => Promise<Response> | Response,
+): typeof fetch {
+  return ((input: string | URL | Request, init?: RequestInit) => {
+    const url =
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    return Promise.resolve(handler(url, init));
+  }) as typeof fetch;
+}
+
+function seed(overrides: Partial<ClusterReplicationDirectorySeed> = {}): ClusterReplicationDirectorySeed {
+  return {
+    peerId: 'node-b',
+    baseUrl: 'http://peer-b.test',
+    mode: 'both',
+    ...overrides,
+  };
+}
+
+function directory(
+  peers: readonly ClusterReplicationDirectorySeed[],
+  fetchImpl: typeof fetch,
+  now: () => number = () => BASE_MS,
+): ClusterReplicationPeerDirectory {
+  return new ClusterReplicationPeerDirectory({
+    nodeId: 'node-a',
+    peers,
+    timeoutMs: 1_000,
+    now,
+    fetch: fetchImpl,
+  });
+}
+
+function directoryBody(nodeId: string, configured: unknown[], discovered: unknown[]): unknown {
+  return { status: 200, results: { nodeId, configured, discovered } };
+}
+
+function peerEntry(peerId: string, baseUrl: string, mode?: unknown): Record<string, unknown> {
+  return {
+    peerId,
+    baseUrl,
+    ...(mode === undefined ? {} : { mode }),
+  };
+}
+
+test('peer directory reports an empty view before any refresh', () => {
+  const dir = directory(
+    [seed({ peerId: 'node-b', baseUrl: 'http://peer-b.test', mode: 'pull' })],
+    scriptedFetch(() => jsonResponse({})),
+  );
+  const status = dir.status();
+  assert.equal(status.nodeId, 'node-a');
+  assert.equal(status.refreshedAt, null);
+  assert.deepEqual(status.sources, []);
+  assert.deepEqual(status.discovered, []);
+  assert.deepEqual(status.configured, [
+    { peerId: 'node-b', baseUrl: 'http://peer-b.test', mode: 'pull' },
+  ]);
+  assert.ok(Object.isFrozen(status));
+  assert.ok(Object.isFrozen(status.configured));
+  assert.ok(Object.isFrozen(status.configured[0]));
+  assert.ok(Object.isFrozen(status.discovered));
+});
+
+test('peer directory merges discovered peers across seeds and tracks first/last seen', async () => {
+  let now = BASE_MS;
+  const urls: string[] = [];
+  const headers: Record<string, string>[] = [];
+  const dir = directory(
+    [
+      seed({ peerId: 'node-b', baseUrl: 'http://peer-b.test', mode: 'both' }),
+      seed({
+        peerId: 'node-d',
+        baseUrl: 'http://peer-d.test',
+        mode: 'pull',
+        headers: { authorization: 'Bearer token' },
+      }),
+    ],
+    scriptedFetch((url, init) => {
+      urls.push(url);
+      headers.push({ ...(init?.headers as Record<string, string>) });
+      if (url.startsWith('http://peer-b.test')) {
+        return jsonResponse(
+          directoryBody(
+            'node-b',
+            [
+              peerEntry('node-a', 'http://peer-a.test', 'both'),
+              peerEntry('node-d', 'http://peer-d.test', 'pull'),
+            ],
+            [
+              peerEntry('node-b', 'http://peer-b.test'),
+              peerEntry('node-c', 'http://peer-c.test/'),
+            ],
+          ),
+        );
+      }
+      return jsonResponse(
+        directoryBody(
+          'node-d',
+          [peerEntry('node-b', 'http://peer-b.test', 'both')],
+          [
+            peerEntry('node-c', 'http://peer-c.test'),
+            peerEntry('node-e', 'http://peer-e.test', 'push'),
+          ],
+        ),
+      );
+    }),
+    () => now,
+  );
+
+  const first = await dir.refresh();
+  assert.equal(first.refreshedAt, BASE_MS);
+  assert.deepEqual(
+    first.discovered.map((entry) => ({
+      peerId: entry.peerId,
+      baseUrl: entry.baseUrl,
+      via: [...entry.via],
+      firstSeenAt: entry.firstSeenAt,
+      lastSeenAt: entry.lastSeenAt,
+    })),
+    [
+      {
+        peerId: 'node-c',
+        baseUrl: 'http://peer-c.test',
+        via: ['node-b', 'node-d'],
+        firstSeenAt: BASE_MS,
+        lastSeenAt: BASE_MS,
+      },
+      {
+        peerId: 'node-e',
+        baseUrl: 'http://peer-e.test',
+        via: ['node-d'],
+        firstSeenAt: BASE_MS,
+        lastSeenAt: BASE_MS,
+      },
+    ],
+  );
+  assert.ok(Object.isFrozen(first.discovered[0]));
+  assert.ok(Object.isFrozen(first.discovered[0]!.via));
+  assert.deepEqual(
+    first.sources.map((source) => ({
+      peerId: source.peerId,
+      ok: source.ok,
+      peers: source.peers,
+      error: source.error,
+    })),
+    [
+      { peerId: 'node-b', ok: true, peers: 4, error: null },
+      { peerId: 'node-d', ok: true, peers: 3, error: null },
+    ],
+  );
+  assert.ok(Object.isFrozen(first.sources));
+  assert.ok(Object.isFrozen(first.sources[0]));
+  assert.deepEqual(urls, [
+    'http://peer-b.test/cluster/replication/peers',
+    'http://peer-d.test/cluster/replication/peers',
+  ]);
+  assert.deepEqual(headers, [
+    { accept: 'application/json' },
+    { accept: 'application/json', authorization: 'Bearer token' },
+  ]);
+
+  // A later refresh advances lastSeenAt for observed peers but keeps firstSeenAt.
+  now = BASE_MS + 5_000;
+  const second = await dir.refresh();
+  assert.equal(second.refreshedAt, now);
+  assert.deepEqual(
+    second.discovered.map((entry) => [entry.peerId, entry.firstSeenAt, entry.lastSeenAt]),
+    [
+      ['node-c', BASE_MS, now],
+      ['node-e', BASE_MS, now],
+    ],
+  );
+});
+
+test('peer directory retains the last successful listing of a failing seed', async () => {
+  let now = BASE_MS;
+  let bFails = false;
+  const dir = directory(
+    [
+      seed({ peerId: 'node-b', baseUrl: 'http://peer-b.test' }),
+      seed({ peerId: 'node-d', baseUrl: 'http://peer-d.test' }),
+    ],
+    scriptedFetch((url) => {
+      if (url.startsWith('http://peer-b.test')) {
+        if (bFails) return new Response('boom', { status: 503 });
+        return jsonResponse(
+          directoryBody('node-b', [], [peerEntry('node-c', 'http://peer-c.test')]),
+        );
+      }
+      return jsonResponse(
+        directoryBody('node-d', [], [
+          peerEntry('node-c', 'http://peer-c.test'),
+          peerEntry('node-e', 'http://peer-e.test'),
+        ]),
+      );
+    }),
+    () => now,
+  );
+  await dir.refresh();
+
+  now = BASE_MS + 10_000;
+  bFails = true;
+  const degraded = await dir.refresh();
+  assert.equal(degraded.refreshedAt, now);
+  assert.deepEqual(
+    degraded.sources.map((source) => [source.peerId, source.ok, source.peers, source.error]),
+    [
+      ['node-b', false, 0, 'HTTP 503'],
+      ['node-d', true, 2, null],
+    ],
+  );
+  assert.deepEqual(
+    degraded.discovered.map((entry) => ({
+      peerId: entry.peerId,
+      via: [...entry.via],
+      firstSeenAt: entry.firstSeenAt,
+      lastSeenAt: entry.lastSeenAt,
+    })),
+    [
+      {
+        peerId: 'node-c',
+        via: ['node-b', 'node-d'],
+        firstSeenAt: BASE_MS,
+        lastSeenAt: now,
+      },
+      {
+        peerId: 'node-e',
+        via: ['node-d'],
+        firstSeenAt: BASE_MS,
+        lastSeenAt: now,
+      },
+    ],
+  );
+
+  // When both seeds stop advertising a peer it disappears and loses its history.
+  now = BASE_MS + 20_000;
+  const empty = directory(
+    [
+      seed({ peerId: 'node-b', baseUrl: 'http://peer-b.test' }),
+      seed({ peerId: 'node-d', baseUrl: 'http://peer-d.test' }),
+    ],
+    scriptedFetch((url) =>
+      jsonResponse(
+        directoryBody(
+          url.startsWith('http://peer-b.test') ? 'node-b' : 'node-d',
+          [],
+          [],
+        ),
+      ),
+    ),
+    () => now,
+  );
+  await empty.refresh();
+  assert.deepEqual(empty.status().discovered, []);
+  assert.equal(empty.status().refreshedAt, now);
+
+  // A socket-level rejection is reported like an HTTP failure, including
+  // non-Error rejections.
+  const unreachable = directory(
+    [seed()],
+    scriptedFetch(() => Promise.reject(new Error('connect ECONNREFUSED'))),
+  );
+  const failed = await unreachable.refresh();
+  assert.equal(failed.sources[0]!.ok, false);
+  assert.equal(failed.sources[0]!.error, 'connect ECONNREFUSED');
+  assert.deepEqual(failed.discovered, []);
+
+  const stringFailure = directory(
+    [seed()],
+    scriptedFetch(() => Promise.reject('socket closed')),
+  );
+  const rejected = await stringFailure.refresh();
+  assert.equal(rejected.sources[0]!.error, 'socket closed');
+});
+
+test('peer directory sorts discovered peers by identifier across listings', async () => {
+  const dir = directory(
+    [seed()],
+    scriptedFetch(() =>
+      jsonResponse(
+        directoryBody('node-b', [], [
+          peerEntry('node-z', 'http://peer-z.test'),
+          peerEntry('node-c', 'http://peer-c.test'),
+        ]),
+      ),
+    ),
+  );
+  const status = await dir.refresh();
+  assert.deepEqual(
+    status.discovered.map((entry) => entry.peerId),
+    ['node-c', 'node-z'],
+  );
+});
+
+test('peer directory drops peers that are no longer advertised and resets their history', async () => {
+  let now = BASE_MS;
+  let advertise = true;
+  const dir = directory(
+    [seed({ peerId: 'node-b', baseUrl: 'http://peer-b.test' })],
+    scriptedFetch(() =>
+      jsonResponse(
+        directoryBody(
+          'node-b',
+          [],
+          advertise ? [peerEntry('node-c', 'http://peer-c.test')] : [],
+        ),
+      ),
+    ),
+    () => now,
+  );
+  const first = await dir.refresh();
+  assert.equal(first.discovered.length, 1);
+
+  now = BASE_MS + 1_000;
+  advertise = false;
+  const dropped = await dir.refresh();
+  assert.deepEqual(dropped.discovered, []);
+
+  now = BASE_MS + 2_000;
+  advertise = true;
+  const reappeared = await dir.refresh();
+  assert.equal(reappeared.discovered.length, 1);
+  assert.equal(reappeared.discovered[0]!.firstSeenAt, BASE_MS + 2_000);
+  assert.equal(reappeared.discovered[0]!.lastSeenAt, BASE_MS + 2_000);
+});
+
+test('peer directory rejects malformed advertised peer listings', async () => {
+  const invalidBodies: { name: string; body: unknown; error: RegExp | string }[] = [
+    { name: 'non-object', body: null, error: /peer directory response is invalid/ },
+    { name: 'missing results', body: { status: 200 }, error: /peer directory response is invalid/ },
+    {
+      name: 'invalid node id',
+      body: { results: { nodeId: 'bad node', configured: [], discovered: [] } },
+      error: /peer directory response is invalid/,
+    },
+    {
+      name: 'node mismatch',
+      body: { results: { nodeId: 'node-z', configured: [], discovered: [] } },
+      error: 'remote node id node-z does not match peer node-b',
+    },
+    {
+      name: 'configured not array',
+      body: { results: { nodeId: 'node-b', configured: {}, discovered: [] } },
+      error: /peer directory response is invalid/,
+    },
+    {
+      name: 'discovered not array',
+      body: { results: { nodeId: 'node-b', configured: [], discovered: null } },
+      error: /peer directory response is invalid/,
+    },
+    {
+      name: 'too many entries',
+      body: {
+        results: {
+          nodeId: 'node-b',
+          configured: [],
+          discovered: Array.from(
+            { length: MAX_CLUSTER_REPLICATION_DIRECTORY_ENTRIES + 1 },
+            (_unused, index) => peerEntry(`node-${index}`, `http://peer-${index}.test`),
+          ),
+        },
+      },
+      error: /peer directory response is invalid/,
+    },
+    {
+      name: 'duplicate peer id',
+      body: {
+        results: {
+          nodeId: 'node-b',
+          configured: [peerEntry('node-c', 'http://peer-c.test')],
+          discovered: [peerEntry('node-c', 'http://peer-c.test')],
+        },
+      },
+      error: /peer directory response is invalid/,
+    },
+    {
+      name: 'entry not object',
+      body: { results: { nodeId: 'node-b', configured: [null], discovered: [] } },
+      error: /peer directory response is invalid/,
+    },
+    {
+      name: 'entry unknown key',
+      body: {
+        results: {
+          nodeId: 'node-b',
+          configured: [],
+          discovered: [{ ...peerEntry('node-c', 'http://peer-c.test'), extra: 1 }],
+        },
+      },
+      error: /peer directory response is invalid/,
+    },
+    {
+      name: 'entry invalid peer id',
+      body: {
+        results: {
+          nodeId: 'node-b',
+          configured: [],
+          discovered: [peerEntry('bad peer', 'http://peer-c.test')],
+        },
+      },
+      error: /peer directory response is invalid/,
+    },
+    {
+      name: 'entry empty base url',
+      body: {
+        results: { nodeId: 'node-b', configured: [], discovered: [peerEntry('node-c', '')] },
+      },
+      error: /peer directory response is invalid/,
+    },
+    {
+      name: 'entry non-http base url',
+      body: {
+        results: {
+          nodeId: 'node-b',
+          configured: [],
+          discovered: [peerEntry('node-c', 'ftp://peer-c.test')],
+        },
+      },
+      error: /peer directory response is invalid/,
+    },
+    {
+      name: 'entry malformed base url',
+      body: {
+        results: {
+          nodeId: 'node-b',
+          configured: [],
+          discovered: [peerEntry('node-c', 'http://[bad')],
+        },
+      },
+      error: /peer directory response is invalid/,
+    },
+    {
+      name: 'entry credentials base url',
+      body: {
+        results: {
+          nodeId: 'node-b',
+          configured: [],
+          discovered: [peerEntry('node-c', 'http://user:pass@peer-c.test')],
+        },
+      },
+      error: /peer directory response is invalid/,
+    },
+    {
+      name: 'entry oversized base url',
+      body: {
+        results: {
+          nodeId: 'node-b',
+          configured: [],
+          discovered: [
+            peerEntry('node-c', `http://peer-c.test/${'x'.repeat(MAX_CLUSTER_REPLICATION_PEER_URL_LENGTH)}`),
+          ],
+        },
+      },
+      error: /peer directory response is invalid/,
+    },
+    {
+      name: 'entry invalid mode type',
+      body: {
+        results: {
+          nodeId: 'node-b',
+          configured: [],
+          discovered: [peerEntry('node-c', 'http://peer-c.test', 7)],
+        },
+      },
+      error: /peer directory response is invalid/,
+    },
+    {
+      name: 'entry invalid mode value',
+      body: {
+        results: {
+          nodeId: 'node-b',
+          configured: [],
+          discovered: [peerEntry('node-c', 'http://peer-c.test', 'sideways')],
+        },
+      },
+      error: /peer directory response is invalid/,
+    },
+  ];
+  for (const invalid of invalidBodies) {
+    const dir = directory(
+      [seed()],
+      scriptedFetch(() => jsonResponse(invalid.body)),
+    );
+    const status = await dir.refresh();
+    assert.equal(status.sources[0]!.ok, false, invalid.name);
+    if (typeof invalid.error === 'string') {
+      assert.equal(status.sources[0]!.error, invalid.error, invalid.name);
+    } else {
+      assert.match(status.sources[0]!.error ?? '', invalid.error, invalid.name);
+    }
+    assert.deepEqual(status.discovered, [], invalid.name);
+  }
+});
+
+interface NodeHandle {
+  readonly base: string;
+  close(): Promise<void>;
+}
+
+async function startNode(
+  dataDir: string,
+  options: {
+    readonly nodeId: string;
+    readonly now: () => number;
+    readonly clusterReplication?: ClusterReplicationOptions;
+    readonly clusterReplicationSync?: ClusterReplicationSyncOptions;
+  },
+): Promise<NodeHandle> {
+  const config = parseUserConfig({
+    dataDir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+  });
+  const server = createNovaServer(config, {
+    clusterClock: { nodeId: options.nodeId, now: options.now },
+    ...(options.clusterReplication === undefined
+      ? {}
+      : { clusterReplication: options.clusterReplication }),
+    ...(options.clusterReplicationSync === undefined
+      ? {}
+      : { clusterReplicationSync: options.clusterReplicationSync }),
+  });
+  const { host, port } = await server.listen();
+  return {
+    base: `http://${host}:${port}`,
+    async close(): Promise<void> {
+      await server.close();
+    },
+  };
+}
+
+interface HttpResult {
+  readonly status: number;
+  readonly json: Record<string, unknown> | null;
+}
+
+async function call(
+  base: string,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<HttpResult> {
+  const init: RequestInit = { method };
+  if (body !== undefined) {
+    init.headers = { 'content-type': 'application/json' };
+    init.body = JSON.stringify(body);
+  }
+  const response = await fetch(`${base}${path}`, init);
+  const text = await response.text();
+  return {
+    status: response.status,
+    json: text.length > 0 ? (JSON.parse(text) as Record<string, unknown>) : null,
+  };
+}
+
+function resultsOf(result: HttpResult): Record<string, unknown> {
+  assert.ok(result.json !== null);
+  const results = result.json['results'];
+  assert.ok(typeof results === 'object' && results !== null && !Array.isArray(results));
+  return results as Record<string, unknown>;
+}
+
+test('peer discovery routes require configured synchronization and an empty body', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'nova-cluster-peers-unconfigured-'));
+  const node = await startNode(join(root, 'a'), {
+    nodeId: 'node-a',
+    now: () => BASE_MS,
+    clusterReplication: { capacity: 4, conflictCapacity: 2 },
+  });
+  try {
+    assert.equal((await call(node.base, 'GET', '/cluster/replication/peers')).status, 404);
+    assert.equal(
+      (await call(node.base, 'POST', '/cluster/replication/peers/refresh')).status,
+      404,
+    );
+    assert.equal(
+      (await call(node.base, 'GET', '/cluster/replication/changes?since=0')).status,
+      200,
+    );
+  } finally {
+    await node.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('peer directory serves configured peers and discovers peers through a real seed', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'nova-cluster-peers-http-'));
+  let now = BASE_MS;
+  const nodeC = await startNode(join(root, 'c'), {
+    nodeId: 'node-c',
+    now: () => BASE_MS,
+    clusterReplication: { capacity: 8, conflictCapacity: 4 },
+  });
+  const nodeB = await startNode(join(root, 'b'), {
+    nodeId: 'node-b',
+    now: () => BASE_MS,
+    clusterReplication: { capacity: 8, conflictCapacity: 4 },
+    clusterReplicationSync: {
+      peers: [
+        { peerId: 'node-a', baseUrl: 'http://node-a.invalid', mode: 'both' },
+        { peerId: 'node-c', baseUrl: nodeC.base, mode: 'both' },
+      ],
+      intervalMs: null,
+      now: () => BASE_MS,
+    },
+  });
+  const nodeA = await startNode(join(root, 'a'), {
+    nodeId: 'node-a',
+    now: () => BASE_MS,
+    clusterReplication: { capacity: 8, conflictCapacity: 4 },
+    clusterReplicationSync: {
+      peers: [{ peerId: 'node-b', baseUrl: nodeB.base, mode: 'pull' }],
+      intervalMs: null,
+      now: () => now,
+    },
+  });
+  try {
+    assert.equal(
+      (await call(nodeA.base, 'GET', '/cluster/replication/peers?extra=1')).status,
+      400,
+    );
+    assert.equal(
+      (await call(nodeA.base, 'POST', '/cluster/replication/peers/refresh?extra=1')).status,
+      400,
+    );
+    const withBody = await fetch(`${nodeA.base}/cluster/replication/peers/refresh`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ unexpected: true }),
+    });
+    assert.equal(withBody.status, 400);
+
+    const initial = resultsOf(await call(nodeA.base, 'GET', '/cluster/replication/peers'));
+    assert.equal(initial['nodeId'], 'node-a');
+    assert.equal(initial['refreshedAt'], null);
+    assert.deepEqual(initial['discovered'], []);
+    assert.deepEqual(
+      (initial['configured'] as Record<string, unknown>[]).map((entry) => ({
+        peerId: entry['peerId'],
+        mode: entry['mode'],
+      })),
+      [{ peerId: 'node-b', mode: 'pull' }],
+    );
+
+    const refreshed = resultsOf(
+      await call(nodeA.base, 'POST', '/cluster/replication/peers/refresh'),
+    );
+    assert.equal(refreshed['refreshedAt'], BASE_MS);
+    const discovered = refreshed['discovered'] as Record<string, unknown>[];
+    assert.equal(discovered.length, 1);
+    assert.equal(discovered[0]!['peerId'], 'node-c');
+    assert.equal(discovered[0]!['baseUrl'], nodeC.base);
+    assert.deepEqual(discovered[0]!['via'], ['node-b']);
+    assert.equal(discovered[0]!['firstSeenAt'], BASE_MS);
+    assert.equal(discovered[0]!['lastSeenAt'], BASE_MS);
+    const sources = refreshed['sources'] as Record<string, unknown>[];
+    assert.equal(sources.length, 1);
+    assert.equal(sources[0]!['peerId'], 'node-b');
+    assert.equal(sources[0]!['ok'], true);
+    assert.equal(sources[0]!['peers'], 2);
+
+    now = BASE_MS + 1_000;
+    // A stopped seed is reported as a failed source while the previously
+    // discovered listing is retained without advancing its last-seen time.
+    await nodeB.close();
+    const failed = resultsOf(
+      await call(nodeA.base, 'POST', '/cluster/replication/peers/refresh'),
+    );
+    assert.equal(failed['refreshedAt'], now);
+    const failedSources = failed['sources'] as Record<string, unknown>[];
+    assert.equal(failedSources[0]!['ok'], false);
+    assert.match(String(failedSources[0]!['error']), /fetch failed|HTTP/);
+    const retained = failed['discovered'] as Record<string, unknown>[];
+    assert.equal(retained.length, 1);
+    assert.equal(retained[0]!['firstSeenAt'], BASE_MS);
+    assert.equal(retained[0]!['lastSeenAt'], BASE_MS);
+  } finally {
+    await nodeA.close();
+    await nodeB.close();
+    await nodeC.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -1200,7 +1200,11 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     );
     assert.match(
       (await page.locator('#replication-sync').textContent()) ?? '',
-      /Sync node-a: node-b healthy \(pulled 0, pushed 0, conflicts 0\); interval manual\./,
+      /Sync node-a: node-b healthy \(pulled 0, pushed 0, conflicts 0, cursor none\); interval manual\./,
+    );
+    assert.match(
+      (await page.locator('#replication-peers').textContent()) ?? '',
+      /Peer directory: 1 configured, discovered none; refreshed never\./,
     );
     assert.equal(await page.locator('#replication-sync-now').isVisible(), true);
 
@@ -1212,7 +1216,7 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     );
     assert.match(
       (await page.locator('#replication-sync').textContent()) ?? '',
-      /Sync node-a: node-b healthy \(pulled 1, pushed 0, conflicts 0\); interval manual\./,
+      /Sync node-a: node-b healthy \(pulled 1, pushed 0, conflicts 0, cursor 1\); interval manual\./,
     );
     const rowText = (await page.locator('#replication-records-body tr').textContent()) ?? '';
     assert.match(rowText, /bucketremote-objlive/);

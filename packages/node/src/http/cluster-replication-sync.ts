@@ -27,9 +27,13 @@ import { isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError } from '../errors.ts';
 import { CLUSTER_CLOCK_NODE_ID_PATTERN } from './cluster-clock.ts';
 import {
+  CLUSTER_REPLICATION_EPOCH_PATTERN,
   MAX_CLUSTER_REPLICATION_CAPACITY,
+  MAX_CLUSTER_REPLICATION_LIST_LIMIT,
   MAX_CLUSTER_REPLICATION_MERGE_RECORDS,
+  parseClusterReplicationChangeRecord,
   parseClusterReplicationRecord,
+  type ClusterReplicationChangeRecord,
   type ClusterReplicationLedger,
   type ClusterReplicationRecord,
 } from './cluster-replication.ts';
@@ -118,6 +122,9 @@ export const MAX_CLUSTER_REPLICATION_SYNC_TIMEOUT_MS = 60_000;
 /** Closed set of query parameters accepted by the manual tick route. */
 export const CLUSTER_REPLICATION_SYNC_TICK_QUERY_KEYS: ReadonlySet<string> = new Set(['force']);
 
+/** Largest number of change pages one pull may consume from a single peer. */
+export const MAX_CLUSTER_REPLICATION_SYNC_PULL_PAGES = 64;
+
 /** One peer configured for background synchronization. */
 export interface ClusterReplicationSyncPeer {
   /** Node identifier expected in the peer's export. */
@@ -191,6 +198,8 @@ export interface ClusterReplicationSyncPeerStatus {
   readonly pushed: number;
   /** Conflict records reported in both directions. */
   readonly conflicts: number;
+  /** Cursor the last incremental pull reached on the peer, or `null` before the first pull. */
+  readonly pullCursor: number | null;
 }
 
 /** Outcome of one synchronization direction with one peer. */
@@ -250,6 +259,9 @@ interface PeerRuntimeState {
   pulled: number;
   pushed: number;
   conflicts: number;
+  pullCursor: number | null;
+  pullEpoch: string | null;
+  legacyPull: boolean;
 }
 
 function isNonNegativeInteger(value: unknown): value is number {
@@ -493,6 +505,68 @@ function parseMergeResponse(raw: unknown): { applied: number; conflicts: number 
   return { applied, conflicts: conflicts.length };
 }
 
+interface ParsedChangesPage {
+  readonly nodeId: string;
+  readonly epoch: string;
+  readonly cursor: number;
+  readonly nextSince: number;
+  readonly hasMore: boolean;
+  readonly records: readonly ClusterReplicationChangeRecord[];
+}
+
+function parseChangesResponse(
+  raw: unknown,
+  expectedPeerId: string,
+  since: number,
+): ParsedChangesPage {
+  const invalid: () => never = () => {
+    throw new Error('remote cluster replication changes response is invalid');
+  };
+  if (!isPlainObject(raw)) invalid();
+  const results = raw['results'];
+  if (!isPlainObject(results)) invalid();
+  const nodeId = results['nodeId'];
+  if (typeof nodeId !== 'string' || !CLUSTER_CLOCK_NODE_ID_PATTERN.test(nodeId)) invalid();
+  if (nodeId !== expectedPeerId) {
+    throw new Error(`remote node id ${nodeId} does not match peer ${expectedPeerId}`);
+  }
+  const epoch = results['epoch'];
+  if (typeof epoch !== 'string' || !CLUSTER_REPLICATION_EPOCH_PATTERN.test(epoch)) invalid();
+  if (results['since'] !== since) invalid();
+  const cursor = results['cursor'];
+  if (!isNonNegativeInteger(cursor)) invalid();
+  const nextSince = results['nextSince'];
+  if (!isNonNegativeInteger(nextSince)) invalid();
+  const hasMore = results['hasMore'];
+  if (typeof hasMore !== 'boolean') invalid();
+  const total = results['total'];
+  if (!isNonNegativeInteger(total)) invalid();
+  const rawRecords = results['records'];
+  if (!Array.isArray(rawRecords) || rawRecords.length > MAX_CLUSTER_REPLICATION_LIST_LIMIT) {
+    invalid();
+  }
+  const records = rawRecords.map((item) => parseClusterReplicationChangeRecord(item));
+  if (nextSince < since || nextSince > cursor) invalid();
+  for (const record of records) {
+    if (record.revision <= since || record.revision > cursor) invalid();
+  }
+  if (hasMore) {
+    if (records.length === 0) invalid();
+    const last = records[records.length - 1]!;
+    if (nextSince <= since || nextSince !== last.revision) invalid();
+  } else if (nextSince !== cursor) {
+    invalid();
+  }
+  return Object.freeze({
+    nodeId,
+    epoch,
+    cursor,
+    nextSince,
+    hasMore,
+    records: Object.freeze(records),
+  });
+}
+
 function parseExportResponse(
   raw: unknown,
   expectedPeerId: string,
@@ -568,6 +642,9 @@ export class ClusterReplicationSync {
         pulled: 0,
         pushed: 0,
         conflicts: 0,
+        pullCursor: null,
+        pullEpoch: null,
+        legacyPull: false,
       });
     }
     this.#load();
@@ -638,7 +715,7 @@ export class ClusterReplicationSync {
         );
         continue;
       }
-      const result = await this.#syncPeer(peer, this.#ledger.export());
+      const result = await this.#syncPeer(peer, this.#ledger.export(), state);
       results.push(result);
       this.#recordOutcome(state, result, now);
       this.#persist();
@@ -654,6 +731,7 @@ export class ClusterReplicationSync {
   async #syncPeer(
     peer: ClusterReplicationSyncPeer,
     local: { readonly nodeId: string; readonly records: readonly ClusterReplicationRecord[] },
+    state: PeerRuntimeState,
   ): Promise<ClusterReplicationSyncPeerResult> {
     let push: ClusterReplicationSyncDirectionResult | null = null;
     let pull: ClusterReplicationSyncDirectionResult | null = null;
@@ -661,7 +739,7 @@ export class ClusterReplicationSync {
       push = await this.#push(peer, local);
     }
     if (peer.mode === 'pull' || peer.mode === 'both') {
-      pull = await this.#pull(peer);
+      pull = await this.#pull(peer, state);
     }
     const errors: string[] = [];
     if (push !== null && !push.ok) errors.push(push.error!);
@@ -722,7 +800,93 @@ export class ClusterReplicationSync {
     }
   }
 
-  async #pull(peer: ClusterReplicationSyncPeer): Promise<ClusterReplicationSyncDirectionResult> {
+  async #pull(
+    peer: ClusterReplicationSyncPeer,
+    state: PeerRuntimeState,
+  ): Promise<ClusterReplicationSyncDirectionResult> {
+    if (state.legacyPull) return this.#pullExport(peer);
+    let applied = 0;
+    let conflicts = 0;
+    let records = 0;
+    let pages = 0;
+    let restarted = false;
+    let expectedEpoch = state.pullEpoch;
+    let since = state.pullCursor ?? 0;
+    try {
+      for (;;) {
+        if (pages >= MAX_CLUSTER_REPLICATION_SYNC_PULL_PAGES) {
+          throw new Error('remote cluster replication changes response exceeded the page limit');
+        }
+        const response = await this.#fetch(
+          `${peer.baseUrl}/cluster/replication/changes?since=${since}&limit=${MAX_CLUSTER_REPLICATION_LIST_LIMIT}`,
+          {
+            headers: { accept: 'application/json', ...peer.headers },
+            signal: AbortSignal.timeout(this.#timeoutMs),
+          },
+        );
+        if (response.status === 404) {
+          if (pages > 0) throw new Error('HTTP 404');
+          state.legacyPull = true;
+          state.pullCursor = null;
+          state.pullEpoch = null;
+          return this.#pullExport(peer);
+        }
+        if (response.status === 400) {
+          if (restarted) throw new Error('HTTP 400');
+          restarted = true;
+          expectedEpoch = null;
+          since = 0;
+          continue;
+        }
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const page = parseChangesResponse(await response.json(), peer.peerId, since);
+        if (expectedEpoch !== null && page.epoch !== expectedEpoch) {
+          if (restarted) {
+            throw new Error('remote cluster replication epoch changed repeatedly');
+          }
+          restarted = true;
+          expectedEpoch = null;
+          since = 0;
+          continue;
+        }
+        const baseRecords = page.records.map(
+          (record): ClusterReplicationRecord => ({
+            target: record.target,
+            key: record.key,
+            sha256: record.sha256,
+            size: record.size,
+            deleted: record.deleted,
+            origin: record.origin,
+            stamp: record.stamp,
+            floor: record.floor,
+          }),
+        );
+        const merged = this.#ledger.merge({ peerId: peer.peerId, records: baseRecords });
+        applied += merged.applied;
+        conflicts += merged.conflicts.length;
+        records += baseRecords.length;
+        expectedEpoch = page.epoch;
+        state.pullEpoch = page.epoch;
+        state.pullCursor = page.nextSince;
+        pages += 1;
+        if (!page.hasMore) break;
+        since = page.nextSince;
+      }
+      return Object.freeze({ ok: true, applied, conflicts, records, error: null });
+    } catch (failure) {
+      return Object.freeze({
+        ok: false,
+        applied,
+        conflicts,
+        records,
+        error: describeFailure(failure),
+      });
+    }
+  }
+
+  async #pullExport(
+    peer: ClusterReplicationSyncPeer,
+  ): Promise<ClusterReplicationSyncDirectionResult> {
     try {
       const response = await this.#fetch(`${peer.baseUrl}/cluster/replication/export`, {
         headers: { accept: 'application/json', ...peer.headers },
@@ -788,6 +952,7 @@ export class ClusterReplicationSync {
       pulled: state.pulled,
       pushed: state.pushed,
       conflicts: state.conflicts,
+      pullCursor: state.pullCursor,
     });
   }
 
@@ -823,6 +988,16 @@ export class ClusterReplicationSync {
       if (isNonNegativeInteger(raw['pulled'])) state.pulled = raw['pulled'];
       if (isNonNegativeInteger(raw['pushed'])) state.pushed = raw['pushed'];
       if (isNonNegativeInteger(raw['conflicts'])) state.conflicts = raw['conflicts'];
+      const pullCursor = raw['pullCursor'];
+      const pullEpoch = raw['pullEpoch'];
+      const validCursor = pullCursor === null || isNonNegativeInteger(pullCursor);
+      const validEpoch =
+        pullEpoch === null ||
+        (typeof pullEpoch === 'string' && CLUSTER_REPLICATION_EPOCH_PATTERN.test(pullEpoch));
+      if (validCursor && validEpoch && (pullCursor === null) === (pullEpoch === null)) {
+        state.pullCursor = pullCursor as number | null;
+        state.pullEpoch = pullEpoch as string | null;
+      }
     }
   }
 
@@ -844,6 +1019,8 @@ export class ClusterReplicationSync {
           pulled: number;
           pushed: number;
           conflicts: number;
+          pullCursor: number | null;
+          pullEpoch: string | null;
         }
       > = {};
       for (const [peerId, state] of this.#states) {
@@ -856,6 +1033,8 @@ export class ClusterReplicationSync {
           pulled: state.pulled,
           pushed: state.pushed,
           conflicts: state.conflicts,
+          pullCursor: state.pullCursor,
+          pullEpoch: state.pullEpoch,
         };
       }
       const document = {

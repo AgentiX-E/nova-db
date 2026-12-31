@@ -28,6 +28,7 @@
  * missing, damaged or foreign document is ignored and the register starts
  * empty. The ledger is single-writer within one node process.
  */
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { isPlainObject } from '../envelope.ts';
@@ -128,6 +129,18 @@ export const CLUSTER_REPLICATION_CONFLICT_QUERY_KEYS: ReadonlySet<string> = new 
   'key',
   'limit',
 ]);
+
+/** Closed set of query parameters of `GET /cluster/replication/changes`. */
+export const CLUSTER_REPLICATION_CHANGES_QUERY_KEYS: ReadonlySet<string> = new Set([
+  'since',
+  'target',
+  'prefix',
+  'limit',
+]);
+
+/** Pattern of the opaque ledger epoch attached to every change cursor. */
+export const CLUSTER_REPLICATION_EPOCH_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** Closed set of fields accepted by `POST /cluster/replication/conflicts/:id/resolve`. */
 export const CLUSTER_REPLICATION_RESOLVE_BODY_KEYS: ReadonlySet<string> = new Set(['decision']);
@@ -302,6 +315,39 @@ export interface ClusterReplicationListOptions {
 export interface ClusterReplicationListResult {
   readonly records: readonly ClusterReplicationRecord[];
   readonly total: number;
+}
+
+/** One changed register entry stamped with its ledger revision. */
+export interface ClusterReplicationChangeRecord extends ClusterReplicationRecord {
+  /** Monotonically increasing revision allocated when the entry last changed. */
+  readonly revision: number;
+}
+
+/** Query of `GET /cluster/replication/changes`. */
+export interface ClusterReplicationChangesOptions {
+  readonly since: number;
+  readonly target: string | null;
+  readonly prefix: string | null;
+  readonly limit: number;
+}
+
+/** One page of the incremental register change feed. */
+export interface ClusterReplicationChangesResult {
+  /** Node that owns the register. */
+  readonly nodeId: string;
+  /** Opaque epoch regenerated whenever the register restarts from empty state. */
+  readonly epoch: string;
+  /** Requested cursor echoed back. */
+  readonly since: number;
+  /** Highest revision currently allocated in the register. */
+  readonly cursor: number;
+  /** Cursor to pass as `since` to continue reading without losing entries. */
+  readonly nextSince: number;
+  /** Whether more matching entries remain after this page. */
+  readonly hasMore: boolean;
+  /** Total retained entries whose revision is above `since`. */
+  readonly total: number;
+  readonly records: readonly ClusterReplicationChangeRecord[];
 }
 
 /** Full register export consumed by a peer's merge. */
@@ -536,14 +582,18 @@ function assertBodyObject(body: unknown, keys: ReadonlySet<string>): Record<stri
   return body;
 }
 
-function parseRecordValue(raw: unknown, where: string): ClusterReplicationRecord {
+function parseRecordValueWithKeys(
+  raw: unknown,
+  where: string,
+  keys: ReadonlySet<string>,
+): ClusterReplicationRecord {
   const invalid: (detail: string) => never = (detail) => {
     throw new NovaError('E_VALIDATION_FAILED', `${where}${detail}`);
   };
   if (!isPlainObject(raw)) invalid(' must be a JSON object');
   const record = raw as Record<string, unknown>;
   for (const entry of Object.keys(record)) {
-    if (!CLUSTER_REPLICATION_RECORD_KEYS.has(entry)) invalid(`.${entry} is not a supported field`);
+    if (!keys.has(entry)) invalid(`.${entry} is not a supported field`);
   }
   const target = record['target'];
   if (typeof target !== 'string' || !CLUSTER_REPLICATION_TARGET_PATTERN.test(target)) {
@@ -605,6 +655,28 @@ function parseRecordValue(raw: unknown, where: string): ClusterReplicationRecord
     stamp: formatClusterClockStamp(stamp),
     floor: formatClusterClockStamp(floor),
   });
+}
+
+const CLUSTER_REPLICATION_CHANGE_RECORD_KEYS: ReadonlySet<string> = new Set([
+  ...CLUSTER_REPLICATION_RECORD_KEYS,
+  'revision',
+]);
+
+function parseRecordValue(raw: unknown, where: string): ClusterReplicationRecord {
+  return parseRecordValueWithKeys(raw, where, CLUSTER_REPLICATION_RECORD_KEYS);
+}
+
+/** Parse one register entry carried by the incremental change feed. */
+export function parseClusterReplicationChangeRecord(raw: unknown): ClusterReplicationChangeRecord {
+  const base = parseRecordValueWithKeys(raw, 'change record', CLUSTER_REPLICATION_CHANGE_RECORD_KEYS);
+  const revision = (raw as Record<string, unknown>)['revision'];
+  if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) {
+    throw new NovaError(
+      'E_VALIDATION_FAILED',
+      'change record.revision must be a positive safe integer',
+    );
+  }
+  return Object.freeze({ ...base, revision });
 }
 
 function parseVersionValue(raw: unknown): ClusterReplicationVersion | null {
@@ -911,6 +983,54 @@ export function parseClusterReplicationListQuery(url: URL): ClusterReplicationLi
   return Object.freeze({ target, prefix, limit });
 }
 
+/** Parse the query of `GET /cluster/replication/changes`. */
+export function parseClusterReplicationChangesQuery(url: URL): ClusterReplicationChangesOptions {
+  for (const key of url.searchParams.keys()) {
+    if (!CLUSTER_REPLICATION_CHANGES_QUERY_KEYS.has(key)) {
+      throw new NovaError('E_VALIDATION_FAILED', `query parameter ${key} is not supported here`);
+    }
+  }
+  const rawSince = url.searchParams.get('since');
+  let since = 0;
+  if (rawSince !== null) {
+    const numeric = Number(rawSince);
+    if (!/^[0-9]+$/.test(rawSince) || !Number.isSafeInteger(numeric)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'query since must be a non-negative safe integer');
+    }
+    since = numeric;
+  }
+  const rawTarget = url.searchParams.get('target');
+  let target: string | null = null;
+  if (rawTarget !== null) {
+    if (!CLUSTER_REPLICATION_TARGET_PATTERN.test(rawTarget)) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        'query target must be an object namespace identifier',
+      );
+    }
+    target = rawTarget;
+  }
+  const rawPrefix = url.searchParams.get('prefix');
+  let prefix: string | null = null;
+  if (rawPrefix !== null) {
+    if (rawPrefix.length === 0 || rawPrefix.length > CLUSTER_REPLICATION_KEY_MAX_LENGTH) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `query prefix must be 1 to ${CLUSTER_REPLICATION_KEY_MAX_LENGTH} characters`,
+      );
+    }
+    if (UNSAFE_KEY_CHARACTERS.test(rawPrefix)) {
+      throw new NovaError('E_VALIDATION_FAILED', 'query prefix contains a forbidden character');
+    }
+    prefix = rawPrefix;
+  }
+  const limit = parseLimit(
+    url.searchParams.get('limit'),
+    DEFAULT_CLUSTER_REPLICATION_LIST_LIMIT,
+  );
+  return Object.freeze({ since, target, prefix, limit });
+}
+
 /** Parse the query of `GET /cluster/replication/conflicts`. */
 export function parseClusterReplicationConflictQuery(url: URL): ClusterReplicationConflictQuery {
   for (const key of url.searchParams.keys()) {
@@ -979,6 +1099,9 @@ export class ClusterReplicationLedger {
   #conflicts: ClusterReplicationConflict[] = [];
   #resolutions: ClusterReplicationResolution[] = [];
   #nextConflictSeq = 1;
+  #revision = 0;
+  #revisions: Map<string, number> = new Map();
+  #epoch: string = randomUUID();
   #writeSequence = 0;
 
   constructor(options: ClusterReplicationLedgerOptions) {
@@ -1059,6 +1182,42 @@ export class ClusterReplicationLedger {
     });
   }
 
+  /**
+   * Read register entries whose revision is above `since`, sorted by revision
+   * so a caller can resume from the returned `nextSince` without gaps.
+   */
+  changes(options: ClusterReplicationChangesOptions): ClusterReplicationChangesResult {
+    if (options.since > this.#revision) {
+      throw new NovaError(
+        'E_VALIDATION_FAILED',
+        `query since must not exceed the current revision ${this.#revision}`,
+      );
+    }
+    const matched: ClusterReplicationChangeRecord[] = [];
+    for (const [id, record] of this.#records) {
+      const revision = this.#revisions.get(id) as number;
+      if (revision <= options.since) continue;
+      if (options.target !== null && record.target !== options.target) continue;
+      if (options.prefix !== null && !record.key.startsWith(options.prefix)) continue;
+      matched.push(Object.freeze({ ...record, revision }));
+    }
+    matched.sort((left, right) => left.revision - right.revision);
+    const page = matched.slice(0, options.limit);
+    const hasMore = matched.length > page.length;
+    const cursor = this.#revision;
+    const nextSince = hasMore ? page[page.length - 1]!.revision : cursor;
+    return Object.freeze({
+      nodeId: this.#nodeId,
+      epoch: this.#epoch,
+      since: options.since,
+      cursor,
+      nextSince,
+      hasMore,
+      total: matched.length,
+      records: Object.freeze(page),
+    });
+  }
+
   /** Export every retained register entry for a peer to merge. */
   export(): ClusterReplicationExportResult {
     const records = [...this.#records.values()].sort(compareRecordIdentity);
@@ -1101,6 +1260,8 @@ export class ClusterReplicationLedger {
       throw new NovaError('E_NOT_FOUND', `cluster replication conflict ${id} is not registered`);
     }
     let nextRecords = this.#records;
+    let nextRevision = this.#revision;
+    let nextRevisions = this.#revisions;
     let record = nextRecords.get(recordKey(conflict.target, conflict.key)) ?? null;
     if (decision === 'loser') {
       this.#advanceClockPast(record === null ? conflict.winner.stamp : record.stamp);
@@ -1116,9 +1277,14 @@ export class ClusterReplicationLedger {
         stamp: formatClusterClockStamp(stamp),
         floor: formatClusterClockStamp(floor),
       });
+      const id = recordKey(conflict.target, conflict.key);
       nextRecords = new Map(nextRecords);
-      nextRecords.set(recordKey(conflict.target, conflict.key), record);
+      nextRecords.set(id, record);
       nextRecords = this.#boundRecords(nextRecords);
+      nextRevision += 1;
+      const revisions = new Map(this.#revisions);
+      revisions.set(id, nextRevision);
+      nextRevisions = this.#boundRevisions(nextRecords, revisions);
     }
     const resolvedAt = new Date(this.#requireNowMs()).toISOString();
     const resolution: ClusterReplicationResolution = Object.freeze({
@@ -1135,10 +1301,19 @@ export class ClusterReplicationLedger {
     });
     const nextConflicts = this.#conflicts.filter((candidate) => candidate.id !== id);
     const nextResolutions = [...this.#resolutions, resolution].slice(-this.#conflictCapacity);
-    this.#persist(nextRecords, nextConflicts, nextResolutions, this.#nextConflictSeq);
+    this.#persist(
+      nextRecords,
+      nextConflicts,
+      nextResolutions,
+      this.#nextConflictSeq,
+      nextRevision,
+      nextRevisions,
+    );
     this.#records = nextRecords;
     this.#conflicts = nextConflicts;
     this.#resolutions = nextResolutions;
+    this.#revision = nextRevision;
+    this.#revisions = nextRevisions;
     return Object.freeze({
       resolution,
       record,
@@ -1179,6 +1354,16 @@ export class ClusterReplicationLedger {
     return new Map(kept.map((record) => [recordKey(record.target, record.key), record]));
   }
 
+  #boundRevisions(
+    records: Map<string, ClusterReplicationRecord>,
+    revisions: Map<string, number>,
+  ): Map<string, number> {
+    if (revisions.size === records.size) return revisions;
+    const bounded = new Map<string, number>();
+    for (const id of records.keys()) bounded.set(id, revisions.get(id) as number);
+    return bounded;
+  }
+
   #boundConflicts(
     conflicts: ClusterReplicationConflict[],
   ): ClusterReplicationConflict[] {
@@ -1192,15 +1377,21 @@ export class ClusterReplicationLedger {
   ): IngestOutcome {
     let applied = 0;
     const nextRecords = new Map(this.#records);
+    const nextRevisions = new Map(this.#revisions);
     const nextConflicts = this.#conflicts.slice();
     const signatures = new Set(nextConflicts.map(storedConflictSignature));
     const created: ClusterReplicationConflict[] = [];
     let nextSeq = this.#nextConflictSeq;
+    let nextRevision = this.#revision;
     for (const record of incoming) {
       const id = recordKey(record.target, record.key);
       const existing = nextRecords.get(id) ?? null;
       const resolution = resolveRecord(existing, record);
-      if (resolution.applied) applied += 1;
+      if (resolution.applied) {
+        applied += 1;
+        nextRevision += 1;
+        nextRevisions.set(id, nextRevision);
+      }
       nextRecords.set(id, resolution.winner);
       if (resolution.conflict !== null) {
         const signature = conflictSignature(record.target, record.key, resolution.conflict);
@@ -1223,6 +1414,7 @@ export class ClusterReplicationLedger {
     }
     const finalRecords = this.#boundRecords(nextRecords);
     const finalConflicts = this.#boundConflicts(nextConflicts);
+    const finalRevisions = this.#boundRevisions(finalRecords, nextRevisions);
     if (applied > 0 || created.length > 0) {
       if (observe !== null) {
         const top = highestStamp(observe);
@@ -1230,10 +1422,19 @@ export class ClusterReplicationLedger {
           this.#clock.observe(top);
         }
       }
-      this.#persist(finalRecords, finalConflicts, this.#resolutions, nextSeq);
+      this.#persist(
+        finalRecords,
+        finalConflicts,
+        this.#resolutions,
+        nextSeq,
+        nextRevision,
+        finalRevisions,
+      );
       this.#records = finalRecords;
       this.#conflicts = finalConflicts;
       this.#nextConflictSeq = nextSeq;
+      this.#revision = nextRevision;
+      this.#revisions = finalRevisions;
     }
     return {
       applied,
@@ -1270,19 +1471,80 @@ export class ClusterReplicationLedger {
       ) {
         return;
       }
+      const rawEpoch = raw['epoch'];
+      let epoch: string = this.#epoch;
+      if (rawEpoch !== undefined) {
+        if (typeof rawEpoch !== 'string' || !CLUSTER_REPLICATION_EPOCH_PATTERN.test(rawEpoch)) {
+          return;
+        }
+        epoch = rawEpoch;
+      }
+      const rawRevision = raw['revision'];
+      const legacyRevisions = rawRevision === undefined;
+      let cursor = 0;
+      if (!legacyRevisions) {
+        if (
+          typeof rawRevision !== 'number' ||
+          !Number.isSafeInteger(rawRevision) ||
+          rawRevision < 0
+        ) {
+          return;
+        }
+        cursor = rawRevision;
+      }
       const rawRecords = raw['records'];
       if (!Array.isArray(rawRecords) || rawRecords.length > this.#capacity) return;
-      const records = new Map<string, ClusterReplicationRecord>();
+      const staged: { record: ClusterReplicationRecord; revision: number | null }[] = [];
+      const stagedIds = new Set<string>();
       for (const item of rawRecords) {
         let record: ClusterReplicationRecord;
+        let revision: number | null = null;
         try {
-          record = parseRecordValue(item, 'record');
+          if (legacyRevisions) {
+            record = parseRecordValue(item, 'record');
+          } else {
+            const parsed = parseClusterReplicationChangeRecord(item);
+            revision = parsed.revision;
+            record = Object.freeze({
+              target: parsed.target,
+              key: parsed.key,
+              sha256: parsed.sha256,
+              size: parsed.size,
+              deleted: parsed.deleted,
+              origin: parsed.origin,
+              stamp: parsed.stamp,
+              floor: parsed.floor,
+            });
+          }
         } catch {
           return;
         }
+        if (revision !== null && (revision < 1 || revision > cursor)) return;
         const id = recordKey(record.target, record.key);
-        if (records.has(id)) return;
-        records.set(id, record);
+        if (stagedIds.has(id)) return;
+        stagedIds.add(id);
+        staged.push({ record, revision });
+      }
+      staged.sort((left, right) => compareRecordIdentity(left.record, right.record));
+      const records = new Map<string, ClusterReplicationRecord>();
+      const revisions = new Map<string, number>();
+      if (legacyRevisions) {
+        for (const [index, entry] of staged.entries()) {
+          const id = recordKey(entry.record.target, entry.record.key);
+          records.set(id, entry.record);
+          revisions.set(id, index + 1);
+        }
+        cursor = staged.length;
+      } else {
+        const used = new Set<number>();
+        for (const entry of staged) {
+          const revision = entry.revision as number;
+          if (used.has(revision)) return;
+          used.add(revision);
+          const id = recordKey(entry.record.target, entry.record.key);
+          records.set(id, entry.record);
+          revisions.set(id, revision);
+        }
       }
       const rawConflicts = raw['conflicts'];
       if (!Array.isArray(rawConflicts) || rawConflicts.length > this.#conflictCapacity) return;
@@ -1322,10 +1584,10 @@ export class ClusterReplicationLedger {
           return Number(left.id.slice(1)) - Number(right.id.slice(1));
         });
       }
-      const sortedRecords = [...records.values()].sort(compareRecordIdentity);
-      const next = new Map<string, ClusterReplicationRecord>();
-      for (const record of sortedRecords) next.set(recordKey(record.target, record.key), record);
-      this.#records = next;
+      this.#records = records;
+      this.#revisions = revisions;
+      this.#revision = cursor;
+      this.#epoch = epoch;
       this.#conflicts = conflicts;
       this.#resolutions = resolutions;
       this.#nextConflictSeq = nextConflictSeq;
@@ -1339,6 +1601,8 @@ export class ClusterReplicationLedger {
     conflicts: readonly ClusterReplicationConflict[],
     resolutions: readonly ClusterReplicationResolution[],
     nextConflictSeq: number,
+    revision: number,
+    revisions: ReadonlyMap<string, number>,
   ): void {
     const file = this.#stateFile;
     if (file === null) return;
@@ -1349,6 +1613,8 @@ export class ClusterReplicationLedger {
       const document = {
         schema: CLUSTER_REPLICATION_SCHEMA,
         nodeId: this.#nodeId,
+        epoch: this.#epoch,
+        revision,
         nextConflictSeq,
         records: [...records.values()].sort(compareRecordIdentity).map((record) => ({
           target: record.target,
@@ -1359,6 +1625,7 @@ export class ClusterReplicationLedger {
           origin: record.origin,
           stamp: record.stamp,
           floor: record.floor,
+          revision: revisions.get(recordKey(record.target, record.key)) as number,
         })),
         conflicts: conflicts.map((conflict) => ({
           id: conflict.id,

@@ -129,6 +129,42 @@ function exportEnvelope(
   return jsonResponse({ status: 200, results: { nodeId, records } });
 }
 
+function changesEnvelope(
+  records: readonly Record<string, unknown>[],
+  options: {
+    readonly nodeId?: string;
+    readonly epoch?: string;
+    readonly revisionBase?: number;
+  } = {},
+): Response {
+  const nodeId = options.nodeId ?? 'node-b';
+  const epoch = options.epoch ?? '00000000-0000-4000-8000-000000000001';
+  const base = options.revisionBase ?? 0;
+  const changed = records.map((record, index) => ({ ...record, revision: base + index + 1 }));
+  const cursor = base + changed.length;
+  return jsonResponse({
+    status: 200,
+    results: {
+      nodeId,
+      epoch,
+      since: 0,
+      cursor,
+      nextSince: cursor,
+      hasMore: false,
+      total: changed.length,
+      records: changed,
+    },
+  });
+}
+
+function idleFetch(records: readonly Record<string, unknown>[] = []): typeof fetch {
+  return scriptedFetch((url) => {
+    if (url.includes('/cluster/replication/changes')) return changesEnvelope(records);
+    if (url.endsWith('/export')) return exportEnvelope(records);
+    return mergeEnvelope(0);
+  });
+}
+
 function mergeEnvelope(applied: number, conflicts: readonly string[] = []): Response {
   return jsonResponse({
     status: 200,
@@ -838,6 +874,7 @@ test('cluster replication sync validates remote responses, backs off and recover
         failCount += 1;
         return modeFail(failCount);
       }
+      if (url.includes('/cluster/replication/changes')) return changesEnvelope([remoteRecord()]);
       if (url.endsWith('/export')) return exportEnvelope([remoteRecord()]);
       return mergeEnvelope(1, ['c1']);
     }),
@@ -933,6 +970,7 @@ test('cluster replication sync validates remote responses, backs off and recover
     const invalidSync = makeSync(invalidLedger, {
       peers: [{ peerId: 'node-b', baseUrl: 'http://peer.test', mode: 'both' }],
       fetch: scriptedFetch((url, init) => {
+        if (url.includes('/cluster/replication/changes')) return changesEnvelope([]);
         if (url.endsWith('/export')) return exportEnvelope([]);
         return invalid.handler(url, init);
       }),
@@ -987,7 +1025,11 @@ test('cluster replication sync validates remote responses, backs off and recover
   for (const invalid of invalidExportCases) {
     const invalidSync = makeSync(makeLedger('node-a'), {
       peers: [{ peerId: 'node-b', baseUrl: 'http://peer.test', mode: 'pull' }],
-      fetch: scriptedFetch(() => jsonResponse(invalid.body)),
+      fetch: scriptedFetch((url) =>
+        url.includes('/cluster/replication/changes')
+          ? new Response('not found', { status: 404 })
+          : jsonResponse(invalid.body),
+      ),
     });
     try {
       const round = await invalidSync.syncOnce();
@@ -1000,8 +1042,10 @@ test('cluster replication sync validates remote responses, backs off and recover
 
   const badRecordSync = makeSync(makeLedger('node-a'), {
     peers: [{ peerId: 'node-b', baseUrl: 'http://peer.test', mode: 'pull' }],
-    fetch: scriptedFetch(() =>
-      exportEnvelope([remoteRecord({ sha256: 'not-a-digest' })]),
+    fetch: scriptedFetch((url) =>
+      url.includes('/cluster/replication/changes')
+        ? new Response('not found', { status: 404 })
+        : exportEnvelope([remoteRecord({ sha256: 'not-a-digest' })]),
     ),
   });
   try {
@@ -1080,6 +1124,7 @@ test('cluster replication sync persists health, tolerates damaged documents and 
   let failFetch = true;
   const fetchImpl = scriptedFetch((url) => {
     if (failFetch) return new Response('down', { status: 503 });
+    if (url.includes('/cluster/replication/changes')) return changesEnvelope([remoteRecord()]);
     if (url.endsWith('/export')) return exportEnvelope([remoteRecord()]);
     return mergeEnvelope(0);
   });
@@ -1193,7 +1238,7 @@ test('cluster replication sync persists health, tolerates damaged documents and 
     const damaged = makeSync(makeLedger('node-a'), {
       stateFile: file,
       now,
-      fetch: scriptedFetch(() => exportEnvelope([])),
+      fetch: idleFetch(),
     });
     try {
       const status = damaged.status();
@@ -1223,7 +1268,7 @@ test('cluster replication sync persists health, tolerates damaged documents and 
   const directorySync = makeSync(makeLedger('node-a'), {
     stateFile: directoryTarget,
     now,
-    fetch: scriptedFetch(() => exportEnvelope([])),
+    fetch: idleFetch(),
   });
   try {
     const round = await directorySync.syncOnce();
@@ -1240,7 +1285,7 @@ test('cluster replication sync persists health, tolerates damaged documents and 
   const blockedSync = makeSync(makeLedger('node-a'), {
     stateFile: blockedFile,
     now,
-    fetch: scriptedFetch(() => exportEnvelope([])),
+    fetch: idleFetch(),
   });
   try {
     const round = await blockedSync.syncOnce();
@@ -1254,7 +1299,7 @@ test('cluster replication sync persists health, tolerates damaged documents and 
   const memorySync = makeSync(makeLedger('node-a'), {
     stateFile: null,
     now,
-    fetch: scriptedFetch(() => exportEnvelope([])),
+    fetch: idleFetch(),
   });
   try {
     const round = await memorySync.syncOnce();
@@ -1273,9 +1318,9 @@ test('cluster replication sync schedules background rounds and stops cleanly', a
   const background = makeSync(ledger, {
     intervalMs: 100,
     stateFile: null,
-    fetch: scriptedFetch(() => {
+    fetch: scriptedFetch((url) => {
       calls += 1;
-      return exportEnvelope([]);
+      return url.includes('/cluster/replication/changes') ? changesEnvelope([]) : mergeEnvelope(0);
     }),
   });
   try {
@@ -1326,7 +1371,7 @@ test('cluster replication sync schedules background rounds and stops cleanly', a
   const disposedImmediately = makeSync(makeLedger('node-a'), {
     intervalMs: 1000,
     stateFile: null,
-    fetch: scriptedFetch(() => exportEnvelope([])),
+    fetch: idleFetch(),
   });
   disposedImmediately.dispose();
   await new Promise((resolve) => setTimeout(resolve, 20));
