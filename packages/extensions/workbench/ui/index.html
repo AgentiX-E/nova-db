@@ -33,7 +33,7 @@
         <ul id="overview-cards" class="overview-grid" aria-label="System metrics summary"></ul>
         <div class="overview-history" aria-labelledby="overview-history-heading">
           <h3 id="overview-history-heading">Overview history</h3>
-          <p class="lede">Timestamped samples of this node, recorded when the overview is read or by the background sampler. Deltas show how fast requests, queries and rows grow between samples; aggregation folds nearby samples into fixed buckets.</p>
+          <p class="lede">Timestamped samples of this node, recorded when the overview is read or by the background sampler. Deltas show how fast requests, queries and rows grow between samples; aggregation folds nearby samples into fixed buckets. Switch Scope to Cluster to merge retained samples from configured replication peers.</p>
           <div class="overview-controls">
             <label for="overview-history-range">Time range</label>
             <select id="overview-history-range">
@@ -59,6 +59,11 @@
               <option value="p50">50th percentile</option>
               <option value="p95">95th percentile</option>
               <option value="p99">99th percentile</option>
+            </select>
+            <label for="overview-history-scope">Scope</label>
+            <select id="overview-history-scope">
+              <option value="local">This node</option>
+              <option value="cluster">Cluster (local + peers)</option>
             </select>
             <label for="overview-history-limit">Points</label>
             <input id="overview-history-limit" name="historyLimit" type="number" min="1" max="500" step="1" value="60">
@@ -87,6 +92,24 @@
               </thead>
               <tbody id="overview-history-rows"></tbody>
             </table>
+          </div>
+          <div id="overview-history-cluster-panel" class="overview-history-cluster" aria-labelledby="overview-history-cluster-heading" hidden>
+            <h4 id="overview-history-cluster-heading">Cluster history nodes</h4>
+            <div class="table-scroll" tabindex="0">
+              <table>
+                <caption>Nodes contributing to the cluster overview history</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Node</th>
+                    <th scope="col">Scope</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Points</th>
+                    <th scope="col">Error</th>
+                  </tr>
+                </thead>
+                <tbody id="overview-history-cluster-rows"></tbody>
+              </table>
+            </div>
           </div>
           <div class="overview-history-views" aria-labelledby="overview-history-views-heading">
             <h4 id="overview-history-views-heading">Saved views</h4>

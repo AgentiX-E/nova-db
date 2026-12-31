@@ -7,11 +7,13 @@ import type { WorkbenchConfig } from '@agentix-e/novadb-specs';
 import {
   createWorkbenchGateway,
   parseWorkbenchOverview,
+  summarizeWorkbenchClusterHistory,
   summarizeWorkbenchClusterOverview,
   summarizeWorkbenchOverview,
   summarizeWorkbenchOverviewHistory,
   workbenchOverviewHistoryPercentile,
   WORKBENCH_OVERVIEW_HISTORY_PERCENTILES,
+  type WorkbenchClusterHistory,
   type WorkbenchClusterOverview,
   type WorkbenchGatewayHost,
   type WorkbenchHttpReply,
@@ -162,6 +164,9 @@ async function routeReply(
   options: {
     readonly overview?: () => WorkbenchOverviewMetrics;
     readonly clusterOverview?: () => Promise<WorkbenchClusterOverview> | WorkbenchClusterOverview;
+    readonly clusterHistory?: (
+      query: WorkbenchOverviewHistoryQuery,
+    ) => Promise<WorkbenchClusterHistory> | WorkbenchClusterHistory;
     readonly overviewHistory?: (query: WorkbenchOverviewHistoryQuery) => WorkbenchOverviewHistory;
   },
   pattern: string,
@@ -174,6 +179,7 @@ async function routeReply(
       dataDir,
       ...(options.overview === undefined ? {} : { overview: options.overview }),
       ...(options.clusterOverview === undefined ? {} : { clusterOverview: options.clusterOverview }),
+      ...(options.clusterHistory === undefined ? {} : { clusterHistory: options.clusterHistory }),
       ...(options.overviewHistory === undefined ? {} : { overviewHistory: options.overviewHistory }),
     });
     const routes: {
@@ -198,6 +204,80 @@ async function routeReply(
     rmSync(dataDir, { recursive: true, force: true });
   }
 }
+
+test('Workbench cluster overview history route validates query bounds and awaits the source', async () => {
+  const absent = await routeReply(
+    {},
+    '/workbench/overview/history/cluster',
+    '/workbench/overview/history/cluster',
+  );
+  assert.equal(absent.reply.status, 200);
+  assert.deepEqual(absent.reply, { status: 200, results: null, applied: 7 });
+
+  const summaries = [sample(1000, 1, 0, 0), sample(2000, 3, 2, 5), sample(3000, 3, 3, 5)];
+  const queries: WorkbenchOverviewHistoryQuery[] = [];
+  const clusterHistory = (
+    query: WorkbenchOverviewHistoryQuery,
+  ): Promise<WorkbenchClusterHistory> => {
+    queries.push(query);
+    const local = summarizeWorkbenchOverviewHistory({
+      samples: summaries,
+      total: summaries.length,
+      dropped: 0,
+    });
+    return Promise.resolve(
+      summarizeWorkbenchClusterHistory({
+        nodeId: 'node-a',
+        local,
+        peers: [
+          Object.freeze({
+            peerId: 'node-b',
+            ok: false,
+            history: null,
+            error: 'HTTP 503',
+            latencyMs: 2,
+          }),
+        ],
+        query,
+      }),
+    );
+  };
+  const replied = await routeReply(
+    { clusterHistory },
+    '/workbench/overview/history/cluster',
+    '/workbench/overview/history/cluster?limit=5&step=1000&aggregate=p95&since=1000&until=3000',
+  );
+  assert.equal(replied.reply.status, 200);
+  assert.deepEqual(queries[0], {
+    limit: 5,
+    since: 1000,
+    until: 3000,
+    step: 1000,
+    aggregate: 'p95',
+  });
+  const results = (replied.reply as { results: WorkbenchClusterHistory }).results;
+  assert.equal(results.scope, 'cluster');
+  assert.equal(results.nodeId, 'node-a');
+  assert.equal(results.nodes.length, 2);
+  assert.equal(results.summary.reachable, 1);
+  assert.equal(results.summary.failed, 1);
+  assert.equal(results.query.aggregate, 'p95');
+
+  for (const [url, code] of [
+    ['/workbench/overview/history/cluster?limit=0', 'E_VIEW_BAD_INPUT'],
+    ['/workbench/overview/history/cluster?aggregate=median', 'E_VIEW_BAD_INPUT'],
+    ['/workbench/overview/history/cluster?since=2000&until=1000', 'E_VIEW_BAD_INPUT'],
+    ['/workbench/overview/history/cluster?foo=1', 'E_VALIDATION_FAILED'],
+  ] as const) {
+    await assert.rejects(
+      () => routeReply({ clusterHistory }, '/workbench/overview/history/cluster', url),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, code);
+        return true;
+      },
+    );
+  }
+});
 
 test('Workbench overview route returns null without a metrics source', async () => {
   const { reply, applied } = await routeReply({}, '/workbench/overview');

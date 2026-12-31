@@ -788,3 +788,366 @@ export function summarizeWorkbenchOverviewHistory(
     points: Object.freeze(withOverviewHistoryRates(output)),
   });
 }
+
+/** One configured peer's overview history collected for a cluster series. */
+export interface WorkbenchClusterPeerHistory {
+  readonly peerId: string;
+  readonly ok: boolean;
+  readonly history: WorkbenchOverviewHistory | null;
+  readonly error: string | null;
+  readonly latencyMs: number;
+}
+
+/** Per-node accounting row in a merged cluster overview history. */
+export interface WorkbenchClusterHistoryNode {
+  readonly peerId: string;
+  readonly scope: 'local' | 'peer';
+  readonly ok: boolean;
+  readonly points: number;
+  readonly total: number;
+  readonly dropped: number;
+  readonly error: string | null;
+  readonly latencyMs: number;
+}
+
+/** Aggregate accounting of a merged cluster overview history. */
+export interface WorkbenchClusterHistorySummary {
+  readonly nodes: number;
+  readonly reachable: number;
+  readonly failed: number;
+  /** Points returned after bounds, limit and optional bucketing. */
+  readonly points: number;
+  /** Merged in-bound timeline points before the point limit. */
+  readonly matched: number;
+  /** Retained samples evicted by reachable node rings. */
+  readonly dropped: number;
+  readonly truncated: boolean;
+}
+
+/** Cluster-scoped merged overview history. */
+export interface WorkbenchClusterHistory {
+  readonly scope: 'cluster';
+  readonly nodeId: string | null;
+  readonly nodes: readonly WorkbenchClusterHistoryNode[];
+  readonly summary: WorkbenchClusterHistorySummary;
+  readonly query: WorkbenchOverviewHistory['query'];
+  readonly points: readonly WorkbenchOverviewHistoryPoint[];
+}
+
+function historyGauge(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new TypeError('expected non-negative number');
+  }
+  return value;
+}
+
+function historyNullableEpoch(value: unknown): number | null {
+  if (value === null) return null;
+  return overviewCount(value);
+}
+
+function historyNullableStep(value: unknown): number | null {
+  if (value === null) return null;
+  const step = overviewCount(value);
+  if (
+    step < MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS ||
+    step > MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS
+  ) {
+    throw new TypeError('step out of range');
+  }
+  return step;
+}
+
+/**
+ * Validate and freeze one untrusted history document received from a peer.
+ * Extra fields are ignored so mixed-version peers can add fields; malformed
+ * documents return `null` instead of fabricating a series.
+ */
+export function parseWorkbenchOverviewHistory(value: unknown): WorkbenchOverviewHistory | null {
+  try {
+    const root = overviewRecord(value);
+    const total = overviewCount(root['total']);
+    const dropped = overviewCount(root['dropped']);
+    const matched = overviewCount(root['matched']);
+    if (dropped > total || matched > total) return null;
+    if (typeof root['truncated'] !== 'boolean') return null;
+    const truncated = root['truncated'];
+    const query = overviewRecord(root['query']);
+    const limit = overviewCount(query['limit']);
+    if (limit < 1 || limit > MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT) return null;
+    const since = historyNullableEpoch(query['since']);
+    const until = historyNullableEpoch(query['until']);
+    if (since !== null && until !== null && since > until) return null;
+    const step = historyNullableStep(query['step']);
+    const rawAggregate = query['aggregate'];
+    if (
+      typeof rawAggregate !== 'string' ||
+      !(WORKBENCH_OVERVIEW_HISTORY_AGGREGATES as readonly string[]).includes(rawAggregate)
+    ) {
+      return null;
+    }
+    const aggregate = rawAggregate as WorkbenchOverviewHistoryAggregate;
+    const rawPoints = root['points'];
+    if (!Array.isArray(rawPoints) || rawPoints.length > limit || rawPoints.length > matched) {
+      return null;
+    }
+    const points: WorkbenchOverviewHistoryPoint[] = [];
+    let previousAt = -1;
+    for (const rawPoint of rawPoints) {
+      const point = overviewRecord(rawPoint);
+      const at = overviewCount(point['at']);
+      if (at < previousAt) return null;
+      previousAt = at;
+      const samples = overviewCount(point['samples']);
+      if (samples < 1) return null;
+      const deltas = overviewRecord(point['deltas']);
+      const rates = overviewRecord(point['rates']);
+      points.push(
+        Object.freeze({
+          at,
+          samples,
+          requests: historyGauge(point['requests']),
+          queries: historyGauge(point['queries']),
+          rows: historyGauge(point['rows']),
+          errors: historyGauge(point['errors']),
+          pendingApprovals: historyGauge(point['pendingApprovals']),
+          deltas: Object.freeze({
+            requests: overviewCount(deltas['requests']),
+            queries: overviewCount(deltas['queries']),
+            rows: overviewCount(deltas['rows']),
+          }),
+          rates: Object.freeze({
+            requests: historyGauge(rates['requests']),
+            queries: historyGauge(rates['queries']),
+            rows: historyGauge(rates['rows']),
+          }),
+        }),
+      );
+    }
+    return Object.freeze({
+      total,
+      dropped,
+      matched,
+      truncated,
+      query: Object.freeze({ limit, since, until, step, aggregate }),
+      points: Object.freeze(points),
+    });
+  } catch {
+    return null;
+  }
+}
+
+function collapseHistoryPoints(
+  points: readonly WorkbenchOverviewHistoryPoint[],
+): ClusterTimelinePoint[] {
+  const collapsed: ClusterTimelinePoint[] = [];
+  for (const point of points) {
+    const last = collapsed[collapsed.length - 1];
+    if (last !== undefined && last.at === point.at) {
+      collapsed[collapsed.length - 1] = {
+        at: point.at,
+        samples: last.samples + point.samples,
+        requests: point.requests,
+        queries: point.queries,
+        rows: point.rows,
+        errors: point.errors,
+        pendingApprovals: point.pendingApprovals,
+      };
+    } else {
+      collapsed.push({
+        at: point.at,
+        samples: point.samples,
+        requests: point.requests,
+        queries: point.queries,
+        rows: point.rows,
+        errors: point.errors,
+        pendingApprovals: point.pendingApprovals,
+      });
+    }
+  }
+  return collapsed;
+}
+
+interface ClusterTimelinePoint {
+  readonly at: number;
+  readonly samples: number;
+  readonly requests: number;
+  readonly queries: number;
+  readonly rows: number;
+  readonly errors: number;
+  readonly pendingApprovals: number;
+}
+
+/** Inputs of one cluster overview history merge. */
+export interface WorkbenchClusterHistoryInput {
+  readonly nodeId: string | null;
+  readonly local: WorkbenchOverviewHistory;
+  readonly peers: readonly WorkbenchClusterPeerHistory[];
+  readonly query?: WorkbenchOverviewHistoryQuery;
+}
+
+/**
+ * Merge the local overview history with reachable peers into one fleet series.
+ * Retained points from every reachable node are unioned on their timestamps;
+ * each timestamp carries forward the latest point of every node that has one
+ * at or before it, so gauge sums describe the fleet at that instant. Deltas
+ * are recomputed between returned points with the same clamping rule as the
+ * local projection, and rates follow the same per-second normalization.
+ * Failed peers stay listed as accounting rows and never contribute points.
+ */
+export function summarizeWorkbenchClusterHistory(
+  input: WorkbenchClusterHistoryInput,
+): WorkbenchClusterHistory {
+  const query = input.query ?? {};
+  const limit = query.limit ?? DEFAULT_WORKBENCH_OVERVIEW_HISTORY_LIMIT;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT) {
+    throw new RangeError(
+      `limit must be an integer between 1 and ${MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT}`,
+    );
+  }
+  const since = query.since ?? null;
+  const until = query.until ?? null;
+  if (since !== null && until !== null && since > until) {
+    throw new RangeError('since must not be greater than until');
+  }
+  const step = query.step ?? null;
+  if (
+    step !== null &&
+    (!Number.isSafeInteger(step) ||
+      step < MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS ||
+      step > MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS)
+  ) {
+    throw new RangeError(
+      `step must be an integer between ${MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS} and ${MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS}`,
+    );
+  }
+  const aggregate = query.aggregate ?? 'last';
+  if (!(WORKBENCH_OVERVIEW_HISTORY_AGGREGATES as readonly string[]).includes(aggregate)) {
+    throw new RangeError(
+      `aggregate must be one of ${WORKBENCH_OVERVIEW_HISTORY_AGGREGATES.join(', ')}`,
+    );
+  }
+  const inBounds = (at: number): boolean =>
+    (since === null || at >= since) && (until === null || at <= until);
+  const contributors: WorkbenchOverviewHistory[] = [input.local];
+  const nodes: WorkbenchClusterHistoryNode[] = [];
+  let reachable = 1;
+  let failed = 0;
+  let dropped = input.local.dropped;
+  let sourceTruncated = input.local.truncated;
+  nodes.push(
+    Object.freeze({
+      peerId: input.nodeId ?? 'local',
+      scope: 'local' as const,
+      ok: true,
+      points: input.local.points.filter((point) => inBounds(point.at)).length,
+      total: input.local.total,
+      dropped: input.local.dropped,
+      error: null,
+      latencyMs: 0,
+    }),
+  );
+  for (const peer of input.peers) {
+    const history = peer.ok && peer.history !== null ? peer.history : null;
+    if (history !== null) {
+      reachable += 1;
+      dropped += history.dropped;
+      sourceTruncated = sourceTruncated || history.truncated;
+      contributors.push(history);
+    } else {
+      failed += 1;
+    }
+    nodes.push(
+      Object.freeze({
+        peerId: peer.peerId,
+        scope: 'peer' as const,
+        ok: history !== null,
+        points:
+          history === null
+            ? 0
+            : history.points.filter((point) => inBounds(point.at)).length,
+        total: history === null ? 0 : history.total,
+        dropped: history === null ? 0 : history.dropped,
+        error: peer.error,
+        latencyMs: peer.latencyMs,
+      }),
+    );
+  }
+  const series = contributors.map((history) =>
+    collapseHistoryPoints(history.points.filter((point) => inBounds(point.at))),
+  );
+  const timestamps: number[] = [];
+  for (const points of series) {
+    for (const point of points) timestamps.push(point.at);
+  }
+  timestamps.sort((left, right) => left - right);
+  const timeline: ClusterTimelinePoint[] = [];
+  const cursors = series.map(() => 0);
+  let previousAt: number | null = null;
+  for (const at of timestamps) {
+    if (previousAt === at) continue;
+    previousAt = at;
+    let samples = 0;
+    let requests = 0;
+    let queries = 0;
+    let rows = 0;
+    let errors = 0;
+    let pendingApprovals = 0;
+    for (let index = 0; index < series.length; index += 1) {
+      const points = series[index]!;
+      let cursor = cursors[index]!;
+      while (cursor + 1 < points.length && points[cursor + 1]!.at <= at) cursor += 1;
+      cursors[index] = cursor;
+      const current = points[cursor];
+      if (current === undefined || current.at > at) continue;
+      if (current.at === at) samples += current.samples;
+      requests += current.requests;
+      queries += current.queries;
+      rows += current.rows;
+      errors += current.errors;
+      pendingApprovals += current.pendingApprovals;
+    }
+    timeline.push({ at, samples, requests, queries, rows, errors, pendingApprovals });
+  }
+  const matched = timeline.length;
+  const limited = timeline.slice(-limit);
+  const points: WorkbenchOverviewHistoryPoint[] = [];
+  let previous: WorkbenchOverviewHistoryPoint | null = null;
+  for (const entry of limited) {
+    const point: WorkbenchOverviewHistoryPoint = Object.freeze({
+      at: entry.at,
+      samples: entry.samples,
+      requests: entry.requests,
+      queries: entry.queries,
+      rows: entry.rows,
+      errors: entry.errors,
+      pendingApprovals: entry.pendingApprovals,
+      deltas: Object.freeze({
+        requests: delta(entry.requests, previous === null ? null : previous.requests),
+        queries: delta(entry.queries, previous === null ? null : previous.queries),
+        rows: delta(entry.rows, previous === null ? null : previous.rows),
+      }),
+      rates: Object.freeze({ requests: 0, queries: 0, rows: 0 }),
+    });
+    points.push(point);
+    previous = point;
+  }
+  const output = step === null ? points : aggregateOverviewHistoryPoints(points, step, aggregate);
+  const rated = withOverviewHistoryRates(output);
+  return Object.freeze({
+    scope: 'cluster',
+    nodeId: input.nodeId,
+    nodes: Object.freeze(nodes),
+    summary: Object.freeze({
+      nodes: 1 + input.peers.length,
+      reachable,
+      failed,
+      points: rated.length,
+      matched,
+      dropped,
+      truncated: limited.length < matched || sourceTruncated,
+    }),
+    query: Object.freeze({ limit, since, until, step, aggregate }),
+    points: Object.freeze(rated),
+  });
+}

@@ -25,6 +25,9 @@ const overviewHistoryChartEl = document.querySelector('#overview-history-chart')
 const overviewHistoryInspectorEl = document.querySelector('#overview-history-inspector');
 const overviewHistoryRowsEl = document.querySelector('#overview-history-rows');
 const overviewHistoryLimitEl = document.querySelector('#overview-history-limit');
+const overviewHistoryScopeEl = document.querySelector('#overview-history-scope');
+const overviewHistoryClusterPanelEl = document.querySelector('#overview-history-cluster-panel');
+const overviewHistoryClusterRowsEl = document.querySelector('#overview-history-cluster-rows');
 const overviewHistoryViewNameEl = document.querySelector('#overview-history-view-name');
 const overviewHistoryViewSaveEl = document.querySelector('#overview-history-view-save');
 const overviewHistoryViewsRefreshEl = document.querySelector('#overview-history-views-refresh');
@@ -4262,11 +4265,38 @@ let historyWindow = null;
 let historyForceRaw = false;
 let historyDrilldown = false;
 
+function renderClusterHistoryNodes(nodes) {
+  if (!Array.isArray(nodes) || nodes.length === 0) {
+    overviewHistoryClusterPanelEl.hidden = true;
+    overviewHistoryClusterRowsEl.replaceChildren();
+    return;
+  }
+  overviewHistoryClusterPanelEl.hidden = false;
+  const rows = nodes.map((node) => {
+    const row = document.createElement('tr');
+    const cells = [
+      String(node.peerId ?? ''),
+      String(node.scope ?? ''),
+      node.ok === true ? 'ok' : 'error',
+      String(node.points ?? 0),
+      typeof node.error === 'string' && node.error.length > 0 ? node.error : 'none',
+    ];
+    for (const text of cells) {
+      const cell = document.createElement('td');
+      cell.textContent = text;
+      row.append(cell);
+    }
+    return row;
+  });
+  overviewHistoryClusterRowsEl.replaceChildren(...rows);
+}
+
 function renderHistory(history) {
   if (history === null || typeof history !== 'object') {
     historyCache = null;
     overviewHistoryChartEl.replaceChildren();
     overviewHistoryRowsEl.replaceChildren();
+    renderClusterHistoryNodes([]);
     overviewHistoryStatusEl.dataset.state = 'idle';
     overviewHistoryStatusEl.textContent = 'Overview history is not available on this node.';
     return;
@@ -4293,11 +4323,27 @@ function renderHistory(history) {
   const visibleSamples = visible.reduce((sum, point) => sum + (point.samples ?? 1), 0);
   const suffix = historyDrilldown ? ' Drilled into bucket.' : '';
   overviewHistoryStatusEl.dataset.state = 'ready';
+  if (history.scope === 'cluster') {
+    const summary = history.summary ?? {};
+    const reachable = Number.isFinite(summary.reachable) ? summary.reachable : 0;
+    const totalNodes = Number.isFinite(summary.nodes) ? summary.nodes : 0;
+    const failed = Number.isFinite(summary.failed) ? summary.failed : 0;
+    const dropped = Number.isFinite(summary.dropped) ? summary.dropped : 0;
+    const matched = Number.isFinite(summary.matched) ? summary.matched : 0;
+    overviewHistoryStatusEl.textContent =
+      (aggregated
+        ? `Cluster overview history loaded: ${visible.length} point(s) from ${visibleSamples} sample(s) across ${reachable}/${totalNodes} node(s), ${failed} failed, ${dropped} evicted.`
+        : `Cluster overview history loaded: ${visible.length} of ${matched} merged sample(s) shown across ${reachable}/${totalNodes} node(s), ${failed} failed, ${dropped} evicted.`) +
+      suffix;
+    renderClusterHistoryNodes(history.nodes);
+    return;
+  }
   overviewHistoryStatusEl.textContent =
     (aggregated
       ? `Overview history loaded: ${visible.length} point(s) from ${visibleSamples} sample(s), ${history.dropped} evicted.`
       : `Overview history loaded: ${visible.length} of ${history.total} recorded sample(s) shown, ${history.dropped} evicted.`) +
     suffix;
+  renderClusterHistoryNodes([]);
 }
 
 async function loadOverviewHistory() {
@@ -4317,7 +4363,11 @@ async function loadOverviewHistory() {
       params.set('since', String(historyWindow.since));
       params.set('until', String(historyWindow.until));
     }
-    const response = await fetch(`/workbench/overview/history?${params.toString()}`, {
+    const endpoint =
+      overviewHistoryScopeEl.value === 'cluster'
+        ? '/workbench/overview/history/cluster'
+        : '/workbench/overview/history';
+    const response = await fetch(`${endpoint}?${params.toString()}`, {
       headers: { accept: 'application/json' },
     });
     const body = await readResponseBody(response);
@@ -4328,6 +4378,7 @@ async function loadOverviewHistory() {
     historyCache = null;
     overviewHistoryChartEl.replaceChildren();
     overviewHistoryRowsEl.replaceChildren();
+    renderClusterHistoryNodes([]);
     overviewHistoryStatusEl.dataset.state = 'error';
     overviewHistoryStatusEl.textContent = 'Overview history could not be loaded.';
     overviewHistoryErrorEl.hidden = false;
@@ -5435,6 +5486,13 @@ overviewHistoryResetZoomEl.addEventListener('click', () => {
   void loadOverviewHistory();
 });
 overviewHistoryLimitEl.addEventListener('change', () => {
+  void loadOverviewHistory();
+});
+overviewHistoryScopeEl.addEventListener('change', () => {
+  historyWindow = null;
+  historyForceRaw = false;
+  historyDrilldown = false;
+  overviewHistoryResetZoomEl.disabled = true;
   void loadOverviewHistory();
 });
 overviewHistoryViewSaveEl.addEventListener('click', () => {

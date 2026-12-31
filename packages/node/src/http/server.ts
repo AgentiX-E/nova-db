@@ -281,6 +281,7 @@ import {
   type ClusterReplicationSyncOptions,
 } from './cluster-replication-sync.ts';
 import { ClusterReplicationPeerDirectory } from './cluster-replication-peers.ts';
+import { collectWorkbenchClusterHistory } from './workbench-cluster-history.ts';
 import { collectWorkbenchClusterOverview } from './workbench-cluster-overview.ts';
 import {
   WORKBENCH_OVERVIEW_HISTORY_FILE,
@@ -400,6 +401,7 @@ import {
 } from './storage-fleet-replication.ts';
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
+  MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT,
   buildWorkbenchOverviewAlertManagementView,
   buildWorkbenchOverviewAlertNotification,
   buildWorkbenchOverviewAlertReceiverView,
@@ -3971,6 +3973,24 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
               local: summarizeWorkbenchOverview(recordOverviewRead()),
               peers: clusterReplicationSyncOptions?.peers ?? [],
               timeoutMs: clusterReplicationSyncOptions?.timeoutMs ?? 5000,
+              ...(clusterReplicationSyncOptions?.fetch === undefined
+                ? {}
+                : { fetch: clusterReplicationSyncOptions.fetch }),
+              ...(clusterReplicationSyncOptions?.now === undefined
+                ? {}
+                : { now: clusterReplicationSyncOptions.now }),
+            }),
+          clusterHistory: (query) =>
+            collectWorkbenchClusterHistory({
+              nodeId: clusterReplication?.nodeId ?? null,
+              local: overviewHistory.query({
+                limit: MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT,
+                step: null,
+                aggregate: 'last',
+              }),
+              peers: clusterReplicationSyncOptions?.peers ?? [],
+              timeoutMs: clusterReplicationSyncOptions?.timeoutMs ?? 5000,
+              query,
               ...(clusterReplicationSyncOptions?.fetch === undefined
                 ? {}
                 : { fetch: clusterReplicationSyncOptions.fetch }),

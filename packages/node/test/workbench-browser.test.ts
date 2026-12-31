@@ -1308,6 +1308,32 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
       (await page.locator('#overview-history-rows tr').last().textContent()) ?? '',
       /T\d{2}:\d{2}:\d{2}\.\d{3}Z/,
     );
+    await page.selectOption('#overview-history-scope', 'cluster');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-status');
+      return node !== null && (node.textContent ?? '').startsWith('Cluster overview history loaded:');
+    });
+    const clusterHistoryStatus = (await page.locator('#overview-history-status').textContent()) ?? '';
+    assert.match(
+      clusterHistoryStatus,
+      /^Cluster overview history loaded: \d+ of \d+ merged sample\(s\) shown across 2\/2 node\(s\), 0 failed, 0 evicted\.$/,
+    );
+    assert.equal(await page.locator('#overview-history-cluster-panel').isHidden(), false);
+    assert.equal(await page.locator('#overview-history-cluster-rows tr').count(), 2);
+    const clusterHistoryRows = await page.locator('#overview-history-cluster-rows tr').allTextContents();
+    assert.match(clusterHistoryRows[0] ?? '', /node-a.*local.*ok/);
+    assert.match(clusterHistoryRows[1] ?? '', /node-b.*peer.*ok/);
+    await page.selectOption('#overview-history-scope', 'local');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-status');
+      return node !== null && (node.textContent ?? '').startsWith('Overview history loaded:');
+    });
+    assert.equal(await page.locator('#overview-history-cluster-panel').isHidden(), true);
+    assert.equal(await page.locator('#overview-history-cluster-rows tr').count(), 0);
     await page.selectOption('#overview-history-range', '5m');
     assert.equal(await page.locator('#overview-history-rows tr').count(), Number(historyMatch[1]));
     await page.selectOption('#overview-history-range', 'all');

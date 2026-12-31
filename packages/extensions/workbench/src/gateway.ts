@@ -16,6 +16,7 @@ import {
   MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
   WORKBENCH_OVERVIEW_HISTORY_AGGREGATES,
   summarizeWorkbenchOverview,
+  type WorkbenchClusterHistory,
   type WorkbenchClusterOverview,
   type WorkbenchOverviewHistory,
   type WorkbenchOverviewHistoryAggregate,
@@ -239,6 +240,15 @@ export interface WorkbenchGatewayOptions {
    * observation; without it the cluster route answers `null`.
    */
   readonly clusterOverview?: () => Promise<WorkbenchClusterOverview> | WorkbenchClusterOverview;
+  /**
+   * Optional host collector for the merged cluster overview history. The
+   * composition root fans out to configured replication peers and merges
+   * their validated histories; without it the cluster history route answers
+   * `null`.
+   */
+  readonly clusterHistory?: (
+    query: WorkbenchOverviewHistoryQuery,
+  ) => Promise<WorkbenchClusterHistory> | WorkbenchClusterHistory;
   /**
    * Optional host reader for the bounded overview history. The composition
    * root records samples whenever the local overview is read; without it the
@@ -710,29 +720,28 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         }
         return { status: 200, results: { removed: true, name }, applied: lsn() };
       });
-      const readOverviewHistory = options.overviewHistory;
-      host.add('GET', '/workbench/overview/history', (_params, ctx) => {
-        checkQueryKeys(ctx.url, new Set(['limit', 'since', 'until', 'step', 'aggregate']));
+      const parseHistoryQuery = (url: URL): WorkbenchOverviewHistoryQuery => {
+        checkQueryKeys(url, new Set(['limit', 'since', 'until', 'step', 'aggregate']));
         const limit = parseBoundedInt(
-          ctx.url,
+          url,
           'limit',
           DEFAULT_WORKBENCH_OVERVIEW_HISTORY_LIMIT,
           1,
           MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT,
         );
-        const since = parseOptionalEpoch(ctx.url, 'since');
-        const until = parseOptionalEpoch(ctx.url, 'until');
+        const since = parseOptionalEpoch(url, 'since');
+        const until = parseOptionalEpoch(url, 'until');
         const step =
-          ctx.url.searchParams.get('step') === null
+          url.searchParams.get('step') === null
             ? null
             : parseBoundedInt(
-                ctx.url,
+                url,
                 'step',
                 MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
                 MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
                 MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
               );
-        const rawAggregate = ctx.url.searchParams.get('aggregate');
+        const rawAggregate = url.searchParams.get('aggregate');
         if (
           rawAggregate !== null &&
           !(WORKBENCH_OVERVIEW_HISTORY_AGGREGATES as readonly string[]).includes(rawAggregate)
@@ -747,12 +756,24 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         if (since !== null && until !== null && since > until) {
           throw new NovaError('E_VIEW_BAD_INPUT', 'since must not be greater than until');
         }
+        return { limit, since, until, step, aggregate };
+      };
+      const readClusterHistory = options.clusterHistory;
+      host.add('GET', '/workbench/overview/history/cluster', async (_params, ctx) => {
+        const query = parseHistoryQuery(ctx.url);
         return {
           status: 200,
           results:
-            readOverviewHistory === undefined
-              ? null
-              : readOverviewHistory({ limit, since, until, step, aggregate }),
+            readClusterHistory === undefined ? null : await readClusterHistory(query),
+          applied: lsn(),
+        };
+      });
+      const readOverviewHistory = options.overviewHistory;
+      host.add('GET', '/workbench/overview/history', (_params, ctx) => {
+        const query = parseHistoryQuery(ctx.url);
+        return {
+          status: 200,
+          results: readOverviewHistory === undefined ? null : readOverviewHistory(query),
           applied: lsn(),
         };
       });
