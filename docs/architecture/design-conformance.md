@@ -16262,6 +16262,78 @@ document faces over committed ontology records, with an `ontology` startup block
   rule-derived labels and no new npm dependency, linking, API key or evaluation
   logic was introduced.
 
+## D-N13u corrections (SMTP email receivers)
+
+- **Email format and pure renderer.** `packages/extensions/workbench/src/overview-alert-chat.ts`
+  adds `email` to `WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMATS`. The new
+  `packages/extensions/workbench/src/overview-alert-email.ts` exports
+  `MAX_WORKBENCH_OVERVIEW_ALERT_EMAIL_SUBJECT_LENGTH` (200),
+  `MAX_WORKBENCH_OVERVIEW_ALERT_EMAIL_TEXT_LENGTH` (16000), the frozen
+  `WorkbenchOverviewAlertEmailMessage` type,
+  `formatWorkbenchOverviewAlertEmailNotification(notification, subjectPrefix)` and
+  `formatWorkbenchOverviewAlertEmailBatch(batch, subjectPrefix)`. Subjects prefix
+  the configured prefix, fold CR/LF to spaces and truncate with `...`; bodies list
+  every alert field or one line per batch alert and truncate with `...`.
+- **Shared SMTP client.** `packages/node/src/http/smtp-client.ts` holds
+  `SMTP_SECURITY`, `SmtpSecurity`, `SmtpMessage`, `SmtpClientSettings` and
+  `sendSmtpMessage` (plain, STARTTLS and implicit TLS, AUTH PLAIN or LOGIN,
+  RFC 2047 subject encoding, explicit connect/handshake deadlines).
+  `extension-notify.ts` delegates to it and re-exports
+  `EXTENSION_NOTIFY_SMTP_SECURITY` as the same frozen tuple.
+- **Receiver validation.** `packages/node/src/http/workbench-overview-alert-email.ts`
+  exports `parseWorkbenchOverviewAlertEmailReceiver` with the closed `email` keys
+  `host`, `port`, `security`, `from`, `to`, `username`, `password`, `ca`,
+  `subjectPrefix` and `heloDomain`. `parseWorkbenchOverviewAlertReceiver` makes
+  `url` nullable, requires `email` and forbids `url`/`token`/`secret` for email
+  receivers, forbids `email` for other formats, and the legacy single-webhook
+  `overviewAlertNotify` shape rejects `format: email` with
+  `ConfigError('overviewAlertNotify.format')`. The `WorkbenchOverviewAlertEmailOptions`
+  configuration type documents the accepted shape.
+- **Outbox delivery.** Single and batch email bodies are rendered once as
+  `JSON.stringify({ subject, text })`; `#deliverEmail` re-hydrates the message,
+  dead-letters malformed persisted bodies with `email delivery body is malformed`
+  without opening a socket, sends through `sendSmtpMessage` using the receiver
+  timeout, records status 250 on success and status null with the SMTP reply on
+  failure, and shares `deliveryFailureMessage` with webhook deliveries. The
+  receiver store serializes `email` (omitting null optional fields and never
+  writing `url`/`token`/`secret` for email receivers) in the same atomic `0600`
+  schema 1 document; management views show `smtp://host:port` and
+  `authenticated: true` when an SMTP username is configured, and never expose
+  passwords, usernames or recipient addresses.
+- **UI.** The receiver format selector lists `json`, `slack`, `pagerduty`,
+  `opsgenie` and `email`; choosing `email` hides the URL/token/secret group and
+  reveals the SMTP host, port, security, from, to, username, password, CA,
+  subject prefix and EHLO fields; the table shows `SMTP auth` in the
+  Authentication column; credentials remain password inputs and are never echoed.
+- **Tests and verification.** New workbench
+  `packages/extensions/workbench/test/overview-alert-email.test.ts` (5 pure
+  tests), new `packages/node/test/workbench-overview-alert-email.test.ts` (5 tests
+  for email settings parsing, receiver integration, persistence and restore,
+  management views and malformed persisted bodies) and new
+  `packages/node/test/workbench-overview-alert-email-http.test.ts` (3 real HTTP
+  tests against a local SMTP server covering firing/resolved delivery, grouped
+  AUTH PLAIN batches with restart persistence and SMTP rejection dead letters);
+  browser tests cover the email form, toggled fields, a mailer receiver row and
+  credential masking. `npm run verify` exits 0 with **2402** tests (2401 pass,
+  one `psql` skip), **233/233** files at or above 95 percent on all four
+  dimensions (**186** at 100 percent; `smtp-client.ts`, `overview-alert-email.ts`,
+  `workbench-overview-alert-email.ts`, `overview-alert-chat.ts`,
+  `workbench-overview-alert-outbox.ts`, `workbench-overview-alert-receivers.ts`,
+  `extension-notify.ts` and workbench `gateway.ts` at 100/100/100/100,
+  `server.ts` at 99.33/99.33/100/97.97), total statements **99.85** percent,
+  branches **99.38** percent, functions **99.96** percent, lines **99.85**
+  percent, `lint: 554 modules clean`, `layout-gate: 11 documented packages
+  checked, 0 known deviations` and `release-gate: 11 packages checked, 0
+  violations, total tarball 1652575 bytes`.
+- **Honest remaining.** There is still no inbound acknowledgement or external
+  audit stream for receiver changes, no credential or signing-key rotation, no
+  cross-node receiver synchronization, alert history aggregation, delivery
+  history merge or scheduler leader election; emails are plain text only (no
+  HTML or attachments), no live SMTP relay or provider credentials were used
+  (tests run against a local SMTP server), group and delivery state stays
+  node-local, alert labels remain limited to the four rule-derived labels, and
+  no new npm dependency, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
