@@ -25,7 +25,18 @@ jobs:
         run: python3 .github/scripts/validate_docs.py
 
       - name: Syntax-check CI helper scripts
-        run: python3 -m py_compile .github/scripts/validate_docs.py .github/scripts/retry_policy.py .github/scripts/run_benchmark.py .github/scripts/check_embedding.py .github/scripts/test_retry_policy.py
+        run: >-
+          python3 -m py_compile
+          .github/scripts/validate_docs.py
+          .github/scripts/retry_policy.py
+          .github/scripts/run_benchmark.py
+          .github/scripts/compare_models.py
+          .github/scripts/check_embedding.py
+          .github/scripts/test_retry_policy.py
+          .github/scripts/test_benchmark_harness.py
+
+      - name: Run CI helper unit tests
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 
   product-verify:
     runs-on: ubuntu-latest

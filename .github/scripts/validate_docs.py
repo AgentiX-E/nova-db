@@ -20,6 +20,7 @@ REQUIRED = [
     "docs/guides/ai-extension.md",
     "docs/benchmarks/evaluation-protocol.md",
     "docs/benchmarks/probes.json",
+    "docs/benchmarks/reasoning-suite.json",
 ]
 
 CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
@@ -111,32 +112,58 @@ for jf in json_files:
     except json.JSONDecodeError as exc:
         fail(f"{rel}: invalid JSON ({exc})")
 
-probe_path = ROOT / "docs/benchmarks/probes.json"
-if probe_path.is_file():
+def validate_suite(filename: str, match_modes: set[str]) -> None:
+    suite_path = ROOT / "docs/benchmarks" / filename
+    if not suite_path.is_file():
+        return
     try:
-        probes = json.loads(probe_path.read_text(encoding="utf-8"))
+        suite = json.loads(suite_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
-        probes = {}
-    items = probes.get("items")
+        suite = {}
+    items = suite.get("items")
     if not isinstance(items, list) or not items:
-        fail("probes.json: items must be a non-empty list")
-    else:
-        seen: set[str] = set()
-        for item in items:
-            pid = item.get("id")
-            if not isinstance(pid, str) or not pid:
-                fail(f"probes.json: item missing id: {item}")
-                continue
-            if pid in seen:
-                fail(f"probes.json: duplicate id {pid}")
-            seen.add(pid)
-            if item.get("match") not in {"numeric", "word", "json"}:
-                fail(f"probes.json: {pid}: invalid match mode")
-            for key in ("category", "prompt", "expect"):
-                if key not in item:
-                    fail(f"probes.json: {pid}: missing {key}")
-            if item.get("match") == "numeric" and not str(item.get("expect", "")).lstrip("-").isdigit():
-                fail(f"probes.json: {pid}: numeric expectation must be an integer")
+        fail(f"{filename}: items must be a non-empty list")
+        return
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            fail(f"{filename}: item must be an object: {item}")
+            continue
+        pid = item.get("id")
+        if not isinstance(pid, str) or not pid:
+            fail(f"{filename}: item missing id: {item}")
+            continue
+        if pid in seen:
+            fail(f"{filename}: duplicate id {pid}")
+        seen.add(pid)
+        if item.get("match") not in match_modes:
+            fail(f"{filename}: {pid}: invalid match mode")
+        for key in ("category", "prompt", "expect"):
+            if key not in item:
+                fail(f"{filename}: {pid}: missing {key}")
+        source = item.get("source")
+        if source is not None and (not isinstance(source, str) or not source):
+            fail(f"{filename}: {pid}: source must be a non-empty string")
+        if item.get("match") in {"numeric", "numeric_last"}:
+            expectation = item.get("expect")
+            if isinstance(expectation, bool):
+                fail(f"{filename}: {pid}: numeric expectation must be a number")
+            elif isinstance(expectation, (int, float)):
+                pass
+            elif isinstance(expectation, str) and not re.fullmatch(r"-?\d+(?:\.\d+)?", expectation.strip()):
+                fail(f"{filename}: {pid}: numeric expectation must be a number")
+    sources = suite.get("sources")
+    if sources is not None:
+        if not isinstance(sources, list) or not sources:
+            fail(f"{filename}: sources must be a non-empty list when present")
+        else:
+            for source in sources:
+                if not isinstance(source, dict) or not isinstance(source.get("name"), str):
+                    fail(f"{filename}: source entry must be an object with a name")
+
+
+validate_suite("probes.json", {"numeric", "word", "json"})
+validate_suite("reasoning-suite.json", {"numeric", "numeric_last", "word", "json"})
 
 if errors:
     print(f"docs-gate: {len(errors)} violation(s)")

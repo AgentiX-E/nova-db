@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: "Path to the probe suite JSON file"
+        description: "Path to the suite JSON file"
         required: false
         default: "docs/benchmarks/probes.json"
       model:
@@ -12,13 +12,53 @@ on:
         required: false
         default: "deepseek-flash"
       temperature:
-        description: "Sampling temperature (0 for deterministic scoring)"
+        description: "Sampling temperature (omitted while reasoning is enabled)"
         required: false
         default: "0"
       max_items:
-        description: "Maximum probe items to run (0 means all)"
+        description: "Maximum items to run (0 means all)"
         required: false
         default: "0"
+      max_tokens:
+        description: "Maximum output tokens per call for the single-model run"
+        required: false
+        default: "64"
+      reasoning_style:
+        description: "Reasoning wire style: none, generic, or deepseek"
+        required: false
+        default: "deepseek"
+      reasoning:
+        description: "Enable reasoning in the single-model run (true or false)"
+        required: false
+        default: "false"
+      reasoning_effort:
+        description: "Reasoning effort when reasoning is enabled: low, high, or max"
+        required: false
+        default: "high"
+      compare:
+        description: "Run the paired weak/strong comparison instead of a single-model run"
+        required: false
+        default: "false"
+      weak_model:
+        description: "Weak arm model for the paired comparison"
+        required: false
+        default: "deepseek-flash"
+      strong_model:
+        description: "Strong arm model for the paired comparison"
+        required: false
+        default: "deepseek-flash"
+      strong_reasoning_effort:
+        description: "Reasoning effort for the strong arm: low, high, or max"
+        required: false
+        default: "high"
+      weak_max_tokens:
+        description: "Maximum output tokens for the weak arm"
+        required: false
+        default: "64"
+      strong_max_tokens:
+        description: "Maximum output tokens for the strong arm"
+        required: false
+        default: "2048"
 
 permissions:
   contents: read
@@ -59,6 +99,9 @@ jobs:
       - name: Validate documentation gate
         run: python3 .github/scripts/validate_docs.py
 
+      - name: Run benchmark harness unit tests
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+
       - name: Verify required credentials are configured
         run: |
           if [ -z "${DEEPSEEK_API_KEY}" ]; then
@@ -67,29 +110,83 @@ jobs:
           fi
           echo "LLM credentials present; embedding credentials $([ -n "${ZHIPU_API_KEY}" ] && echo present || echo absent)"
 
-      - name: Run deterministic probe suite
-        run: |
-          python3 .github/scripts/run_benchmark.py \
-            --suite "${SUITE_PATH}" \
-            --model "${BENCH_MODEL}" \
-            --temperature "${BENCH_TEMPERATURE}" \
-            --max-items "${BENCH_MAX_ITEMS}" \
-            --report benchmark-report.json
+      - name: Run deterministic single-model suite
+        if: inputs.compare != 'true'
         env:
           SUITE_PATH: ${{ inputs.suite }}
           BENCH_MODEL: ${{ inputs.model }}
           BENCH_TEMPERATURE: ${{ inputs.temperature }}
           BENCH_MAX_ITEMS: ${{ inputs.max_items }}
+          BENCH_MAX_TOKENS: ${{ inputs.max_tokens }}
+          BENCH_REASONING_STYLE: ${{ inputs.reasoning_style }}
+          BENCH_REASONING: ${{ inputs.reasoning }}
+          BENCH_REASONING_EFFORT: ${{ inputs.reasoning_effort }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            --suite "${SUITE_PATH}"
+            --model "${BENCH_MODEL}"
+            --temperature "${BENCH_TEMPERATURE}"
+            --max-items "${BENCH_MAX_ITEMS}"
+            --max-tokens "${BENCH_MAX_TOKENS}"
+            --reasoning-style "${BENCH_REASONING_STYLE}"
+            --reasoning-effort "${BENCH_REASONING_EFFORT}"
+            --report benchmark-report.json
+          )
+          if [ "${BENCH_REASONING}" = "true" ]; then
+            ARGS+=(--reasoning)
+          fi
+          python3 .github/scripts/run_benchmark.py "${ARGS[@]}"
+
+      - name: Run paired weak/strong comparison
+        if: inputs.compare == 'true'
+        env:
+          SUITE_PATH: ${{ inputs.suite }}
+          WEAK_MODEL: ${{ inputs.weak_model }}
+          STRONG_MODEL: ${{ inputs.strong_model }}
+          STRONG_EFFORT: ${{ inputs.strong_reasoning_effort }}
+          WEAK_MAX_TOKENS: ${{ inputs.weak_max_tokens }}
+          STRONG_MAX_TOKENS: ${{ inputs.strong_max_tokens }}
+          MAX_ITEMS: ${{ inputs.max_items }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/compare_models.py \
+            --suite "${SUITE_PATH}" \
+            --max-items "${MAX_ITEMS}" \
+            --weak-model "${WEAK_MODEL}" \
+            --weak-reasoning-style deepseek \
+            --weak-temperature 0.0 \
+            --weak-max-tokens "${WEAK_MAX_TOKENS}" \
+            --weak-input-price "${BENCH_INPUT_PRICE_CNY_PER_MTOK}" \
+            --weak-output-price "${BENCH_OUTPUT_PRICE_CNY_PER_MTOK}" \
+            --strong-model "${STRONG_MODEL}" \
+            --strong-reasoning-style deepseek \
+            --strong-reasoning-effort "${STRONG_EFFORT}" \
+            --strong-max-tokens "${STRONG_MAX_TOKENS}" \
+            --strong-input-price "${BENCH_INPUT_PRICE_CNY_PER_MTOK}" \
+            --strong-output-price "${BENCH_OUTPUT_PRICE_CNY_PER_MTOK}" \
+            --report compare-report.json
 
       - name: Check embedding provider dimension
+        if: inputs.compare != 'true'
         run: python3 .github/scripts/check_embedding.py
 
       - name: Upload benchmark report
+        if: inputs.compare != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: benchmark-report
           path: |
             benchmark-report.json
             embedding-report.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload comparison report
+        if: inputs.compare == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: compare-report
+          path: compare-report.json
           if-no-files-found: error
           retention-days: 30
