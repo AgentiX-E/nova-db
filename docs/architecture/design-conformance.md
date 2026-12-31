@@ -13198,6 +13198,90 @@ document faces over committed ontology records, with an `ontology` startup block
   lines 99.83 / statements 99.83 / functions 99.96 / branches 99.33 percent, lint 475 modules clean,
   layout gate 11 packages with zero deviations and docs gate OK.
 
+## D-N12w corrections (incremental replication change feed, sync cursors and peer directory discovery)
+
+- **Surface.** `packages/node/src/http/cluster-replication.ts` exports
+  `CLUSTER_REPLICATION_CHANGES_QUERY_KEYS` (`since`, `target`, `prefix`, `limit`),
+  `CLUSTER_REPLICATION_EPOCH_PATTERN`, `ClusterReplicationChangeRecord`,
+  `ClusterReplicationChangesOptions`, `ClusterReplicationChangesResult`,
+  `parseClusterReplicationChangeRecord` and `parseClusterReplicationChangesQuery`, and adds
+  `ClusterReplicationLedger.changes(options)`. `packages/node/src/http/cluster-replication-sync.ts`
+  exports `MAX_CLUSTER_REPLICATION_SYNC_PULL_PAGES = 64` and adds `pullCursor` to
+  `ClusterReplicationSyncPeerStatus`; `ClusterReplicationSync` pulls through
+  `GET /cluster/replication/changes` instead of `/export` when a peer supports it.
+  `packages/node/src/http/cluster-replication-peers.ts` exports
+  `MAX_CLUSTER_REPLICATION_DIRECTORY_ENTRIES = 64`,
+  `MAX_CLUSTER_REPLICATION_PEER_URL_LENGTH = 512`, the directory interfaces and
+  `ClusterReplicationPeerDirectory` (`status()`, `refresh()`). `server.ts` adds
+  `GET /cluster/replication/changes` and, behind `clusterReplicationSync`,
+  `GET /cluster/replication/peers` and `POST /cluster/replication/peers/refresh`.
+- **Change feed semantics.** Each applied local write, adopted loser resolution and merged
+  incoming entry allocates the next monotonic revision; winners, unchanged merges and
+  conflict-only merges do not. The register keeps one `epoch` UUID per process lifetime that is
+  regenerated when the document restarts from empty state. `changes()` returns entries whose
+  revision is above `since`, filtered by `target` and `prefix`, sorted by ascending revision, and
+  reports `cursor` (highest allocated revision), `nextSince` (the last returned revision when
+  `hasMore`, otherwise `cursor`), `hasMore`, `total` and each record's `revision`; a `since` above
+  `cursor` answers `400 E_VALIDATION_FAILED`. `list()` and `export()` keep hiding revisions, and
+  revisions of evicted entries are trimmed with their records. The schema 1 document adds
+  top-level `epoch` and per-record `revision`; legacy documents without them load with revisions
+  assigned in stored order, while a malformed epoch, cursor, revision or ordering is ignored as a
+  whole.
+- **Sync cursor semantics.** `pullCursor` and `pullEpoch` persist beside peer health in
+  `cluster-replication-sync.json` and are adopted only when both are present and valid (a number
+  and a UUID, or both `null`). A pull walks at most 64 pages, validates every page strictly
+  (node identity, epoch pattern, echoed `since`, integer cursor/nextSince/total, boolean
+  `hasMore`, bounded record list, `revision > since`, `revision <= cursor`, progress rules),
+  and merges pages before advancing `pullCursor`/`pullEpoch`. A `400` or an epoch change resets
+  the pull to `since=0` at most once; a second rejection or epoch change fails the pull, and a
+  failed reset/tick leaves the previously persisted cursor and epoch untouched. A `404` on the
+  first change probe marks the peer as legacy and falls back to `/export` for later pulls; a
+  `404` after a first page fails the pull with `HTTP 404`. Push still runs before pull.
+- **Peer directory semantics.** `GET /cluster/replication/peers` returns the local node identity,
+  configured seeds, discovered peers (merged across seed listings, sorted by peer id, with sorted
+  `via` seeds and `firstSeenAt`/`lastSeenAt`), `refreshedAt` and the last round's per-seed
+  `sources`. `POST /cluster/replication/peers/refresh` queries every configured seed's directory
+  over HTTP, rejects non-2xx responses and malformed listings (closed entry keys, invalid node
+  identity, identity mismatch, non-http(s) or credentialed URLs, URLs over 512 characters, more
+  than 64 entries, duplicate peer ids, invalid modes), excludes the local node and configured
+  seeds from `discovered`, replaces a successful seed's listing, retains a failed seed's previous
+  listing without advancing the last-seen times of peers observed only there, resets history for
+  peers that disappear from all listings, and never contacts or adopts discovered peers. Both
+  routes require `clusterReplicationSync` (404 `E_NOT_FOUND`
+  `cluster replication sync is not configured`), reject query parameters and require an empty
+  refresh body.
+- **Workbench.** The replication panel renders each peer's `cursor` value in the sync summary
+  (`cursor none` before the first pull) and a `Peer directory:` line with the configured count,
+  discovered peers with their `via` seeds and the last refresh time, fetched alongside the
+  existing replication views with the tenant header.
+- **Tests.** `packages/node/test/cluster-replication-changes.test.ts` adds 5 tests (parser
+  contracts and invalid matrix; revision allocation, ordering, filtering, paging and `since`
+  bounds; persistence, legacy migration, empty-restart epoch rotation and damaged-document
+  matrix; revision hiding in `list()`/`export()`; real HTTP changes and restart resume).
+  `cluster-replication-sync-changes.test.ts` adds 6 tests (incremental pull, cursor persistence,
+  single-change transfer and restart resume on two real nodes; epoch-change full re-pull;
+  single `400` reset and repeated rejection; `404` legacy fallback, mid-page `404` failure and
+  failing export; malformed response matrix, stale revisions, epoch churn and page budget
+  exhaustion; persisted cursor/epoch validation matrix). `cluster-replication-peers.test.ts`
+  adds 7 tests (empty view; multi-seed merge, `via` union and first/last seen; failing-seed
+  retention, history reset and rejection shapes; cross-seed sorting; malformed listing matrix;
+  real HTTP gating across three nodes; real discovery and failure retention).
+  `workbench-browser.test.ts` updates the replication sync assertions for the cursor and peer
+  directory line. `npm run verify` exits 0 with **2160** tests (2159 pass, 1 `psql` skip, 0 fail),
+  204/204 files at or above 95 percent on all four dimensions (157 at 100 percent;
+  `cluster-replication.ts` 100/100/100/100, `cluster-replication-sync.ts` 100/100/100/100,
+  `cluster-replication-peers.ts` 100/100/100/100, `server.ts` 99.28/99.28/100/98.02), total
+  lines 99.84 / statements 99.84 / functions 99.96 / branches 99.35 percent, lint 490 modules
+  clean and layout gate 11 packages with zero deviations.
+- **Honest remaining.** The change feed is a retained-state feed, not a durable log: revisions
+  live with retained entries, evicted entries drop their revision and a re-created key receives a
+  new one, and history between a slow cursor and the retention bound is not preserved. Discovery
+  is one-hop and observational: discovered peers are never contacted, adopted or relayed, a
+  failed seed keeps a stale listing, and there is no background directory refresh timer or
+  Workbench refresh control. Synchronization remains request-driven polling without push,
+  streaming or cross-node relay; a restarted cursor loses in-memory epoch comparison until the
+  first pull.
+
 ## D-N12v corrections (replication observation stream and Workbench live replication console)
 
 - **Surface.** `packages/node/src/http/cluster-replication-stream.ts` exports the stream query keys
