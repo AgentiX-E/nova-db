@@ -382,6 +382,7 @@ import {
   isWorkbenchOverviewAlertInhibited,
   isWorkbenchOverviewAlertSilenced,
   selectWorkbenchOverviewAlertReceivers,
+  workbenchOverviewAlertLabels,
   summarizeWorkbenchOverview,
   WorkbenchOverviewAlertTracker,
   type WorkbenchAssetLoader,
@@ -3560,7 +3561,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       ): void => {
         outbox.enqueue(notification, {
           receiver: receiverName,
-          silenced: isWorkbenchOverviewAlertSilenced(silences, notification.ruleId, at),
+          silenced: isWorkbenchOverviewAlertSilenced(
+            silences,
+            workbenchOverviewAlertLabels(notification),
+            at,
+          ),
           inhibited: isWorkbenchOverviewAlertInhibited(
             endpoint.inhibitions,
             notification.ruleId,
@@ -3576,8 +3581,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         for (const receiverName of selectWorkbenchOverviewAlertReceivers(
           receiverNames,
           endpoint.routes,
-          transition.ruleId,
-          transition.severity,
+          workbenchOverviewAlertLabels(notification),
         )) {
           enqueue(notification, receiverName, transition.at);
         }
@@ -3585,11 +3589,16 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       for (const alert of report.alerts) {
         if (alert.state !== 'firing') continue;
         const rule = ruleById.get(alert.id)!;
+        const labels = workbenchOverviewAlertLabels({
+          ruleId: rule.id,
+          metric: rule.metric,
+          comparator: rule.comparator,
+          severity: alert.severity,
+        });
         for (const receiverName of selectWorkbenchOverviewAlertReceivers(
           receiverNames,
           endpoint.routes,
-          alert.id,
-          alert.severity,
+          labels,
         )) {
           const receiver = receiverByName.get(receiverName)!;
           if (receiver.repeatIntervalMs === 0) continue;

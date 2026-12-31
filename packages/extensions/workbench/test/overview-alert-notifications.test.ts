@@ -22,6 +22,7 @@ import {
   type WorkbenchHttpReply,
   type WorkbenchOverviewAlertSilence,
   type WorkbenchOverviewAlertTransition,
+  workbenchOverviewAlertLabels,
   type WorkbenchOverviewMetrics,
 } from '../src/index.ts';
 
@@ -77,6 +78,7 @@ test('parseWorkbenchOverviewAlertSilence validates and freezes one creation body
   assert.deepEqual(parsed, {
     id: 'maintenance',
     ruleId: 'errors',
+    matchers: [],
     startsAt: 1000,
     endsAt: 2000,
     reason: 'planned window',
@@ -185,11 +187,98 @@ test('silence activity and matching honor inclusive starts, exclusive ends and r
   assert.equal(isWorkbenchOverviewAlertSilenceActive(specific, 1999), true);
   assert.equal(isWorkbenchOverviewAlertSilenceActive(specific, 2000), false);
 
-  assert.equal(isWorkbenchOverviewAlertSilenced(silences, 'errors', 1500), true);
-  assert.equal(isWorkbenchOverviewAlertSilenced(silences, 'other', 1500), false);
-  assert.equal(isWorkbenchOverviewAlertSilenced(silences, 'other', 5500), true);
-  assert.equal(isWorkbenchOverviewAlertSilenced(silences, 'errors', 6500), false);
-  assert.equal(isWorkbenchOverviewAlertSilenced([], 'errors', 1500), false);
+  const errors = workbenchOverviewAlertLabels({
+    ruleId: 'errors',
+    metric: 'queries.errors',
+    comparator: 'gt',
+    severity: 'critical',
+  });
+  const other = workbenchOverviewAlertLabels({
+    ruleId: 'other',
+    metric: 'queries.rows',
+    comparator: 'lt',
+    severity: 'warning',
+  });
+  assert.equal(isWorkbenchOverviewAlertSilenced(silences, errors, 1500), true);
+  assert.equal(isWorkbenchOverviewAlertSilenced(silences, other, 1500), false);
+  assert.equal(isWorkbenchOverviewAlertSilenced(silences, other, 5500), true);
+  assert.equal(isWorkbenchOverviewAlertSilenced(silences, errors, 6500), false);
+  assert.equal(isWorkbenchOverviewAlertSilenced([], errors, 1500), false);
+});
+
+test('silences with label matchers combine rule scope, matchers and time window', () => {
+  const silences = parseWorkbenchOverviewAlertSilences({
+    silences: [
+      storedSilence({
+        id: 'critical-only',
+        ruleId: null,
+        matchers: [{ label: 'severity', operator: '=', value: 'critical' }],
+      }),
+      storedSilence({
+        id: 'metric-regex',
+        ruleId: 'errors',
+        matchers: [{ label: 'metric', operator: '=~', value: 'queries\\.errors' }],
+      }),
+    ],
+  });
+  const critical = workbenchOverviewAlertLabels({
+    ruleId: 'errors',
+    metric: 'queries.errors',
+    comparator: 'gt',
+    severity: 'critical',
+  });
+  const warning = workbenchOverviewAlertLabels({
+    ruleId: 'errors',
+    metric: 'queries.errors',
+    comparator: 'gt',
+    severity: 'warning',
+  });
+  const otherMetric = workbenchOverviewAlertLabels({
+    ruleId: 'errors',
+    metric: 'queries.rows',
+    comparator: 'gt',
+    severity: 'critical',
+  });
+  assert.equal(isWorkbenchOverviewAlertSilenced(silences, critical, 1500), true);
+  // `metric-regex` matches the metric regardless of severity.
+  assert.equal(isWorkbenchOverviewAlertSilenced(silences, warning, 1500), true);
+  assert.equal(isWorkbenchOverviewAlertSilenced(silences, otherMetric, 1500), true);
+  assert.equal(isWorkbenchOverviewAlertSilenceActive(silences[0]!, 1000), true);
+
+  const onlyMetric = silences.slice(1);
+  assert.equal(isWorkbenchOverviewAlertSilenced(onlyMetric, warning, 1500), true);
+  assert.equal(
+    isWorkbenchOverviewAlertSilenced(onlyMetric, { ...warning, metric: 'queries.rows' }, 1500),
+    false,
+  );
+  const onlyCritical = silences.slice(0, 1);
+  assert.equal(isWorkbenchOverviewAlertSilenced(onlyCritical, warning, 1500), false);
+  assert.equal(isWorkbenchOverviewAlertSilenced(onlyCritical, critical, 1500), true);
+});
+
+test('parseWorkbenchOverviewAlertSilences rejects invalid matcher lists', () => {
+  const rejected: unknown[] = [
+    { silences: [storedSilence({ matchers: 'severity=critical' })] },
+    { silences: [storedSilence({ matchers: [{ label: 'unknown', operator: '=', value: 'x' }] })] },
+    {
+      silences: [
+        storedSilence({
+          matchers: [
+            { label: 'severity', operator: '=', value: 'critical' },
+            { label: 'severity', operator: '=', value: 'critical' },
+          ],
+        }),
+      ],
+    },
+    { silences: [storedSilence({ matchers: [{ label: 'metric', operator: '=~', value: '(' }] })] },
+  ];
+  for (const document of rejected) {
+    assert.throws(
+      () => parseWorkbenchOverviewAlertSilences(document),
+      (error: unknown) => isBadInput(error),
+      JSON.stringify(document),
+    );
+  }
 });
 
 test('buildWorkbenchOverviewAlertNotification maps only firing and resolution transitions', () => {
@@ -395,6 +484,7 @@ test('silence routes report unavailable sources and validate input', async () =>
     silence: {
       id: 'maintenance',
       ruleId: 'errors',
+      matchers: [],
       startsAt: 1000,
       endsAt: 2000,
       reason: 'planned window',

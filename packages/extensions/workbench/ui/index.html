@@ -185,6 +185,10 @@
                 <input id="overview-silence-rule" name="ruleId" type="text" placeholder="all rules">
               </div>
               <div class="field">
+                <label for="overview-silence-matchers">Matchers (optional, comma separated)</label>
+                <input id="overview-silence-matchers" name="matchers" type="text" placeholder="severity=critical, metric=~queries\\..*">
+              </div>
+              <div class="field">
                 <label for="overview-silence-duration">Duration (ms)</label>
                 <input id="overview-silence-duration" name="durationMs" type="number" min="1" max="2592000000" step="1" value="60000" required>
               </div>

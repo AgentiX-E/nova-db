@@ -125,7 +125,7 @@ test('WorkbenchOverviewAlertSilenceStore ignores malformed documents and missing
       'not-json',
       null,
       [],
-      { schema: 2, silences: [] },
+      { schema: 3, silences: [] },
       { schema: 1, silences: [], extra: true },
       { schema: 1, silences: 'nope' },
       { schema: 1, silences: [null] },
@@ -139,7 +139,7 @@ test('WorkbenchOverviewAlertSilenceStore ignores malformed documents and missing
     }
     writeFileSync(filePath, JSON.stringify({ schema: 1, silences: [valid] }));
     const loaded = new WorkbenchOverviewAlertSilenceStore({ filePath });
-    assert.deepEqual(loaded.list(1500), [valid]);
+    assert.deepEqual(loaded.list(1500), [{ ...valid, matchers: [] }]);
     assert.equal(Object.isFrozen(loaded.list(1500)), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });

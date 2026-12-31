@@ -676,6 +676,98 @@ test('workbench overview alert routes deliver to matching receivers with per-rec
   }
 });
 
+test('workbench overview alert routes and silences evaluate label matchers', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-alert-matcher-http-'));
+  const defaultHook = await startWebhook(() => ({ status: 200, body: 'default accepted' }));
+  const opsHook = await startWebhook(() => ({ status: 202, body: 'ops accepted' }));
+  const server = await startServer(dir, {
+    overviewAlertNotify: {
+      receivers: [
+        { name: 'default', url: defaultHook.url, maxAttempts: 1, baseDelayMs: 20, timeoutMs: 800 },
+        { name: 'ops', url: opsHook.url, maxAttempts: 1, baseDelayMs: 20, timeoutMs: 800 },
+      ],
+      routes: [
+        {
+          receiver: 'ops',
+          matchers: [{ label: 'metric', operator: '=~', value: 'queries\\..*' }],
+        },
+      ],
+    },
+  });
+  try {
+    const now = Date.now();
+    const silence = await jsonRequest(server.base, 'POST', '/workbench/overview/alerts/silences', {
+      id: 'critical-only',
+      ruleId: null,
+      matchers: [{ label: 'severity', operator: '=', value: 'critical' }],
+      startsAt: now - 1_000,
+      endsAt: now + 60_000,
+      reason: 'critical window',
+    });
+    assert.equal(silence.status, 201);
+    assert.deepEqual(
+      (silence.body.results as { silence: { matchers: unknown[] } }).silence.matchers,
+      [{ label: 'severity', operator: '=', value: 'critical' }],
+    );
+
+    const put = await jsonRequest(server.base, 'PUT', '/workbench/overview/alerts', {
+      rules: [
+        {
+          id: 'errors-critical',
+          metric: 'queries.errors',
+          comparator: 'gte',
+          threshold: 0,
+          severity: 'critical',
+        },
+        {
+          id: 'errors-warning',
+          metric: 'queries.errors',
+          comparator: 'gte',
+          threshold: 0,
+          severity: 'warning',
+        },
+        {
+          id: 'requests-critical',
+          metric: 'requests.total',
+          comparator: 'gte',
+          threshold: 0,
+          severity: 'critical',
+        },
+      ],
+    });
+    assert.equal(put.status, 200);
+    const evaluation = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts');
+    assert.equal((evaluation.body.results as { firing: number }).firing, 3);
+
+    const outbox = await waitFor('matched outbox entries', async () => {
+      const response = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts/outbox');
+      const body = response.body.results as OutboxBody;
+      return body.counts.delivered === 1 && body.counts.suppressed === 2 ? body : null;
+    });
+    assert.deepEqual(
+      outbox.entries.map((entry) => [
+        entry.ruleId,
+        entry.receiver,
+        entry.state,
+        entry.suppressedBy,
+      ]),
+      [
+        ['errors-critical', 'ops', 'suppressed', 'silence'],
+        ['errors-warning', 'ops', 'delivered', null],
+        ['requests-critical', 'default', 'suppressed', 'silence'],
+      ],
+    );
+    assert.equal(opsHook.requests.length, 1);
+    assert.equal(JSON.parse(opsHook.requests[0]!.body).ruleId, 'errors-warning');
+    assert.equal(defaultHook.requests.length, 0);
+  } finally {
+    await server.server.close();
+    await defaultHook.close();
+    await opsHook.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('workbench overview alert inhibitions suppress target firing events and keep resolved events', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-alert-inhibit-http-'));
   const webhook = await startWebhook(() => ({ status: 200, body: 'ok' }));

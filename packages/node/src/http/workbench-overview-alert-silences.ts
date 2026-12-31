@@ -1,12 +1,14 @@
 /**
  * Persisted Workbench overview alert silences.
  *
- * One atomically replaced schema document (`0600`) under `dataDir` holds
- * time-boxed silences. Malformed or unreadable documents load as an empty
- * list, expired silences are pruned whenever the store is read or mutated,
- * duplicate identifiers answer 409 `E_VIEW_ALREADY_EXISTS` and a full list
- * answers 422 `E_VIEW_BAD_INPUT`. Persistence is best effort: a failed write
- * leaves the previous document untouched and is retried on the next save.
+ * One atomically replaced schema 2 document (`0600`) under `dataDir` holds
+ * time-boxed silences with optional label matchers. Schema 1 documents (no
+ * matchers) still load and are rewritten as schema 2 on the next save.
+ * Malformed or unreadable documents load as an empty list, expired silences
+ * are pruned whenever the store is read or mutated, duplicate identifiers
+ * answer 409 `E_VIEW_ALREADY_EXISTS` and a full list answers 422
+ * `E_VIEW_BAD_INPUT`. Persistence is best effort: a failed write leaves the
+ * previous document untouched and is retried on the next save.
  */
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -23,7 +25,10 @@ import { NovaError } from '../errors.ts';
 export const WORKBENCH_OVERVIEW_ALERT_SILENCES_FILE = 'workbench-overview-alert-silences.json';
 
 /** Schema version written to the silence document. */
-export const WORKBENCH_OVERVIEW_ALERT_SILENCES_SCHEMA = 1;
+export const WORKBENCH_OVERVIEW_ALERT_SILENCES_SCHEMA = 2;
+
+/** Earlier schema accepted on load and rewritten as the current schema. */
+export const WORKBENCH_OVERVIEW_ALERT_SILENCES_LEGACY_SCHEMA = 1;
 
 const DOCUMENT_KEYS: ReadonlySet<string> = new Set(['schema', 'silences']);
 
@@ -38,7 +43,13 @@ function decodeDocument(value: unknown): readonly WorkbenchOverviewAlertSilence[
   for (const key of Object.keys(value)) {
     if (!DOCUMENT_KEYS.has(key)) return null;
   }
-  if (value['schema'] !== WORKBENCH_OVERVIEW_ALERT_SILENCES_SCHEMA) return null;
+  const schema = value['schema'];
+  if (
+    schema !== WORKBENCH_OVERVIEW_ALERT_SILENCES_SCHEMA &&
+    schema !== WORKBENCH_OVERVIEW_ALERT_SILENCES_LEGACY_SCHEMA
+  ) {
+    return null;
+  }
   try {
     return parseWorkbenchOverviewAlertSilences({ silences: value['silences'] });
   } catch {

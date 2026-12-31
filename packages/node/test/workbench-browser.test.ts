@@ -1574,6 +1574,33 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
       await page.locator('#overview-silence-rows tr').textContent(),
       'No alert silences scheduled.',
     );
+    await page.fill('#overview-silence-id', 'critical-window');
+    await page.fill('#overview-silence-rule', '');
+    await page.fill('#overview-silence-matchers', 'severity=critical');
+    await page.fill('#overview-silence-duration', '60000');
+    await page.fill('#overview-silence-reason', 'matcher window');
+    await page.click('#overview-silence-form button[type="submit"]');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-silences-status');
+      return node !== null && (node.textContent ?? '').includes('1 active');
+    });
+    const matcherRow = (await page.locator('#overview-silence-rows tr').textContent()) ?? '';
+    assert.match(matcherRow, /critical-window/);
+    assert.match(matcherRow, /Matching alerts \[severity=critical\]/);
+    assert.match(matcherRow, /matcher window/);
+    await page.click('#overview-silence-rows button[data-overview-silence-remove="critical-window"]');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-silences-status');
+      return node !== null && (node.textContent ?? '').includes('0 active');
+    });
+    assert.equal(
+      await page.locator('#overview-silence-rows tr').textContent(),
+      'No alert silences scheduled.',
+    );
 
     await page.click('#overview-deliveries-refresh');
     await page.waitForFunction(() => {

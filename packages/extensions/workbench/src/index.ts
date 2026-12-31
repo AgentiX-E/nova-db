@@ -16,6 +16,7 @@ export * from './overview.ts';
 export * from './overview-alerts.ts';
 export * from './overview-chart.ts';
 export * from './overview-alert-notifications.ts';
+export * from './overview-alert-matchers.ts';
 export * from './overview-alert-routing.ts';
 export * from './redact.ts';
 export * from './registry.ts';

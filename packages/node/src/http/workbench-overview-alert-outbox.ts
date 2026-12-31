@@ -33,6 +33,7 @@ import { dirname } from 'node:path';
 import {
   DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER,
   MAX_WORKBENCH_OVERVIEW_ALERT_INHIBITIONS,
+  MAX_WORKBENCH_OVERVIEW_ALERT_MATCHERS,
   MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVER_NAME_LENGTH,
   MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVERS,
   MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS,
@@ -40,8 +41,10 @@ import {
   WORKBENCH_OVERVIEW_ALERT_NOTIFICATION_EVENTS,
   WORKBENCH_OVERVIEW_ALERT_SEVERITIES,
   isWorkbenchOverviewAlertId,
+  isWorkbenchOverviewAlertMatcher,
   isWorkbenchOverviewAlertReceiverName,
   type WorkbenchOverviewAlertInhibition,
+  type WorkbenchOverviewAlertMatcher,
   type WorkbenchOverviewAlertNotification,
   type WorkbenchOverviewAlertNotificationEvent,
   type WorkbenchOverviewAlertRoute,
@@ -168,7 +171,7 @@ const RECEIVER_KEYS: ReadonlySet<string> = new Set([
   'baseDelayMs',
   'repeatIntervalMs',
 ]);
-const ROUTE_KEYS: ReadonlySet<string> = new Set(['receiver', 'ruleId', 'severity']);
+const ROUTE_KEYS: ReadonlySet<string> = new Set(['receiver', 'ruleId', 'severity', 'matchers']);
 const INHIBITION_KEYS: ReadonlySet<string> = new Set(['sourceRuleId', 'targetRuleId']);
 const MAX_NOTIFY_URL_LENGTH = 2_048;
 const MAX_NOTIFY_CREDENTIAL_LENGTH = 512;
@@ -212,6 +215,7 @@ export interface WorkbenchOverviewAlertRouteOptions {
   readonly receiver: string;
   readonly ruleId?: string | null;
   readonly severity?: WorkbenchOverviewAlertSeverity | null;
+  readonly matchers?: readonly WorkbenchOverviewAlertMatcher[];
 }
 
 /** Inhibition entry accepted in the grouped configuration. */
@@ -427,13 +431,50 @@ function parseRoute(
       `must be one of ${WORKBENCH_OVERVIEW_ALERT_SEVERITIES.join(', ')}`,
     );
   }
-  if (ruleIdRaw === null && severityRaw === null) {
-    throw new ConfigError(base, 'must constrain ruleId or severity');
+  const matchersRaw = value['matchers'];
+  let matchers: readonly WorkbenchOverviewAlertMatcher[] = Object.freeze([]);
+  if (matchersRaw !== undefined) {
+    if (!Array.isArray(matchersRaw)) {
+      throw new ConfigError(`${base}.matchers`, 'must be an array of matchers');
+    }
+    if (matchersRaw.length > MAX_WORKBENCH_OVERVIEW_ALERT_MATCHERS) {
+      throw new ConfigError(
+        `${base}.matchers`,
+        `must contain at most ${MAX_WORKBENCH_OVERVIEW_ALERT_MATCHERS} matchers`,
+      );
+    }
+    const parsedMatchers: WorkbenchOverviewAlertMatcher[] = [];
+    const seenMatchers = new Set<string>();
+    for (let matcherIndex = 0; matcherIndex < matchersRaw.length; matcherIndex += 1) {
+      const entry = matchersRaw[matcherIndex];
+      if (!isWorkbenchOverviewAlertMatcher(entry)) {
+        throw new ConfigError(
+          `${base}.matchers[${matcherIndex}]`,
+          'must be a matcher with a known label, operator, non-empty value and valid regular expression',
+        );
+      }
+      const matcherKey = `${entry.label}\u0000${entry.operator}\u0000${entry.value}`;
+      if (seenMatchers.has(matcherKey)) {
+        throw new ConfigError(
+          `${base}.matchers[${matcherIndex}]`,
+          'duplicates an earlier matcher',
+        );
+      }
+      seenMatchers.add(matcherKey);
+      parsedMatchers.push(
+        Object.freeze({ label: entry.label, operator: entry.operator, value: entry.value }),
+      );
+    }
+    matchers = Object.freeze(parsedMatchers);
+  }
+  if (ruleIdRaw === null && severityRaw === null && matchers.length === 0) {
+    throw new ConfigError(base, 'must constrain ruleId, severity or matchers');
   }
   return Object.freeze({
     receiver,
     ruleId: ruleIdRaw as string | null,
     severity: severityRaw as WorkbenchOverviewAlertSeverity | null,
+    matchers,
   });
 }
 
@@ -507,7 +548,10 @@ function parseGroupedNotifyOptions(
   const seenRoutes = new Set<string>();
   for (let index = 0; index < rawRoutes.length; index += 1) {
     const route = parseRoute(rawRoutes[index], index, receiverNames);
-    const key = `${route.receiver}\u0000${route.ruleId ?? ''}\u0000${route.severity ?? ''}`;
+    const matcherKey = route.matchers
+      .map((matcher) => `${matcher.label}${matcher.operator}${matcher.value}`)
+      .join('&&');
+    const key = `${route.receiver}\u0000${route.ruleId ?? ''}\u0000${route.severity ?? ''}\u0000${matcherKey}`;
     if (seenRoutes.has(key)) {
       throw new ConfigError(`overviewAlertNotify.routes[${index}]`, 'duplicates an earlier route');
     }

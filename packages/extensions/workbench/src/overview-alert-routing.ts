@@ -8,6 +8,11 @@
  * rule is firing, and sustained firing rules can build repeat payloads.
  * Configuration parsing, delivery and persistence live in the node package.
  */
+import {
+  matchesWorkbenchOverviewAlertMatchers,
+  type WorkbenchOverviewAlertLabels,
+  type WorkbenchOverviewAlertMatcher,
+} from './overview-alert-matchers.ts';
 import type {
   WorkbenchOverviewAlertNotification,
   WorkbenchOverviewAlertNotificationEvent,
@@ -37,13 +42,15 @@ export const DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER = 'default';
 
 const RECEIVER_NAME_PATTERN = /^[a-z][a-z0-9_-]*$/;
 
-/** One route mapping a rule and/or severity to a receiver name. */
+/** One route mapping a rule, severity and/or label matchers to a receiver name. */
 export interface WorkbenchOverviewAlertRoute {
   readonly receiver: string;
   /** Rule the route matches, or `null` for every rule. */
   readonly ruleId: string | null;
   /** Severity the route matches, or `null` for every severity. */
   readonly severity: WorkbenchOverviewAlertSeverity | null;
+  /** Label matchers that must all match, or an empty list for no constraint. */
+  readonly matchers: readonly WorkbenchOverviewAlertMatcher[];
 }
 
 /** One directed inhibition: a firing source suppresses a target's firing events. */
@@ -63,25 +70,26 @@ export function isWorkbenchOverviewAlertReceiverName(value: unknown): value is s
 }
 
 /**
- * Receiver names that should be notified for one rule event.
+ * Receiver names that should be notified for one alert label set.
  *
  * Without routes every configured receiver is notified. With routes, matching
- * routes (in order, deduplicated) select receivers; when nothing matches the
- * `default` receiver is used. A route naming a receiver that is not configured
- * is ignored, and an unmatched event without a `default` receiver yields no
- * receivers.
+ * routes (in order, deduplicated) select receivers; a route matches when its
+ * `ruleId` (compared with `alertname`), its `severity` and every label matcher
+ * all hold. When nothing matches the `default` receiver is used. A route naming
+ * a receiver that is not configured is ignored, and an unmatched event without
+ * a `default` receiver yields no receivers.
  */
 export function selectWorkbenchOverviewAlertReceivers(
   receiverNames: readonly string[],
   routes: readonly WorkbenchOverviewAlertRoute[],
-  ruleId: string,
-  severity: WorkbenchOverviewAlertSeverity,
+  labels: WorkbenchOverviewAlertLabels,
 ): readonly string[] {
   if (routes.length === 0) return Object.freeze([...receiverNames]);
   const selected: string[] = [];
   for (const route of routes) {
-    if (route.ruleId !== null && route.ruleId !== ruleId) continue;
-    if (route.severity !== null && route.severity !== severity) continue;
+    if (route.ruleId !== null && route.ruleId !== labels.alertname) continue;
+    if (route.severity !== null && route.severity !== labels.severity) continue;
+    if (!matchesWorkbenchOverviewAlertMatchers(route.matchers, labels)) continue;
     if (!receiverNames.includes(route.receiver)) continue;
     if (!selected.includes(route.receiver)) selected.push(route.receiver);
   }

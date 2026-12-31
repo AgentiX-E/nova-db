@@ -752,6 +752,10 @@ test('parseWorkbenchOverviewAlertNotifyOptions validates receivers, routes and i
     routes: [
       { receiver: 'ops', ruleId: 'errors' },
       { receiver: 'default', severity: 'critical' },
+      {
+        receiver: 'ops',
+        matchers: [{ label: 'metric', operator: '=~', value: 'queries\\.errors' }],
+      },
     ],
     inhibitions: [{ sourceRuleId: 'down', targetRuleId: 'errors' }],
   });
@@ -778,8 +782,14 @@ test('parseWorkbenchOverviewAlertNotifyOptions validates receivers, routes and i
     },
   ]);
   assert.deepEqual(parsed.routes, [
-    { receiver: 'ops', ruleId: 'errors', severity: null },
-    { receiver: 'default', ruleId: null, severity: 'critical' },
+    { receiver: 'ops', ruleId: 'errors', severity: null, matchers: [] },
+    { receiver: 'default', ruleId: null, severity: 'critical', matchers: [] },
+    {
+      receiver: 'ops',
+      ruleId: null,
+      severity: null,
+      matchers: [{ label: 'metric', operator: '=~', value: 'queries\\.errors' }],
+    },
   ]);
   assert.deepEqual(parsed.inhibitions, [{ sourceRuleId: 'down', targetRuleId: 'errors' }]);
   assert.equal(Object.isFrozen(parsed.receivers), true);
@@ -897,6 +907,61 @@ test('parseWorkbenchOverviewAlertNotifyOptions validates receivers, routes and i
     [
       { receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], inhibitions: [{ sourceRuleId: 'down', targetRuleId: 'BAD' }] },
       'overviewAlertNotify.inhibitions[0].targetRuleId',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        routes: [{ receiver: 'default', matchers: 'metric=x' }],
+      },
+      'overviewAlertNotify.routes[0].matchers',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        routes: [
+          {
+            receiver: 'default',
+            matchers: Array.from({ length: 17 }, (_, index) => ({
+              label: 'metric',
+              operator: '=',
+              value: `v${index}`,
+            })),
+          },
+        ],
+      },
+      'overviewAlertNotify.routes[0].matchers',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        routes: [{ receiver: 'default', matchers: [{ label: 'unknown', operator: '=', value: 'x' }] }],
+      },
+      'overviewAlertNotify.routes[0].matchers[0]',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        routes: [
+          {
+            receiver: 'default',
+            matchers: [
+              { label: 'metric', operator: '=', value: 'x' },
+              { label: 'metric', operator: '=', value: 'x' },
+            ],
+          },
+        ],
+      },
+      'overviewAlertNotify.routes[0].matchers[1]',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        routes: [
+          { receiver: 'default', ruleId: 'errors' },
+          { receiver: 'default', ruleId: 'errors' },
+        ],
+      },
+      'overviewAlertNotify.routes[1]',
     ],
     [
       { receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }], inhibitions: [{ sourceRuleId: 5, targetRuleId: 'errors' }] },

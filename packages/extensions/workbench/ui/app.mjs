@@ -46,6 +46,7 @@ const overviewSilencesErrorEl = document.querySelector('#overview-silences-error
 const overviewSilenceFormEl = document.querySelector('#overview-silence-form');
 const overviewSilenceIdEl = document.querySelector('#overview-silence-id');
 const overviewSilenceRuleEl = document.querySelector('#overview-silence-rule');
+const overviewSilenceMatchersEl = document.querySelector('#overview-silence-matchers');
 const overviewSilenceDurationEl = document.querySelector('#overview-silence-duration');
 const overviewSilenceReasonEl = document.querySelector('#overview-silence-reason');
 const overviewSilenceRowsEl = document.querySelector('#overview-silence-rows');
@@ -4472,9 +4473,19 @@ function renderSilences(payload) {
     const rows = silences.map((silence) => {
       const row = document.createElement('tr');
       row.dataset.silenceId = silence.id;
+      const matchers = Array.isArray(silence.matchers) ? silence.matchers : [];
+      const matcherText = matchers
+        .map((matcher) => `${matcher.label}${matcher.operator}${matcher.value}`)
+        .join(', ');
+      const scopeText =
+        silence.ruleId === null
+          ? matcherText === ''
+            ? 'All rules'
+            : 'Matching alerts'
+          : silence.ruleId;
       const cells = [
         silence.id,
-        silence.ruleId === null ? 'All rules' : silence.ruleId,
+        matcherText === '' ? scopeText : `${scopeText} [${matcherText}]`,
         new Date(silence.startsAt).toISOString(),
         new Date(silence.endsAt).toISOString(),
         silence.reason,
@@ -4521,6 +4532,17 @@ async function loadSilences() {
   }
 }
 
+function parseSilenceMatchers(text) {
+  if (text.trim() === '') return [];
+  return text.split(',').map((part) => {
+    const match = /^\s*([a-z][a-z0-9_]*)\s*(=~|!~|!=|=)\s*(.*?)\s*$/.exec(part);
+    if (match === null || match[3] === '') {
+      throw new Error(`Invalid matcher "${part.trim()}"; expected label=value, label!=value, label=~regex or label!~regex.`);
+    }
+    return { label: match[1], operator: match[2], value: match[3] };
+  });
+}
+
 async function addSilence(event) {
   event.preventDefault();
   overviewSilencesErrorEl.hidden = true;
@@ -4532,12 +4554,14 @@ async function addSilence(event) {
     const startsAt = Date.now();
     const endsAt = startsAt + Number(durationText);
     const ruleText = overviewSilenceRuleEl.value.trim();
+    const matchers = parseSilenceMatchers(overviewSilenceMatchersEl.value);
     const response = await fetch('/workbench/overview/alerts/silences', {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
       body: JSON.stringify({
         id: overviewSilenceIdEl.value.trim(),
         ruleId: ruleText === '' ? null : ruleText,
+        ...(matchers.length === 0 ? {} : { matchers }),
         startsAt,
         endsAt,
         reason: overviewSilenceReasonEl.value,

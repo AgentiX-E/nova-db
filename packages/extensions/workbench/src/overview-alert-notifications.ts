@@ -9,6 +9,12 @@
  */
 import { NovaError } from './errors.ts';
 import {
+  matchesWorkbenchOverviewAlertMatchers,
+  parseWorkbenchOverviewAlertMatchers,
+  type WorkbenchOverviewAlertLabels,
+  type WorkbenchOverviewAlertMatcher,
+} from './overview-alert-matchers.ts';
+import {
   MAX_WORKBENCH_OVERVIEW_ALERT_ID_LENGTH,
   isWorkbenchOverviewAlertId,
   type WorkbenchOverviewAlertComparator,
@@ -37,11 +43,13 @@ export const MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_REASON_LENGTH = 200;
 /** Longest accepted silence window (30 days). */
 export const MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_WINDOW_MS = 2_592_000_000;
 
-/** Time-boxed suppression of notifications for one rule or every rule. */
+/** Time-boxed suppression of notifications selected by rule and/or matchers. */
 export interface WorkbenchOverviewAlertSilence {
   readonly id: string;
   /** Rule whose notifications are suppressed, or `null` for every rule. */
   readonly ruleId: string | null;
+  /** Label matchers that must all match, or an empty list for no constraint. */
+  readonly matchers: readonly WorkbenchOverviewAlertMatcher[];
   readonly startsAt: number;
   readonly endsAt: number;
   readonly reason: string;
@@ -64,6 +72,7 @@ export interface WorkbenchOverviewAlertNotification {
 const SILENCE_INPUT_KEYS: ReadonlySet<string> = new Set([
   'id',
   'ruleId',
+  'matchers',
   'startsAt',
   'endsAt',
   'reason',
@@ -131,9 +140,14 @@ function parseSilenceFields(
       `${label}.reason must be a string of at most ${MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_REASON_LENGTH} printable characters`,
     );
   }
+  const matchers = parseWorkbenchOverviewAlertMatchers(
+    value['matchers'],
+    `${label}.matchers`,
+  );
   return Object.freeze({
     id,
     ruleId,
+    matchers,
     startsAt,
     endsAt,
     reason: reasonRaw,
@@ -143,7 +157,8 @@ function parseSilenceFields(
 
 /**
  * Validate an untrusted silence creation body and stamp it with `createdAt`.
- * `reason` defaults to an empty string; unknown fields, malformed identifiers,
+ * `reason` defaults to an empty string and `matchers` defaults to an empty
+ * list; unknown fields, malformed identifiers, invalid or duplicate matchers,
  * inverted or oversized windows and non-printable reasons are rejected with
  * 422 `E_VIEW_BAD_INPUT`.
  */
@@ -206,17 +221,19 @@ export function isWorkbenchOverviewAlertSilenceActive(
 }
 
 /**
- * Whether any silence suppresses notifications for `ruleId` at the instant
- * `at`. A silence with `ruleId === null` matches every rule.
+ * Whether any silence suppresses notifications for `labels` at the instant
+ * `at`. A silence with `ruleId === null` matches every rule and every matcher
+ * must hold; an empty matcher list imposes no label constraint.
  */
 export function isWorkbenchOverviewAlertSilenced(
   silences: readonly WorkbenchOverviewAlertSilence[],
-  ruleId: string,
+  labels: WorkbenchOverviewAlertLabels,
   at: number,
 ): boolean {
   return silences.some(
     (silence) =>
-      (silence.ruleId === null || silence.ruleId === ruleId) &&
+      (silence.ruleId === null || silence.ruleId === labels.alertname) &&
+      matchesWorkbenchOverviewAlertMatchers(silence.matchers, labels) &&
       isWorkbenchOverviewAlertSilenceActive(silence, at),
   );
 }
