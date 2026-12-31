@@ -356,6 +356,24 @@ export interface ClusterReplicationExportResult {
   readonly records: readonly ClusterReplicationRecord[];
 }
 
+/** Point-in-time counters of one replication register used by metrics export. */
+export interface ClusterReplicationLedgerStats {
+  /** Node that owns the register. */
+  readonly nodeId: string;
+  /** Retained register entries. */
+  readonly records: number;
+  /** Configured retention bound of the register. */
+  readonly capacity: number;
+  /** Retained active conflict records. */
+  readonly conflicts: number;
+  /** Retained audited resolution records. */
+  readonly resolutions: number;
+  /** Highest revision allocated so far, or `0` for an empty register. */
+  readonly revision: number;
+  /** Opaque epoch regenerated whenever the register restarts from empty state. */
+  readonly epoch: string;
+}
+
 /** Query of `GET /cluster/replication/conflicts`. */
 export interface ClusterReplicationConflictQuery {
   readonly target: string | null;
@@ -1118,6 +1136,22 @@ export class ClusterReplicationLedger {
   /** Identifier of the node that owns this register, taken from the cluster clock. */
   get nodeId(): string {
     return this.#nodeId;
+  }
+
+  /**
+   * Snapshot of the register counters without reading or disclosing entries.
+   * The returned object is frozen; counters reflect committed state only.
+   */
+  stats(): ClusterReplicationLedgerStats {
+    return Object.freeze({
+      nodeId: this.#nodeId,
+      records: this.#records.size,
+      capacity: this.#capacity,
+      conflicts: this.#conflicts.length,
+      resolutions: this.#resolutions.length,
+      revision: this.#revision,
+      epoch: this.#epoch,
+    });
   }
 
   /**

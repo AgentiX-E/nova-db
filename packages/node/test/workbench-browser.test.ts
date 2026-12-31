@@ -1221,6 +1221,13 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     const rowText = (await page.locator('#replication-records-body tr').textContent()) ?? '';
     assert.match(rowText, /bucketremote-objlive/);
     assert.match(rowText, /node-b/);
+    assert.equal(await page.locator('#replication-peers-refresh').isVisible(), true);
+    await page.click('#replication-peers-refresh');
+    await page.waitForSelector('#replication-peers-status:has-text("Peer directory refreshed.")');
+    assert.match(
+      (await page.locator('#replication-peers').textContent()) ?? '',
+      /Peer directory: 1 configured, discovered none; refreshed 1798675200000\./,
+    );
     const listed = await fetch(`${baseA}/cluster/replication/records?target=bucket`);
     const listedBody = (await listed.json()) as {
       results: { records: Record<string, unknown>[] };

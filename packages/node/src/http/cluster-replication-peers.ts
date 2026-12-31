@@ -11,6 +11,7 @@
  * advertised URLs are only exposed after strict validation.
  */
 import { isPlainObject } from '../envelope.ts';
+import { ConfigError } from '../errors.ts';
 import { CLUSTER_CLOCK_NODE_ID_PATTERN } from './cluster-clock.ts';
 import {
   CLUSTER_REPLICATION_SYNC_MODES,
@@ -70,6 +71,12 @@ export interface ClusterReplicationPeerDirectoryOptions {
   readonly peers: readonly ClusterReplicationDirectorySeed[];
   readonly timeoutMs: number;
   readonly now: () => number;
+  /**
+   * Background refresh period in milliseconds; `null` or omitted refreshes
+   * only on explicit `refresh()` calls. The server passes the synchronizer's
+   * scheduled interval so discovery follows the synchronization cadence.
+   */
+  readonly refreshIntervalMs?: number | null;
   readonly fetch?: typeof fetch;
 }
 
@@ -173,28 +180,46 @@ function describeFailure(failure: unknown): string {
 
 /**
  * Observational directory of configured and discovered replication peers.
- * Refreshes are serialized by the HTTP handler; each one queries every seed
- * and retains the last successful listing of a seed that fails.
+ * Refreshes are single-flight: concurrent callers share one in-flight round.
+ * Each round queries every seed and retains the last successful listing of a
+ * seed that fails. When a refresh interval is configured the directory also
+ * refreshes itself in the background until `dispose()` is called.
  */
 export class ClusterReplicationPeerDirectory {
   readonly #nodeId: string;
   readonly #seeds: readonly ClusterReplicationDirectorySeed[];
   readonly #timeoutMs: number;
   readonly #now: () => number;
+  readonly #refreshIntervalMs: number | null;
   readonly #fetch: typeof fetch;
   readonly #configuredIds: ReadonlySet<string>;
   #advertised = new Map<string, readonly AdvertisedPeer[]>();
   #seen = new Map<string, SeenPeer>();
   #sources: readonly ClusterReplicationDirectorySource[] = Object.freeze([]);
   #refreshedAt: number | null = null;
+  #inflight: Promise<ClusterReplicationPeerDirectoryStatus> | null = null;
+  #timer: ReturnType<typeof setTimeout> | null = null;
+  #disposed = false;
 
   constructor(options: ClusterReplicationPeerDirectoryOptions) {
     this.#nodeId = options.nodeId;
     this.#seeds = options.peers;
     this.#timeoutMs = options.timeoutMs;
     this.#now = options.now;
+    const refreshIntervalMs = options.refreshIntervalMs ?? null;
+    if (
+      refreshIntervalMs !== null &&
+      (!Number.isSafeInteger(refreshIntervalMs) || refreshIntervalMs < 1)
+    ) {
+      throw new ConfigError(
+        'clusterReplicationSync.intervalMs',
+        'must be a positive integer or null',
+      );
+    }
+    this.#refreshIntervalMs = refreshIntervalMs;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#configuredIds = new Set(options.peers.map((peer) => peer.peerId));
+    this.#scheduleNext();
   }
 
   /** Last known directory view without contacting any peer. */
@@ -212,8 +237,46 @@ export class ClusterReplicationPeerDirectory {
     });
   }
 
-  /** Query every configured seed once and merge its advertised peers. */
-  async refresh(): Promise<ClusterReplicationPeerDirectoryStatus> {
+  /**
+   * Query every configured seed once and merge its advertised peers. A call
+   * issued while a round is still running joins that round instead of
+   * contacting the seeds a second time.
+   */
+  refresh(): Promise<ClusterReplicationPeerDirectoryStatus> {
+    if (this.#inflight !== null) return this.#inflight;
+    const pending = this.#runRefresh();
+    this.#inflight = pending;
+    return pending.finally(() => {
+      if (this.#inflight === pending) this.#inflight = null;
+    });
+  }
+
+  /** Stop background refreshes; an in-flight round still settles normally. */
+  dispose(): void {
+    this.#disposed = true;
+    if (this.#timer !== null) {
+      clearTimeout(this.#timer);
+      this.#timer = null;
+    }
+  }
+
+  /** Whether background directory refreshes have been stopped. */
+  get disposed(): boolean {
+    return this.#disposed;
+  }
+
+  #scheduleNext(): void {
+    if (this.#refreshIntervalMs === null || this.#disposed) return;
+    this.#timer = setTimeout(() => {
+      this.#timer = null;
+      void this.refresh().then(() => {
+        this.#scheduleNext();
+      });
+    }, this.#refreshIntervalMs);
+    this.#timer.unref();
+  }
+
+  async #runRefresh(): Promise<ClusterReplicationPeerDirectoryStatus> {
     const now = this.#now();
     const sources: ClusterReplicationDirectorySource[] = [];
     const advertised = new Map(this.#advertised);

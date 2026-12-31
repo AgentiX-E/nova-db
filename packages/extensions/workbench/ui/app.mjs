@@ -3888,6 +3888,8 @@ const ledgerCommitCreateEl = document.querySelector('#ledger-commit-create');
 const replicationRefreshEl = document.querySelector('#replication-refresh');
 const replicationLiveEl = document.querySelector('#replication-live');
 const replicationSyncNowEl = document.querySelector('#replication-sync-now');
+const replicationPeersRefreshEl = document.querySelector('#replication-peers-refresh');
+const replicationPeersStatusEl = document.querySelector('#replication-peers-status');
 const replicationSyncEl = document.querySelector('#replication-sync');
 const replicationSyncStatusEl = document.querySelector('#replication-sync-status');
 const replicationPeersEl = document.querySelector('#replication-peers');
@@ -4058,6 +4060,8 @@ async function loadReplication() {
       replicationSyncStatusEl.textContent = '';
       replicationSyncEl.textContent = 'Replication sync is not configured.';
       replicationPeersEl.textContent = 'Peer discovery is not configured.';
+      replicationPeersRefreshEl.hidden = true;
+      replicationPeersStatusEl.textContent = '';
       replicationStatusEl.dataset.state = 'idle';
       replicationStatusEl.textContent = 'Cluster replication is not configured.';
       return;
@@ -4151,6 +4155,8 @@ function renderReplicationSync(response, body) {
 
 function renderReplicationDirectory(response, body) {
   if (response.ok) {
+    replicationPeersRefreshEl.hidden = false;
+    replicationPeersStatusEl.textContent = '';
     const results = body?.results ?? {};
     const configured = Array.isArray(results.configured) ? results.configured : [];
     const discovered = Array.isArray(results.discovered) ? results.discovered : [];
@@ -4172,9 +4178,40 @@ function renderReplicationDirectory(response, body) {
   }
   if (response.status === 404 && body?.detail === 'cluster replication sync is not configured') {
     replicationPeersEl.textContent = 'Peer discovery is not configured.';
+    replicationPeersRefreshEl.hidden = true;
     return;
   }
   replicationPeersEl.textContent = `Peer discovery unavailable (HTTP ${response.status}).`;
+  replicationPeersRefreshEl.hidden = true;
+}
+
+async function triggerReplicationPeersRefresh() {
+  replicationPeersStatusEl.textContent = 'Refreshing peer directory...';
+  replicationPeersRefreshEl.disabled = true;
+  try {
+    const tenant = tenantEl.value.trim() || 'default';
+    const headers = { 'x-nova-tenant': tenant };
+    const response = await fetch('/cluster/replication/peers/refresh', {
+      method: 'POST',
+      headers,
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) {
+      throw responseError(
+        response,
+        body,
+        `replication peer refresh failed with HTTP ${response.status}`,
+      );
+    }
+    renderReplicationDirectory(response, body);
+    replicationPeersStatusEl.textContent = 'Peer directory refreshed.';
+  } catch (error) {
+    replicationPeersStatusEl.textContent = 'Peer refresh failed.';
+    replicationErrorEl.hidden = false;
+    replicationErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  } finally {
+    replicationPeersRefreshEl.disabled = false;
+  }
 }
 
 async function triggerReplicationSync() {
@@ -4753,6 +4790,9 @@ replicationLiveEl.addEventListener('click', () => {
 });
 replicationSyncNowEl.addEventListener('click', () => {
   void triggerReplicationSync();
+});
+replicationPeersRefreshEl.addEventListener('click', () => {
+  void triggerReplicationPeersRefresh();
 });
 replicationConflictsEl.addEventListener('click', (event) => {
   const target = event.target;

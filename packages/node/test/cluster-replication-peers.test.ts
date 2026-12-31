@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
+import { ConfigError } from '../src/errors.ts';
 import { createNovaServer } from '../src/http/server.ts';
 import {
   ClusterReplicationPeerDirectory,
@@ -707,4 +708,163 @@ test('peer directory serves configured peers and discovers peers through a real 
     await nodeC.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('peer directory validates its background refresh interval', () => {
+  const valid = new ClusterReplicationPeerDirectory({
+    nodeId: 'node-a',
+    peers: [seed()],
+    timeoutMs: 1_000,
+    now: () => BASE_MS,
+    refreshIntervalMs: 50,
+    fetch: scriptedFetch(() => jsonResponse(directoryBody('node-b', [], []))),
+  });
+  assert.equal(valid.disposed, false);
+  valid.dispose();
+
+  for (const rejected of [0, -5, 1.5, Number.NaN]) {
+    assert.throws(
+      () =>
+        new ClusterReplicationPeerDirectory({
+          nodeId: 'node-a',
+          peers: [seed()],
+          timeoutMs: 1_000,
+          now: () => BASE_MS,
+          refreshIntervalMs: rejected,
+          fetch: scriptedFetch(() => jsonResponse(directoryBody('node-b', [], []))),
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof ConfigError);
+        assert.equal(
+          error.message,
+          'clusterReplicationSync.intervalMs: must be a positive integer or null',
+        );
+        return true;
+      },
+    );
+  }
+});
+
+test('peer directory coalesces concurrent refreshes into one seed round', async () => {
+  let calls = 0;
+  let release: (() => void) | null = null;
+  const dir = directory(
+    [seed()],
+    scriptedFetch(() => {
+      calls += 1;
+      return new Promise<Response>((resolve) => {
+        release = () => {
+          resolve(
+            jsonResponse(
+              directoryBody('node-b', [], [peerEntry('node-c', 'http://peer-c.test')]),
+            ),
+          );
+        };
+      });
+    }),
+  );
+  const first = dir.refresh();
+  const second = dir.refresh();
+  assert.equal(calls, 1);
+  assert.ok(release !== null);
+  (release as () => void)();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(calls, 1);
+  assert.deepEqual(
+    a.discovered.map((entry) => entry.peerId),
+    ['node-c'],
+  );
+  assert.deepEqual(
+    b.discovered.map((entry) => entry.peerId),
+    ['node-c'],
+  );
+
+  // A later refresh starts a fresh round once the shared one settled.
+  release = null;
+  const third = dir.refresh();
+  assert.equal(calls, 2);
+  await Promise.resolve();
+  (release as unknown as () => void)();
+  const settled = await third;
+  assert.equal(settled.discovered[0]!.peerId, 'node-c');
+});
+
+test('peer directory refreshes on a background interval and stops on dispose', async () => {
+  let calls = 0;
+  let now = BASE_MS;
+  const dir = new ClusterReplicationPeerDirectory({
+    nodeId: 'node-a',
+    peers: [seed()],
+    timeoutMs: 1_000,
+    now: () => now,
+    refreshIntervalMs: 10,
+    fetch: scriptedFetch(() => {
+      calls += 1;
+      now += 5;
+      return jsonResponse(
+        directoryBody('node-b', [], [peerEntry('node-c', 'http://peer-c.test')]),
+      );
+    }),
+  });
+  try {
+    const deadline = Date.now() + 2_000;
+    while (calls < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.ok(calls >= 2, `expected repeated background refreshes, saw ${calls}`);
+    assert.ok(dir.status().refreshedAt !== null);
+    assert.equal(dir.status().discovered[0]!.peerId, 'node-c');
+    dir.dispose();
+    assert.equal(dir.disposed, true);
+    const stoppedAt = calls;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(calls, stoppedAt);
+  } finally {
+    dir.dispose();
+  }
+
+  // Disposed before its first tick never contacts a seed.
+  let idleCalls = 0;
+  const idle = new ClusterReplicationPeerDirectory({
+    nodeId: 'node-a',
+    peers: [seed()],
+    timeoutMs: 1_000,
+    now: () => BASE_MS,
+    refreshIntervalMs: 10,
+    fetch: scriptedFetch(() => {
+      idleCalls += 1;
+      return jsonResponse(directoryBody('node-b', [], []));
+    }),
+  });
+  idle.dispose();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(idleCalls, 0);
+
+  // Disposing while a round is in flight does not schedule another one.
+  let inflightCalls = 0;
+  let release: (() => void) | null = null;
+  const inflight = new ClusterReplicationPeerDirectory({
+    nodeId: 'node-a',
+    peers: [seed()],
+    timeoutMs: 1_000,
+    now: () => BASE_MS,
+    refreshIntervalMs: 10,
+    fetch: scriptedFetch(() => {
+      inflightCalls += 1;
+      return new Promise<Response>((resolve) => {
+        release = () => {
+          resolve(jsonResponse(directoryBody('node-b', [], [])));
+        };
+      });
+    }),
+  });
+  const deadline = Date.now() + 2_000;
+  while (release === null && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok(release !== null, 'background refresh never started');
+  inflight.dispose();
+  (release as unknown as () => void)();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(inflightCalls, 1);
 });

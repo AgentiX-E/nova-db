@@ -282,6 +282,12 @@ import {
 } from './cluster-replication-sync.ts';
 import { ClusterReplicationPeerDirectory } from './cluster-replication-peers.ts';
 import {
+  CLUSTER_REPLICATION_METRICS_QUERY_KEYS,
+  collectClusterReplicationMetrics,
+  formatClusterReplicationMetricsPrometheus,
+  parseClusterReplicationMetricsFormat,
+} from './cluster-replication-metrics.ts';
+import {
   CLUSTER_REPLICATION_STREAM_QUERY_KEYS,
   parseClusterReplicationStreamRequest,
   pipeClusterReplicationStream,
@@ -1243,10 +1249,12 @@ export interface NovaServerOptions {
   /**
    * Bidirectional object-manifest replication register served by
    * `POST /cluster/replication/records`, `GET /cluster/replication/records`,
-   * `GET /cluster/replication/export`, `POST /cluster/replication/merge`,
-   * `GET /cluster/replication/conflicts`,
-   * `POST /cluster/replication/conflicts/:id/resolve` and
-   * `GET /cluster/replication/resolutions`. Local writes are stamped by the
+   * `GET /cluster/replication/export`, `GET /cluster/replication/changes`,
+   * `POST /cluster/replication/merge`, `GET /cluster/replication/conflicts`,
+   * `POST /cluster/replication/conflicts/:id/resolve`,
+   * `GET /cluster/replication/resolutions`,
+   * `GET /cluster/replication/stream` and
+   * `GET /cluster/replication/metrics`. Local writes are stamped by the
    * cluster clock and merge folds peer exports into one register with
    * deterministic conflict resolution: causal overwrites resolve silently,
    * concurrent differing payloads are recorded and resolved by stamp (or by
@@ -1256,8 +1264,11 @@ export interface NovaServerOptions {
    * a bounded resolution audit log. Optional `stateFile` overrides
    * `cluster-replication.json` under `dataDir`, `capacity` and
    * `conflictCapacity` bound retention and `now` injects the clock used for
-   * conflict and resolution timestamps. Requires `clusterClock`; omit this
-   * option to disable the routes (they answer `404`).
+   * conflict and resolution timestamps. `GET /cluster/replication/changes`
+   * pages entries by monotonic revision behind a per-process `epoch` and
+   * `GET /cluster/replication/metrics` exports register, synchronizer and
+   * directory counters as JSON or Prometheus text. Requires `clusterClock`;
+   * omit this option to disable the routes (they answer `404`).
    */
   readonly clusterReplication?: ClusterReplicationOptions;
   /**
@@ -1271,9 +1282,12 @@ export interface NovaServerOptions {
    * `cluster-replication-sync.json` under `dataDir`, `intervalMs` sets the
    * background cadence (`null` disables scheduled rounds), `backoffBaseMs`,
    * `backoffMaxMs` and `timeoutMs` tune retries and `fetch`/`now` inject the
-   * transport and clock. Requires `clusterReplication` (and therefore
-   * `clusterClock`); omit this option to disable the routes (they answer
-   * `404`).
+   * transport and clock. Pulls consume the peer change feed incrementally and
+   * persist their cursor; `GET /cluster/replication/peers` and
+   * `POST /cluster/replication/peers/refresh` expose the observational peer
+   * directory, which refreshes itself on `intervalMs` as well. Requires
+   * `clusterReplication` (and therefore `clusterClock`); omit this option to
+   * disable the routes (they answer `404`).
    */
   readonly clusterReplicationSync?: ClusterReplicationSyncOptions;
   /**
@@ -1646,6 +1660,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           peers: clusterReplicationSyncOptions.peers,
           timeoutMs: clusterReplicationSyncOptions.timeoutMs,
           now: clusterReplicationSyncOptions.now,
+          refreshIntervalMs: clusterReplicationSyncOptions.intervalMs,
           ...(clusterReplicationSyncOptions.fetch === undefined
             ? {}
             : { fetch: clusterReplicationSyncOptions.fetch }),
@@ -4927,6 +4942,29 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return clusterReplicationDirectory;
   };
 
+  router.add('GET', '/cluster/replication/metrics', (_params, ctx) => {
+    checkQueryKeys(ctx.url, CLUSTER_REPLICATION_METRICS_QUERY_KEYS);
+    const ledger = requireClusterReplication();
+    const format = parseClusterReplicationMetricsFormat(ctx.url.searchParams.get('format'));
+    const snapshot = collectClusterReplicationMetrics({
+      ledger,
+      sync: clusterReplicationSync,
+      directory: clusterReplicationDirectory,
+    });
+    if (format === 'prometheus') {
+      return {
+        status: 200,
+        applied: engine.lsn,
+        raw: {
+          status: 200,
+          contentType: 'text/plain; version=0.0.4; charset=utf-8',
+          body: formatClusterReplicationMetricsPrometheus(snapshot),
+        },
+      };
+    }
+    return { status: 200, results: snapshot, applied: engine.lsn };
+  });
+
   router.add('GET', '/cluster/replication/peers', (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
     const directory = requireClusterReplicationDirectory();
@@ -7622,6 +7660,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       if (approvalOutboxTimer !== null) clearInterval(approvalOutboxTimer);
       fleetReplicator?.dispose();
       clusterReplicationSync?.dispose();
+      clusterReplicationDirectory?.dispose();
       storageEvents.close();
       extensionLifecycle?.close();
       extensionUpgrades?.close();
