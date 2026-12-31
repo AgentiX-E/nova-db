@@ -15181,6 +15181,56 @@ document faces over committed ontology records, with an `ontology` startup block
   are not evaluated; Zhipu remains an embedding-only probe; routing and budget policy effects are
   not measured.
 
+## D-N13e corrections (cluster-wide Workbench overview across configured replication peers)
+
+- **Overview contract.** `packages/extensions/workbench/src/overview.ts` adds
+  `WorkbenchClusterPeerOverview`, `WorkbenchClusterSummary`, `WorkbenchClusterOverview`,
+  `parseWorkbenchOverview` and `summarizeWorkbenchClusterOverview`. The parser validates and
+  freezes every field received from a peer and ignores extra fields so mixed-version peers can
+  add fields; malformed or non-object documents return `null`. The summary adds node-local
+  request, query, extension, storage and run counters across the local node and peers that
+  report `ok` with a validated overview; failed peers remain listed with their error and are
+  excluded from the aggregate. Replication register counters stay per-node in the node table
+  because synchronized registers duplicate entries.
+- **Route and transport.** `WorkbenchGatewayOptions.clusterOverview` feeds
+  `GET /workbench/overview/cluster`, which awaits the injected collector and returns
+  `{ status: 200, results, applied }` (or `results: null` without a source); the existing local
+  `GET /workbench/overview` contract is unchanged. `packages/node/src/http/workbench-cluster-overview.ts`
+  fans out in parallel to each configured replication synchronization peer's local
+  `/workbench/overview` using the peer's configured headers and `AbortSignal.timeout`, validates
+  the JSON envelope and overview, and records `ok`, `error` and `latencyMs` per peer. One
+  unreachable, slow, non-2xx or malformed peer becomes a failed row and never fails the
+  request or blocks other peers. Only configured replication sync peers are contacted, never
+  discovered directory peers, and the peer fan-out never recurses.
+- **Composition and page.** `server.ts` wires the collector from
+  `clusterReplicationSync.peers`, the local metrics snapshot and the sync timeout. The Workbench
+  Overview panel adds a Cluster overview area with a Refresh cluster overview button, six
+  aggregate cards (fleet reachability, HTTP requests, queries, extensions, storage events, run
+  progress) and a per-node table showing local/peer status, latency and node-local counters.
+  Peer headers and base URLs are not included in the response.
+- **Tests and verification.** `packages/extensions/workbench/test/overview.test.ts` adds 6 tests
+  (8 total) for parser round-trip and malformed documents, cluster summation, failure exclusion
+  and the cluster route with and without an injected source.
+  `packages/node/test/workbench-cluster-overview.test.ts` adds 4 real HTTP tests: local-only
+  aggregation, seven peers covering success, HTTP 503, invalid JSON, `null` envelope, invalid
+  schema, timeout and connection refusal, non-Error transport rejection, and a live two-node
+  route check with header forwarding and no leakage; `workbench-browser.test.ts` extends its
+  existing two-node Chromium/axe test to click Refresh cluster overview and assert the six
+  cards, two node rows, local/peer status and zero axe violations. `npm run verify` exits 0
+  with **2207** tests (2206 pass, one `psql` skip, zero fail), **213/213** files at or above 95
+  percent on all four dimensions (**166** at 100 percent; `overview.ts`, `gateway.ts`,
+  `workbench-cluster-overview.ts` 100/100/100/100, `server.ts` 99.29/99.29/100/97.8), total
+  lines 99.84 percent, statements 99.84 percent, functions 99.96 percent, branches 99.35
+  percent, `lint: 508 modules clean`, `layout-gate: 11 documented packages checked, 0 known
+  deviations` and `release-gate: 11 packages checked, 0 violations`.
+- **Honest remaining.** The cluster view is a point-in-time fan-out to configured replication
+  sync peers only (at most sixteen); it does not contact discovered directory peers or
+  federated remote endpoints, does not aggregate historical trends or charts, does not dedupe
+  node-local counters across nodes (labels state they are sums), and exposes no cross-node
+  cancellation or causal snapshot; a peer that changes between requests is not synchronized
+  and each node's counters are read independently. No new npm dependency, no linking and no
+  API key was introduced; product code contains no evaluation logic.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
