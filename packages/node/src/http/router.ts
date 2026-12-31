@@ -5,6 +5,8 @@ export type RouteHandler<C, R> = (
 
 interface RouteEntry<C, R> {
   readonly method: string;
+  readonly pattern: string;
+  readonly route: string;
   readonly segments: readonly string[];
   readonly handler: RouteHandler<C, R>;
 }
@@ -12,6 +14,8 @@ interface RouteEntry<C, R> {
 export interface RouteMatch<C, R> {
   readonly handler: RouteHandler<C, R>;
   readonly params: Record<string, string>;
+  /** Matched route template, e.g. `GET /tables/:table`. */
+  readonly route: string;
 }
 
 export interface RouteMiss {
@@ -34,7 +38,7 @@ export class Router<C, R> {
     if (existing) {
       throw new Error(`duplicate route ${method} ${pattern}`);
     }
-    this.#routes.push({ method, segments, handler });
+    this.#routes.push({ method, pattern, route: `${method} ${pattern}`, segments, handler });
     return this;
   }
 
@@ -67,7 +71,7 @@ export class Router<C, R> {
         if (!allowed.includes(route.method)) allowed.push(route.method);
         continue;
       }
-      return { handler: route.handler, params };
+      return { handler: route.handler, params, route: route.route };
     }
     return pathMatched ? { allowed } : null;
   }

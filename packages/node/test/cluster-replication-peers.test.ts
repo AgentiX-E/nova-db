@@ -868,3 +868,219 @@ test('peer directory refreshes on a background interval and stops on dispose', a
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(inflightCalls, 1);
 });
+
+test('peer directory validates jitter, staleness and backoff options', () => {
+  const valid = new ClusterReplicationPeerDirectory({
+    nodeId: 'node-a',
+    peers: [seed()],
+    timeoutMs: 1_000,
+    now: () => BASE_MS,
+    refreshIntervalMs: null,
+    jitterRatio: 0,
+    staleAfterMs: null,
+    maxBackoffMs: 1,
+    fetch: scriptedFetch(() => jsonResponse(directoryBody('node-b', [], []))),
+  });
+  assert.equal(valid.status().stale, false);
+  valid.dispose();
+
+  const cases: readonly [Record<string, unknown>, string][] = [
+    [
+      { jitterRatio: -0.1 },
+      'clusterReplicationSync.jitterRatio: must be a number between 0 and 1',
+    ],
+    [
+      { jitterRatio: 1.1 },
+      'clusterReplicationSync.jitterRatio: must be a number between 0 and 1',
+    ],
+    [
+      { jitterRatio: Number.NaN },
+      'clusterReplicationSync.jitterRatio: must be a number between 0 and 1',
+    ],
+    [
+      { staleAfterMs: 0 },
+      'clusterReplicationSync.staleAfterMs: must be a positive integer or null',
+    ],
+    [
+      { staleAfterMs: 1.5 },
+      'clusterReplicationSync.staleAfterMs: must be a positive integer or null',
+    ],
+    [
+      { maxBackoffMs: 0 },
+      'clusterReplicationSync.maxBackoffMs: must be a positive integer',
+    ],
+    [
+      { maxBackoffMs: 2.5 },
+      'clusterReplicationSync.maxBackoffMs: must be a positive integer',
+    ],
+  ];
+  for (const [override, message] of cases) {
+    assert.throws(
+      () =>
+        new ClusterReplicationPeerDirectory({
+          nodeId: 'node-a',
+          peers: [seed()],
+          timeoutMs: 1_000,
+          now: () => BASE_MS,
+          fetch: scriptedFetch(() => jsonResponse(directoryBody('node-b', [], []))),
+          ...override,
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof ConfigError);
+        assert.equal(error.message, message);
+        return true;
+      },
+    );
+  }
+});
+
+test('peer directory reports staleness and age from the injected clock', async () => {
+  let now = BASE_MS;
+  const dir = new ClusterReplicationPeerDirectory({
+    nodeId: 'node-a',
+    peers: [seed()],
+    timeoutMs: 1_000,
+    now: () => now,
+    refreshIntervalMs: null,
+    staleAfterMs: 100,
+    fetch: scriptedFetch(() => jsonResponse(directoryBody('node-b', [], []))),
+  });
+  try {
+    // Before any refresh the view is stale and has no age.
+    assert.equal(dir.status().stale, true);
+    assert.equal(dir.status().ageMs, null);
+    await dir.refresh();
+    assert.equal(dir.status().stale, false);
+    assert.equal(dir.status().ageMs, 0);
+    now += 100;
+    assert.equal(dir.status().stale, false);
+    assert.equal(dir.status().ageMs, 100);
+    now += 1;
+    assert.equal(dir.status().stale, true);
+    assert.equal(dir.status().ageMs, 101);
+    // The injected clock moving backwards never yields a negative age.
+    now -= 500;
+    assert.equal(dir.status().ageMs, 0);
+  } finally {
+    dir.dispose();
+  }
+
+  // A configured refresh interval defaults the staleness bound to twice it.
+  const derived = new ClusterReplicationPeerDirectory({
+    nodeId: 'node-a',
+    peers: [seed()],
+    timeoutMs: 1_000,
+    now: () => BASE_MS,
+    refreshIntervalMs: 50,
+    fetch: scriptedFetch(() => jsonResponse(directoryBody('node-b', [], []))),
+  });
+  try {
+    // Scheduled background refresh exposes the next tick instant.
+    assert.notEqual(derived.status().nextRefreshAt, null);
+    await derived.refresh();
+    assert.equal(derived.status().stale, false);
+  } finally {
+    derived.dispose();
+  }
+  assert.equal(derived.status().nextRefreshAt, null);
+});
+
+test('peer directory merges jitter and exponential backoff with a capped delay', async () => {
+  let fail = true;
+  const dir = new ClusterReplicationPeerDirectory({
+    nodeId: 'node-a',
+    peers: [seed()],
+    timeoutMs: 1_000,
+    now: () => BASE_MS,
+    refreshIntervalMs: 15,
+    jitterRatio: 0,
+    maxBackoffMs: 30,
+    random: () => 0.5,
+    fetch: scriptedFetch(() =>
+      fail
+        ? jsonResponse({ detail: 'down' }, 503)
+        : jsonResponse(directoryBody('node-b', [], [])),
+    ),
+  });
+  const waitFor = async (predicate: () => boolean): Promise<void> => {
+    const deadline = Date.now() + 2_000;
+    while (!predicate() && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    assert.ok(predicate(), 'condition was not reached in time');
+  };
+  try {
+    assert.equal(dir.status().nextRefreshAt, BASE_MS + 15);
+    await waitFor(
+      () =>
+        dir.status().consecutiveFailures === 1 &&
+        dir.status().nextRefreshAt === BASE_MS + 30,
+    );
+    await waitFor(
+      () =>
+        dir.status().consecutiveFailures === 2 &&
+        dir.status().nextRefreshAt === BASE_MS + 30,
+    );
+    fail = false;
+    await waitFor(
+      () =>
+        dir.status().consecutiveFailures === 0 &&
+        dir.status().nextRefreshAt === BASE_MS + 15,
+    );
+    assert.equal(dir.status().stale, false);
+  } finally {
+    dir.dispose();
+  }
+
+  // Jitter is deterministic with an injected random source and never below 1 ms.
+  const low = new ClusterReplicationPeerDirectory({
+    nodeId: 'node-a',
+    peers: [seed()],
+    timeoutMs: 1_000,
+    now: () => BASE_MS,
+    refreshIntervalMs: 1_000,
+    jitterRatio: 1,
+    random: () => 0,
+    fetch: scriptedFetch(() => jsonResponse(directoryBody('node-b', [], []))),
+  });
+  assert.equal(low.status().nextRefreshAt, BASE_MS + 1);
+  low.dispose();
+  const high = new ClusterReplicationPeerDirectory({
+    nodeId: 'node-a',
+    peers: [seed()],
+    timeoutMs: 1_000,
+    now: () => BASE_MS,
+    refreshIntervalMs: 1_000,
+    jitterRatio: 1,
+    random: () => 1,
+    fetch: scriptedFetch(() => jsonResponse(directoryBody('node-b', [], []))),
+  });
+  assert.equal(high.status().nextRefreshAt, BASE_MS + 2_000);
+  high.dispose();
+
+  // A seedless directory is never considered failed, and successes reset the streak.
+  const empty = directory([], scriptedFetch(() => jsonResponse({})));
+  try {
+    await empty.refresh();
+    assert.equal(empty.status().consecutiveFailures, 0);
+  } finally {
+    empty.dispose();
+  }
+  let broken = true;
+  const manual = directory(
+    [seed()],
+    scriptedFetch(() =>
+      broken ? jsonResponse({}, 503) : jsonResponse(directoryBody('node-b', [], [])),
+    ),
+  );
+  try {
+    await manual.refresh();
+    await manual.refresh();
+    assert.equal(manual.status().consecutiveFailures, 2);
+    broken = false;
+    await manual.refresh();
+    assert.equal(manual.status().consecutiveFailures, 0);
+  } finally {
+    manual.dispose();
+  }
+});

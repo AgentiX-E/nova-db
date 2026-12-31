@@ -28,9 +28,9 @@
   },
   "dependencies": {
     "@agentix-e/db-node": "3.3.0",
-    "@agentix-e/nl2charts-core": "1.0.0",
-    "@agentix-e/nl2charts-openui": "1.0.0",
-    "@agentix-e/nl2charts-spec": "1.0.0",
+    "@agentix-e/nl2charts-core": "1.1.0",
+    "@agentix-e/nl2charts-openui": "1.1.0",
+    "@agentix-e/nl2charts-spec": "1.1.0",
     "@agentix-e/novadb-specs": "workspace:*"
   }
 }

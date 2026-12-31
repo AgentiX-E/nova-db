@@ -11,6 +11,7 @@ import { NovaError } from '../errors.ts';
 import type {
   ClusterReplicationLedger,
   ClusterReplicationLedgerStats,
+  ClusterReplicationTargetStats,
 } from './cluster-replication.ts';
 import type { ClusterReplicationPeerDirectory } from './cluster-replication-peers.ts';
 import type {
@@ -44,12 +45,20 @@ export interface ClusterReplicationDirectoryMetrics {
   readonly failedSources: number;
   /** Last refresh instant in epoch milliseconds, or `null` before the first refresh. */
   readonly refreshedAt: number | null;
+  /** Whether the directory view is missing or older than its staleness bound. */
+  readonly stale: boolean;
+  /** Milliseconds since the last refresh, or `null` before the first refresh. */
+  readonly ageMs: number | null;
+  /** Consecutive refresh rounds in which every configured seed failed. */
+  readonly consecutiveFailures: number;
 }
 
 /** JSON body of `GET /cluster/replication/metrics`. */
 export interface ClusterReplicationMetricsSnapshot {
   readonly nodeId: string;
   readonly replication: ClusterReplicationLedgerStats;
+  /** Per-target retained entries and bytes sorted by target name. */
+  readonly targets: readonly ClusterReplicationTargetStats[];
   readonly sync: ClusterReplicationSyncMetrics | null;
   readonly directory: ClusterReplicationDirectoryMetrics | null;
 }
@@ -88,6 +97,7 @@ export function collectClusterReplicationMetrics(
   return Object.freeze({
     nodeId: stats.nodeId,
     replication: stats,
+    targets: sources.ledger.targetStats(),
     sync:
       syncStatus === null
         ? null
@@ -104,6 +114,9 @@ export function collectClusterReplicationMetrics(
             discovered: directoryStatus.discovered.length,
             failedSources: directoryStatus.sources.filter((source) => !source.ok).length,
             refreshedAt: directoryStatus.refreshedAt,
+            stale: directoryStatus.stale,
+            ageMs: directoryStatus.ageMs,
+            consecutiveFailures: directoryStatus.consecutiveFailures,
           }),
   });
 }
@@ -138,6 +151,9 @@ export function formatClusterReplicationMetricsPrometheus(
     '# HELP novadb_cluster_replication_records_retained Retained replicated register entries.',
     '# TYPE novadb_cluster_replication_records_retained gauge',
     `novadb_cluster_replication_records_retained ${replication.records}`,
+    '# HELP novadb_cluster_replication_records_bytes Sum of sizes of retained replicated register entries.',
+    '# TYPE novadb_cluster_replication_records_bytes gauge',
+    `novadb_cluster_replication_records_bytes ${replication.bytes}`,
     '# HELP novadb_cluster_replication_records_capacity Configured retention bound of the replicated register.',
     '# TYPE novadb_cluster_replication_records_capacity gauge',
     `novadb_cluster_replication_records_capacity ${replication.capacity}`,
@@ -154,6 +170,26 @@ export function formatClusterReplicationMetricsPrometheus(
     '# TYPE novadb_cluster_replication_retained_from gauge',
     `novadb_cluster_replication_retained_from ${replication.retainedFrom}`,
   ];
+  if (snapshot.targets.length > 0) {
+    lines.push(
+      '# HELP novadb_cluster_replication_target_records Retained register entries of one replication target.',
+      '# TYPE novadb_cluster_replication_target_records gauge',
+    );
+    for (const target of snapshot.targets) {
+      lines.push(
+        `novadb_cluster_replication_target_records{target="${escapeLabelValue(target.target)}"} ${target.records}`,
+      );
+    }
+    lines.push(
+      '# HELP novadb_cluster_replication_target_bytes Sum of sizes of retained entries of one replication target.',
+      '# TYPE novadb_cluster_replication_target_bytes gauge',
+    );
+    for (const target of snapshot.targets) {
+      lines.push(
+        `novadb_cluster_replication_target_bytes{target="${escapeLabelValue(target.target)}"} ${target.bytes}`,
+      );
+    }
+  }
   const sync = snapshot.sync;
   if (sync !== null) {
     lines.push(
@@ -255,6 +291,17 @@ export function formatClusterReplicationMetricsPrometheus(
       `novadb_cluster_replication_directory_last_refresh_timestamp_seconds ${
         directory.refreshedAt === null ? 0 : secondsFromMs(directory.refreshedAt)
       }`,
+      '# HELP novadb_cluster_replication_directory_stale Whether the directory view is missing or older than its staleness bound.',
+      '# TYPE novadb_cluster_replication_directory_stale gauge',
+      `novadb_cluster_replication_directory_stale ${directory.stale ? 1 : 0}`,
+      '# HELP novadb_cluster_replication_directory_age_seconds Seconds since the last directory refresh, 0 before the first refresh.',
+      '# TYPE novadb_cluster_replication_directory_age_seconds gauge',
+      `novadb_cluster_replication_directory_age_seconds ${
+        directory.ageMs === null ? 0 : secondsFromMs(directory.ageMs)
+      }`,
+      '# HELP novadb_cluster_replication_directory_consecutive_failures Consecutive directory refresh rounds in which every seed failed.',
+      '# TYPE novadb_cluster_replication_directory_consecutive_failures gauge',
+      `novadb_cluster_replication_directory_consecutive_failures ${directory.consecutiveFailures}`,
     );
   }
   return `${lines.join('\n')}\n`;

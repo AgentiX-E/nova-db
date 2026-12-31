@@ -3,8 +3,9 @@
  *
  * `GET /metrics` composes the Prometheus text exports of every subsystem into
  * one document: cluster replication (register, synchronizer and peer
- * directory), the storage activity event journal and the run progress journal.
- * Sections keep their own stable metric names and appear in that fixed order.
+ * directory), the storage activity event journal, in-process HTTP request
+ * counters and duration histograms, and the run progress journal. Sections
+ * keep their own stable metric names and appear in that fixed order.
  * The endpoint only reads committed state: it never contacts peers, never
  * advances a cursor and never mutates any component. Unconfigured subsystems
  * contribute no lines to the text document and report `null` in the JSON
@@ -21,6 +22,10 @@ import {
   formatRunProgressMetricsPrometheus,
   type RunProgressMetrics,
 } from './run-progress.ts';
+import {
+  formatHttpRequestMetricsPrometheus,
+  type HttpRequestMetricsSnapshot,
+} from './request-metrics.ts';
 import {
   formatStorageEventMetricsPrometheus,
   type StorageEventLogMetrics,
@@ -40,6 +45,8 @@ export interface GlobalMetricsSources {
   readonly replication: ClusterReplicationMetricsSources | null;
   /** Storage activity journal counters, always available. */
   readonly storageEvents: StorageEventLogMetrics;
+  /** In-process HTTP request counters and duration histograms, always available. */
+  readonly http: HttpRequestMetricsSnapshot;
   /** Run progress journal counters, or `null` when `runProgress` is not configured. */
   readonly runProgress: RunProgressMetrics | null;
 }
@@ -48,6 +55,7 @@ export interface GlobalMetricsSources {
 export interface GlobalMetricsSnapshot {
   readonly replication: ClusterReplicationMetricsSnapshot | null;
   readonly storageEvents: StorageEventLogMetrics;
+  readonly http: HttpRequestMetricsSnapshot;
   readonly runProgress: RunProgressMetrics | null;
 }
 
@@ -74,6 +82,7 @@ export function collectGlobalMetrics(sources: GlobalMetricsSources): GlobalMetri
         ? null
         : collectClusterReplicationMetrics(sources.replication),
     storageEvents: sources.storageEvents,
+    http: sources.http,
     runProgress: sources.runProgress,
   });
 }
@@ -90,6 +99,7 @@ export function formatGlobalMetricsPrometheus(snapshot: GlobalMetricsSnapshot): 
     sections.push(formatClusterReplicationMetricsPrometheus(snapshot.replication));
   }
   sections.push(formatStorageEventMetricsPrometheus(snapshot.storageEvents));
+  sections.push(formatHttpRequestMetricsPrometheus(snapshot.http));
   if (snapshot.runProgress !== null) {
     sections.push(formatRunProgressMetricsPrometheus(snapshot.runProgress));
   }

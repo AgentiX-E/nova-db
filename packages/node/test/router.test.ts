@@ -13,6 +13,7 @@ test('router matches literals, parameters and decodes values', () => {
   assert.ok(match !== null && 'handler' in match);
   assert.equal(match.params.table, 'orders');
   assert.equal(match.params.key, 'a b');
+  assert.equal(match.route, 'GET /tables/:table/items/:key');
   assert.equal(match.handler(match.params, { tag: 'x' }), 'x:item');
   assert.ok(router.match('GET', '/tables/orders/items/a/') !== null);
 });

@@ -293,6 +293,7 @@ import {
   formatGlobalMetricsPrometheus,
   parseGlobalMetricsFormat,
 } from './metrics.ts';
+import { HttpRequestMetrics } from './request-metrics.ts';
 import {
   CLUSTER_REPLICATION_STREAM_QUERY_KEYS,
   parseClusterReplicationStreamRequest,
@@ -4976,6 +4977,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 200, results: snapshot, applied: engine.lsn };
   });
 
+  const httpMetrics = new HttpRequestMetrics();
+
   router.add('GET', '/metrics', (_params, ctx) => {
     checkQueryKeys(ctx.url, GLOBAL_METRICS_QUERY_KEYS);
     const format = parseGlobalMetricsFormat(ctx.url.searchParams.get('format'));
@@ -4989,6 +4992,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
               directory: clusterReplicationDirectory,
             },
       storageEvents: storageEvents.metrics(),
+      http: httpMetrics.snapshot(),
       runProgress: runProgress === null ? null : runProgress.metrics(),
     });
     if (format === 'prometheus') {
@@ -7561,16 +7565,19 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     let releaseTenant: (() => void) | null = null;
     let openAiFacade = false;
     let sparqlRoute = false;
+    const method = req.method as string;
+    const startedAt = process.hrtime.bigint();
+    let routeLabel = 'no-match';
     const signal = requestAbortSignal(res);
     try {
       const url = new URL(req.url as string, 'http://localhost');
       openAiFacade = aiGateway !== null && aiGateway.isOpenAiPath(url.pathname);
-      const method = req.method as string;
       let pathname = url.pathname;
       if (aiGateway !== null) pathname = aiGateway.normalizePath(pathname);
       sparqlRoute = isSparqlProtocolPath(pathname);
       const assetLoader = staticAssets.get(url.pathname);
       if (assetLoader !== undefined) {
+        routeLabel = 'static';
         if (method !== 'GET') {
           throw new NovaError('E_METHOD_NOT_ALLOWED', `${method} is not allowed on ${url.pathname}`, {
             allowed: ['GET'],
@@ -7664,6 +7671,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           allowed: matched.allowed,
         });
       }
+      routeLabel = matched.route;
       const reply = await matched.handler(matched.params, ctx);
       if (reply.shutdown === true) {
         res.once('finish', () => {
@@ -7689,6 +7697,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       }
     } finally {
       if (releaseTenant !== null) releaseTenant();
+      if (routeLabel !== 'GET /metrics') {
+        const durationMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
+        httpMetrics.observe(method, routeLabel, res.statusCode, durationMs);
+      }
     }
   }
 

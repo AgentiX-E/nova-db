@@ -282,14 +282,14 @@ importers:
         specifier: 3.3.0
         version: 3.3.0
       '@agentix-e/nl2charts-core':
-        specifier: 1.0.0
-        version: 1.0.0
+        specifier: 1.1.0
+        version: 1.1.0
       '@agentix-e/nl2charts-openui':
-        specifier: 1.0.0
-        version: 1.0.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(zod@4.6.7)
+        specifier: 1.1.0
+        version: 1.1.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(zod@4.6.7)
       '@agentix-e/nl2charts-spec':
-        specifier: 1.0.0
-        version: 1.0.0
+        specifier: 1.1.0
+        version: 1.1.0
       '@agentix-e/novadb-specs':
         specifier: workspace:*
         version: link:../../specs
@@ -382,19 +382,19 @@ packages:
     resolution: {integrity: sha512-WZ4UFBuPN6SiOgpTkWh6VOZp9THDjE7/dweclvl44Cz6jZWDf1y4aZjnXQdCZzVSL3BdWAD8WvLHK+sxLfDxSA==}
     engines: {node: '>=20.11'}
 
-  '@agentix-e/nl2charts-chart@1.0.0':
-    resolution: {integrity: sha512-f2olXrm6gxldFpI79CPDn0IQShoj1kqroUNRzHzvOd0DtBdwWMBh51Mpa5W0ZqXmQeY14DOOs0CFK1kCGkY1Vg==}
+  '@agentix-e/nl2charts-chart@1.1.0':
+    resolution: {integrity: sha512-bGHQvR+mnlIF1uSvN1f5zHCCHJaUKno8wSqS9fAESR2oSJnopUOjEen8MNnplIxR2GnB4TlUykk+eDIPrXFUnw==}
     peerDependencies:
       echarts: '>=5.5'
     peerDependenciesMeta:
       echarts:
         optional: true
 
-  '@agentix-e/nl2charts-core@1.0.0':
-    resolution: {integrity: sha512-JKCAZbKqzxHOt5JzOs0M20itRwJblOCnX7rROxdPLV3e3mABboOE12jDaD26LFhkJOCBUmHgwmguELPWVKKj3g==}
+  '@agentix-e/nl2charts-core@1.1.0':
+    resolution: {integrity: sha512-iCj6HMZW3Gu/WQWoxgp9XcNwPHsAi4thec8KC1A0csMiZnd17npN02fCg9IyoaXIASCCGOPfKKAcPgBVtXkvaA==}
 
-  '@agentix-e/nl2charts-openui@1.0.0':
-    resolution: {integrity: sha512-rVmIBT2t9tvAjW6uXCjYUmx4IHnq86IlDziJgGzCv/KMJ5bdaJeeMe+sdSDUMSClPbjLU2jxZq6v4sgKwXTjBw==}
+  '@agentix-e/nl2charts-openui@1.1.0':
+    resolution: {integrity: sha512-zHREGye0FpabvNXh/fCERRmpcAxk6uZBIW8aOp6Rbmi2OoQQMiKkNyQQUQfnwg57vky/yWxqrhxZsVqM6D5rTw==}
     peerDependencies:
       react: '>=18'
       react-dom: '>=18'
@@ -407,8 +407,8 @@ packages:
       zod:
         optional: true
 
-  '@agentix-e/nl2charts-spec@1.0.0':
-    resolution: {integrity: sha512-ZdqgMmgfbndF4tGOw2v7f5rQvEqJOzheaMj+YsgAHSkt3oFzjCF2ou/mlhWcoN4dHrs/jR8zi0nbRKIQ3N+KUQ==}
+  '@agentix-e/nl2charts-spec@1.1.0':
+    resolution: {integrity: sha512-DeijNE7DivQPFnoK6HUXgD1MHU3Q8LXWelfBnaR8T+aWY0lN3s8FmBVoGbvPEfXPAIWF57nPUAUSkls/TJvglg==}
 
   '@aws-sdk/client-sqs@3.1195.0':
     resolution: {integrity: sha512-Vh56kZ3aE9EtdL6bhlAkXlfuq+mgscI1lF4FHjN8Cn04hNA6SzCPR6JMGHUT28+0ozUVef02Mzv/Fzw1NoBENg==}
@@ -1383,19 +1383,19 @@ snapshots:
       '@xmldom/xmldom': 0.8.15
       xml-crypto: 6.4.0
 
-  '@agentix-e/nl2charts-chart@1.0.0':
+  '@agentix-e/nl2charts-chart@1.1.0':
     dependencies:
-      '@agentix-e/nl2charts-spec': 1.0.0
+      '@agentix-e/nl2charts-spec': 1.1.0
 
-  '@agentix-e/nl2charts-core@1.0.0':
+  '@agentix-e/nl2charts-core@1.1.0':
     dependencies:
-      '@agentix-e/nl2charts-spec': 1.0.0
+      '@agentix-e/nl2charts-spec': 1.1.0
 
-  '@agentix-e/nl2charts-openui@1.0.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(zod@4.6.7)':
+  '@agentix-e/nl2charts-openui@1.1.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(zod@4.6.7)':
     dependencies:
-      '@agentix-e/nl2charts-chart': 1.0.0
-      '@agentix-e/nl2charts-core': 1.0.0
-      '@agentix-e/nl2charts-spec': 1.0.0
+      '@agentix-e/nl2charts-chart': 1.1.0
+      '@agentix-e/nl2charts-core': 1.1.0
+      '@agentix-e/nl2charts-spec': 1.1.0
       acorn: 8.19.2
     optionalDependencies:
       react: 19.3.1
@@ -1404,7 +1404,7 @@ snapshots:
     transitivePeerDependencies:
       - echarts
 
-  '@agentix-e/nl2charts-spec@1.0.0':
+  '@agentix-e/nl2charts-spec@1.1.0':
     dependencies:
       zod: 4.6.7
 

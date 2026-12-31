@@ -1226,7 +1226,7 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     await page.waitForSelector('#replication-peers-status:has-text("Peer directory refreshed.")');
     assert.match(
       (await page.locator('#replication-peers').textContent()) ?? '',
-      /Peer directory: 1 configured, discovered none; refreshed 1798675200000\./,
+      /Peer directory: 1 configured, discovered none; refreshed 1798675200000; consecutive failures 1\./,
     );
     const listed = await fetch(`${baseA}/cluster/replication/records?target=bucket`);
     const listedBody = (await listed.json()) as {

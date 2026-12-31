@@ -4173,7 +4173,12 @@ function renderReplicationDirectory(response, body) {
       results.refreshedAt === null || results.refreshedAt === undefined
         ? 'never'
         : String(results.refreshedAt);
-    replicationPeersEl.textContent = `Peer directory: ${configured.length} configured, discovered ${discoveredText}; refreshed ${refreshed}.`;
+    const stale = results.stale === true ? ' (stale)' : '';
+    const failures =
+      typeof results.consecutiveFailures === 'number' && results.consecutiveFailures > 0
+        ? `; consecutive failures ${results.consecutiveFailures}`
+        : '';
+    replicationPeersEl.textContent = `Peer directory: ${configured.length} configured, discovered ${discoveredText}; refreshed ${refreshed}${stale}${failures}.`;
     return;
   }
   if (response.status === 404 && body?.detail === 'cluster replication sync is not configured') {

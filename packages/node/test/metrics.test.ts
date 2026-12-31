@@ -20,10 +20,16 @@ import {
 } from '../src/http/metrics.ts';
 import type { RunProgressOptions } from '../src/http/run-progress.ts';
 import type { StorageEventLogMetrics } from '../src/http/storage-events.ts';
+import {
+  HttpRequestMetrics,
+  type HttpRequestMetricsSnapshot,
+} from '../src/http/request-metrics.ts';
 
 const BASE_MS = Date.parse('2026-12-31T00:00:00.000Z');
 const H1 = 'a'.repeat(64);
 const H2 = 'b'.repeat(64);
+
+const EMPTY_HTTP_METRICS: HttpRequestMetricsSnapshot = { requests: [], durations: [] };
 
 const EMPTY_STORAGE_METRICS: StorageEventLogMetrics = {
   activeStreams: 0,
@@ -69,10 +75,12 @@ test('global metrics compose configured sections in a fixed order without duplic
   const minimal = collectGlobalMetrics({
     replication: null,
     storageEvents: EMPTY_STORAGE_METRICS,
+    http: EMPTY_HTTP_METRICS,
     runProgress: null,
   });
   assert.equal(minimal.replication, null);
   assert.equal(minimal.runProgress, null);
+  assert.deepEqual(minimal.http, EMPTY_HTTP_METRICS);
   assert.equal(Object.isFrozen(minimal), true);
   const storageOnly = formatGlobalMetricsPrometheus(minimal);
   assert.equal(storageOnly.endsWith('\n'), true);
@@ -80,12 +88,21 @@ test('global metrics compose configured sections in a fixed order without duplic
   assert.equal(storageOnly.includes('novadb_cluster_replication_'), false);
   assert.equal(storageOnly.includes('novadb_run_progress_'), false);
   assert.equal(storageOnly.includes('novadb_storage_event_streams_active 0'), true);
+  assert.equal(storageOnly.includes('novadb_http_requests_total'), true);
+  assert.equal(storageOnly.includes('novadb_http_request_duration_seconds_bucket'), false);
+
+  const metrics = new HttpRequestMetrics();
+  metrics.observe('GET', 'GET /tables', 200, 3);
+  metrics.observe('GET', 'GET /tables', 200, 20);
+  metrics.observe('POST', 'POST /tables', 400, 500);
+  const http = metrics.snapshot();
 
   const ledger = makeLedger();
   ledger.write({ target: 'bucket', key: 'obj', sha256: H1, size: 10, deleted: false });
   const withReplication = collectGlobalMetrics({
     replication: { ledger, sync: null, directory: null },
     storageEvents: EMPTY_STORAGE_METRICS,
+    http,
     runProgress: {
       runs: { running: 1, succeeded: 2, failed: 0, cancelled: 1 },
       steps: {
@@ -118,11 +135,29 @@ test('global metrics compose configured sections in a fixed order without duplic
   assert.equal(text.includes('\n\n'), false);
   const replicationAt = text.indexOf('novadb_cluster_replication_records_retained 1');
   const storageAt = text.indexOf('novadb_storage_event_streams_active 0');
+  const httpAt = text.indexOf('novadb_http_requests_total');
   const progressAt = text.indexOf('novadb_run_progress_events_total 7');
-  assert.ok(replicationAt >= 0 && storageAt > replicationAt && progressAt > storageAt);
+  assert.ok(
+    replicationAt >= 0 &&
+      storageAt > replicationAt &&
+      httpAt > storageAt &&
+      progressAt > httpAt,
+  );
   const families = metricFamilyNames(text);
   assert.equal(new Set(families).size, families.length);
   assert.equal(text.includes('novadb_cluster_replication_retained_from 0'), true);
+  assert.equal(
+    text.includes(
+      'novadb_http_requests_total{method="GET",route="GET /tables",status="200"} 2',
+    ),
+    true,
+  );
+  assert.equal(
+    text.includes(
+      'novadb_http_request_duration_seconds_bucket{method="GET",route="GET /tables",le="0.025"} 2',
+    ),
+    true,
+  );
 });
 
 interface HttpResult {
@@ -228,7 +263,12 @@ test('global metrics route serves prometheus by default and json on request', as
     for (const expected of [
       'novadb_cluster_replication_records_retained 1',
       'novadb_cluster_replication_retained_from 0',
+      'novadb_cluster_replication_records_bytes 20',
+      'novadb_cluster_replication_target_records{target="bucket"} 1',
       'novadb_storage_event_streams_opened_total 0',
+      'novadb_http_requests_total{method="POST",route="POST /cluster/replication/records",status="201"} 1',
+      'novadb_http_requests_total{method="POST",route="POST /snapshots/runs/progress",status="201"} 1',
+      'novadb_http_request_duration_seconds_count{method="POST",route="POST /cluster/replication/records"} 1',
       'novadb_run_progress_events_total 1',
       'novadb_run_progress_runs{status="running"} 1',
     ]) {
@@ -244,6 +284,8 @@ test('global metrics route serves prometheus by default and json on request', as
       scrape.text.indexOf('novadb_cluster_replication_records_retained 1') <
         scrape.text.indexOf('novadb_storage_event_streams_active 0') &&
         scrape.text.indexOf('novadb_storage_event_streams_active 0') <
+          scrape.text.indexOf('novadb_http_requests_total') &&
+        scrape.text.indexOf('novadb_http_requests_total') <
           scrape.text.indexOf('novadb_run_progress_events_total 1'),
     );
 
@@ -261,6 +303,7 @@ test('global metrics route serves prometheus by default and json on request', as
         directory: unknown;
       } | null;
       storageEvents: StorageEventLogMetrics;
+      http: HttpRequestMetricsSnapshot;
       runProgress: { events: number; runs: Record<string, number> } | null;
     };
     assert.equal(results.replication?.nodeId, 'node-a');
@@ -270,6 +313,16 @@ test('global metrics route serves prometheus by default and json on request', as
     assert.equal(results.replication?.sync, null);
     assert.equal(results.replication?.directory, null);
     assert.equal(results.storageEvents.activeStreams, 0);
+    assert.equal(
+      results.http.requests.some(
+        (entry) =>
+          entry.method === 'POST' &&
+          entry.route === 'POST /cluster/replication/records' &&
+          entry.status === '201' &&
+          entry.count === 1,
+      ),
+      true,
+    );
     assert.equal(results.runProgress?.events, 1);
     assert.equal(results.runProgress?.runs['running'], 1);
 
@@ -287,12 +340,17 @@ test('global metrics route serves prometheus by default and json on request', as
     assert.equal(bareScrape.text.includes('novadb_storage_event_streams_active 0'), true);
     assert.equal(bareScrape.text.includes('novadb_cluster_replication_'), false);
     assert.equal(bareScrape.text.includes('novadb_run_progress_'), false);
+    assert.equal(bareScrape.text.includes('novadb_http_requests_total'), true);
     const bareJson = await call(bare.base, 'GET', '/metrics?format=json');
     assert.equal(bareJson.status, 200);
     const bareResults = bareJson.json?.['results'] as Record<string, unknown>;
     assert.equal(bareResults['replication'], null);
     assert.equal(bareResults['runProgress'], null);
     assert.deepEqual(bareResults['storageEvents'], EMPTY_STORAGE_METRICS);
+    assert.equal(
+      Array.isArray((bareResults['http'] as HttpRequestMetricsSnapshot).requests),
+      true,
+    );
   } finally {
     await full.close();
     await bare.close();

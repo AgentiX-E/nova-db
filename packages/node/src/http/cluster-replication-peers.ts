@@ -24,6 +24,12 @@ export const MAX_CLUSTER_REPLICATION_DIRECTORY_ENTRIES = 64;
 /** Largest accepted character length of one advertised peer base URL. */
 export const MAX_CLUSTER_REPLICATION_PEER_URL_LENGTH = 512;
 
+/** Default upper bound of the exponential backoff after failed refresh rounds. */
+export const MAX_CLUSTER_REPLICATION_DIRECTORY_BACKOFF_MS = 300_000;
+
+/** Default symmetric jitter fraction applied to background refresh delays. */
+export const DEFAULT_CLUSTER_REPLICATION_DIRECTORY_JITTER_RATIO = 0.2;
+
 /** One configured seed peer the directory queries on refresh. */
 export interface ClusterReplicationDirectorySeed {
   readonly peerId: string;
@@ -63,6 +69,17 @@ export interface ClusterReplicationPeerDirectoryStatus {
   readonly discovered: readonly ClusterReplicationDirectoryDiscoveredPeer[];
   readonly refreshedAt: number | null;
   readonly sources: readonly ClusterReplicationDirectorySource[];
+  /**
+   * Whether the directory view is missing or older than `staleAfterMs`.
+   * Always `false` when staleness tracking is disabled (`staleAfterMs: null`).
+   */
+  readonly stale: boolean;
+  /** Milliseconds since the last refresh, or `null` before the first refresh. */
+  readonly ageMs: number | null;
+  /** Consecutive refresh rounds in which every configured seed failed. */
+  readonly consecutiveFailures: number;
+  /** Epoch milliseconds of the next scheduled background refresh, or `null` when idle. */
+  readonly nextRefreshAt: number | null;
 }
 
 /** Options building one `ClusterReplicationPeerDirectory`. */
@@ -77,6 +94,25 @@ export interface ClusterReplicationPeerDirectoryOptions {
    * scheduled interval so discovery follows the synchronization cadence.
    */
   readonly refreshIntervalMs?: number | null;
+  /**
+   * Symmetric jitter fraction applied to background delays (`0`..`1`);
+   * defaults to `0.2` so nodes configured with the same interval do not
+   * refresh in lockstep. A random draw of `0.5` applies no jitter.
+   */
+  readonly jitterRatio?: number;
+  /**
+   * Age after which the view reports `stale: true`; defaults to twice
+   * `refreshIntervalMs` when a background interval is configured and `null`
+   * (staleness tracking disabled) otherwise.
+   */
+  readonly staleAfterMs?: number | null;
+  /**
+   * Upper bound in milliseconds of the exponential backoff applied after
+   * consecutive fully-failed refresh rounds; defaults to 300000.
+   */
+  readonly maxBackoffMs?: number;
+  /** Random source for scheduling jitter; defaults to `Math.random`. */
+  readonly random?: () => number;
   readonly fetch?: typeof fetch;
 }
 
@@ -191,12 +227,18 @@ export class ClusterReplicationPeerDirectory {
   readonly #timeoutMs: number;
   readonly #now: () => number;
   readonly #refreshIntervalMs: number | null;
+  readonly #jitterRatio: number;
+  readonly #staleAfterMs: number | null;
+  readonly #maxBackoffMs: number;
+  readonly #random: () => number;
   readonly #fetch: typeof fetch;
   readonly #configuredIds: ReadonlySet<string>;
   #advertised = new Map<string, readonly AdvertisedPeer[]>();
   #seen = new Map<string, SeenPeer>();
   #sources: readonly ClusterReplicationDirectorySource[] = Object.freeze([]);
   #refreshedAt: number | null = null;
+  #consecutiveFailures = 0;
+  #nextRefreshAt: number | null = null;
   #inflight: Promise<ClusterReplicationPeerDirectoryStatus> | null = null;
   #timer: ReturnType<typeof setTimeout> | null = null;
   #disposed = false;
@@ -217,6 +259,41 @@ export class ClusterReplicationPeerDirectory {
       );
     }
     this.#refreshIntervalMs = refreshIntervalMs;
+    const jitterRatio =
+      options.jitterRatio ?? DEFAULT_CLUSTER_REPLICATION_DIRECTORY_JITTER_RATIO;
+    if (!Number.isFinite(jitterRatio) || jitterRatio < 0 || jitterRatio > 1) {
+      throw new ConfigError(
+        'clusterReplicationSync.jitterRatio',
+        'must be a number between 0 and 1',
+      );
+    }
+    this.#jitterRatio = jitterRatio;
+    const staleAfterMs =
+      options.staleAfterMs === undefined
+        ? refreshIntervalMs === null
+          ? null
+          : refreshIntervalMs * 2
+        : options.staleAfterMs;
+    if (
+      staleAfterMs !== null &&
+      (!Number.isSafeInteger(staleAfterMs) || staleAfterMs < 1)
+    ) {
+      throw new ConfigError(
+        'clusterReplicationSync.staleAfterMs',
+        'must be a positive integer or null',
+      );
+    }
+    this.#staleAfterMs = staleAfterMs;
+    const maxBackoffMs =
+      options.maxBackoffMs ?? MAX_CLUSTER_REPLICATION_DIRECTORY_BACKOFF_MS;
+    if (!Number.isSafeInteger(maxBackoffMs) || maxBackoffMs < 1) {
+      throw new ConfigError(
+        'clusterReplicationSync.maxBackoffMs',
+        'must be a positive integer',
+      );
+    }
+    this.#maxBackoffMs = maxBackoffMs;
+    this.#random = options.random ?? Math.random;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#configuredIds = new Set(options.peers.map((peer) => peer.peerId));
     this.#scheduleNext();
@@ -224,6 +301,11 @@ export class ClusterReplicationPeerDirectory {
 
   /** Last known directory view without contacting any peer. */
   status(): ClusterReplicationPeerDirectoryStatus {
+    const ageMs =
+      this.#refreshedAt === null ? null : Math.max(0, this.#now() - this.#refreshedAt);
+    const stale =
+      this.#staleAfterMs !== null &&
+      (ageMs === null || ageMs > this.#staleAfterMs);
     return Object.freeze({
       nodeId: this.#nodeId,
       configured: Object.freeze(
@@ -234,6 +316,10 @@ export class ClusterReplicationPeerDirectory {
       discovered: Object.freeze(this.#discovered()),
       refreshedAt: this.#refreshedAt,
       sources: this.#sources,
+      stale,
+      ageMs,
+      consecutiveFailures: this.#consecutiveFailures,
+      nextRefreshAt: this.#nextRefreshAt,
     });
   }
 
@@ -254,6 +340,7 @@ export class ClusterReplicationPeerDirectory {
   /** Stop background refreshes; an in-flight round still settles normally. */
   dispose(): void {
     this.#disposed = true;
+    this.#nextRefreshAt = null;
     if (this.#timer !== null) {
       clearTimeout(this.#timer);
       this.#timer = null;
@@ -265,14 +352,27 @@ export class ClusterReplicationPeerDirectory {
     return this.#disposed;
   }
 
+  #nextDelayMs(): number {
+    const interval = this.#refreshIntervalMs as number;
+    const base =
+      this.#consecutiveFailures === 0
+        ? interval
+        : Math.min(interval * 2 ** this.#consecutiveFailures, this.#maxBackoffMs);
+    const factor = 1 + this.#jitterRatio * (2 * this.#random() - 1);
+    return Math.max(1, Math.round(base * factor));
+  }
+
   #scheduleNext(): void {
     if (this.#refreshIntervalMs === null || this.#disposed) return;
+    const delay = this.#nextDelayMs();
+    this.#nextRefreshAt = this.#now() + delay;
     this.#timer = setTimeout(() => {
       this.#timer = null;
+      this.#nextRefreshAt = null;
       void this.refresh().then(() => {
         this.#scheduleNext();
       });
-    }, this.#refreshIntervalMs);
+    }, delay);
     this.#timer.unref();
   }
 
@@ -307,6 +407,11 @@ export class ClusterReplicationPeerDirectory {
     this.#advertised = advertised;
     this.#sources = Object.freeze(sources);
     this.#refreshedAt = now;
+    if (sources.length > 0 && sources.every((source) => !source.ok)) {
+      this.#consecutiveFailures += 1;
+    } else {
+      this.#consecutiveFailures = 0;
+    }
     this.#refreshSeen(observed, now);
     return this.status();
   }

@@ -126,6 +126,7 @@ test('cluster replication ledger stats report committed counters without disclos
   assert.deepEqual(initial, {
     nodeId: 'node-a',
     records: 0,
+    bytes: 0,
     capacity: 6,
     conflicts: 0,
     resolutions: 0,
@@ -138,12 +139,23 @@ test('cluster replication ledger stats report committed counters without disclos
 
   ledger.write({ target: 'bucket', key: 'obj', sha256: H1, size: 10, deleted: false });
   ledger.write({ target: 'bucket', key: 'obj2', sha256: H1, size: 10, deleted: false });
+  ledger.write({ target: 'archive', key: 'obj3', sha256: H1, size: 7, deleted: false });
   const stats = ledger.stats();
-  assert.equal(stats.records, 2);
+  assert.equal(stats.records, 3);
+  assert.equal(stats.bytes, 27);
   assert.equal(stats.capacity, 6);
-  assert.equal(stats.revision, 2);
+  assert.equal(stats.revision, 3);
   assert.equal(stats.epoch, initial.epoch);
   assert.equal('records' in stats, true);
+  // Per-target breakdown is sorted by target name and frozen.
+  const targets = ledger.targetStats();
+  assert.deepEqual(targets, [
+    { target: 'archive', records: 1, bytes: 7 },
+    { target: 'bucket', records: 2, bytes: 20 },
+  ]);
+  assert.equal(Object.isFrozen(targets), true);
+  assert.equal(Object.isFrozen(targets[0]), true);
+  assert.deepEqual(makeLedger(4).targetStats(), []);
 });
 
 test('cluster replication metrics snapshot gathers ledger, sync and directory state', async () => {
@@ -205,7 +217,13 @@ test('cluster replication metrics snapshot gathers ledger, sync and directory st
       discovered: 1,
       failedSources: 1,
       refreshedAt: BASE_MS,
+      stale: false,
+      ageMs: 0,
+      consecutiveFailures: 0,
     });
+    assert.deepEqual(snapshot.targets, [
+      { target: 'bucket', records: 1, bytes: 20 },
+    ]);
 
     const text = formatClusterReplicationMetricsPrometheus(snapshot);
     assert.equal(text.endsWith('\n'), true);
@@ -213,6 +231,9 @@ test('cluster replication metrics snapshot gathers ledger, sync and directory st
       '# HELP novadb_cluster_replication_records_retained Retained replicated register entries.',
       '# TYPE novadb_cluster_replication_records_retained gauge',
       'novadb_cluster_replication_records_retained 1',
+      'novadb_cluster_replication_records_bytes 20',
+      'novadb_cluster_replication_target_records{target="bucket"} 1',
+      'novadb_cluster_replication_target_bytes{target="bucket"} 20',
       'novadb_cluster_replication_records_capacity 8',
       'novadb_cluster_replication_conflicts_retained 1',
       'novadb_cluster_replication_resolutions_retained 0',
@@ -230,6 +251,9 @@ test('cluster replication metrics snapshot gathers ledger, sync and directory st
       'novadb_cluster_replication_directory_discovered 1',
       'novadb_cluster_replication_directory_failed_sources 1',
       `novadb_cluster_replication_directory_last_refresh_timestamp_seconds ${Math.floor(BASE_MS / 1000)}`,
+      'novadb_cluster_replication_directory_stale 0',
+      'novadb_cluster_replication_directory_age_seconds 0',
+      'novadb_cluster_replication_directory_consecutive_failures 0',
     ]) {
       assert.equal(text.includes(expected), true, `missing line: ${expected}`);
     }
@@ -272,6 +296,10 @@ test('cluster replication metrics render unset cursors, timestamps and escaped l
       { peerId: 'node-b', ok: false, peers: 0, error: 'HTTP 503' },
       { peerId: 'node-c', ok: true, peers: 0, error: null },
     ],
+    stale: true,
+    ageMs: null,
+    consecutiveFailures: 3,
+    nextRefreshAt: null,
   };
   const snapshot = collectClusterReplicationMetrics({
     ledger,
@@ -286,6 +314,9 @@ test('cluster replication metrics render unset cursors, timestamps and escaped l
     discovered: 0,
     failedSources: 1,
     refreshedAt: null,
+    stale: true,
+    ageMs: null,
+    consecutiveFailures: 3,
   });
 
   const text = formatClusterReplicationMetricsPrometheus(snapshot);
@@ -313,6 +344,9 @@ test('cluster replication metrics render unset cursors, timestamps and escaped l
     true,
   );
   assert.equal(text.includes('novadb_cluster_replication_directory_failed_sources 1'), true);
+  assert.equal(text.includes('novadb_cluster_replication_directory_stale 1'), true);
+  assert.equal(text.includes('novadb_cluster_replication_directory_age_seconds 0'), true);
+  assert.equal(text.includes('novadb_cluster_replication_directory_consecutive_failures 3'), true);
 });
 
 interface NodeHandle {

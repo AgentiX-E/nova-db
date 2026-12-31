@@ -376,6 +376,8 @@ export interface ClusterReplicationLedgerStats {
   readonly nodeId: string;
   /** Retained register entries. */
   readonly records: number;
+  /** Sum of `size` across retained register entries. */
+  readonly bytes: number;
   /** Configured retention bound of the register. */
   readonly capacity: number;
   /** Retained active conflict records. */
@@ -392,6 +394,16 @@ export interface ClusterReplicationLedgerStats {
   readonly retainedFrom: number;
   /** Opaque epoch regenerated whenever the register restarts from empty state. */
   readonly epoch: string;
+}
+
+/** Per-target retained counters of one replication register. */
+export interface ClusterReplicationTargetStats {
+  /** Replication target name. */
+  readonly target: string;
+  /** Retained register entries stored under the target. */
+  readonly records: number;
+  /** Sum of `size` across retained entries stored under the target. */
+  readonly bytes: number;
 }
 
 /** Query of `GET /cluster/replication/conflicts`. */
@@ -1184,9 +1196,12 @@ export class ClusterReplicationLedger {
    * The returned object is frozen; counters reflect committed state only.
    */
   stats(): ClusterReplicationLedgerStats {
+    let bytes = 0;
+    for (const record of this.#records.values()) bytes += record.size;
     return Object.freeze({
       nodeId: this.#nodeId,
       records: this.#records.size,
+      bytes,
       capacity: this.#capacity,
       conflicts: this.#conflicts.length,
       resolutions: this.#resolutions.length,
@@ -1194,6 +1209,30 @@ export class ClusterReplicationLedger {
       retainedFrom: this.#retainedFrom,
       epoch: this.#epoch,
     });
+  }
+
+  /**
+   * Per-target breakdown of the retained register: one frozen entry per
+   * target sorted by name, reporting its entry count and retained bytes.
+   * Empty targets are not reported.
+   */
+  targetStats(): readonly ClusterReplicationTargetStats[] {
+    const totals = new Map<string, { records: number; bytes: number }>();
+    for (const record of this.#records.values()) {
+      const current = totals.get(record.target);
+      if (current === undefined) {
+        totals.set(record.target, { records: 1, bytes: record.size });
+      } else {
+        current.records += 1;
+        current.bytes += record.size;
+      }
+    }
+    return Object.freeze(
+      [...totals.keys()].sort().map((target) => {
+        const counters = totals.get(target) as { records: number; bytes: number };
+        return Object.freeze({ target, records: counters.records, bytes: counters.bytes });
+      }),
+    );
   }
 
   /**
