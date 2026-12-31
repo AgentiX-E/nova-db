@@ -15074,6 +15074,73 @@ document faces over committed ontology records, with an `ontology` startup block
   `configured: false` whenever the node lacks those features rather than
   explained inline.
 
+## D-N13c corrections (release readiness gate and publishable package artifacts)
+
+- **Surface.** New `scripts/release-gate.mjs` exports nothing and runs as a CLI
+  (`--json`, `--root <dir>`), wired as `npm run release:gate` inside `npm run verify`.
+  The repository gains a root `LICENSE` (Apache-2.0); every one of the eleven
+  workspace packages gains an identical `LICENSE` and a package `README.md`, and its
+  manifest gains `engines.node` (`>=22.18`), `repository` (`type`, `url` and
+  `directory`), `homepage`, `bugs` and `publishConfig.access: public`. The seven
+  extension packages (`workbench`, `ai`, `monitor`, `aws`, `gcp`, `mqs`, `dvs`) add
+  `publishConfig.exports`, the manifest exports without the local `development`
+  condition. Each `files` list adds `LICENSE`, `README.md`, `!dist/test`,
+  `!dist/**/*.map` and `!dist/tsconfig.tsbuildinfo`; `packages/node` also adds
+  `!bin/novadb.ts`. `packages/node/bin/ontology-worker.mjs`,
+  `packages/node/bin/federated-worker.mjs` and
+  `packages/extensions/workbench/bin/workbench-gateway.mjs` import compiled
+  `../dist/src/...js` modules instead of `../src/...ts`.
+- **Artifact semantics.** `pnpm pack` resolves every `workspace:*` range to the
+  workspace version (`0.1.0`), writes the stripped `publishConfig.exports` for
+  extension packages and packs `package.json`, `LICENSE`, `README.md` plus the
+  `files` allowlist minus the negations. Published tarballs therefore contain no
+  tests, source maps, build info, `src` directory or dev CLI source, and the node
+  tarball drops from 3.45 MB (1245 dist files) to 0.88 MB (226 dist files). Bins
+  resolve compiled modules from `dist/src`, so the installed CLIs work without the
+  repository source tree; every bin starts with `#!/usr/bin/env node`.
+- **Gate checks.** For each workspace package the gate runs a real `pnpm pack` into
+  a temporary directory, reads the gzip plus ustar/PAX tarball in memory and fails
+  on: missing/invalid packed manifest; name outside `@agentix-e/novadb-`; version
+  not exact semver or packages not sharing one version; missing description;
+  license other than Apache-2.0; non-ESM type; wrong `engines.node`; non-public
+  `publishConfig.access`; repository/homepage/bugs mismatch; packed exports not
+  equal to the manifest exports with `development` stripped; any remaining
+  `development` condition; missing `main`, `types`, export or bin target; bin
+  without the node shebang; missing or hash-mismatched `LICENSE`; missing or
+  empty `README.md` or one not headed `# <package name>`; dependency ranges using
+  `workspace:`, `file:`, `link:`, `portal:`, git or URL forms; internal
+  dependencies not equal to the workspace version; external dependencies not
+  pinned to exact semver; forbidden paths (compiled tests, source maps, build
+  info, `src`, `node_modules`, coverage, `.git`, env files, test sources,
+  `.DS_Store`); text files containing token, provider key, private key, key
+  assignment or absolute home path markers; tarballs over 2,000,000 bytes or
+  package file counts over 400.
+- **Tests.** New `packages/node/test/package-publish-gate.test.ts` adds 2 tests:
+  the real workspace gate passes with 11 packages, one shared version, zero
+  violations and a positive tarball size per package; a temporary workspace with
+  one copied package passes, then fails after its `dist/index.d.ts` is removed
+  and an internal dependency is changed to `^0.1.0`, reporting a missing export
+  target and an unpinned dependency. `ontology-workers.test.ts` now resolves
+  existing compiled `.js` targets in its bin import graph so the disjointness
+  assertion follows the compiled worker bins. `npm run verify` exits 0 with
+  **2200** tests (2199 pass, 1 `psql` skip, 0 fail), 212/212 files at or above
+  95 percent on all four dimensions (165 at 100 percent), total lines 99.84,
+  statements 99.84, functions 99.96, branches 99.36, `lint: 506 modules clean`,
+  `layout-gate: 11 documented packages checked, 0 known deviations` and
+  `release-gate: 11 packages checked, 0 violations, total tarball 1568300 bytes`.
+- **Honest remaining.** No registry publish is performed: the sandbox has no npm
+  token and publishing remains the final step. There is no provenance attestation,
+  no signed publish, no `npm publish --dry-run` against the registry and no CI
+  publish workflow. The gate validates tarball manifests and paths but does not
+  extract and import each packed package in a clean directory, so runtime import
+  resolution of the published artifacts is proven by construction and by the
+  repository tests rather than by an install-and-import test. Package READMEs are
+  minimal; there are no generated API docs per package. The stripped export map
+  relies on `pnpm pack` honoring `publishConfig.exports`, so publishing must use
+  pnpm rather than npm. There is no dependency vulnerability audit, license
+  scanning of transitive dependencies, tarball signature or independent package
+  versioning at the gate.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
