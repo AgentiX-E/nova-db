@@ -54,7 +54,7 @@ on:
       weak_max_tokens:
         description: "Maximum output tokens for the weak arm"
         required: false
-        default: "64"
+        default: "2048"
       strong_max_tokens:
         description: "Maximum output tokens for the strong arm"
         required: false

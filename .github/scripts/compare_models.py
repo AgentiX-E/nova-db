@@ -182,7 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--weak-reasoning", action="store_true")
     parser.add_argument("--weak-reasoning-effort", choices=("low", "high", "max"), default="high")
     parser.add_argument("--weak-temperature", type=float, default=0.0)
-    parser.add_argument("--weak-max-tokens", type=int, default=64)
+    parser.add_argument("--weak-max-tokens", type=int, default=2048)
     parser.add_argument("--weak-input-price", type=float, default=DEFAULT_INPUT_PRICE_CNY_PER_MTOK)
     parser.add_argument("--weak-output-price", type=float, default=DEFAULT_OUTPUT_PRICE_CNY_PER_MTOK)
 
