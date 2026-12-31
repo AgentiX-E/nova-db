@@ -83,7 +83,20 @@ test('parseWorkbenchOverviewAlertSilence validates and freezes one creation body
     endsAt: 2000,
     reason: 'planned window',
     createdAt: 777,
+    createdBy: '',
   });
+
+  const owned = parseWorkbenchOverviewAlertSilence(silenceInput(), 778, 'alice@ops');
+  assert.equal(owned.createdBy, 'alice@ops');
+  assert.equal(Object.isFrozen(owned), true);
+
+  for (const badOwner of [5, 'line\nbreak', 'x'.repeat(129)]) {
+    assert.throws(
+      () => parseWorkbenchOverviewAlertSilence(silenceInput(), 1, badOwner as string),
+      (error: unknown) => isBadInput(error),
+      String(badOwner),
+    );
+  }
 
   const allRules = parseWorkbenchOverviewAlertSilence(
     { id: 'all', ruleId: null, startsAt: 0, endsAt: MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_WINDOW_MS },
@@ -98,6 +111,7 @@ test('parseWorkbenchOverviewAlertSilence validates and freezes one creation body
     'silence',
     [],
     silenceInput({ extra: 1 }),
+    silenceInput({ createdBy: 'caller-supplied' }),
     { id: 'missing-rule', startsAt: 1, endsAt: 2 },
     silenceInput({ id: '' }),
     silenceInput({ id: 'BAD' }),
@@ -137,13 +151,18 @@ test('parseWorkbenchOverviewAlertSilences validates a stored document', () => {
   assert.deepEqual(empty, []);
 
   const parsed = parseWorkbenchOverviewAlertSilences({
-    silences: [storedSilence(), storedSilence({ id: 'all', ruleId: null })],
+    silences: [
+      storedSilence(),
+      storedSilence({ id: 'all', ruleId: null, createdBy: 'alice@ops' }),
+    ],
   });
   assert.equal(Object.isFrozen(parsed), true);
   assert.equal(Object.isFrozen(parsed[0]), true);
   assert.equal(parsed.length, 2);
   assert.equal(parsed[0]?.createdAt, 900);
+  assert.equal(parsed[0]?.createdBy, '');
   assert.equal(parsed[1]?.ruleId, null);
+  assert.equal(parsed[1]?.createdBy, 'alice@ops');
 
   const tooMany = Array.from({ length: MAX_WORKBENCH_OVERVIEW_ALERT_SILENCES + 1 }, (_, index) => ({
     ...storedSilence(),
@@ -164,6 +183,9 @@ test('parseWorkbenchOverviewAlertSilences validates a stored document', () => {
     { silences: [storedSilence(), storedSilence()] },
     { silences: [storedSilence({ endsAt: 1 })] },
     { silences: [storedSilence({ reason: 'x'.repeat(201) })] },
+    { silences: [storedSilence({ createdBy: 5 })] },
+    { silences: [storedSilence({ createdBy: 'x'.repeat(129) })] },
+    { silences: [storedSilence({ createdBy: 'tab\towner' })] },
   ];
   for (const document of rejected) {
     assert.throws(
@@ -387,6 +409,7 @@ async function callRoute(
   method: string,
   url: string,
   body?: unknown,
+  extra: Record<string, unknown> = {},
 ): Promise<WorkbenchHttpReply> {
   const routes = new Map<
     string,
@@ -436,7 +459,7 @@ async function callRoute(
       }
     }
     if (!matched) continue;
-    return await handler(params, { url: parsed, body } as never);
+    return await handler(params, { url: parsed, body, ...extra } as never);
   }
   throw new Error(`route ${method} ${pathname} not found`);
 }
@@ -489,6 +512,7 @@ test('silence routes report unavailable sources and validate input', async () =>
       endsAt: 2000,
       reason: 'planned window',
       createdAt: (created.results as { silence: { createdAt: number } }).silence.createdAt,
+      createdBy: '',
     },
     silences,
     count: 1,
@@ -524,6 +548,87 @@ test('silence routes report unavailable sources and validate input', async () =>
     callRoute(options, 'DELETE', 'http://localhost/workbench/overview/alerts/silences/BAD'),
     (error: unknown) => isBadInput(error),
   );
+});
+
+test('silence routes enforce configured roles and attribute the creating principal', async () => {
+  const silences: WorkbenchOverviewAlertSilence[] = [];
+  const options = {
+    overviewAlertSilenceRoles: ['alert-admin', 'sre'],
+    overviewAlertSilences: () => silences,
+    addOverviewAlertSilence: (silence: WorkbenchOverviewAlertSilence) => {
+      silences.push(silence);
+      return silences;
+    },
+    removeOverviewAlertSilence: (silenceId: string) => {
+      const index = silences.findIndex((entry) => entry.id === silenceId);
+      if (index === -1) return false;
+      silences.splice(index, 1);
+      return true;
+    },
+  };
+  const forbidden = (error: unknown): boolean =>
+    error instanceof NovaError && error.code === 'E_VIEW_FORBIDDEN' && error.status === 403;
+  const url = 'http://localhost/workbench/overview/alerts/silences';
+
+  await assert.rejects(callRoute(options, 'POST', url, silenceInput()), forbidden);
+  await assert.rejects(
+    callRoute(options, 'POST', url, silenceInput(), {
+      headers: { 'x-novadb-roles': 'viewer' },
+      principal: 'alice@ops',
+    }),
+    forbidden,
+  );
+  assert.equal(silences.length, 0);
+
+  const created = await callRoute(options, 'POST', url, silenceInput(), {
+    headers: { 'x-novadb-roles': 'viewer, alert-admin' },
+    principal: 'alice@ops',
+  });
+  assert.equal(created.status, 201);
+  assert.equal((created.results as { silence: WorkbenchOverviewAlertSilence }).silence.createdBy, 'alice@ops');
+
+  await assert.rejects(
+    callRoute(options, 'DELETE', `${url}/maintenance`, undefined, {
+      headers: { 'x-novadb-roles': 'viewer' },
+      principal: 'bob@ops',
+    }),
+    forbidden,
+  );
+  assert.equal(silences.length, 1);
+  const removed = await callRoute(options, 'DELETE', `${url}/maintenance`, undefined, {
+    headers: { 'x-novadb-roles': 'sre' },
+    principal: 'bob@ops',
+  });
+  assert.equal(removed.status, 200);
+  assert.equal(silences.length, 0);
+});
+
+test('receivers route reports the sanitized management view and rejects query parameters', async () => {
+  const empty = await callRoute({}, 'GET', 'http://localhost/workbench/overview/alerts/receivers');
+  assert.deepEqual(empty, { status: 200, results: null, applied: 7 });
+  await assert.rejects(
+    callRoute(
+      {},
+      'GET',
+      'http://localhost/workbench/overview/alerts/receivers?limit=1',
+      undefined,
+      { headers: {} },
+    ),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+  );
+  const sample = {
+    receivers: [],
+    receiverCount: 0,
+    routeCount: 0,
+    inhibitionCount: 0,
+    grouping: { groupBy: [], groupWaitMs: 0, groupIntervalMs: 0, repeatIntervalMs: null },
+  };
+  const listed = await callRoute(
+    { overviewAlertManagement: () => sample },
+    'GET',
+    'http://localhost/workbench/overview/alerts/receivers',
+  );
+  assert.deepEqual(listed, { status: 200, results: sample, applied: 7 });
 });
 
 test('outbox routes filter states, replay dead deliveries and validate identifiers', async () => {

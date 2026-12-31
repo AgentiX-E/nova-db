@@ -5,7 +5,9 @@
  * Everything in this module is pure. Alert transitions are turned into
  * outbound webhook payloads, time-boxed silences are validated and frozen,
  * and callers can ask whether a rule firing at an instant is silenced.
- * Delivery, retries, persistence and HTTP routes live in the node package.
+ * Silences remember the principal that created them so operators can audit
+ * who scheduled a suppression window. Delivery, retries, persistence and
+ * HTTP routes live in the node package.
  */
 import { NovaError } from './errors.ts';
 import {
@@ -43,6 +45,9 @@ export const MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_REASON_LENGTH = 200;
 /** Longest accepted silence window (30 days). */
 export const MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_WINDOW_MS = 2_592_000_000;
 
+/** Longest accepted silence creator identifier. */
+export const MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_OWNER_LENGTH = 128;
+
 /** Time-boxed suppression of notifications selected by rule and/or matchers. */
 export interface WorkbenchOverviewAlertSilence {
   readonly id: string;
@@ -54,6 +59,8 @@ export interface WorkbenchOverviewAlertSilence {
   readonly endsAt: number;
   readonly reason: string;
   readonly createdAt: number;
+  /** Principal that created the silence, or `''` for legacy documents. */
+  readonly createdBy: string;
 }
 
 /** Outbound payload describing one firing or resolved alert event. */
@@ -77,7 +84,7 @@ const SILENCE_INPUT_KEYS: ReadonlySet<string> = new Set([
   'endsAt',
   'reason',
 ]);
-const SILENCE_KEYS: ReadonlySet<string> = new Set([...SILENCE_INPUT_KEYS, 'createdAt']);
+const SILENCE_KEYS: ReadonlySet<string> = new Set([...SILENCE_INPUT_KEYS, 'createdAt', 'createdBy']);
 const SILENCE_DOCUMENT_KEYS: ReadonlySet<string> = new Set(['silences']);
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
 
@@ -102,10 +109,25 @@ export function isWorkbenchOverviewAlertSilenceId(value: unknown): value is stri
   );
 }
 
+function parseSilenceOwner(value: unknown, label: string): string {
+  if (value === undefined) return '';
+  if (
+    typeof value !== 'string' ||
+    value.length > MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_OWNER_LENGTH ||
+    CONTROL_CHARACTER_PATTERN.test(value)
+  ) {
+    reject(
+      `${label} must be a string of at most ${MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_OWNER_LENGTH} printable characters`,
+    );
+  }
+  return value;
+}
+
 function parseSilenceFields(
   value: Record<string, unknown>,
   label: string,
   createdAt: number,
+  createdBy: string,
 ): WorkbenchOverviewAlertSilence {
   const id = value['id'];
   if (!isWorkbenchOverviewAlertSilenceId(id)) {
@@ -152,32 +174,41 @@ function parseSilenceFields(
     endsAt,
     reason: reasonRaw,
     createdAt,
+    createdBy,
   });
 }
 
 /**
- * Validate an untrusted silence creation body and stamp it with `createdAt`.
+ * Validate an untrusted silence creation body and stamp it with `createdAt`
+ * and the creating principal (`createdBy`, defaulting to an empty string).
  * `reason` defaults to an empty string and `matchers` defaults to an empty
  * list; unknown fields, malformed identifiers, invalid or duplicate matchers,
- * inverted or oversized windows and non-printable reasons are rejected with
- * 422 `E_VIEW_BAD_INPUT`.
+ * inverted or oversized windows, non-printable reasons and non-printable
+ * creator identifiers are rejected with 422 `E_VIEW_BAD_INPUT`.
  */
 export function parseWorkbenchOverviewAlertSilence(
   value: unknown,
   createdAt: number,
+  createdBy: string = '',
 ): WorkbenchOverviewAlertSilence {
   if (!isRecord(value)) reject('body must be a JSON object');
   for (const key of Object.keys(value)) {
     if (!SILENCE_INPUT_KEYS.has(key)) reject(`body.${key} is not a supported field`);
   }
   if (value['ruleId'] === undefined) reject('body.ruleId must be null or a valid alert rule identifier');
-  return parseSilenceFields(value, 'body', createdAt);
+  return parseSilenceFields(
+    value,
+    'body',
+    createdAt,
+    parseSilenceOwner(createdBy, 'createdBy'),
+  );
 }
 
 /**
  * Validate an untrusted `{ silences: [...] }` document and return frozen
- * silences. Duplicate identifiers, missing or non-integer `createdAt` values,
- * unknown fields and oversized lists are rejected with 422 `E_VIEW_BAD_INPUT`.
+ * silences. Legacy documents without `createdBy` load with an empty owner.
+ * Duplicate identifiers, missing or non-integer `createdAt` values, unknown
+ * fields and oversized lists are rejected with 422 `E_VIEW_BAD_INPUT`.
  */
 export function parseWorkbenchOverviewAlertSilences(
   value: unknown,
@@ -204,7 +235,12 @@ export function parseWorkbenchOverviewAlertSilences(
     if (typeof createdAt !== 'number' || !Number.isSafeInteger(createdAt) || createdAt < 0) {
       reject(`${label}.createdAt must be a non-negative integer`);
     }
-    const silence = parseSilenceFields(entry, label, createdAt);
+    const silence = parseSilenceFields(
+      entry,
+      label,
+      createdAt,
+      parseSilenceOwner(entry['createdBy'], `${label}.createdBy`),
+    );
     if (seen.has(silence.id)) reject(`${label}.id duplicates silence ${silence.id}`);
     seen.add(silence.id);
     silences.push(silence);

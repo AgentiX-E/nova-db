@@ -40,6 +40,10 @@ const overviewAlertThresholdEl = document.querySelector('#overview-alert-thresho
 const overviewAlertForEl = document.querySelector('#overview-alert-for');
 const overviewAlertSeverityEl = document.querySelector('#overview-alert-severity');
 const overviewAlertHistoryRowsEl = document.querySelector('#overview-alert-history-rows');
+const overviewReceiversRefreshEl = document.querySelector('#overview-receivers-refresh');
+const overviewReceiversStatusEl = document.querySelector('#overview-receivers-status');
+const overviewReceiversErrorEl = document.querySelector('#overview-receivers-error');
+const overviewReceiverRowsEl = document.querySelector('#overview-receiver-rows');
 const overviewSilencesRefreshEl = document.querySelector('#overview-silences-refresh');
 const overviewSilencesStatusEl = document.querySelector('#overview-silences-status');
 const overviewSilencesErrorEl = document.querySelector('#overview-silences-error');
@@ -4454,6 +4458,71 @@ function removeAlertRule(event) {
   void saveAlerts(remaining);
 }
 
+function renderReceivers(payload) {
+  if (payload === null || typeof payload !== 'object') {
+    overviewReceiverRowsEl.replaceChildren();
+    overviewReceiversStatusEl.dataset.state = 'idle';
+    overviewReceiversStatusEl.textContent = 'Alert receivers are not configured on this node.';
+    return;
+  }
+  const receivers = Array.isArray(payload.receivers) ? payload.receivers : [];
+  if (receivers.length === 0) {
+    const emptyRow = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 10;
+    cell.textContent = 'No alert receivers configured.';
+    emptyRow.append(cell);
+    overviewReceiverRowsEl.replaceChildren(emptyRow);
+  } else {
+    const rows = receivers.map((receiver) => {
+      const row = document.createElement('tr');
+      row.dataset.receiverName = receiver.name;
+      const cells = [
+        receiver.name,
+        receiver.endpoint,
+        receiver.format,
+        receiver.authenticated ? 'Bearer token' : 'None',
+        receiver.signed ? 'HMAC-SHA256' : 'None',
+        `${receiver.timeoutMs} ms`,
+        String(receiver.maxAttempts),
+        `${receiver.baseDelayMs} ms`,
+        `${receiver.retryJitterMs} ms`,
+        `${receiver.repeatIntervalMs} ms`,
+      ];
+      for (const text of cells) {
+        const cell = document.createElement('td');
+        cell.textContent = text;
+        row.append(cell);
+      }
+      return row;
+    });
+    overviewReceiverRowsEl.replaceChildren(...rows);
+  }
+  overviewReceiversStatusEl.dataset.state = 'ready';
+  overviewReceiversStatusEl.textContent = `Alert receivers loaded: ${receivers.length} receiver(s), ${payload.routeCount} route node(s), ${payload.inhibitionCount} inhibition(s).`;
+}
+
+async function loadReceivers() {
+  overviewReceiversErrorEl.hidden = true;
+  overviewReceiversErrorEl.textContent = '';
+  overviewReceiversStatusEl.dataset.state = 'loading';
+  overviewReceiversStatusEl.textContent = 'Loading alert receivers...';
+  try {
+    const response = await fetch('/workbench/overview/alerts/receivers', {
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview alert receivers request failed');
+    renderReceivers(body.results ?? null);
+  } catch (error) {
+    overviewReceiverRowsEl.replaceChildren();
+    overviewReceiversStatusEl.dataset.state = 'error';
+    overviewReceiversStatusEl.textContent = 'Alert receivers could not be loaded.';
+    overviewReceiversErrorEl.hidden = false;
+    overviewReceiversErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
 function renderSilences(payload) {
   if (payload === null || typeof payload !== 'object') {
     overviewSilenceRowsEl.replaceChildren();
@@ -4465,7 +4534,7 @@ function renderSilences(payload) {
   if (silences.length === 0) {
     const emptyRow = document.createElement('tr');
     const cell = document.createElement('td');
-    cell.colSpan = 6;
+    cell.colSpan = 7;
     cell.textContent = 'No alert silences scheduled.';
     emptyRow.append(cell);
     overviewSilenceRowsEl.replaceChildren(emptyRow);
@@ -4489,6 +4558,7 @@ function renderSilences(payload) {
         new Date(silence.startsAt).toISOString(),
         new Date(silence.endsAt).toISOString(),
         silence.reason,
+        typeof silence.createdBy === 'string' && silence.createdBy !== '' ? silence.createdBy : 'unknown',
       ];
       for (const text of cells) {
         const cell = document.createElement('td');
@@ -4834,6 +4904,9 @@ overviewAlertsRefreshEl.addEventListener('click', () => {
 });
 overviewAlertFormEl.addEventListener('submit', addAlertRule);
 overviewAlertRowsEl.addEventListener('click', removeAlertRule);
+overviewReceiversRefreshEl.addEventListener('click', () => {
+  void loadReceivers();
+});
 overviewSilencesRefreshEl.addEventListener('click', () => {
   void loadSilences();
 });
@@ -5991,6 +6064,7 @@ loadManifest()
 renderStorageActivity();
 void loadOverview();
 void loadOverviewAlerts();
+void loadReceivers();
 void loadSilences();
 void loadDeliveries();
 void loadStorage();

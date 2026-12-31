@@ -168,9 +168,36 @@
               <tbody id="overview-alert-history-rows"></tbody>
             </table>
           </div>
+          <div class="overview-alert-receivers" aria-labelledby="overview-alert-receivers-heading">
+            <h4 id="overview-alert-receivers-heading">Alert receivers</h4>
+            <p class="lede">Configured notification receivers with secrets exposed only as authentication and signing flags. Endpoints omit credentials, query strings and fragments, and counts summarize the route tree, inhibitions and root grouping.</p>
+            <button id="overview-receivers-refresh" type="button">Refresh alert receivers</button>
+            <p id="overview-receivers-status" role="status" aria-live="polite" data-state="idle">Alert receivers not loaded.</p>
+            <div id="overview-receivers-error" role="alert" hidden></div>
+            <div class="table-scroll" tabindex="0">
+              <table>
+                <caption>Alert receivers and routing</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Receiver</th>
+                    <th scope="col">Endpoint</th>
+                    <th scope="col">Format</th>
+                    <th scope="col">Authentication</th>
+                    <th scope="col">Signing</th>
+                    <th scope="col">Timeout</th>
+                    <th scope="col">Attempts</th>
+                    <th scope="col">Retry base</th>
+                    <th scope="col">Jitter</th>
+                    <th scope="col">Repeat</th>
+                  </tr>
+                </thead>
+                <tbody id="overview-receiver-rows"></tbody>
+              </table>
+            </div>
+          </div>
           <div class="overview-alert-silences" aria-labelledby="overview-alert-silences-heading">
             <h4 id="overview-alert-silences-heading">Alert silences</h4>
-            <p class="lede">Silence notifications for one rule or every rule during a bounded window. Firing and resolved events inside a silence are recorded as suppressed deliveries and are never sent.</p>
+            <p class="lede">Silence notifications for one rule or every rule during a bounded window. Firing and resolved events inside a silence are recorded as suppressed deliveries and are never sent. Each silence records the principal that created it, and mutations may be restricted to configured roles.</p>
             <button id="overview-silences-refresh" type="button">Refresh alert silences</button>
             <p id="overview-silences-status" role="status" aria-live="polite" data-state="idle">Alert silences not loaded.</p>
             <div id="overview-silences-error" role="alert" hidden></div>
@@ -208,6 +235,7 @@
                     <th scope="col">Starts at</th>
                     <th scope="col">Ends at</th>
                     <th scope="col">Reason</th>
+                    <th scope="col">Created by</th>
                     <th scope="col">Action</th>
                   </tr>
                 </thead>

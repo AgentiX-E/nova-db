@@ -1,9 +1,10 @@
 /**
  * Persisted Workbench overview alert silences.
  *
- * One atomically replaced schema 2 document (`0600`) under `dataDir` holds
- * time-boxed silences with optional label matchers. Schema 1 documents (no
- * matchers) still load and are rewritten as schema 2 on the next save.
+ * One atomically replaced schema 3 document (`0600`) under `dataDir` holds
+ * time-boxed silences with optional label matchers and the creating
+ * principal. Schema 1 documents (no matchers) and schema 2 documents (no
+ * creator) still load and are rewritten as schema 3 on the next save.
  * Malformed or unreadable documents load as an empty list, expired silences
  * are pruned whenever the store is read or mutated, duplicate identifiers
  * answer 409 `E_VIEW_ALREADY_EXISTS` and a full list answers 422
@@ -25,10 +26,13 @@ import { NovaError } from '../errors.ts';
 export const WORKBENCH_OVERVIEW_ALERT_SILENCES_FILE = 'workbench-overview-alert-silences.json';
 
 /** Schema version written to the silence document. */
-export const WORKBENCH_OVERVIEW_ALERT_SILENCES_SCHEMA = 2;
+export const WORKBENCH_OVERVIEW_ALERT_SILENCES_SCHEMA = 3;
 
-/** Earlier schema accepted on load and rewritten as the current schema. */
+/** Earliest schema accepted on load and rewritten as the current schema. */
 export const WORKBENCH_OVERVIEW_ALERT_SILENCES_LEGACY_SCHEMA = 1;
+
+/** Second schema accepted on load and rewritten as the current schema. */
+export const WORKBENCH_OVERVIEW_ALERT_SILENCES_SECOND_SCHEMA = 2;
 
 const DOCUMENT_KEYS: ReadonlySet<string> = new Set(['schema', 'silences']);
 
@@ -46,6 +50,7 @@ function decodeDocument(value: unknown): readonly WorkbenchOverviewAlertSilence[
   const schema = value['schema'];
   if (
     schema !== WORKBENCH_OVERVIEW_ALERT_SILENCES_SCHEMA &&
+    schema !== WORKBENCH_OVERVIEW_ALERT_SILENCES_SECOND_SCHEMA &&
     schema !== WORKBENCH_OVERVIEW_ALERT_SILENCES_LEGACY_SCHEMA
   ) {
     return null;

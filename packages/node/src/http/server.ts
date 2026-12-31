@@ -309,6 +309,7 @@ import {
   WorkbenchOverviewAlertScheduler,
   parseWorkbenchOverviewAlertDeliveryIntervalMs,
 } from './workbench-overview-alert-scheduler.ts';
+import { parseWorkbenchOverviewAlertSilenceRoles } from './workbench-overview-alert-silence-roles.ts';
 import {
   CLUSTER_REPLICATION_METRICS_QUERY_KEYS,
   collectClusterReplicationMetrics,
@@ -380,6 +381,7 @@ import {
 } from './storage-fleet-replication.ts';
 import { executeControlPlaneRoute, resolveControlPlaneRoute } from './control-plane.ts';
 import {
+  buildWorkbenchOverviewAlertManagementView,
   buildWorkbenchOverviewAlertNotification,
   buildWorkbenchOverviewAlertRepeatNotification,
   createWorkbenchGateway,
@@ -1400,6 +1402,14 @@ export interface NovaServerOptions {
    * overview read. Requires `overviewAlertNotify`; an integer in 10..3600000.
    */
   readonly overviewAlertDeliveryIntervalMs?: number;
+  /**
+   * Optional roles permitted to create and delete overview alert silences,
+   * read from the `x-novadb-roles` request header. Absent leaves silence
+   * mutations open to any caller; a present list must name 1..8 distinct
+   * printable role names and callers without one of them are rejected with
+   * 403 `E_VIEW_FORBIDDEN`.
+   */
+  readonly overviewAlertSilenceRoles?: readonly string[];
   /** Optional tuning for the monitor metrics-index snapshot store. */
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
@@ -1652,6 +1662,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     options.overviewAlertDeliveryIntervalMs === undefined
       ? null
       : parseWorkbenchOverviewAlertDeliveryIntervalMs(options.overviewAlertDeliveryIntervalMs);
+  const overviewAlertSilenceRoles = parseWorkbenchOverviewAlertSilenceRoles(
+    options.overviewAlertSilenceRoles,
+  );
   if (
     overviewAlertDeliveryIntervalMs !== null &&
     options.overviewAlertNotify === undefined
@@ -3706,6 +3719,16 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           addOverviewAlertSilence: (silence, now) => overviewAlertSilences.add(silence, now),
           removeOverviewAlertSilence: (silenceId, now) =>
             overviewAlertSilences.remove(silenceId, now),
+          ...(overviewAlertSilenceRoles === null ? {} : { overviewAlertSilenceRoles }),
+          overviewAlertManagement: () =>
+            overviewAlertNotifyEndpoint === null
+              ? null
+              : buildWorkbenchOverviewAlertManagementView({
+                  receivers: overviewAlertNotifyEndpoint.receivers,
+                  routes: overviewAlertNotifyEndpoint.routes,
+                  inhibitionCount: overviewAlertNotifyEndpoint.inhibitions.length,
+                  grouping: overviewAlertNotifyEndpoint.grouping,
+                }),
           overviewAlertDeliveries: (state) => {
             if (overviewAlertNotify === null) return null;
             void flushOverviewAlertOutbox(overviewAlertNotify);

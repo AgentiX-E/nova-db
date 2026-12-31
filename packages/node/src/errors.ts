@@ -173,6 +173,7 @@ export type NovaErrorCode =
   | 'E_VIEW_GUARD_REJECTED'
   | 'E_VIEW_BAD_INPUT'
   | 'E_VIEW_EMPTY_RESULT'
+  | 'E_VIEW_FORBIDDEN'
   | 'E_VIEW_NOT_SUPPORTED'
   | 'E_VIEW_LIMIT_EXCEEDED'
   | 'E_VIEW_TIMEOUT'
@@ -844,6 +845,7 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_VIEW_GUARD_REJECTED: { status: 422, title: 'View request was refused by the presentation guard', retryable: false },
   E_VIEW_BAD_INPUT: { status: 422, title: 'View request input is malformed', retryable: false },
   E_VIEW_EMPTY_RESULT: { status: 422, title: 'Result set is empty', retryable: false },
+  E_VIEW_FORBIDDEN: { status: 403, title: 'Caller roles are not permitted for this view operation', retryable: false },
   E_VIEW_NOT_SUPPORTED: { status: 422, title: 'No mark can draw this result set', retryable: false },
   E_VIEW_LIMIT_EXCEEDED: { status: 413, title: 'View result exceeds the configured row limit', retryable: false },
   E_VIEW_TIMEOUT: { status: 504, title: 'View compilation timed out', retryable: true },

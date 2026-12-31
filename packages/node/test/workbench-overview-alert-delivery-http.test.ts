@@ -377,7 +377,15 @@ test('workbench overview alert silences suppress notifications and persist acros
     });
     assert.equal(created.status, 201);
     const createdBody = created.body.results as {
-      silence: { id: string; ruleId: null; startsAt: number; endsAt: number; reason: string; createdAt: number };
+      silence: {
+        id: string;
+        ruleId: null;
+        startsAt: number;
+        endsAt: number;
+        reason: string;
+        createdAt: number;
+        createdBy: string;
+      };
       count: number;
     };
     assert.equal(createdBody.count, 1);
@@ -385,6 +393,7 @@ test('workbench overview alert silences suppress notifications and persist acros
     assert.equal(createdBody.silence.ruleId, null);
     assert.equal(createdBody.silence.reason, 'planned upgrade');
     assert.equal(Number.isSafeInteger(createdBody.silence.createdAt), true);
+    assert.equal(createdBody.silence.createdBy, 'root@platform');
 
     const duplicate = await jsonRequest(server.base, 'POST', '/workbench/overview/alerts/silences', {
       id: 'maintenance',

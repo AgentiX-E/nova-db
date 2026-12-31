@@ -1533,6 +1533,17 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     });
     assert.equal(await page.locator('#overview-alert-rows tr').count(), 0);
 
+    await page.click('#overview-receivers-refresh');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receivers-status');
+      return node !== null && (node.textContent ?? '').includes('not configured');
+    });
+    assert.equal(
+      await page.locator('#overview-receivers-status').textContent(),
+      'Alert receivers are not configured on this node.',
+    );
     await page.click('#overview-silences-refresh');
     await page.waitForSelector('#overview-silences-status[data-state="ready"]');
     assert.equal(
@@ -1559,6 +1570,7 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     assert.match(silenceRow, /window-one/);
     assert.match(silenceRow, /slow-errors/);
     assert.match(silenceRow, /ui window/);
+    assert.match(silenceRow, /root@platform/);
     assert.equal(
       await page.locator('#overview-silence-rows button[data-overview-silence-remove="window-one"]').count(),
       1,
@@ -1972,6 +1984,32 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
     assert.match(secondRow, /target-errors/);
     assert.match(secondRow, /default/);
     assert.match(secondRow, /suppressed \(inhibition\)/);
+    await page.click('#overview-receivers-refresh');
+    await page.waitForSelector('#overview-receivers-status[data-state="ready"]');
+    assert.equal(
+      await page.locator('#overview-receivers-status').textContent(),
+      'Alert receivers loaded: 1 receiver(s), 0 route node(s), 1 inhibition(s).',
+    );
+    const receiverHeaders = await page.locator('.overview-alert-receivers thead th').allTextContents();
+    assert.deepEqual(receiverHeaders, [
+      'Receiver',
+      'Endpoint',
+      'Format',
+      'Authentication',
+      'Signing',
+      'Timeout',
+      'Attempts',
+      'Retry base',
+      'Jitter',
+      'Repeat',
+    ]);
+    const receiverRow = (await page.locator('#overview-receiver-rows tr').textContent()) ?? '';
+    assert.match(receiverRow, /default/);
+    assert.match(receiverRow, new RegExp(`http://127\\.0\\.0\\.1:\\d+/hook`));
+    assert.match(receiverRow, /json/);
+    assert.match(receiverRow, /None/);
+    assert.match(receiverRow, /800 ms/);
+    assert.match(receiverRow, /20 ms/);
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {

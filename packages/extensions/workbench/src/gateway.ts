@@ -33,6 +33,7 @@ import {
   parseWorkbenchOverviewAlertSilence,
   type WorkbenchOverviewAlertSilence,
 } from './overview-alert-notifications.ts';
+import type { WorkbenchOverviewAlertManagementView } from './overview-alert-management.ts';
 import { WorkbenchService, type WorkbenchActionExecutionRequest } from './service.ts';
 import { WORKBENCH_STATE_FILENAME } from './state.ts';
 import { EXTENSION_REPLAY_STORE_FILENAME, ExtensionReplayStore } from './replay-store.ts';
@@ -262,6 +263,20 @@ export interface WorkbenchGatewayOptions {
    */
   readonly removeOverviewAlertSilence?: (silenceId: string, now: number) => boolean;
   /**
+   * Roles allowed to create and delete overview alert silences, read from
+   * the `x-novadb-roles` request header. An empty or absent list permits any
+   * caller; otherwise a caller without one of these roles is rejected with
+   * 403 `E_VIEW_FORBIDDEN` on both silence mutations.
+   */
+  readonly overviewAlertSilenceRoles?: readonly string[];
+  /**
+   * Optional host reader for the sanitized alert management view: receiver
+   * inventory with secrets reduced to flags, route node count, inhibition
+   * count and root grouping settings. Without it
+   * `GET /workbench/overview/alerts/receivers` answers `null`.
+   */
+  readonly overviewAlertManagement?: () => WorkbenchOverviewAlertManagementView | null;
+  /**
    * Optional host reader for the outbound alert delivery ledger. Without it
    * `GET /workbench/overview/alerts/outbox` answers `null`.
    */
@@ -407,6 +422,19 @@ function parseRolesHeader(headers: IncomingMessage['headers']): readonly string[
         .split(',')
         .map((role) => role.trim())
         .filter((role) => role.length > 0);
+}
+
+function requireSilenceRole(
+  headers: IncomingMessage['headers'],
+  allowed: readonly string[],
+): void {
+  if (allowed.length === 0) return;
+  const roles = parseRolesHeader(headers ?? {});
+  if (roles.some((role) => allowed.includes(role))) return;
+  throw new NovaError(
+    'E_VIEW_FORBIDDEN',
+    `creating or removing alert silences requires one of the roles: ${allowed.join(', ')}`,
+  );
 }
 
 /**
@@ -575,8 +603,10 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           applied: lsn(),
         };
       });
+      const silenceRoles = options.overviewAlertSilenceRoles ?? [];
       host.add('POST', '/workbench/overview/alerts/silences', (_params, ctx) => {
         checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        requireSilenceRole(ctx.headers, silenceRoles);
         const addSilence = options.addOverviewAlertSilence;
         if (addSilence === undefined) {
           throw new NovaError(
@@ -585,7 +615,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           );
         }
         const now = Date.now();
-        const silence = parseWorkbenchOverviewAlertSilence(ctx.body, now);
+        const silence = parseWorkbenchOverviewAlertSilence(ctx.body, now, ctx.principal ?? '');
         const silences = addSilence(silence, now);
         return {
           status: 201,
@@ -595,6 +625,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       });
       host.add('DELETE', '/workbench/overview/alerts/silences/:silenceId', (params, ctx) => {
         checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        requireSilenceRole(ctx.headers, silenceRoles);
         const removeSilence = options.removeOverviewAlertSilence;
         if (removeSilence === undefined) {
           throw new NovaError(
@@ -615,6 +646,15 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           });
         }
         return { status: 200, results: { removed: true, silenceId }, applied: lsn() };
+      });
+      const readOverviewAlertManagement = options.overviewAlertManagement;
+      host.add('GET', '/workbench/overview/alerts/receivers', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        return {
+          status: 200,
+          results: readOverviewAlertManagement === undefined ? null : readOverviewAlertManagement(),
+          applied: lsn(),
+        };
       });
       const readOverviewAlertDeliveries = options.overviewAlertDeliveries;
       host.add('GET', '/workbench/overview/alerts/outbox', (_params, ctx) => {

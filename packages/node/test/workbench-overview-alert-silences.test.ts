@@ -125,13 +125,15 @@ test('WorkbenchOverviewAlertSilenceStore ignores malformed documents and missing
       'not-json',
       null,
       [],
-      { schema: 3, silences: [] },
+      { schema: 4, silences: [] },
       { schema: 1, silences: [], extra: true },
       { schema: 1, silences: 'nope' },
       { schema: 1, silences: [null] },
       { schema: 1, silences: [{ ...valid, extra: true }] },
       { schema: 1, silences: [{ ...valid, endsAt: 1 }] },
       { schema: 1, silences: [valid, valid] },
+      { schema: 2, silences: [{ ...valid, createdBy: 5 }] },
+      { schema: 3, silences: [{ ...valid, createdBy: 'x'.repeat(129) }] },
     ];
     for (const document of malformed) {
       writeFileSync(filePath, typeof document === 'string' ? document : JSON.stringify(document));
@@ -139,8 +141,43 @@ test('WorkbenchOverviewAlertSilenceStore ignores malformed documents and missing
     }
     writeFileSync(filePath, JSON.stringify({ schema: 1, silences: [valid] }));
     const loaded = new WorkbenchOverviewAlertSilenceStore({ filePath });
-    assert.deepEqual(loaded.list(1500), [{ ...valid, matchers: [] }]);
+    assert.deepEqual(loaded.list(1500), [{ ...valid, matchers: [], createdBy: '' }]);
     assert.equal(Object.isFrozen(loaded.list(1500)), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkbenchOverviewAlertSilenceStore upgrades schema 2 documents and persists creators', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-alert-silences-legacy-'));
+  const filePath = join(dir, WORKBENCH_OVERVIEW_ALERT_SILENCES_FILE);
+  try {
+    const legacy = {
+      id: 'maintenance',
+      ruleId: 'errors',
+      startsAt: 1000,
+      endsAt: 5000,
+      reason: 'legacy window',
+      createdAt: 500,
+      matchers: [],
+    };
+    writeFileSync(filePath, JSON.stringify({ schema: 2, silences: [legacy] }));
+    const restored = new WorkbenchOverviewAlertSilenceStore({ filePath });
+    assert.deepEqual(restored.list(600), [{ ...legacy, createdBy: '' }]);
+
+    const owned = parseWorkbenchOverviewAlertSilence(
+      { id: 'owned', ruleId: null, startsAt: 1000, endsAt: 5000, reason: 'owned window' },
+      600,
+      'alice@ops',
+    );
+    restored.add(owned, 600);
+    const stored = JSON.parse(readFileSync(filePath, 'utf8')) as {
+      schema: number;
+      silences: WorkbenchOverviewAlertSilence[];
+    };
+    assert.equal(stored.schema, WORKBENCH_OVERVIEW_ALERT_SILENCES_SCHEMA);
+    assert.equal(stored.silences[1]?.createdBy, 'alice@ops');
+    assert.equal(new WorkbenchOverviewAlertSilenceStore({ filePath }).list(700)[1]?.createdBy, 'alice@ops');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

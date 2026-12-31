@@ -109,6 +109,7 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
   E_VIEW_BAD_INPUT: { status: 422, title: 'View request input is malformed', retryable: false },
   E_VIEW_CONTRACT_DRIFT: { status: 409, title: 'Pinned presentation contract digest drifted', retryable: false },
   E_VIEW_EMPTY_RESULT: { status: 422, title: 'Result set is empty', retryable: false },
+  E_VIEW_FORBIDDEN: { status: 403, title: 'Caller roles are not permitted for this view operation', retryable: false },
   E_VIEW_GUARD_REJECTED: { status: 422, title: 'View request was refused by the presentation guard', retryable: false },
   E_VIEW_LIMIT_EXCEEDED: { status: 413, title: 'View result exceeds the configured row limit', retryable: false },
   E_VIEW_NOT_FOUND: { status: 404, title: 'View not found', retryable: false },
