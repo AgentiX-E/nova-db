@@ -16442,6 +16442,36 @@ document faces over committed ontology records, with an `ontology` startup block
   resets node-locally on restart per node. No new npm dependency, linking, API key or
   evaluation logic was introduced.
 
+## D-N13y corrections (alert audit filtering, cursor pagination and replay auditing)
+
+- **Model.** `packages/extensions/workbench/src/overview-alert-audit.ts` adds the
+  `delivery.replayed` action, `WorkbenchOverviewAlertAuditQuery`,
+  `WorkbenchOverviewAlertAuditQueryInput`, `WorkbenchOverviewAlertAuditPage`,
+  `parseWorkbenchOverviewAlertAuditQuery` (limit 1..200 default 50, exclusive `before`
+  cursor, exact action/receiver/actor filters, inclusive ISO `since`/`until`, 422
+  `E_VIEW_BAD_INPUT` with fixed messages), `filterWorkbenchOverviewAlertAuditEvents`
+  (newest-first pages with `matched` counted before the cursor, `total` retained and
+  `nextBefore`) and `workbenchOverviewAlertReplayAuditInput` (receiver format lookup with a
+  `json` fallback for removed receivers).
+- **Store, route and server.** `packages/node/src/http/workbench-overview-alert-audit.ts`
+  adds `page(input)`; `GET /workbench/overview/alerts/audit` accepts `limit`, `before`,
+  `action`, `receiver`, `actor`, `since` and `until` (400 unknown query keys, 422 malformed
+  values, `results: null` without a host hook); the replay route forwards the acting
+  principal and `server.ts` records one `delivery.replayed` event per successful replay.
+- **UI.** The Workbench audit panel adds action, receiver and actor filters, `Apply filters`,
+  `Reset filters` and a `Load older` cursor button, reports
+  `Receiver audit loaded: N of M matched event(s), T retained.` and appends older pages
+  without duplicate sequences.
+- **Tests and verification.** `npm run verify` passes with typecheck, `lint: 569 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`, `release-gate: 11 packages checked, 0 violations, total tarball 1674397 bytes`, 2445 tests (2444 passed, 1 skipped, 0 failed) and per-file coverage of 239 source files with none below 95% and 192 at 100% in every dimension (overall 99.85% statements, 99.39% branches, 99.96% functions, 99.85% lines); `overview-alert-audit.ts`, `workbench-overview-alert-audit.ts` and the Workbench gateway report 100% in all four dimensions and `server.ts` reports 99.34/98.05/100/99.34.
+- **Honest remaining.** There is still no inbound delivery acknowledgement or external
+  audit sink, the trail remains a node-local `0600` document bounded at 200 events, rotation
+  still covers only the HMAC signing secret (bearer tokens and SMTP passwords change through
+  a full receiver replace), no cross-node receiver synchronization, alert history
+  aggregation, delivery history merge or scheduler leader election exists, delivery audit
+  events cover dead-letter replays only rather than every delivery attempt, emails are plain
+  text only and no live SMTP relay or provider credentials were used. No new npm dependency,
+  linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
