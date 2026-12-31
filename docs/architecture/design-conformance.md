@@ -16056,6 +16056,64 @@ document faces over committed ontology records, with an `ontology` startup block
   four rule-derived labels and no new npm dependency, linking, API key or
   evaluation logic was introduced.
 
+## D-N13r corrections (alert management API, receiver inventory and silence RBAC)
+
+- **Silence ownership.** `packages/extensions/workbench/src/overview-alert-notifications.ts`
+  adds `MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_OWNER_LENGTH` (128) and a frozen
+  `createdBy` field on `WorkbenchOverviewAlertSilence`. `parseWorkbenchOverviewAlertSilence`
+  takes an optional `createdBy` argument (default `''`) and rejects non-string,
+  overlong or non-printable owners with 422 `E_VIEW_BAD_INPUT`; creation bodies
+  still reject a caller-supplied `createdBy` as an unsupported field, while
+  `parseWorkbenchOverviewAlertSilences` reads an optional stored `createdBy`
+  (`''` when absent) and rejects malformed values.
+- **Management views.** `packages/extensions/workbench/src/overview-alert-management.ts`
+  exports `MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_ROLES` (8),
+  `MAX_WORKBENCH_OVERVIEW_ALERT_SILENCE_ROLE_LENGTH` (64),
+  `sanitizeWorkbenchOverviewAlertEndpoint`, `buildWorkbenchOverviewAlertReceiverView`,
+  `countWorkbenchOverviewAlertRoutes` and `buildWorkbenchOverviewAlertManagementView`.
+  Endpoint sanitization keeps only `scheme://host[:port][/path]` (no credentials,
+  query or fragment) and returns `''` for unparseable input; receiver views expose
+  secrets only as `authenticated`/`signed` booleans; the management view freezes the
+  receiver list, counts, inhibition count and a copy of the root grouping.
+- **Errors and persistence.** Both error catalogs add 403 `E_VIEW_FORBIDDEN`.
+  `workbench-overview-alert-silences.ts` writes schema 3 documents with `createdBy`
+  and still loads schema 1 and 2 documents (rewritten as schema 3 on the next save).
+- **Role gating and gateway.** `packages/node/src/http/workbench-overview-alert-silence-roles.ts`
+  validates `overviewAlertSilenceRoles` at startup (array of 1..8 distinct printable
+  role names of at most 64 characters, `ConfigError` otherwise). `gateway.ts` adds
+  `overviewAlertSilenceRoles` and `overviewAlertManagement`; when roles are
+  configured, silence `POST`/`DELETE` require a matching `x-novadb-roles` entry
+  (403 `E_VIEW_FORBIDDEN` otherwise), created silences record `ctx.principal`, and
+  `GET /workbench/overview/alerts/receivers` returns the management view or `null`.
+  `server.ts` parses the option, passes it to the gateway and builds the management
+  view from the resolved notify endpoint.
+- **UI.** The Workbench adds an Alert receivers panel with columns Receiver,
+  Endpoint, Format, Authentication, Signing, Timeout, Attempts, Retry base, Jitter
+  and Repeat, and a Created by column in the alert silences table.
+- **Tests and verification.** New
+  `packages/extensions/workbench/test/overview-alert-management.test.ts` (4 tests)
+  and `packages/node/test/workbench-overview-alert-management-http.test.ts` (3 real
+  HTTP tests covering sanitized receivers, role-gated silence mutations, principal
+  attribution and startup validation), plus creator, schema 3 and role cases in the
+  notification, silence store and browser tests. `npm run verify` exits 0 with
+  **2360** tests (2359 pass, one `psql` skip), **229/229** files at or above 95
+  percent on all four dimensions (**182** at 100 percent; `errors.ts`, `gateway.ts`,
+  `overview-alert-management.ts`, `overview-alert-notifications.ts`,
+  `workbench-overview-alert-outbox.ts`, `workbench-overview-alert-silence-roles.ts`
+  and `workbench-overview-alert-silences.ts` at 100/100/100/100, `server.ts` at
+  **99.32/99.32/100/97.94**), total statements **99.85** percent, branches **99.37**
+  percent, functions **99.96** percent, lines **99.85** percent,
+  `lint: 544 modules clean`, `layout-gate: 11 documented packages checked, 0 known
+  deviations` and `release-gate: 11 packages checked, 0 violations, total tarball
+  1636706 bytes`.
+- **Honest remaining.** There is still no SMTP email or PagerDuty transport, no
+  runtime receiver administration API (receivers remain configuration-driven and
+  the API is read-only), no key rotation, no per-owner deletion override beyond
+  configured roles, no cross-node alerting and no leader election for the scheduler
+  (every replica schedules its own outbox). Group and delivery state remains
+  node-local, alert labels remain limited to the four rule-derived labels and no new
+  npm dependency, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
