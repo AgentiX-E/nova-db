@@ -4178,7 +4178,21 @@ function renderReplicationDirectory(response, body) {
       typeof results.consecutiveFailures === 'number' && results.consecutiveFailures > 0
         ? `; consecutive failures ${results.consecutiveFailures}`
         : '';
-    replicationPeersEl.textContent = `Peer directory: ${configured.length} configured, discovered ${discoveredText}; refreshed ${refreshed}${stale}${failures}.`;
+    const seeds = Array.isArray(results.seeds)
+      ? results.seeds
+          .map((seed) => {
+            const id = String(seed?.peerId ?? 'peer');
+            const seedFailures =
+              typeof seed?.consecutiveFailures === 'number' && seed.consecutiveFailures > 0
+                ? ` failing (${seed.consecutiveFailures})`
+                : ' ok';
+            const skipped = seed?.skipped === true ? ' [skipped]' : '';
+            return `${id}${seedFailures}${skipped}`;
+          })
+          .join(', ')
+      : '';
+    const seedsText = seeds.length > 0 ? `; seeds ${seeds}` : '';
+    replicationPeersEl.textContent = `Peer directory: ${configured.length} configured, discovered ${discoveredText}; refreshed ${refreshed}${stale}${failures}${seedsText}.`;
     return;
   }
   if (response.status === 404 && body?.detail === 'cluster replication sync is not configured') {

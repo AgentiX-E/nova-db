@@ -293,7 +293,10 @@ import {
   formatGlobalMetricsPrometheus,
   parseGlobalMetricsFormat,
 } from './metrics.ts';
+import { collectExtensionMetrics } from './extension-metrics.ts';
 import { HttpRequestMetrics } from './request-metrics.ts';
+import { QueryMetrics } from './query-metrics.ts';
+import { QUERY_LANGS } from '../store/query.ts';
 import {
   CLUSTER_REPLICATION_STREAM_QUERY_KEYS,
   parseClusterReplicationStreamRequest,
@@ -4978,6 +4981,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   });
 
   const httpMetrics = new HttpRequestMetrics();
+  const queryMetrics = new QueryMetrics();
 
   router.add('GET', '/metrics', (_params, ctx) => {
     checkQueryKeys(ctx.url, GLOBAL_METRICS_QUERY_KEYS);
@@ -4993,6 +4997,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             },
       storageEvents: storageEvents.metrics(),
       http: httpMetrics.snapshot(),
+      queries: queryMetrics.snapshot(),
+      extensions:
+        extensionLifecycle === null ? null : collectExtensionMetrics(extensionLifecycle),
       runProgress: runProgress === null ? null : runProgress.metrics(),
     });
     if (format === 'prometheus') {
@@ -5937,14 +5944,41 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     return { status: 204, applied: outcome.applied, duplicate: outcome.duplicate };
   });
 
+  const queryLanguageOf = (body: unknown): string => {
+    if (isPlainObject(body)) {
+      const lang = body['lang'];
+      if (typeof lang === 'string' && QUERY_LANGS.includes(lang)) return lang;
+    }
+    return 'unknown';
+  };
+
+  const observeQueryExecution = async <T>(
+    lang: string,
+    run: () => Promise<T>,
+    rowsOf: (value: T) => number,
+  ): Promise<T> => {
+    const startedAt = process.hrtime.bigint();
+    try {
+      const value = await run();
+      queryMetrics.observe(
+        lang,
+        'ok',
+        Number(process.hrtime.bigint() - startedAt) / 1e6,
+        rowsOf(value),
+      );
+      return value;
+    } catch (failure) {
+      queryMetrics.observe(lang, 'error', Number(process.hrtime.bigint() - startedAt) / 1e6);
+      throw failure;
+    }
+  };
+
   router.add('POST', '/queries', async (_params, ctx) => {
     checkQueryKeys(ctx.url, NO_QUERY_KEYS);
-    const outcome = await queryWithServiceFederation(
-      engine,
-      serviceFederation,
-      remoteGraphs,
-      ctx.body,
-      ctx.tenant,
+    const outcome = await observeQueryExecution(
+      queryLanguageOf(ctx.body),
+      () => queryWithServiceFederation(engine, serviceFederation, remoteGraphs, ctx.body, ctx.tenant),
+      (execution) => execution.results.rows.length,
     );
     return { status: 200, results: outcome.results, applied: outcome.applied, barrier: 'READ_INDEX' };
   });
@@ -6010,22 +6044,27 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     }
     const resolved = resolveSparqlQueryRequest(protocolRequest);
     let result: SparqlResult | undefined;
-    const outcome = await queryWithServiceFederation(
-      engine,
-      serviceFederation,
-      remoteGraphs,
-      {
-        lang: 'sparql',
-        text: resolved.text,
-        ...(resolved.entailment === undefined ? {} : { entailment: resolved.entailment }),
-      },
-      ctx.tenant,
-      {
-        captureResult: (captured) => {
-          result = captured;
-        },
-        ...(resolved.dataset === null ? {} : { dataset: resolved.dataset }),
-      },
+    const outcome = await observeQueryExecution(
+      'sparql',
+      () =>
+        queryWithServiceFederation(
+          engine,
+          serviceFederation,
+          remoteGraphs,
+          {
+            lang: 'sparql',
+            text: resolved.text,
+            ...(resolved.entailment === undefined ? {} : { entailment: resolved.entailment }),
+          },
+          ctx.tenant,
+          {
+            captureResult: (captured) => {
+              result = captured;
+            },
+            ...(resolved.dataset === null ? {} : { dataset: resolved.dataset }),
+          },
+        ),
+      (execution) => execution.results.rows.length,
     );
     // The final evaluation always runs with the capture callback above.
     const rendered = renderSparqlResult(result!, headerValue(ctx.headers.accept));

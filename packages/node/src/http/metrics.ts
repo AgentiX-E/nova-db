@@ -4,8 +4,9 @@
  * `GET /metrics` composes the Prometheus text exports of every subsystem into
  * one document: cluster replication (register, synchronizer and peer
  * directory), the storage activity event journal, in-process HTTP request
- * counters and duration histograms, and the run progress journal. Sections
- * keep their own stable metric names and appear in that fixed order.
+ * counters and duration histograms, query execution metrics, extension
+ * lifecycle and approval metrics, and the run progress journal. Sections keep
+ * their own stable metric names and appear in that fixed order.
  * The endpoint only reads committed state: it never contacts peers, never
  * advances a cursor and never mutates any component. Unconfigured subsystems
  * contribute no lines to the text document and report `null` in the JSON
@@ -19,6 +20,10 @@ import {
   type ClusterReplicationMetricsSources,
 } from './cluster-replication-metrics.ts';
 import {
+  formatExtensionMetricsPrometheus,
+  type ExtensionMetricsSnapshot,
+} from './extension-metrics.ts';
+import {
   formatRunProgressMetricsPrometheus,
   type RunProgressMetrics,
 } from './run-progress.ts';
@@ -26,6 +31,10 @@ import {
   formatHttpRequestMetricsPrometheus,
   type HttpRequestMetricsSnapshot,
 } from './request-metrics.ts';
+import {
+  formatQueryMetricsPrometheus,
+  type QueryMetricsSnapshot,
+} from './query-metrics.ts';
 import {
   formatStorageEventMetricsPrometheus,
   type StorageEventLogMetrics,
@@ -47,6 +56,10 @@ export interface GlobalMetricsSources {
   readonly storageEvents: StorageEventLogMetrics;
   /** In-process HTTP request counters and duration histograms, always available. */
   readonly http: HttpRequestMetricsSnapshot;
+  /** In-process query execution counters and durations, always available. */
+  readonly queries: QueryMetricsSnapshot;
+  /** Extension lifecycle and approval metrics, or `null` when `extensionLifecycle` is not configured. */
+  readonly extensions: ExtensionMetricsSnapshot | null;
   /** Run progress journal counters, or `null` when `runProgress` is not configured. */
   readonly runProgress: RunProgressMetrics | null;
 }
@@ -56,6 +69,8 @@ export interface GlobalMetricsSnapshot {
   readonly replication: ClusterReplicationMetricsSnapshot | null;
   readonly storageEvents: StorageEventLogMetrics;
   readonly http: HttpRequestMetricsSnapshot;
+  readonly queries: QueryMetricsSnapshot;
+  readonly extensions: ExtensionMetricsSnapshot | null;
   readonly runProgress: RunProgressMetrics | null;
 }
 
@@ -73,7 +88,7 @@ export function parseGlobalMetricsFormat(raw: string | null): GlobalMetricsForma
 
 /**
  * Collect one frozen unified metrics snapshot from the configured subsystems.
- * Unconfigured replication and run progress sections stay `null`.
+ * Unconfigured replication, extension and run progress sections stay `null`.
  */
 export function collectGlobalMetrics(sources: GlobalMetricsSources): GlobalMetricsSnapshot {
   return Object.freeze({
@@ -83,15 +98,18 @@ export function collectGlobalMetrics(sources: GlobalMetricsSources): GlobalMetri
         : collectClusterReplicationMetrics(sources.replication),
     storageEvents: sources.storageEvents,
     http: sources.http,
+    queries: sources.queries,
+    extensions: sources.extensions,
     runProgress: sources.runProgress,
   });
 }
 
 /**
  * Render a unified metrics snapshot in the Prometheus text exposition format.
- * Sections appear in a fixed order (replication, storage events, run progress),
- * separated by single newlines, and the document ends with one newline as the
- * format requires. Sections are omitted when their subsystem is unconfigured.
+ * Sections appear in a fixed order (replication, storage events, HTTP
+ * requests, queries, extensions, run progress), separated by single newlines,
+ * and the document ends with one newline as the format requires. Sections are
+ * omitted when their subsystem is unconfigured.
  */
 export function formatGlobalMetricsPrometheus(snapshot: GlobalMetricsSnapshot): string {
   const sections: string[] = [];
@@ -100,6 +118,10 @@ export function formatGlobalMetricsPrometheus(snapshot: GlobalMetricsSnapshot): 
   }
   sections.push(formatStorageEventMetricsPrometheus(snapshot.storageEvents));
   sections.push(formatHttpRequestMetricsPrometheus(snapshot.http));
+  sections.push(formatQueryMetricsPrometheus(snapshot.queries));
+  if (snapshot.extensions !== null) {
+    sections.push(formatExtensionMetricsPrometheus(snapshot.extensions));
+  }
   if (snapshot.runProgress !== null) {
     sections.push(formatRunProgressMetricsPrometheus(snapshot.runProgress));
   }

@@ -1256,3 +1256,98 @@ test('cluster replication sync reconciles when the peer evicted the pull cursor 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('cluster replication sync counts exchanged bytes and records exchange latency histograms', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'nova-cluster-sync-bytes-'));
+  const stateFile = join(root, CLUSTER_REPLICATION_SYNC_FILE);
+  const ledger = makeLedger(null, 'node-a');
+  ledger.write({ target: 'bucket', key: 'local', sha256: H1, size: 5, deleted: false });
+  let now = BASE_MS;
+  const mergeBodies: string[] = [];
+  let changesRequests = 0;
+  const changesPayload = changesBody([changeRecord()], { cursor: 1, nextSince: 1, total: 1 });
+  const changesText = JSON.stringify(changesPayload);
+  const sync = makeSync(ledger, {
+    stateFile,
+    now: () => now,
+    peers: [{ peerId: 'node-b', baseUrl: 'http://peer.test', mode: 'both' }],
+    fetch: scriptedFetch((url, init) => {
+      now += 25;
+      const parsed = new URL(url);
+      if (parsed.pathname === '/cluster/replication/merge') {
+        mergeBodies.push(String(init?.body ?? ''));
+        return jsonResponse({ results: { applied: 1, conflicts: [] } });
+      }
+      if (parsed.pathname === '/cluster/replication/changes') {
+        changesRequests += 1;
+        return new Response(changesText, {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return jsonResponse({}, 404);
+    }),
+  });
+  try {
+    const round = await sync.syncOnce();
+    const peer = round.peers[0]!;
+    assert.equal(peer.ok, true, JSON.stringify(peer));
+    assert.equal(changesRequests, 1);
+    const pushBytes = Buffer.byteLength(mergeBodies[0]!, 'utf8');
+    const pullBytes = Buffer.byteLength(changesText, 'utf8');
+    assert.equal(peer.push?.bytes, pushBytes);
+    assert.equal(peer.pull?.bytes, pullBytes);
+    const status = sync.status();
+    assert.equal(status.peers[0]!.pushedBytes, pushBytes);
+    assert.equal(status.peers[0]!.pulledBytes, pullBytes);
+    const exchanges = sync.exchangeDurations();
+    assert.equal(Object.isFrozen(exchanges), true);
+    assert.equal(Object.isFrozen(exchanges[0]), true);
+    assert.deepEqual(
+      exchanges.map((entry) => ({
+        peerId: entry.peerId,
+        mode: entry.mode,
+        direction: entry.direction,
+        count: entry.count,
+        sumSeconds: entry.sumSeconds,
+        buckets: [...entry.buckets],
+      })),
+      [
+        {
+          peerId: 'node-b',
+          mode: 'both',
+          direction: 'pull',
+          count: 1,
+          sumSeconds: 0.025,
+          buckets: [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        },
+        {
+          peerId: 'node-b',
+          mode: 'both',
+          direction: 'push',
+          count: 1,
+          sumSeconds: 0.025,
+          buckets: [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        },
+      ],
+    );
+
+    // The byte counters survive a restart while the latency histograms start empty.
+    const restarted = makeSync(makeLedger(null, 'node-a'), {
+      stateFile,
+      now: () => BASE_MS,
+      peers: [{ peerId: 'node-b', baseUrl: 'http://peer.test', mode: 'both' }],
+      fetch: scriptedFetch(() => jsonResponse({}, 500)),
+    });
+    try {
+      assert.equal(restarted.status().peers[0]!.pushedBytes, pushBytes);
+      assert.equal(restarted.status().peers[0]!.pulledBytes, pullBytes);
+      assert.deepEqual(restarted.exchangeDurations(), []);
+    } finally {
+      restarted.dispose();
+    }
+  } finally {
+    sync.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

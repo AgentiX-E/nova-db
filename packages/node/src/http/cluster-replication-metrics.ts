@@ -14,11 +14,14 @@ import type {
   ClusterReplicationTargetStats,
 } from './cluster-replication.ts';
 import type { ClusterReplicationPeerDirectory } from './cluster-replication-peers.ts';
+import { CLUSTER_REPLICATION_EXCHANGE_DURATION_BUCKETS_SECONDS } from './cluster-replication-sync.ts';
 import type {
+  ClusterReplicationExchangeDuration,
   ClusterReplicationSync,
   ClusterReplicationSyncPeerStatus,
   ClusterReplicationSyncRound,
 } from './cluster-replication-sync.ts';
+import { escapePrometheusLabelValue } from './prometheus.ts';
 
 /** Query parameters accepted by `GET /cluster/replication/metrics`. */
 export const CLUSTER_REPLICATION_METRICS_QUERY_KEYS: ReadonlySet<string> = new Set(['format']);
@@ -33,6 +36,16 @@ export interface ClusterReplicationSyncMetrics {
   readonly intervalMs: number | null;
   readonly peers: readonly ClusterReplicationSyncPeerStatus[];
   readonly lastRound: ClusterReplicationSyncRound | null;
+  /** Exchange latency histograms observed so far, per peer and direction. */
+  readonly exchanges: readonly ClusterReplicationExchangeDuration[];
+}
+
+/** Per-seed directory health exposed by the metrics snapshot. */
+export interface ClusterReplicationDirectorySeedMetric {
+  readonly peerId: string;
+  readonly consecutiveFailures: number;
+  readonly nextAttemptAt: number | null;
+  readonly skipped: boolean;
 }
 
 /** Peer directory counters exposed by the metrics snapshot. */
@@ -51,6 +64,8 @@ export interface ClusterReplicationDirectoryMetrics {
   readonly ageMs: number | null;
   /** Consecutive refresh rounds in which every configured seed failed. */
   readonly consecutiveFailures: number;
+  /** Per-seed health and backoff state in configured order. */
+  readonly seeds: readonly ClusterReplicationDirectorySeedMetric[];
 }
 
 /** JSON body of `GET /cluster/replication/metrics`. */
@@ -105,6 +120,7 @@ export function collectClusterReplicationMetrics(
             intervalMs: syncStatus.intervalMs,
             peers: syncStatus.peers,
             lastRound: syncStatus.lastRound,
+            exchanges: sources.sync!.exchangeDurations(),
           }),
     directory:
       directoryStatus === null
@@ -117,20 +133,22 @@ export function collectClusterReplicationMetrics(
             stale: directoryStatus.stale,
             ageMs: directoryStatus.ageMs,
             consecutiveFailures: directoryStatus.consecutiveFailures,
+            seeds: Object.freeze(
+              directoryStatus.seeds.map((seed) =>
+                Object.freeze({
+                  peerId: seed.peerId,
+                  consecutiveFailures: seed.consecutiveFailures,
+                  nextAttemptAt: seed.nextAttemptAt,
+                  skipped: seed.skipped,
+                }),
+              ),
+            ),
           }),
   });
 }
 
-/** Escape one Prometheus label value (`\`, `"` and line breaks). */
-function escapeLabelValue(value: string): string {
-  return value
-    .replaceAll('\\', '\\\\')
-    .replaceAll('"', '\\"')
-    .replaceAll('\n', '\\n');
-}
-
 function peerLabels(peer: ClusterReplicationSyncPeerStatus): string {
-  return `peer="${escapeLabelValue(peer.peerId)}",mode="${escapeLabelValue(peer.mode)}"`;
+  return `peer="${escapePrometheusLabelValue(peer.peerId)}",mode="${escapePrometheusLabelValue(peer.mode)}"`;
 }
 
 function secondsFromMs(value: number): number {
@@ -177,7 +195,7 @@ export function formatClusterReplicationMetricsPrometheus(
     );
     for (const target of snapshot.targets) {
       lines.push(
-        `novadb_cluster_replication_target_records{target="${escapeLabelValue(target.target)}"} ${target.records}`,
+        `novadb_cluster_replication_target_records{target="${escapePrometheusLabelValue(target.target)}"} ${target.records}`,
       );
     }
     lines.push(
@@ -186,7 +204,7 @@ export function formatClusterReplicationMetricsPrometheus(
     );
     for (const target of snapshot.targets) {
       lines.push(
-        `novadb_cluster_replication_target_bytes{target="${escapeLabelValue(target.target)}"} ${target.bytes}`,
+        `novadb_cluster_replication_target_bytes{target="${escapePrometheusLabelValue(target.target)}"} ${target.bytes}`,
       );
     }
   }
@@ -198,7 +216,7 @@ export function formatClusterReplicationMetricsPrometheus(
     );
     for (const peer of sync.peers) {
       lines.push(
-        `novadb_cluster_replication_sync_peer_state{${peerLabels(peer)},state="${escapeLabelValue(peer.state)}"} 1`,
+        `novadb_cluster_replication_sync_peer_state{${peerLabels(peer)},state="${escapePrometheusLabelValue(peer.state)}"} 1`,
       );
     }
     lines.push(
@@ -226,6 +244,24 @@ export function formatClusterReplicationMetricsPrometheus(
     for (const peer of sync.peers) {
       lines.push(
         `novadb_cluster_replication_sync_peer_pushed{${peerLabels(peer)}} ${peer.pushed}`,
+      );
+    }
+    lines.push(
+      '# HELP novadb_cluster_replication_sync_peer_pulled_bytes JSON response body bytes received from one peer by pulls.',
+      '# TYPE novadb_cluster_replication_sync_peer_pulled_bytes counter',
+    );
+    for (const peer of sync.peers) {
+      lines.push(
+        `novadb_cluster_replication_sync_peer_pulled_bytes{${peerLabels(peer)}} ${peer.pulledBytes}`,
+      );
+    }
+    lines.push(
+      '# HELP novadb_cluster_replication_sync_peer_pushed_bytes JSON request body bytes sent to one peer by pushes.',
+      '# TYPE novadb_cluster_replication_sync_peer_pushed_bytes counter',
+    );
+    for (const peer of sync.peers) {
+      lines.push(
+        `novadb_cluster_replication_sync_peer_pushed_bytes{${peerLabels(peer)}} ${peer.pushedBytes}`,
       );
     }
     lines.push(
@@ -273,6 +309,29 @@ export function formatClusterReplicationMetricsPrometheus(
         );
       }
     }
+    if (sync.exchanges.length > 0) {
+      lines.push(
+        '# HELP novadb_cluster_replication_sync_exchange_duration_seconds Round-trip latency of replication exchanges in seconds.',
+        '# TYPE novadb_cluster_replication_sync_exchange_duration_seconds histogram',
+      );
+      for (const exchange of sync.exchanges) {
+        const labels = `peer="${escapePrometheusLabelValue(exchange.peerId)}",mode="${escapePrometheusLabelValue(exchange.mode)}",direction="${exchange.direction}"`;
+        for (
+          let index = 0;
+          index < CLUSTER_REPLICATION_EXCHANGE_DURATION_BUCKETS_SECONDS.length;
+          index += 1
+        ) {
+          lines.push(
+            `novadb_cluster_replication_sync_exchange_duration_seconds_bucket{${labels},le="${CLUSTER_REPLICATION_EXCHANGE_DURATION_BUCKETS_SECONDS[index]}"} ${exchange.buckets[index]!}`,
+          );
+        }
+        lines.push(
+          `novadb_cluster_replication_sync_exchange_duration_seconds_bucket{${labels},le="+Inf"} ${exchange.count}`,
+          `novadb_cluster_replication_sync_exchange_duration_seconds_sum{${labels}} ${exchange.sumSeconds}`,
+          `novadb_cluster_replication_sync_exchange_duration_seconds_count{${labels}} ${exchange.count}`,
+        );
+      }
+    }
   }
   const directory = snapshot.directory;
   if (directory !== null) {
@@ -303,6 +362,37 @@ export function formatClusterReplicationMetricsPrometheus(
       '# TYPE novadb_cluster_replication_directory_consecutive_failures gauge',
       `novadb_cluster_replication_directory_consecutive_failures ${directory.consecutiveFailures}`,
     );
+    if (directory.seeds.length > 0) {
+      lines.push(
+        '# HELP novadb_cluster_replication_directory_seed_consecutive_failures Consecutive failed refresh attempts of one directory seed.',
+        '# TYPE novadb_cluster_replication_directory_seed_consecutive_failures gauge',
+      );
+      for (const seed of directory.seeds) {
+        lines.push(
+          `novadb_cluster_replication_directory_seed_consecutive_failures{peer="${escapePrometheusLabelValue(seed.peerId)}"} ${seed.consecutiveFailures}`,
+        );
+      }
+      lines.push(
+        '# HELP novadb_cluster_replication_directory_seed_skipped Whether the latest refresh round skipped one seed inside its backoff window.',
+        '# TYPE novadb_cluster_replication_directory_seed_skipped gauge',
+      );
+      for (const seed of directory.seeds) {
+        lines.push(
+          `novadb_cluster_replication_directory_seed_skipped{peer="${escapePrometheusLabelValue(seed.peerId)}"} ${seed.skipped ? 1 : 0}`,
+        );
+      }
+      lines.push(
+        '# HELP novadb_cluster_replication_directory_seed_next_attempt_timestamp_seconds Unix time when one directory seed leaves its backoff window, 0 when eligible.',
+        '# TYPE novadb_cluster_replication_directory_seed_next_attempt_timestamp_seconds gauge',
+      );
+      for (const seed of directory.seeds) {
+        lines.push(
+          `novadb_cluster_replication_directory_seed_next_attempt_timestamp_seconds{peer="${escapePrometheusLabelValue(seed.peerId)}"} ${
+            seed.nextAttemptAt === null ? 0 : secondsFromMs(seed.nextAttemptAt)
+          }`,
+        );
+      }
+    }
   }
   return `${lines.join('\n')}\n`;
 }

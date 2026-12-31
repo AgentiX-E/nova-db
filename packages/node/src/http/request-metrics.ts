@@ -9,11 +9,16 @@
  * lifetime of the server; `GET /metrics` itself is not counted so repeated
  * scrapes stay comparable.
  */
+import {
+  DEFAULT_DURATION_BUCKETS_SECONDS,
+  DurationHistogram,
+  type DurationHistogramSnapshot,
+} from './duration-histogram.ts';
+import { escapePrometheusLabelValue } from './prometheus.ts';
 
 /** Default Prometheus histogram buckets in seconds. */
-export const HTTP_REQUEST_DURATION_BUCKETS_SECONDS: readonly number[] = Object.freeze([
-  0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
-]);
+export const HTTP_REQUEST_DURATION_BUCKETS_SECONDS: readonly number[] =
+  DEFAULT_DURATION_BUCKETS_SECONDS;
 
 /** One request counter series. */
 export interface HttpRequestCount {
@@ -24,15 +29,9 @@ export interface HttpRequestCount {
 }
 
 /** One request duration histogram series. */
-export interface HttpRequestDuration {
+export interface HttpRequestDuration extends DurationHistogramSnapshot {
   readonly method: string;
   readonly route: string;
-  /** Number of observations (`_count`). */
-  readonly count: number;
-  /** Sum of observed durations in seconds (`_sum`). */
-  readonly sumSeconds: number;
-  /** Cumulative counts per bucket boundary, in `HTTP_REQUEST_DURATION_BUCKETS_SECONDS` order. */
-  readonly buckets: readonly number[];
 }
 
 /** Frozen snapshot of the in-process request metrics. */
@@ -57,20 +56,7 @@ interface MutableCount {
 interface MutableDuration {
   readonly method: string;
   readonly route: string;
-  count: number;
-  sumSeconds: number;
-  readonly buckets: number[];
-}
-
-function escapeLabelValue(value: string): string {
-  return value
-    .replaceAll('\\', '\\\\')
-    .replaceAll('"', '\\"')
-    .replaceAll('\n', '\\n');
-}
-
-function roundSeconds(value: number): number {
-  return Math.round(value * 1e6) / 1e6;
+  readonly histogram: DurationHistogram;
 }
 
 function requestSeriesKey(entry: HttpRequestCount): string {
@@ -101,24 +87,13 @@ export class HttpRequestMetrics {
     } else {
       existingCount.count += 1;
     }
-    const seconds = Math.max(0, durationMs) / 1000;
     const durationKey = `${method}\u0000${route}`;
     let duration = this.#durations.get(durationKey);
     if (duration === undefined) {
-      duration = {
-        method,
-        route,
-        count: 0,
-        sumSeconds: 0,
-        buckets: this.#buckets.map(() => 0),
-      };
+      duration = { method, route, histogram: new DurationHistogram(this.#buckets) };
       this.#durations.set(durationKey, duration);
     }
-    duration.count += 1;
-    duration.sumSeconds += seconds;
-    for (let index = 0; index < this.#buckets.length; index += 1) {
-      if (seconds <= this.#buckets[index]!) duration.buckets[index] = duration.buckets[index]! + 1;
-    }
+    duration.histogram.observe(durationMs);
   }
 
   /** Frozen snapshot sorted by method, route and status. */
@@ -135,15 +110,16 @@ export class HttpRequestMetrics {
       );
     const durations = [...this.#durations.values()]
       .sort((left, right) => durationSeriesKey(left).localeCompare(durationSeriesKey(right)))
-      .map((entry) =>
-        Object.freeze({
+      .map((entry) => {
+        const observed = entry.histogram.snapshot();
+        return Object.freeze({
           method: entry.method,
           route: entry.route,
-          count: entry.count,
-          sumSeconds: roundSeconds(entry.sumSeconds),
-          buckets: Object.freeze(entry.buckets.slice()),
-        }),
-      );
+          count: observed.count,
+          sumSeconds: observed.sumSeconds,
+          buckets: observed.buckets,
+        });
+      });
     return Object.freeze({
       requests: Object.freeze(requests),
       durations: Object.freeze(durations),
@@ -165,7 +141,7 @@ export function formatHttpRequestMetricsPrometheus(
   ];
   for (const entry of snapshot.requests) {
     lines.push(
-      `novadb_http_requests_total{method="${escapeLabelValue(entry.method)}",route="${escapeLabelValue(entry.route)}",status="${escapeLabelValue(entry.status)}"} ${entry.count}`,
+      `novadb_http_requests_total{method="${escapePrometheusLabelValue(entry.method)}",route="${escapePrometheusLabelValue(entry.route)}",status="${escapePrometheusLabelValue(entry.status)}"} ${entry.count}`,
     );
   }
   lines.push(
@@ -173,7 +149,7 @@ export function formatHttpRequestMetricsPrometheus(
     '# TYPE novadb_http_request_duration_seconds histogram',
   );
   for (const entry of snapshot.durations) {
-    const labels = `method="${escapeLabelValue(entry.method)}",route="${escapeLabelValue(entry.route)}"`;
+    const labels = `method="${escapePrometheusLabelValue(entry.method)}",route="${escapePrometheusLabelValue(entry.route)}"`;
     for (let index = 0; index < HTTP_REQUEST_DURATION_BUCKETS_SECONDS.length; index += 1) {
       lines.push(
         `novadb_http_request_duration_seconds_bucket{${labels},le="${HTTP_REQUEST_DURATION_BUCKETS_SECONDS[index]}"} ${entry.buckets[index] ?? 0}`,

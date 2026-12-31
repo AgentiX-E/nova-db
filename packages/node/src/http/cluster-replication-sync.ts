@@ -22,6 +22,11 @@
  * supplied cursor, counting the reset per peer; an unhealthy or malformed
  * expiry document fails the pull without discarding the last committed cursor.
  *
+ * Every direction reports the bytes it carried: pushes count the JSON request
+ * bodies sent to the peer, pulls count the JSON response bodies received from
+ * the peer. Each exchange (one merge, changes or export request) also records
+ * its round-trip latency in a fixed-bucket histogram kept in memory.
+ *
  * Peer health and applied counters persist best effort to one JSON document;
  * a missing, damaged or foreign document is ignored and synchronization starts
  * from fresh health. Persistence failures never fail a synchronization round
@@ -32,6 +37,11 @@ import { dirname } from 'node:path';
 import { isPlainObject } from '../envelope.ts';
 import { ConfigError, NovaError } from '../errors.ts';
 import { CLUSTER_CLOCK_NODE_ID_PATTERN } from './cluster-clock.ts';
+import {
+  DEFAULT_DURATION_BUCKETS_SECONDS,
+  DurationHistogram,
+  type DurationHistogramSnapshot,
+} from './duration-histogram.ts';
 import {
   CLUSTER_REPLICATION_EPOCH_PATTERN,
   MAX_CLUSTER_REPLICATION_CAPACITY,
@@ -131,6 +141,20 @@ export const CLUSTER_REPLICATION_SYNC_TICK_QUERY_KEYS: ReadonlySet<string> = new
 /** Largest number of change pages one pull may consume from a single peer. */
 export const MAX_CLUSTER_REPLICATION_SYNC_PULL_PAGES = 64;
 
+/** Bucket upper bounds in seconds of the replication exchange latency histogram. */
+export const CLUSTER_REPLICATION_EXCHANGE_DURATION_BUCKETS_SECONDS: readonly number[] =
+  DEFAULT_DURATION_BUCKETS_SECONDS;
+
+/** Direction of one synchronous replication exchange. */
+export type ClusterReplicationExchangeDirection = 'pull' | 'push';
+
+/** In-memory latency histogram of the exchanges with one peer in one direction. */
+export interface ClusterReplicationExchangeDuration extends DurationHistogramSnapshot {
+  readonly peerId: string;
+  readonly mode: ClusterReplicationSyncMode;
+  readonly direction: ClusterReplicationExchangeDirection;
+}
+
 /** One peer configured for background synchronization. */
 export interface ClusterReplicationSyncPeer {
   /** Node identifier expected in the peer's export. */
@@ -202,6 +226,10 @@ export interface ClusterReplicationSyncPeerStatus {
   readonly pulled: number;
   /** Register entries the peer applied from pushes by this node. */
   readonly pushed: number;
+  /** JSON response body bytes received from this peer by pulls. */
+  readonly pulledBytes: number;
+  /** JSON request body bytes sent to this peer by pushes. */
+  readonly pushedBytes: number;
   /** Conflict records reported in both directions. */
   readonly conflicts: number;
   /** Cursor the last incremental pull reached on the peer, or `null` before the first pull. */
@@ -219,6 +247,8 @@ export interface ClusterReplicationSyncDirectionResult {
   readonly conflicts: number;
   /** Register entries sent or received in this direction. */
   readonly records: number;
+  /** JSON request body bytes sent or response body bytes received in this direction. */
+  readonly bytes: number;
   readonly error: string | null;
 }
 
@@ -266,6 +296,8 @@ interface PeerRuntimeState {
   lastError: string | null;
   pulled: number;
   pushed: number;
+  pulledBytes: number;
+  pushedBytes: number;
   conflicts: number;
   pullCursor: number | null;
   pullEpoch: string | null;
@@ -646,6 +678,7 @@ export class ClusterReplicationSync {
   readonly #fetch: typeof fetch;
   readonly #now: () => number;
   readonly #states = new Map<string, PeerRuntimeState>();
+  readonly #exchanges = new Map<string, DurationHistogram>();
   #lastRound: ClusterReplicationSyncRound | null = null;
   #writeSequence = 0;
   #timer: ReturnType<typeof setTimeout> | null = null;
@@ -678,6 +711,8 @@ export class ClusterReplicationSync {
         lastError: null,
         pulled: 0,
         pushed: 0,
+        pulledBytes: 0,
+        pushedBytes: 0,
         conflicts: 0,
         pullCursor: null,
         pullEpoch: null,
@@ -697,6 +732,33 @@ export class ClusterReplicationSync {
       peers: Object.freeze(this.#peers.map((peer) => this.#peerStatus(peer))),
       lastRound: this.#lastRound,
     });
+  }
+
+  /**
+   * Frozen exchange latency histograms observed so far, ordered by configured
+   * peer and then pull before push. Peers and directions without any exchange
+   * contribute no series.
+   */
+  exchangeDurations(): readonly ClusterReplicationExchangeDuration[] {
+    const durations: ClusterReplicationExchangeDuration[] = [];
+    for (const peer of this.#peers) {
+      for (const direction of ['pull', 'push'] as const) {
+        const histogram = this.#exchanges.get(this.#exchangeKey(peer.peerId, direction));
+        if (histogram === undefined) continue;
+        const observed = histogram.snapshot();
+        durations.push(
+          Object.freeze({
+            peerId: peer.peerId,
+            mode: peer.mode,
+            direction,
+            count: observed.count,
+            sumSeconds: observed.sumSeconds,
+            buckets: observed.buckets,
+          }),
+        );
+      }
+    }
+    return Object.freeze(durations);
   }
 
   /**
@@ -722,6 +784,34 @@ export class ClusterReplicationSync {
   /** Whether background synchronization has been stopped. */
   get disposed(): boolean {
     return this.#disposed;
+  }
+
+  #exchangeKey(peerId: string, direction: ClusterReplicationExchangeDirection): string {
+    return `${peerId}\u0000${direction}`;
+  }
+
+  /**
+   * Send one HTTP exchange and record its round-trip latency in the peer's
+   * direction histogram, whether the request resolves or rejects.
+   */
+  async #timedFetch(
+    direction: ClusterReplicationExchangeDirection,
+    peerId: string,
+    url: string,
+    init: RequestInit,
+  ): Promise<Response> {
+    const startedAt = this.#now();
+    try {
+      return await this.#fetch(url, init);
+    } finally {
+      const key = this.#exchangeKey(peerId, direction);
+      let histogram = this.#exchanges.get(key);
+      if (histogram === undefined) {
+        histogram = new DurationHistogram();
+        this.#exchanges.set(key, histogram);
+      }
+      histogram.observe(this.#now() - startedAt);
+    }
   }
 
   #scheduleNext(): void {
@@ -800,8 +890,9 @@ export class ClusterReplicationSync {
     let applied = 0;
     let conflicts = 0;
     let records = 0;
+    let bytes = 0;
     if (local.records.length === 0) {
-      return Object.freeze({ ok: true, applied, conflicts, records, error: null });
+      return Object.freeze({ ok: true, applied, conflicts, records, bytes, error: null });
     }
     try {
       for (
@@ -810,29 +901,37 @@ export class ClusterReplicationSync {
         offset += MAX_CLUSTER_REPLICATION_MERGE_RECORDS
       ) {
         const chunk = local.records.slice(offset, offset + MAX_CLUSTER_REPLICATION_MERGE_RECORDS);
-        const response = await this.#fetch(`${peer.baseUrl}/cluster/replication/merge`, {
-          method: 'POST',
-          headers: {
-            accept: 'application/json',
-            'content-type': 'application/json',
-            ...peer.headers,
+        const body = JSON.stringify({ peerId: local.nodeId, records: chunk });
+        const response = await this.#timedFetch(
+          'push',
+          peer.peerId,
+          `${peer.baseUrl}/cluster/replication/merge`,
+          {
+            method: 'POST',
+            headers: {
+              accept: 'application/json',
+              'content-type': 'application/json',
+              ...peer.headers,
+            },
+            body,
+            signal: AbortSignal.timeout(this.#timeoutMs),
           },
-          body: JSON.stringify({ peerId: local.nodeId, records: chunk }),
-          signal: AbortSignal.timeout(this.#timeoutMs),
-        });
+        );
+        bytes += Buffer.byteLength(body, 'utf8');
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const outcome = parseMergeResponse(await response.json());
         applied += outcome.applied;
         conflicts += outcome.conflicts;
         records += chunk.length;
       }
-      return Object.freeze({ ok: true, applied, conflicts, records, error: null });
+      return Object.freeze({ ok: true, applied, conflicts, records, bytes, error: null });
     } catch (failure) {
       return Object.freeze({
         ok: false,
         applied,
         conflicts,
         records,
+        bytes,
         error: describeFailure(failure),
       });
     }
@@ -846,6 +945,7 @@ export class ClusterReplicationSync {
     let applied = 0;
     let conflicts = 0;
     let records = 0;
+    let bytes = 0;
     let pages = 0;
     let restarted = false;
     let expired = false;
@@ -856,7 +956,9 @@ export class ClusterReplicationSync {
         if (pages >= MAX_CLUSTER_REPLICATION_SYNC_PULL_PAGES) {
           throw new Error('remote cluster replication changes response exceeded the page limit');
         }
-        const response = await this.#fetch(
+        const response = await this.#timedFetch(
+          'pull',
+          peer.peerId,
           `${peer.baseUrl}/cluster/replication/changes?since=${since}&limit=${MAX_CLUSTER_REPLICATION_LIST_LIMIT}`,
           {
             headers: { accept: 'application/json', ...peer.headers },
@@ -878,12 +980,14 @@ export class ClusterReplicationSync {
           applied += reconciled.applied;
           conflicts += reconciled.conflicts;
           records += reconciled.records;
+          bytes += reconciled.bytes;
           if (!reconciled.ok) {
             return Object.freeze({
               ok: false,
               applied,
               conflicts,
               records,
+              bytes,
               error: reconciled.error,
             });
           }
@@ -907,7 +1011,9 @@ export class ClusterReplicationSync {
           continue;
         }
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const page = parseChangesResponse(await response.json(), peer.peerId, since);
+        const text = await response.text();
+        bytes += Buffer.byteLength(text, 'utf8');
+        const page = parseChangesResponse(JSON.parse(text) as unknown, peer.peerId, since);
         if (expectedEpoch !== null && page.epoch !== expectedEpoch) {
           if (restarted) {
             throw new Error('remote cluster replication epoch changed repeatedly');
@@ -940,13 +1046,14 @@ export class ClusterReplicationSync {
         if (!page.hasMore) break;
         since = page.nextSince;
       }
-      return Object.freeze({ ok: true, applied, conflicts, records, error: null });
+      return Object.freeze({ ok: true, applied, conflicts, records, bytes, error: null });
     } catch (failure) {
       return Object.freeze({
         ok: false,
         applied,
         conflicts,
         records,
+        bytes,
         error: describeFailure(failure),
       });
     }
@@ -955,19 +1062,28 @@ export class ClusterReplicationSync {
   async #pullExport(
     peer: ClusterReplicationSyncPeer,
   ): Promise<ClusterReplicationSyncDirectionResult> {
+    let bytes = 0;
     try {
-      const response = await this.#fetch(`${peer.baseUrl}/cluster/replication/export`, {
-        headers: { accept: 'application/json', ...peer.headers },
-        signal: AbortSignal.timeout(this.#timeoutMs),
-      });
+      const response = await this.#timedFetch(
+        'pull',
+        peer.peerId,
+        `${peer.baseUrl}/cluster/replication/export`,
+        {
+          headers: { accept: 'application/json', ...peer.headers },
+          signal: AbortSignal.timeout(this.#timeoutMs),
+        },
+      );
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const exported = parseExportResponse(await response.json(), peer.peerId);
+      const text = await response.text();
+      bytes = Buffer.byteLength(text, 'utf8');
+      const exported = parseExportResponse(JSON.parse(text) as unknown, peer.peerId);
       const merged = this.#ledger.merge({ peerId: exported.nodeId, records: exported.records });
       return Object.freeze({
         ok: true,
         applied: merged.applied,
         conflicts: merged.conflicts.length,
         records: exported.records.length,
+        bytes,
         error: null,
       });
     } catch (failure) {
@@ -976,6 +1092,7 @@ export class ClusterReplicationSync {
         applied: 0,
         conflicts: 0,
         records: 0,
+        bytes,
         error: describeFailure(failure),
       });
     }
@@ -989,6 +1106,8 @@ export class ClusterReplicationSync {
     state.lastAttemptAt = now;
     state.pulled += result.pull?.applied ?? 0;
     state.pushed += result.push?.applied ?? 0;
+    state.pulledBytes += result.pull?.bytes ?? 0;
+    state.pushedBytes += result.push?.bytes ?? 0;
     state.conflicts += (result.pull?.conflicts ?? 0) + (result.push?.conflicts ?? 0);
     if (result.ok) {
       state.consecutiveFailures = 0;
@@ -1019,6 +1138,8 @@ export class ClusterReplicationSync {
       lastError: state.lastError,
       pulled: state.pulled,
       pushed: state.pushed,
+      pulledBytes: state.pulledBytes,
+      pushedBytes: state.pushedBytes,
       conflicts: state.conflicts,
       pullCursor: state.pullCursor,
       pullResets: state.pullResets,
@@ -1056,6 +1177,8 @@ export class ClusterReplicationSync {
       }
       if (isNonNegativeInteger(raw['pulled'])) state.pulled = raw['pulled'];
       if (isNonNegativeInteger(raw['pushed'])) state.pushed = raw['pushed'];
+      if (isNonNegativeInteger(raw['pulledBytes'])) state.pulledBytes = raw['pulledBytes'];
+      if (isNonNegativeInteger(raw['pushedBytes'])) state.pushedBytes = raw['pushedBytes'];
       if (isNonNegativeInteger(raw['conflicts'])) state.conflicts = raw['conflicts'];
       if (isNonNegativeInteger(raw['pullResets'])) state.pullResets = raw['pullResets'];
       const pullCursor = raw['pullCursor'];
@@ -1088,6 +1211,8 @@ export class ClusterReplicationSync {
           lastError: string | null;
           pulled: number;
           pushed: number;
+          pulledBytes: number;
+          pushedBytes: number;
           conflicts: number;
           pullCursor: number | null;
           pullEpoch: string | null;
@@ -1103,6 +1228,8 @@ export class ClusterReplicationSync {
           lastError: state.lastError,
           pulled: state.pulled,
           pushed: state.pushed,
+          pulledBytes: state.pulledBytes,
+          pushedBytes: state.pushedBytes,
           conflicts: state.conflicts,
           pullCursor: state.pullCursor,
           pullEpoch: state.pullEpoch,

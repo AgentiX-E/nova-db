@@ -62,6 +62,29 @@ export interface ClusterReplicationDirectorySource {
   readonly error: string | null;
 }
 
+/** Per-seed health and backoff state of the peer directory. */
+export interface ClusterReplicationDirectorySeedStatus {
+  readonly peerId: string;
+  /** Consecutive failed refresh attempts of this seed; reset by a success. */
+  readonly consecutiveFailures: number;
+  /** Epoch milliseconds when this seed leaves its backoff window, or `null` when eligible. */
+  readonly nextAttemptAt: number | null;
+  readonly lastAttemptAt: number | null;
+  readonly lastSuccessAt: number | null;
+  /** Whether the latest refresh round skipped this seed because of its backoff window. */
+  readonly skipped: boolean;
+}
+
+/** Options of one directory refresh. */
+export interface ClusterReplicationPeerDirectoryRefreshOptions {
+  /**
+   * When true (the default) every configured seed is contacted, ignoring its
+   * per-seed backoff window. Background rounds pass `false` so seeds still
+   * inside a backoff window opened by earlier failures are skipped.
+   */
+  readonly force?: boolean;
+}
+
 /** Point-in-time peer directory view served by `GET /cluster/replication/peers`. */
 export interface ClusterReplicationPeerDirectoryStatus {
   readonly nodeId: string;
@@ -80,6 +103,8 @@ export interface ClusterReplicationPeerDirectoryStatus {
   readonly consecutiveFailures: number;
   /** Epoch milliseconds of the next scheduled background refresh, or `null` when idle. */
   readonly nextRefreshAt: number | null;
+  /** Per-seed health and backoff state, in configured order. */
+  readonly seeds: readonly ClusterReplicationDirectorySeedStatus[];
 }
 
 /** Options building one `ClusterReplicationPeerDirectory`. */
@@ -131,6 +156,19 @@ interface DerivedDiscoveredPeer {
 interface SeenPeer {
   readonly firstSeenAt: number;
   lastSeenAt: number;
+}
+
+interface SeedRuntimeState {
+  consecutiveFailures: number;
+  nextAttemptAt: number | null;
+  lastAttemptAt: number | null;
+  lastSuccessAt: number | null;
+  skipped: boolean;
+}
+
+interface InflightRound {
+  readonly promise: Promise<ClusterReplicationPeerDirectoryStatus>;
+  readonly force: boolean;
 }
 
 const DIRECTORY_ENTRY_KEYS: ReadonlySet<string> = new Set([
@@ -233,13 +271,14 @@ export class ClusterReplicationPeerDirectory {
   readonly #random: () => number;
   readonly #fetch: typeof fetch;
   readonly #configuredIds: ReadonlySet<string>;
+  readonly #seedStates = new Map<string, SeedRuntimeState>();
   #advertised = new Map<string, readonly AdvertisedPeer[]>();
   #seen = new Map<string, SeenPeer>();
   #sources: readonly ClusterReplicationDirectorySource[] = Object.freeze([]);
   #refreshedAt: number | null = null;
   #consecutiveFailures = 0;
   #nextRefreshAt: number | null = null;
-  #inflight: Promise<ClusterReplicationPeerDirectoryStatus> | null = null;
+  #inflight: InflightRound | null = null;
   #timer: ReturnType<typeof setTimeout> | null = null;
   #disposed = false;
 
@@ -296,6 +335,15 @@ export class ClusterReplicationPeerDirectory {
     this.#random = options.random ?? Math.random;
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#configuredIds = new Set(options.peers.map((peer) => peer.peerId));
+    for (const peer of options.peers) {
+      this.#seedStates.set(peer.peerId, {
+        consecutiveFailures: 0,
+        nextAttemptAt: null,
+        lastAttemptAt: null,
+        lastSuccessAt: null,
+        skipped: false,
+      });
+    }
     this.#scheduleNext();
   }
 
@@ -320,20 +368,30 @@ export class ClusterReplicationPeerDirectory {
       ageMs,
       consecutiveFailures: this.#consecutiveFailures,
       nextRefreshAt: this.#nextRefreshAt,
+      seeds: Object.freeze(this.#seeds.map((seed) => this.#seedStatus(seed))),
     });
   }
 
   /**
-   * Query every configured seed once and merge its advertised peers. A call
+   * Query the configured seeds and merge their advertised peers. A call
    * issued while a round is still running joins that round instead of
-   * contacting the seeds a second time.
+   * contacting the seeds a second time, unless a forced call meets a
+   * non-forced background round: that call starts one forced round after the
+   * background round settles. Explicit calls default to `force: true`.
    */
-  refresh(): Promise<ClusterReplicationPeerDirectoryStatus> {
-    if (this.#inflight !== null) return this.#inflight;
-    const pending = this.#runRefresh();
-    this.#inflight = pending;
+  refresh(
+    options: ClusterReplicationPeerDirectoryRefreshOptions = {},
+  ): Promise<ClusterReplicationPeerDirectoryStatus> {
+    const force = options.force ?? true;
+    const current = this.#inflight;
+    if (current !== null) {
+      if (current.force || !force) return current.promise;
+      return current.promise.then(() => this.refresh({ force: true }));
+    }
+    const pending = this.#runRefresh(force);
+    this.#inflight = { promise: pending, force };
     return pending.finally(() => {
-      if (this.#inflight === pending) this.#inflight = null;
+      if (this.#inflight?.promise === pending) this.#inflight = null;
     });
   }
 
@@ -369,19 +427,47 @@ export class ClusterReplicationPeerDirectory {
     this.#timer = setTimeout(() => {
       this.#timer = null;
       this.#nextRefreshAt = null;
-      void this.refresh().then(() => {
+      void this.refresh({ force: false }).then(() => {
         this.#scheduleNext();
       });
     }, delay);
     this.#timer.unref();
   }
 
-  async #runRefresh(): Promise<ClusterReplicationPeerDirectoryStatus> {
+  #seedBackoffMs(failures: number): number {
+    const interval = this.#refreshIntervalMs as number;
+    return Math.min(interval * 2 ** failures, this.#maxBackoffMs);
+  }
+
+  #seedStatus(seed: ClusterReplicationDirectorySeed): ClusterReplicationDirectorySeedStatus {
+    const state = this.#seedStates.get(seed.peerId)!;
+    return Object.freeze({
+      peerId: seed.peerId,
+      consecutiveFailures: state.consecutiveFailures,
+      nextAttemptAt: state.nextAttemptAt,
+      lastAttemptAt: state.lastAttemptAt,
+      lastSuccessAt: state.lastSuccessAt,
+      skipped: state.skipped,
+    });
+  }
+
+  async #runRefresh(force: boolean): Promise<ClusterReplicationPeerDirectoryStatus> {
     const now = this.#now();
     const sources: ClusterReplicationDirectorySource[] = [];
     const advertised = new Map(this.#advertised);
     const observed = new Set<string>();
+    let attempted = 0;
+    let succeeded = 0;
     for (const seed of this.#seeds) {
+      const state = this.#seedStates.get(seed.peerId)!;
+      const nextAttemptAt = state.nextAttemptAt;
+      if (!force && nextAttemptAt !== null && now < nextAttemptAt) {
+        state.skipped = true;
+        continue;
+      }
+      state.skipped = false;
+      attempted += 1;
+      state.lastAttemptAt = now;
       try {
         const listing = await this.#fetchListing(seed);
         advertised.set(seed.peerId, listing);
@@ -393,6 +479,10 @@ export class ClusterReplicationPeerDirectory {
         sources.push(
           Object.freeze({ peerId: seed.peerId, ok: true, peers: listing.length, error: null }),
         );
+        state.consecutiveFailures = 0;
+        state.lastSuccessAt = now;
+        state.nextAttemptAt = null;
+        succeeded += 1;
       } catch (failure) {
         sources.push(
           Object.freeze({
@@ -402,12 +492,20 @@ export class ClusterReplicationPeerDirectory {
             error: describeFailure(failure),
           }),
         );
+        state.consecutiveFailures += 1;
+        state.nextAttemptAt =
+          this.#refreshIntervalMs === null
+            ? null
+            : now + this.#seedBackoffMs(state.consecutiveFailures);
       }
     }
+    // A round in which every seed is still inside its backoff window contacts
+    // nobody and leaves the last successful view and its age untouched.
+    if (attempted === 0) return this.status();
     this.#advertised = advertised;
     this.#sources = Object.freeze(sources);
     this.#refreshedAt = now;
-    if (sources.length > 0 && sources.every((source) => !source.ok)) {
+    if (succeeded === 0) {
       this.#consecutiveFailures += 1;
     } else {
       this.#consecutiveFailures = 0;

@@ -220,7 +220,21 @@ test('cluster replication metrics snapshot gathers ledger, sync and directory st
       stale: false,
       ageMs: 0,
       consecutiveFailures: 0,
+      seeds: [
+        { peerId: 'node-b', consecutiveFailures: 0, nextAttemptAt: null, skipped: false },
+        { peerId: 'node-c', consecutiveFailures: 1, nextAttemptAt: null, skipped: false },
+      ],
     });
+    assert.deepEqual(snapshot.sync?.exchanges, [
+      {
+        peerId: 'node-b',
+        mode: 'pull',
+        direction: 'pull',
+        count: 1,
+        sumSeconds: 0,
+        buckets: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+      },
+    ]);
     assert.deepEqual(snapshot.targets, [
       { target: 'bucket', records: 1, bytes: 20 },
     ]);
@@ -243,6 +257,11 @@ test('cluster replication metrics snapshot gathers ledger, sync and directory st
       'novadb_cluster_replication_sync_peer_consecutive_failures{peer="node-b",mode="pull"} 0',
       'novadb_cluster_replication_sync_peer_pulled{peer="node-b",mode="pull"} 1',
       'novadb_cluster_replication_sync_peer_pushed{peer="node-b",mode="pull"} 0',
+      'novadb_cluster_replication_sync_peer_pushed_bytes{peer="node-b",mode="pull"} 0',
+      'novadb_cluster_replication_sync_exchange_duration_seconds_bucket{peer="node-b",mode="pull",direction="pull",le="0.005"} 1',
+      'novadb_cluster_replication_sync_exchange_duration_seconds_bucket{peer="node-b",mode="pull",direction="pull",le="+Inf"} 1',
+      'novadb_cluster_replication_sync_exchange_duration_seconds_sum{peer="node-b",mode="pull",direction="pull"} 0',
+      'novadb_cluster_replication_sync_exchange_duration_seconds_count{peer="node-b",mode="pull",direction="pull"} 1',
       'novadb_cluster_replication_sync_peer_conflicts{peer="node-b",mode="pull"} 1',
       'novadb_cluster_replication_sync_peer_pull_cursor{peer="node-b",mode="pull"} 2',
       'novadb_cluster_replication_sync_peer_pull_resets{peer="node-b",mode="pull"} 0',
@@ -254,9 +273,22 @@ test('cluster replication metrics snapshot gathers ledger, sync and directory st
       'novadb_cluster_replication_directory_stale 0',
       'novadb_cluster_replication_directory_age_seconds 0',
       'novadb_cluster_replication_directory_consecutive_failures 0',
+      'novadb_cluster_replication_directory_seed_consecutive_failures{peer="node-b"} 0',
+      'novadb_cluster_replication_directory_seed_consecutive_failures{peer="node-c"} 1',
+      'novadb_cluster_replication_directory_seed_skipped{peer="node-b"} 0',
+      'novadb_cluster_replication_directory_seed_next_attempt_timestamp_seconds{peer="node-b"} 0',
     ]) {
       assert.equal(text.includes(expected), true, `missing line: ${expected}`);
     }
+    const pulledBytesLine = text
+      .split('\n')
+      .find((line) =>
+        line.startsWith(
+          'novadb_cluster_replication_sync_peer_pulled_bytes{peer="node-b",mode="pull"} ',
+        ),
+      );
+    assert.ok(pulledBytesLine !== undefined);
+    assert.ok(Number(pulledBytesLine.split(' ')[1]) > 0);
   } finally {
     sync.dispose();
     directory.dispose();
@@ -280,6 +312,8 @@ test('cluster replication metrics render unset cursors, timestamps and escaped l
         lastError: 'HTTP 503',
         pulled: 0,
         pushed: 1,
+        pulledBytes: 0,
+        pushedBytes: 7,
         conflicts: 2,
         pullCursor: null,
         pullResets: 4,
@@ -300,10 +334,33 @@ test('cluster replication metrics render unset cursors, timestamps and escaped l
     ageMs: null,
     consecutiveFailures: 3,
     nextRefreshAt: null,
+    seeds: [
+      {
+        peerId: 'node-b',
+        consecutiveFailures: 2,
+        nextAttemptAt: BASE_MS + 5_000,
+        lastAttemptAt: BASE_MS,
+        lastSuccessAt: null,
+        skipped: true,
+      },
+    ],
   };
+  const exchanges = [
+    {
+      peerId: 'node-"b"\\c\nd',
+      mode: 'pull',
+      direction: 'pull',
+      count: 2,
+      sumSeconds: 0.5,
+      buckets: [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    },
+  ];
   const snapshot = collectClusterReplicationMetrics({
     ledger,
-    sync: { status: () => syncStatus } as unknown as ClusterReplicationSync,
+    sync: {
+      status: () => syncStatus,
+      exchangeDurations: () => exchanges,
+    } as unknown as ClusterReplicationSync,
     directory: {
       status: () => directoryStatus,
     } as unknown as ClusterReplicationPeerDirectory,
@@ -317,6 +374,14 @@ test('cluster replication metrics render unset cursors, timestamps and escaped l
     stale: true,
     ageMs: null,
     consecutiveFailures: 3,
+    seeds: [
+      {
+        peerId: 'node-b',
+        consecutiveFailures: 2,
+        nextAttemptAt: BASE_MS + 5_000,
+        skipped: true,
+      },
+    ],
   });
 
   const text = formatClusterReplicationMetricsPrometheus(snapshot);
@@ -338,6 +403,24 @@ test('cluster replication metrics render unset cursors, timestamps and escaped l
   );
   // A peer that has not succeeded yet contributes no success timestamp series.
   assert.equal(text.includes('novadb_cluster_replication_sync_peer_last_success_timestamp_seconds'), false);
+  assert.equal(
+    text.includes(
+      'novadb_cluster_replication_sync_peer_pushed_bytes{peer="node-\\"b\\"\\\\c\\nd",mode="pull"} 7',
+    ),
+    true,
+  );
+  assert.equal(
+    text.includes(
+      'novadb_cluster_replication_sync_exchange_duration_seconds_count{peer="node-\\"b\\"\\\\c\\nd",mode="pull",direction="pull"} 2',
+    ),
+    true,
+  );
+  assert.equal(
+    text.includes(
+      'novadb_cluster_replication_sync_exchange_duration_seconds_bucket{peer="node-\\"b\\"\\\\c\\nd",mode="pull",direction="pull",le="0.01"} 1',
+    ),
+    true,
+  );
   // A directory that has never been refreshed reports timestamp zero.
   assert.equal(
     text.includes('novadb_cluster_replication_directory_last_refresh_timestamp_seconds 0'),
@@ -347,6 +430,20 @@ test('cluster replication metrics render unset cursors, timestamps and escaped l
   assert.equal(text.includes('novadb_cluster_replication_directory_stale 1'), true);
   assert.equal(text.includes('novadb_cluster_replication_directory_age_seconds 0'), true);
   assert.equal(text.includes('novadb_cluster_replication_directory_consecutive_failures 3'), true);
+  assert.equal(
+    text.includes('novadb_cluster_replication_directory_seed_consecutive_failures{peer="node-b"} 2'),
+    true,
+  );
+  assert.equal(
+    text.includes('novadb_cluster_replication_directory_seed_skipped{peer="node-b"} 1'),
+    true,
+  );
+  assert.equal(
+    text.includes(
+      `novadb_cluster_replication_directory_seed_next_attempt_timestamp_seconds{peer="node-b"} ${Math.floor((BASE_MS + 5_000) / 1000)}`,
+    ),
+    true,
+  );
 });
 
 interface NodeHandle {

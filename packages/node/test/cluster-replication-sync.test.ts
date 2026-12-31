@@ -588,8 +588,8 @@ test('cluster replication sync pushes before pulling, records conflicts once and
         skipped: boolean;
         ok: boolean;
         error: string | null;
-        push: { ok: boolean; applied: number; conflicts: number; records: number } | null;
-        pull: { ok: boolean; applied: number; conflicts: number; records: number } | null;
+        push: { ok: boolean; applied: number; conflicts: number; records: number; bytes: number } | null;
+        pull: { ok: boolean; applied: number; conflicts: number; records: number; bytes: number } | null;
       }[];
     };
     assert.equal(round.at, BASE_MS);
@@ -597,14 +597,18 @@ test('cluster replication sync pushes before pulling, records conflicts once and
     assert.equal(round.peers[0]!.skipped, false);
     assert.equal(round.peers[0]!.ok, true);
     assert.equal(round.peers[0]!.error, null);
-    assert.deepEqual(round.peers[0]!.push, {
+    const { bytes: pushBytes, ...pushRest } = round.peers[0]!.push!;
+    assert.ok(pushBytes > 0);
+    assert.deepEqual(pushRest, {
       ok: true,
       applied: 0,
       conflicts: 1,
       records: 1,
       error: null,
     });
-    assert.deepEqual(round.peers[0]!.pull, {
+    const { bytes: pullBytes, ...pullRest } = round.peers[0]!.pull!;
+    assert.ok(pullBytes > 0);
+    assert.deepEqual(pullRest, {
       ok: true,
       applied: 1,
       conflicts: 1,
@@ -617,6 +621,8 @@ test('cluster replication sync pushes before pulling, records conflicts once and
     assert.equal(status.peers[0]!.lastError, null);
     assert.equal(status.peers[0]!.pulled, 1);
     assert.equal(status.peers[0]!.pushed, 0);
+    assert.equal(status.peers[0]!.pulledBytes, pullBytes);
+    assert.equal(status.peers[0]!.pushedBytes, pushBytes);
     assert.equal(status.peers[0]!.conflicts, 2);
     assert.equal(status.peers[0]!.lastAttemptAt, BASE_MS);
     assert.equal(status.peers[0]!.lastSuccessAt, BASE_MS);
@@ -641,6 +647,8 @@ test('cluster replication sync pushes before pulling, records conflicts once and
     const peers = persistedSync['peers'] as Record<string, Record<string, unknown>>;
     assert.equal(peers['node-b']!['pulled'], 1);
     assert.equal(peers['node-b']!['pushed'], 0);
+    assert.equal(peers['node-b']!['pulledBytes'], pullBytes);
+    assert.equal(peers['node-b']!['pushedBytes'], pushBytes);
     assert.equal(peers['node-b']!['conflicts'], 2);
     assert.equal(peers['node-b']!['lastAttemptAt'], BASE_MS);
     assert.equal(peers['node-b']!['lastSuccessAt'], BASE_MS);

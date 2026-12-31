@@ -765,10 +765,11 @@ test('peer directory coalesces concurrent refreshes into one seed round', async 
   );
   const first = dir.refresh();
   const second = dir.refresh();
+  const background = dir.refresh({ force: false });
   assert.equal(calls, 1);
   assert.ok(release !== null);
   (release as () => void)();
-  const [a, b] = await Promise.all([first, second]);
+  const [a, b, c] = await Promise.all([first, second, background]);
   assert.equal(calls, 1);
   assert.deepEqual(
     a.discovered.map((entry) => entry.peerId),
@@ -776,6 +777,10 @@ test('peer directory coalesces concurrent refreshes into one seed round', async 
   );
   assert.deepEqual(
     b.discovered.map((entry) => entry.peerId),
+    ['node-c'],
+  );
+  assert.deepEqual(
+    c.discovered.map((entry) => entry.peerId),
     ['node-c'],
   );
 
@@ -986,21 +991,24 @@ test('peer directory reports staleness and age from the injected clock', async (
 });
 
 test('peer directory merges jitter and exponential backoff with a capped delay', async () => {
+  let now = BASE_MS;
   let fail = true;
   const dir = new ClusterReplicationPeerDirectory({
     nodeId: 'node-a',
     peers: [seed()],
     timeoutMs: 1_000,
-    now: () => BASE_MS,
+    now: () => now,
     refreshIntervalMs: 15,
     jitterRatio: 0,
+    staleAfterMs: 1_000,
     maxBackoffMs: 30,
     random: () => 0.5,
-    fetch: scriptedFetch(() =>
-      fail
+    fetch: scriptedFetch(() => {
+      now += 100;
+      return fail
         ? jsonResponse({ detail: 'down' }, 503)
-        : jsonResponse(directoryBody('node-b', [], [])),
-    ),
+        : jsonResponse(directoryBody('node-b', [], []));
+    }),
   });
   const waitFor = async (predicate: () => boolean): Promise<void> => {
     const deadline = Date.now() + 2_000;
@@ -1014,20 +1022,27 @@ test('peer directory merges jitter and exponential backoff with a capped delay',
     await waitFor(
       () =>
         dir.status().consecutiveFailures === 1 &&
-        dir.status().nextRefreshAt === BASE_MS + 30,
+        dir.status().seeds[0]!.consecutiveFailures === 1 &&
+        dir.status().seeds[0]!.nextAttemptAt === BASE_MS + 30 &&
+        dir.status().nextRefreshAt === BASE_MS + 130,
     );
     await waitFor(
       () =>
         dir.status().consecutiveFailures === 2 &&
-        dir.status().nextRefreshAt === BASE_MS + 30,
+        dir.status().seeds[0]!.consecutiveFailures === 2 &&
+        dir.status().seeds[0]!.nextAttemptAt === BASE_MS + 130 &&
+        dir.status().nextRefreshAt === BASE_MS + 230,
     );
     fail = false;
     await waitFor(
       () =>
         dir.status().consecutiveFailures === 0 &&
-        dir.status().nextRefreshAt === BASE_MS + 15,
+        dir.status().seeds[0]!.consecutiveFailures === 0 &&
+        dir.status().seeds[0]!.nextAttemptAt === null &&
+        dir.status().nextRefreshAt === BASE_MS + 315,
     );
     assert.equal(dir.status().stale, false);
+    assert.equal(dir.status().seeds[0]!.skipped, false);
   } finally {
     dir.dispose();
   }
@@ -1082,5 +1097,159 @@ test('peer directory merges jitter and exponential backoff with a capped delay',
     assert.equal(manual.status().consecutiveFailures, 0);
   } finally {
     manual.dispose();
+  }
+});
+
+test('peer directory backs off failing seeds individually and skips them in background rounds', async () => {
+  let now = BASE_MS;
+  let bFails = true;
+  const calls: string[] = [];
+  const dir = new ClusterReplicationPeerDirectory({
+    nodeId: 'node-a',
+    peers: [
+      seed({ peerId: 'node-b', baseUrl: 'http://peer-b.test' }),
+      seed({ peerId: 'node-d', baseUrl: 'http://peer-d.test' }),
+    ],
+    timeoutMs: 1_000,
+    now: () => now,
+    refreshIntervalMs: 100,
+    jitterRatio: 0,
+    maxBackoffMs: 300,
+    random: () => 0.5,
+    fetch: scriptedFetch((url) => {
+      calls.push(url);
+      if (url.startsWith('http://peer-b.test')) {
+        return bFails
+          ? jsonResponse({ detail: 'down' }, 503)
+          : jsonResponse(directoryBody('node-b', [], []));
+      }
+      return jsonResponse(directoryBody('node-d', [], []));
+    }),
+  });
+  try {
+    // Forced rounds contact every seed; a failure opens that seed's backoff window.
+    const first = await dir.refresh({ force: true });
+    assert.deepEqual(
+      first.sources.map((source) => [source.peerId, source.ok]),
+      [
+        ['node-b', false],
+        ['node-d', true],
+      ],
+    );
+    assert.equal(first.seeds[0]!.consecutiveFailures, 1);
+    assert.equal(first.seeds[0]!.nextAttemptAt, BASE_MS + 200);
+    assert.equal(first.seeds[0]!.lastAttemptAt, BASE_MS);
+    assert.equal(first.seeds[0]!.lastSuccessAt, null);
+    assert.equal(first.seeds[1]!.consecutiveFailures, 0);
+    assert.equal(first.seeds[1]!.nextAttemptAt, null);
+    assert.equal(first.seeds[0]!.skipped, false);
+    assert.equal(first.consecutiveFailures, 0);
+    assert.ok(Object.isFrozen(first.seeds));
+    assert.ok(Object.isFrozen(first.seeds[0]));
+
+    // A background round inside the window skips only the backed-off seed.
+    now = BASE_MS + 100;
+    calls.length = 0;
+    const second = await dir.refresh({ force: false });
+    assert.deepEqual(calls, ['http://peer-d.test/cluster/replication/peers']);
+    assert.deepEqual(second.sources.map((source) => source.peerId), ['node-d']);
+    assert.equal(second.seeds[0]!.skipped, true);
+    assert.equal(second.seeds[0]!.lastAttemptAt, BASE_MS);
+    assert.equal(second.seeds[1]!.skipped, false);
+    assert.equal(second.refreshedAt, BASE_MS + 100);
+    assert.equal(second.consecutiveFailures, 0);
+
+    // The seed stays skipped until its window expires.
+    now = BASE_MS + 150;
+    const third = await dir.refresh({ force: false });
+    assert.deepEqual(third.sources.map((source) => source.peerId), ['node-d']);
+    assert.equal(third.seeds[0]!.nextAttemptAt, BASE_MS + 200);
+
+    // At expiry the seed is retried; a second failure doubles its backoff (capped).
+    now = BASE_MS + 200;
+    calls.length = 0;
+    const fourth = await dir.refresh({ force: false });
+    assert.deepEqual(calls, [
+      'http://peer-b.test/cluster/replication/peers',
+      'http://peer-d.test/cluster/replication/peers',
+    ]);
+    assert.equal(fourth.seeds[0]!.consecutiveFailures, 2);
+    assert.equal(fourth.seeds[0]!.nextAttemptAt, BASE_MS + 200 + 300);
+    assert.equal(fourth.seeds[0]!.skipped, false);
+    assert.equal(fourth.consecutiveFailures, 0);
+
+    // An explicit refresh ignores the backoff window and recovers the seed.
+    now = BASE_MS + 250;
+    bFails = false;
+    calls.length = 0;
+    const forced = await dir.refresh();
+    assert.deepEqual(calls, [
+      'http://peer-b.test/cluster/replication/peers',
+      'http://peer-d.test/cluster/replication/peers',
+    ]);
+    assert.equal(forced.seeds[0]!.consecutiveFailures, 0);
+    assert.equal(forced.seeds[0]!.nextAttemptAt, null);
+    assert.equal(forced.seeds[0]!.lastSuccessAt, BASE_MS + 250);
+    assert.equal(forced.seeds[0]!.skipped, false);
+  } finally {
+    dir.dispose();
+  }
+});
+
+test('peer directory coalesces background rounds and leaves the view untouched when every seed is skipped', async () => {
+  let now = BASE_MS;
+  let calls = 0;
+  const releases: (() => void)[] = [];
+  const dir = new ClusterReplicationPeerDirectory({
+    nodeId: 'node-a',
+    peers: [seed()],
+    timeoutMs: 1_000,
+    now: () => now,
+    refreshIntervalMs: 100,
+    jitterRatio: 0,
+    maxBackoffMs: 300,
+    random: () => 0.5,
+    fetch: scriptedFetch(() => {
+      calls += 1;
+      return new Promise<Response>((resolve) => {
+        releases.push(() => {
+          resolve(jsonResponse({ detail: 'down' }, 503));
+        });
+      });
+    }),
+  });
+  try {
+    const background = dir.refresh({ force: false });
+    const coalesced = dir.refresh({ force: false });
+    const forced = dir.refresh({ force: true });
+    assert.equal(calls, 1);
+    assert.equal(releases.length, 1);
+    releases[0]!();
+    const first = await background;
+    assert.equal(first.seeds[0]!.consecutiveFailures, 1);
+    assert.equal(first.seeds[0]!.nextAttemptAt, BASE_MS + 200);
+    assert.equal((await coalesced).seeds[0]!.consecutiveFailures, 1);
+    // The forced caller runs one forced round after the background round settles.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, 2);
+    assert.equal(releases.length, 2);
+    releases[1]!();
+    const forcedResult = await forced;
+    assert.equal(forcedResult.seeds[0]!.consecutiveFailures, 2);
+    assert.equal(forcedResult.seeds[0]!.skipped, false);
+    assert.equal(forcedResult.consecutiveFailures, 2);
+
+    // A background round before the window expires contacts nobody and keeps
+    // the previous view, sources and failure counters unchanged.
+    now = BASE_MS + 50;
+    const skipped = await dir.refresh({ force: false });
+    assert.equal(calls, 2);
+    assert.equal(skipped.refreshedAt, BASE_MS);
+    assert.deepEqual(skipped.sources.map((source) => source.ok), [false]);
+    assert.equal(skipped.seeds[0]!.skipped, true);
+    assert.equal(skipped.seeds[0]!.consecutiveFailures, 2);
+    assert.equal(skipped.consecutiveFailures, 2);
+  } finally {
+    dir.dispose();
   }
 });
