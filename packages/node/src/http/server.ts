@@ -288,6 +288,12 @@ import {
   parseClusterReplicationMetricsFormat,
 } from './cluster-replication-metrics.ts';
 import {
+  GLOBAL_METRICS_QUERY_KEYS,
+  collectGlobalMetrics,
+  formatGlobalMetricsPrometheus,
+  parseGlobalMetricsFormat,
+} from './metrics.ts';
+import {
   CLUSTER_REPLICATION_STREAM_QUERY_KEYS,
   parseClusterReplicationStreamRequest,
   pipeClusterReplicationStream,
@@ -1267,8 +1273,13 @@ export interface NovaServerOptions {
    * conflict and resolution timestamps. `GET /cluster/replication/changes`
    * pages entries by monotonic revision behind a per-process `epoch` and
    * `GET /cluster/replication/metrics` exports register, synchronizer and
-   * directory counters as JSON or Prometheus text. Requires `clusterClock`;
-   * omit this option to disable the routes (they answer `404`).
+   * directory counters as JSON or Prometheus text. Evicting an entry advances
+   * the retained floor, so a change cursor below it is rejected with `410`
+   * `E_CLUSTER_REPLICATION_CURSOR_EXPIRED` carrying the current cursor and
+   * epoch. The unified `GET /metrics` endpoint composes this export with the
+   * storage event and run progress exports into one Prometheus document.
+   * Requires `clusterClock`; omit this option to disable the routes (they
+   * answer `404`).
    */
   readonly clusterReplication?: ClusterReplicationOptions;
   /**
@@ -4959,6 +4970,35 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           status: 200,
           contentType: 'text/plain; version=0.0.4; charset=utf-8',
           body: formatClusterReplicationMetricsPrometheus(snapshot),
+        },
+      };
+    }
+    return { status: 200, results: snapshot, applied: engine.lsn };
+  });
+
+  router.add('GET', '/metrics', (_params, ctx) => {
+    checkQueryKeys(ctx.url, GLOBAL_METRICS_QUERY_KEYS);
+    const format = parseGlobalMetricsFormat(ctx.url.searchParams.get('format'));
+    const snapshot = collectGlobalMetrics({
+      replication:
+        clusterReplication === null
+          ? null
+          : {
+              ledger: clusterReplication,
+              sync: clusterReplicationSync,
+              directory: clusterReplicationDirectory,
+            },
+      storageEvents: storageEvents.metrics(),
+      runProgress: runProgress === null ? null : runProgress.metrics(),
+    });
+    if (format === 'prometheus') {
+      return {
+        status: 200,
+        applied: engine.lsn,
+        raw: {
+          status: 200,
+          contentType: 'text/plain; version=0.0.4; charset=utf-8',
+          body: formatGlobalMetricsPrometheus(snapshot),
         },
       };
     }

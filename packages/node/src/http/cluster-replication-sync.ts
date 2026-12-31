@@ -16,6 +16,12 @@
  * are skipped by scheduled rounds until `force` is requested. One slow or
  * broken peer never blocks synchronization with the remaining peers.
  *
+ * A pull cursor that predates the peer's retained change window answers
+ * `410 Gone` with the peer's current cursor and epoch. The synchronizer then
+ * reconciles once from the full export and resumes incremental pulls from the
+ * supplied cursor, counting the reset per peer; an unhealthy or malformed
+ * expiry document fails the pull without discarding the last committed cursor.
+ *
  * Peer health and applied counters persist best effort to one JSON document;
  * a missing, damaged or foreign document is ignored and synchronization starts
  * from fresh health. Persistence failures never fail a synchronization round
@@ -200,6 +206,8 @@ export interface ClusterReplicationSyncPeerStatus {
   readonly conflicts: number;
   /** Cursor the last incremental pull reached on the peer, or `null` before the first pull. */
   readonly pullCursor: number | null;
+  /** Pull cursor resets recovered after the peer reported an expired cursor. */
+  readonly pullResets: number;
 }
 
 /** Outcome of one synchronization direction with one peer. */
@@ -261,6 +269,7 @@ interface PeerRuntimeState {
   conflicts: number;
   pullCursor: number | null;
   pullEpoch: string | null;
+  pullResets: number;
   legacyPull: boolean;
 }
 
@@ -505,6 +514,34 @@ function parseMergeResponse(raw: unknown): { applied: number; conflicts: number 
   return { applied, conflicts: conflicts.length };
 }
 
+interface ExpiredCursorHint {
+  readonly cursor: number;
+  readonly epoch: string;
+}
+
+/**
+ * Read the resumable cursor a peer sends with `410 Gone` when a pull cursor
+ * predates its retained change window. The body is advisory: a missing,
+ * malformed or non-JSON error document yields `null` and the caller fails the
+ * pull after reconciling from a full export.
+ */
+async function parseExpiredCursorHint(response: Response): Promise<ExpiredCursorHint | null> {
+  let raw: unknown;
+  try {
+    raw = await response.json();
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(raw)) return null;
+  const context = raw['context'];
+  if (!isPlainObject(context)) return null;
+  const cursor = context['cursor'];
+  if (!isNonNegativeInteger(cursor)) return null;
+  const epoch = context['epoch'];
+  if (typeof epoch !== 'string' || !CLUSTER_REPLICATION_EPOCH_PATTERN.test(epoch)) return null;
+  return Object.freeze({ cursor, epoch });
+}
+
 interface ParsedChangesPage {
   readonly nodeId: string;
   readonly epoch: string;
@@ -644,6 +681,7 @@ export class ClusterReplicationSync {
         conflicts: 0,
         pullCursor: null,
         pullEpoch: null,
+        pullResets: 0,
         legacyPull: false,
       });
     }
@@ -810,6 +848,7 @@ export class ClusterReplicationSync {
     let records = 0;
     let pages = 0;
     let restarted = false;
+    let expired = false;
     let expectedEpoch = state.pullEpoch;
     let since = state.pullCursor ?? 0;
     try {
@@ -830,6 +869,35 @@ export class ClusterReplicationSync {
           state.pullCursor = null;
           state.pullEpoch = null;
           return this.#pullExport(peer);
+        }
+        if (response.status === 410) {
+          if (expired) throw new Error('HTTP 410');
+          expired = true;
+          const hint = await parseExpiredCursorHint(response);
+          const reconciled = await this.#pullExport(peer);
+          applied += reconciled.applied;
+          conflicts += reconciled.conflicts;
+          records += reconciled.records;
+          if (!reconciled.ok) {
+            return Object.freeze({
+              ok: false,
+              applied,
+              conflicts,
+              records,
+              error: reconciled.error,
+            });
+          }
+          if (hint === null) {
+            throw new Error(
+              'remote cluster replication expired cursor response is missing a resumable cursor',
+            );
+          }
+          state.pullResets += 1;
+          expectedEpoch = hint.epoch;
+          state.pullEpoch = hint.epoch;
+          state.pullCursor = hint.cursor;
+          since = hint.cursor;
+          continue;
         }
         if (response.status === 400) {
           if (restarted) throw new Error('HTTP 400');
@@ -953,6 +1021,7 @@ export class ClusterReplicationSync {
       pushed: state.pushed,
       conflicts: state.conflicts,
       pullCursor: state.pullCursor,
+      pullResets: state.pullResets,
     });
   }
 
@@ -988,6 +1057,7 @@ export class ClusterReplicationSync {
       if (isNonNegativeInteger(raw['pulled'])) state.pulled = raw['pulled'];
       if (isNonNegativeInteger(raw['pushed'])) state.pushed = raw['pushed'];
       if (isNonNegativeInteger(raw['conflicts'])) state.conflicts = raw['conflicts'];
+      if (isNonNegativeInteger(raw['pullResets'])) state.pullResets = raw['pullResets'];
       const pullCursor = raw['pullCursor'];
       const pullEpoch = raw['pullEpoch'];
       const validCursor = pullCursor === null || isNonNegativeInteger(pullCursor);
@@ -1021,6 +1091,7 @@ export class ClusterReplicationSync {
           conflicts: number;
           pullCursor: number | null;
           pullEpoch: string | null;
+          pullResets: number;
         }
       > = {};
       for (const [peerId, state] of this.#states) {
@@ -1035,6 +1106,7 @@ export class ClusterReplicationSync {
           conflicts: state.conflicts,
           pullCursor: state.pullCursor,
           pullEpoch: state.pullEpoch,
+          pullResets: state.pullResets,
         };
       }
       const document = {

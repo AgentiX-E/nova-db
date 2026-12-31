@@ -116,6 +116,24 @@ function changesBody(
   };
 }
 
+function expiredEnvelope(
+  context: Record<string, unknown>,
+  status = 410,
+): Response {
+  return jsonResponse(
+    {
+      type: 'urn:novadb:error:E_CLUSTER_REPLICATION_CURSOR_EXPIRED',
+      title: 'Cluster replication change cursor has expired',
+      status,
+      code: 'E_CLUSTER_REPLICATION_CURSOR_EXPIRED',
+      detail: 'query since predates the oldest retained revision',
+      retryable: false,
+      context,
+    },
+    status,
+  );
+}
+
 function exportEnvelope(records: readonly Record<string, unknown>[], nodeId = 'node-b'): Response {
   return jsonResponse({ status: 200, results: { nodeId, records } });
 }
@@ -906,11 +924,335 @@ test('cluster replication sync validates persisted pull cursors and epochs', () 
       });
       try {
         assert.equal(sync.status().peers[0]!.pullCursor, entry.expected, entry.name);
+        assert.equal(sync.status().peers[0]!.pullResets, 0, entry.name);
       } finally {
         sync.dispose();
       }
     }
+
+    const resetsFile = join(root, 'state-resets.json');
+    writeFileSync(
+      resetsFile,
+      JSON.stringify({
+        schema: 1,
+        nodeId: 'node-a',
+        peers: { 'node-b': { pullResets: 2 } },
+      }),
+    );
+    const resetsSync = makeSync(makeLedger(null, 'node-a'), {
+      stateFile: resetsFile,
+      fetch: scriptedFetch(() => jsonResponse({})),
+    });
+    try {
+      assert.equal(resetsSync.status().peers[0]!.pullResets, 2);
+    } finally {
+      resetsSync.dispose();
+    }
+    const invalidResetsFile = join(root, 'state-resets-invalid.json');
+    writeFileSync(
+      invalidResetsFile,
+      JSON.stringify({
+        schema: 1,
+        nodeId: 'node-a',
+        peers: { 'node-b': { pullResets: -1 } },
+      }),
+    );
+    const invalidResetsSync = makeSync(makeLedger(null, 'node-a'), {
+      stateFile: invalidResetsFile,
+      fetch: scriptedFetch(() => jsonResponse({})),
+    });
+    try {
+      assert.equal(invalidResetsSync.status().peers[0]!.pullResets, 0);
+    } finally {
+      invalidResetsSync.dispose();
+    }
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cluster replication sync reconciles expired cursors from the full export and counts resets', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'nova-cluster-sync-expired-'));
+  const stateFile = join(root, CLUSTER_REPLICATION_SYNC_FILE);
+  const requests: string[] = [];
+  const ledger = makeLedger(null, 'node-a');
+  const sync = makeSync(ledger, {
+    stateFile,
+    peers: [{ peerId: 'node-b', baseUrl: 'http://peer.test', mode: 'pull' }],
+    fetch: scriptedFetch((url) => {
+      const parsed = new URL(url);
+      requests.push(`${parsed.pathname}${parsed.search}`);
+      if (parsed.pathname === '/cluster/replication/changes') {
+        const since = Number(parsed.searchParams.get('since'));
+        if (since === 0) return expiredEnvelope({ retainedFrom: 3, cursor: 5, epoch: EPOCH_TWO });
+        assert.equal(since, 5);
+        return jsonResponse(
+          changesBody([], {
+            epoch: EPOCH_TWO,
+            since: 5,
+            cursor: 5,
+            nextSince: 5,
+            total: 0,
+          }),
+        );
+      }
+      if (parsed.pathname === '/cluster/replication/export') {
+        return exportEnvelope([
+          remoteRecord({ key: 'e1', sha256: H3 }),
+          remoteRecord({ key: 'e2', sha256: H4 }),
+        ]);
+      }
+      return jsonResponse({}, 404);
+    }),
+  });
+  try {
+    const round = await sync.syncOnce();
+    const peer = round.peers[0]!;
+    assert.equal(peer.ok, true, JSON.stringify(peer));
+    assert.equal(peer.pull?.applied, 2);
+    assert.equal(peer.pull?.records, 2);
+    assert.deepEqual(requests, [
+      '/cluster/replication/changes?since=0&limit=500',
+      '/cluster/replication/export',
+      '/cluster/replication/changes?since=5&limit=500',
+    ]);
+    const status = sync.status();
+    assert.equal(status.peers[0]!.pullCursor, 5);
+    assert.equal(status.peers[0]!.pullResets, 1);
+    assert.deepEqual(
+      ledger.export().records.map((record) => record.key).sort(),
+      ['e1', 'e2'],
+    );
+    const persisted = JSON.parse(readFileSync(stateFile, 'utf8')) as {
+      peers: Record<string, Record<string, unknown>>;
+    };
+    assert.equal(persisted.peers['node-b']!['pullCursor'], 5);
+    assert.equal(persisted.peers['node-b']!['pullEpoch'], EPOCH_TWO);
+    assert.equal(persisted.peers['node-b']!['pullResets'], 1);
+
+    // The reset counter survives a restart of the synchronizer.
+    const restarted = makeSync(makeLedger(null, 'node-a'), {
+      stateFile,
+      peers: [{ peerId: 'node-b', baseUrl: 'http://peer.test', mode: 'pull' }],
+      fetch: scriptedFetch(() => jsonResponse({})),
+    });
+    try {
+      assert.equal(restarted.status().peers[0]!.pullResets, 1);
+      assert.equal(restarted.status().peers[0]!.pullCursor, 5);
+    } finally {
+      restarted.dispose();
+    }
+  } finally {
+    sync.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cluster replication sync fails expired cursors with missing hints, repeats or broken exports', async () => {
+  const twoRecords = (): Response =>
+    exportEnvelope([
+      remoteRecord({ key: 'e1', sha256: H3 }),
+      remoteRecord({ key: 'e2', sha256: H4 }),
+    ]);
+
+  // A 410 without a parseable resumable cursor reconciles the export, then fails.
+  for (const [name, expired] of [
+    ['plain text', new Response('cursor expired', { status: 410 })],
+    [
+      'malformed context',
+      jsonResponse({ status: 410, context: { cursor: '5', epoch: EPOCH } }, 410),
+    ],
+    [
+      'malformed epoch',
+      jsonResponse({ status: 410, context: { cursor: 5, epoch: 'bad' } }, 410),
+    ],
+    ['non-object document', jsonResponse([], 410)],
+    ['non-object context', jsonResponse({ status: 410, context: 'expired' }, 410)],
+    ['missing context', jsonResponse({ status: 410 }, 410)],
+  ] as const) {
+    const ledger = makeLedger(null, 'node-a');
+    const sync = makeSync(ledger, {
+      peers: [{ peerId: 'node-b', baseUrl: 'http://peer.test', mode: 'pull' }],
+      fetch: scriptedFetch((url) => {
+        if (url.includes('/cluster/replication/changes')) return expired.clone();
+        if (url.includes('/cluster/replication/export')) return twoRecords();
+        return jsonResponse({}, 404);
+      }),
+    });
+    try {
+      const round = await sync.syncOnce();
+      const peer = round.peers[0]!;
+      assert.equal(peer.ok, false, name);
+      assert.match(
+        peer.error ?? '',
+        /remote cluster replication expired cursor response is missing a resumable cursor/,
+        name,
+      );
+      assert.equal(peer.pull?.applied, 2, name);
+      assert.equal(sync.status().peers[0]!.pullResets, 0, name);
+      assert.equal(sync.status().peers[0]!.pullCursor, null, name);
+    } finally {
+      sync.dispose();
+    }
+  }
+
+  // A repeated 410 after the single recovery fails the pull.
+  const repeatedLedger = makeLedger(null, 'node-a');
+  const repeated = makeSync(repeatedLedger, {
+    peers: [{ peerId: 'node-b', baseUrl: 'http://peer.test', mode: 'pull' }],
+    fetch: scriptedFetch((url) => {
+      if (url.includes('/cluster/replication/changes')) {
+        return expiredEnvelope({ retainedFrom: 1, cursor: 2, epoch: EPOCH });
+      }
+      if (url.includes('/cluster/replication/export')) return twoRecords();
+      return jsonResponse({}, 404);
+    }),
+  });
+  try {
+    const round = await repeated.syncOnce();
+    const peer = round.peers[0]!;
+    assert.equal(peer.ok, false);
+    assert.match(peer.error ?? '', /HTTP 410/);
+    assert.equal(repeated.status().peers[0]!.pullResets, 1);
+    assert.equal(repeated.status().peers[0]!.pullCursor, 2);
+  } finally {
+    repeated.dispose();
+  }
+
+  // A failed export reconciliation keeps the cursor and the reset counter unchanged.
+  const failedExportLedger = makeLedger(null, 'node-a');
+  const failedExport = makeSync(failedExportLedger, {
+    peers: [{ peerId: 'node-b', baseUrl: 'http://peer.test', mode: 'pull' }],
+    fetch: scriptedFetch((url) => {
+      if (url.includes('/cluster/replication/changes')) {
+        return expiredEnvelope({ retainedFrom: 1, cursor: 2, epoch: EPOCH });
+      }
+      return new Response('down', { status: 503 });
+    }),
+  });
+  try {
+    const round = await failedExport.syncOnce();
+    const peer = round.peers[0]!;
+    assert.equal(peer.ok, false);
+    assert.match(peer.error ?? '', /HTTP 503/);
+    assert.equal(peer.pull?.applied, 0);
+    assert.equal(failedExport.status().peers[0]!.pullResets, 0);
+    assert.equal(failedExport.status().peers[0]!.pullCursor, null);
+  } finally {
+    failedExport.dispose();
+  }
+});
+
+test('cluster replication sync reconciles when the peer evicted the pull cursor window', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'nova-cluster-sync-window-'));
+  const fixedNow = (): number => BASE_MS;
+  const nodeB = await startNode(join(root, 'b'), {
+    nodeId: 'node-b',
+    now: fixedNow,
+    clusterReplication: { capacity: 2, conflictCapacity: 4, now: () => BASE_MS + 3 },
+  });
+  const nodeA = await startNode(join(root, 'a'), {
+    nodeId: 'node-a',
+    now: fixedNow,
+    clusterReplication: { capacity: 8, conflictCapacity: 4, now: () => BASE_MS + 3 },
+    clusterReplicationSync: {
+      peers: [{ peerId: 'node-b', baseUrl: nodeB.base, mode: 'pull' }],
+      intervalMs: null,
+      now: fixedNow,
+    },
+  });
+  try {
+    for (const [key, sha] of [
+      ['k1', H1],
+      ['k2', H2],
+    ] as const) {
+      assert.equal(
+        (
+          await call(nodeB.base, 'POST', '/cluster/replication/records', {
+            target: 'bucket',
+            key,
+            sha256: sha,
+            size: 1,
+          })
+        ).status,
+        201,
+      );
+    }
+    const first = resultsOf(await call(nodeA.base, 'POST', '/cluster/replication/sync/tick'));
+    const firstPull = (first['peers'] as Record<string, unknown>[])[0]!['pull'] as Record<
+      string,
+      unknown
+    >;
+    assert.equal(firstPull['ok'], true);
+    assert.equal(firstPull['applied'], 2);
+    let status = resultsOf(
+      await call(nodeA.base, 'GET', '/cluster/replication/sync'),
+    ) as unknown as ClusterReplicationSyncStatus;
+    assert.equal(status.peers[0]!.pullCursor, 2);
+    assert.equal(status.peers[0]!.pullResets, 0);
+
+    // Three more writes on the capacity-two peer reach revision 5 and evict
+    // revisions 1..3, so the cursor 2 is older than the retained floor 3.
+    for (const [key, sha] of [
+      ['k3', H3],
+      ['k4', H4],
+      ['k5', H1],
+    ] as const) {
+      assert.equal(
+        (
+          await call(nodeB.base, 'POST', '/cluster/replication/records', {
+            target: 'bucket',
+            key,
+            sha256: sha,
+            size: 2,
+          })
+        ).status,
+        201,
+      );
+    }
+    const expired = await call(nodeB.base, 'GET', '/cluster/replication/changes?since=2');
+    assert.equal(expired.status, 410);
+
+    const reconciled = resultsOf(await call(nodeA.base, 'POST', '/cluster/replication/sync/tick'));
+    const reconciledPull = (reconciled['peers'] as Record<string, unknown>[])[0]!['pull'] as Record<
+      string,
+      unknown
+    >;
+    assert.equal(reconciledPull['ok'], true, JSON.stringify(reconciledPull));
+    assert.equal(reconciledPull['applied'], 2);
+    assert.equal(reconciledPull['records'], 2);
+    status = resultsOf(
+      await call(nodeA.base, 'GET', '/cluster/replication/sync'),
+    ) as unknown as ClusterReplicationSyncStatus;
+    assert.equal(status.peers[0]!.pullCursor, 5);
+    assert.equal(status.peers[0]!.pullResets, 1);
+    const recordsA = resultsOf(await call(nodeA.base, 'GET', '/cluster/replication/records'));
+    assert.deepEqual(
+      (recordsA['records'] as Record<string, unknown>[])
+        .map((entry) => entry['key'])
+        .sort(),
+      ['k1', 'k2', 'k4', 'k5'],
+    );
+    const persisted = JSON.parse(
+      readFileSync(join(nodeA.dataDir, CLUSTER_REPLICATION_SYNC_FILE), 'utf8'),
+    ) as { peers: Record<string, Record<string, unknown>> };
+    assert.equal(persisted.peers['node-b']!['pullResets'], 1);
+
+    // A follow-up round has nothing new to pull and keeps the reset counter.
+    const quiet = resultsOf(await call(nodeA.base, 'POST', '/cluster/replication/sync/tick'));
+    const quietPull = (quiet['peers'] as Record<string, unknown>[])[0]!['pull'] as Record<
+      string,
+      unknown
+    >;
+    assert.equal(quietPull['ok'], true);
+    assert.equal(quietPull['records'], 0);
+    status = resultsOf(
+      await call(nodeA.base, 'GET', '/cluster/replication/sync'),
+    ) as unknown as ClusterReplicationSyncStatus;
+    assert.equal(status.peers[0]!.pullResets, 1);
+  } finally {
+    await nodeA.close();
+    await nodeB.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

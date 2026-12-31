@@ -35,6 +35,20 @@ function assertValidation(fn: () => unknown, pattern?: RegExp): void {
   });
 }
 
+function assertCursorExpired(fn: () => unknown): NovaError {
+  let captured: NovaError | null = null;
+  assert.throws(fn, (error: unknown) => {
+    assert.ok(error instanceof NovaError);
+    assert.equal(error.code, 'E_CLUSTER_REPLICATION_CURSOR_EXPIRED');
+    assert.equal(error.status, 410);
+    assert.equal(error.retryable, false);
+    captured = error;
+    return true;
+  });
+  assert.ok(captured !== null);
+  return captured as NovaError;
+}
+
 function makeLedger(
   root: string | null,
   nodeId = 'node-a',
@@ -285,13 +299,212 @@ test('cluster replication changes feed advances on merges and adopted resolution
   writeKey(tiny, 'k1');
   writeKey(tiny, 'k2');
   writeKey(tiny, 'k3');
-  const evicted = tiny.changes({ since: 0, target: null, prefix: null, limit: 100 });
+  assert.equal(tiny.stats().retainedFrom, 1);
+  const expired = assertCursorExpired(() =>
+    tiny.changes({ since: 0, target: null, prefix: null, limit: 100 }),
+  );
+  assert.equal(expired.context?.['retainedFrom'], 1);
+  assert.equal(expired.context?.['cursor'], 3);
+  const evicted = tiny.changes({ since: 1, target: null, prefix: null, limit: 100 });
   assert.equal(evicted.cursor, 3);
+  assert.equal(evicted.retainedFrom, 1);
   assert.equal(evicted.total, 2);
   assert.deepEqual(
     evicted.records.map((entry) => `${entry.key}:${entry.revision}`),
     ['k2:2', 'k3:3'],
   );
+});
+
+test('cluster replication changes expire cursors below the retained floor', () => {
+  const replicateNow = (): number => BASE_MS + 9;
+  const ledger = makeLedger(null, 'node-a', {
+    capacity: 2,
+    replicationNow: replicateNow,
+  });
+  writeKey(ledger, 'k1', H1, 1);
+  writeKey(ledger, 'k1', H2, 2);
+  writeKey(ledger, 'k2', H3, 3);
+  // Overwriting one key never evicts a revision, so every cursor stays valid.
+  assert.equal(ledger.stats().retainedFrom, 0);
+  const unexpired = ledger.changes({ since: 0, target: null, prefix: null, limit: 100 });
+  assert.equal(unexpired.retainedFrom, 0);
+  assert.deepEqual(
+    unexpired.records.map((entry) => `${entry.key}:${entry.revision}`),
+    ['k1:2', 'k2:3'],
+  );
+
+  // The third key evicts k1, whose latest revision 2 becomes the retained floor.
+  writeKey(ledger, 'k3', H1, 4);
+  assert.equal(ledger.stats().retainedFrom, 2);
+  const expired = assertCursorExpired(() =>
+    ledger.changes({ since: 1, target: null, prefix: null, limit: 100 }),
+  );
+  assert.match(expired.message, /since 1 predates the oldest retained revision 2/);
+  assert.deepEqual(expired.context, {
+    retainedFrom: 2,
+    cursor: 4,
+    epoch: ledger.stats().epoch,
+  });
+  const atFloor = ledger.changes({ since: 2, target: null, prefix: null, limit: 100 });
+  assert.equal(atFloor.retainedFrom, 2);
+  assert.equal(atFloor.cursor, 4);
+  assert.deepEqual(
+    atFloor.records.map((entry) => `${entry.key}:${entry.revision}`),
+    ['k2:3', 'k3:4'],
+  );
+  // A cursor above the floor still reads the remaining window.
+  const aboveFloor = ledger.changes({ since: 3, target: null, prefix: null, limit: 100 });
+  assert.deepEqual(
+    aboveFloor.records.map((entry) => `${entry.key}:${entry.revision}`),
+    ['k3:4'],
+  );
+
+  // Adopting a loser whose record was evicted advances the floor again.
+  const keeper = makeLedger(null, 'node-d', { capacity: 2, replicationNow: replicateNow });
+  const peer = makeLedger(null, 'node-c', { capacity: 2, replicationNow: replicateNow });
+  writeKey(keeper, 'shared', H2, 2);
+  writeKey(peer, 'shared', H1, 1);
+  const merged = keeper.merge({ peerId: 'node-c', records: peer.export().records });
+  assert.equal(merged.applied, 0);
+  assert.deepEqual(merged.conflicts, ['c1']);
+  writeKey(keeper, 'other-1', H1, 3);
+  writeKey(keeper, 'other-2', H3, 4);
+  assert.equal(keeper.stats().retainedFrom, 1);
+  const adopted = keeper.resolve('c1', 'loser', 'operator-a');
+  assert.equal(adopted.record?.sha256, H1);
+  assert.equal(keeper.stats().retainedFrom, 2);
+  assertCursorExpired(() =>
+    keeper.changes({ since: 1, target: null, prefix: null, limit: 100 }),
+  );
+  const kept = keeper.changes({ since: 2, target: null, prefix: null, limit: 100 });
+  assert.deepEqual(
+    kept.records.map((entry) => `${entry.key}:${entry.revision}`),
+    ['other-2:3', 'shared:4'],
+  );
+});
+
+test('cluster replication changes persist the retained floor and reject damaged references', () => {
+  const root = mkdtempSync(join(tmpdir(), 'nova-cluster-changes-floor-'));
+  const stateFile = join(root, 'nested', CLUSTER_REPLICATION_FILE);
+  const replicateNow = (): number => BASE_MS + 11;
+  try {
+    const ledger = makeLedger(root, 'node-a', {
+      stateFile,
+      capacity: 2,
+      replicationNow: replicateNow,
+    });
+    writeKey(ledger, 'k1', H1, 1);
+    writeKey(ledger, 'k2', H2, 2);
+    writeKey(ledger, 'k3', H3, 3);
+    assert.equal(ledger.stats().retainedFrom, 1);
+    const document = JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, unknown>;
+    assert.equal(document['retainedFrom'], 1);
+
+    const reloaded = makeLedger(root, 'node-a', {
+      stateFile,
+      capacity: 2,
+      replicationNow: replicateNow,
+    });
+    assert.equal(reloaded.stats().retainedFrom, 1);
+    const expired = assertCursorExpired(() =>
+      reloaded.changes({ since: 0, target: null, prefix: null, limit: 100 }),
+    );
+    assert.equal(expired.context?.['retainedFrom'], 1);
+    const resumed = reloaded.changes({ since: 1, target: null, prefix: null, limit: 100 });
+    assert.deepEqual(
+      resumed.records.map((entry) => `${entry.key}:${entry.revision}`),
+      ['k2:2', 'k3:3'],
+    );
+
+    // A stored floor under the current revision is accepted and still expires.
+    const boundedFile = join(root, 'bounded.json');
+    const records = [
+      {
+        target: 'bucket',
+        key: 'a',
+        sha256: H1,
+        size: 1,
+        deleted: false,
+        origin: 'node-a',
+        stamp: `${BASE_MS}-1-node-a`,
+        floor: `${BASE_MS}-0-node-a`,
+      },
+      {
+        target: 'bucket',
+        key: 'b',
+        sha256: H2,
+        size: 2,
+        deleted: false,
+        origin: 'node-a',
+        stamp: `${BASE_MS}-2-node-a`,
+        floor: `${BASE_MS}-1-node-a`,
+      },
+    ];
+    writeFileSync(
+      boundedFile,
+      JSON.stringify({
+        schema: 1,
+        nodeId: 'node-a',
+        epoch: '00000000-0000-4000-8000-000000000000',
+        revision: 2,
+        retainedFrom: 1,
+        nextConflictSeq: 1,
+        records: [
+          { ...records[0]!, revision: 1 },
+          { ...records[1]!, revision: 2 },
+        ],
+        conflicts: [],
+        resolutions: [],
+      }),
+    );
+    const bounded = makeLedger(null, 'node-a', { stateFile: boundedFile });
+    assert.equal(bounded.stats().retainedFrom, 1);
+    assertCursorExpired(() =>
+      bounded.changes({ since: 0, target: null, prefix: null, limit: 100 }),
+    );
+    assert.equal(bounded.changes({ since: 1, target: null, prefix: null, limit: 100 }).total, 1);
+
+    const baseStored = {
+      schema: 1,
+      nodeId: 'node-a',
+      epoch: '00000000-0000-4000-8000-000000000000',
+      revision: 2,
+      nextConflictSeq: 1,
+      records: [
+        { ...records[0]!, revision: 1 },
+        { ...records[1]!, revision: 2 },
+      ],
+      conflicts: [],
+      resolutions: [],
+    };
+    const damagedDocuments: Record<string, unknown>[] = [
+      { ...baseStored, retainedFrom: -1 },
+      { ...baseStored, retainedFrom: 1.5 },
+      { ...baseStored, retainedFrom: '1' },
+      { ...baseStored, retainedFrom: 3 },
+      // A legacy document without revisions cannot carry a retained floor.
+      {
+        schema: 1,
+        nodeId: 'node-a',
+        retainedFrom: 1,
+        nextConflictSeq: 1,
+        records,
+        conflicts: [],
+        resolutions: [],
+      },
+    ];
+    for (const [index, damagedDocument] of damagedDocuments.entries()) {
+      const file = join(root, `damaged-${index}.json`);
+      writeFileSync(file, JSON.stringify(damagedDocument));
+      const damaged = makeLedger(null, 'node-a', { stateFile: file });
+      assert.equal(damaged.stats().retainedFrom, 0, `case ${index}`);
+      const state = damaged.changes({ since: 0, target: null, prefix: null, limit: 100 });
+      assert.equal(state.total, 0, `case ${index}`);
+      assert.equal(state.cursor, 0, `case ${index}`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('cluster replication changes state persists revisions and tolerates legacy or damaged documents', () => {
@@ -607,6 +820,46 @@ test('cluster replication changes endpoint serves cursors, validation and restar
   } finally {
     await node.close();
     await unconfigured.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cluster replication changes endpoint answers 410 for cursors below the retained floor', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'nova-cluster-changes-410-'));
+  const fixedNow = (): number => BASE_MS;
+  const replicateNow = (): number => BASE_MS + 4;
+  const node = await startNode(join(root, 'a'), {
+    clusterClock: { nodeId: 'node-a', now: fixedNow },
+    clusterReplication: { capacity: 2, conflictCapacity: 4, now: replicateNow },
+  });
+  try {
+    for (const key of ['k1', 'k2', 'k3']) {
+      const created = await call(node.base, 'POST', '/cluster/replication/records', {
+        target: 'bucket',
+        key,
+        sha256: H1,
+        size: 1,
+      });
+      assert.equal(created.status, 201);
+    }
+    const expired = await call(node.base, 'GET', '/cluster/replication/changes?since=0');
+    assert.equal(expired.status, 410);
+    assert.equal(expired.json?.['code'], 'E_CLUSTER_REPLICATION_CURSOR_EXPIRED');
+    const context = expired.json?.['context'] as Record<string, unknown>;
+    assert.equal(context['retainedFrom'], 1);
+    assert.equal(context['cursor'], 3);
+    assert.match(String(context['epoch']), UUID_PATTERN);
+
+    const resumed = await call(node.base, 'GET', '/cluster/replication/changes?since=1');
+    assert.equal(resumed.status, 200);
+    const results = resultsOf(resumed) as unknown as ClusterReplicationChangesResult;
+    assert.equal(results.retainedFrom, 1);
+    assert.deepEqual(
+      results.records.map((entry) => `${entry.key}:${entry.revision}`),
+      ['k2:2', 'k3:3'],
+    );
+  } finally {
+    await node.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

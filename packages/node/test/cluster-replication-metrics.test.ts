@@ -130,6 +130,7 @@ test('cluster replication ledger stats report committed counters without disclos
     conflicts: 0,
     resolutions: 0,
     revision: 0,
+    retainedFrom: 0,
     epoch: initial.epoch,
   });
   assert.match(initial.epoch, UUID_PATTERN);
@@ -216,12 +217,14 @@ test('cluster replication metrics snapshot gathers ledger, sync and directory st
       'novadb_cluster_replication_conflicts_retained 1',
       'novadb_cluster_replication_resolutions_retained 0',
       'novadb_cluster_replication_revision 2',
+      'novadb_cluster_replication_retained_from 0',
       'novadb_cluster_replication_sync_peer_state{peer="node-b",mode="pull",state="healthy"} 1',
       'novadb_cluster_replication_sync_peer_consecutive_failures{peer="node-b",mode="pull"} 0',
       'novadb_cluster_replication_sync_peer_pulled{peer="node-b",mode="pull"} 1',
       'novadb_cluster_replication_sync_peer_pushed{peer="node-b",mode="pull"} 0',
       'novadb_cluster_replication_sync_peer_conflicts{peer="node-b",mode="pull"} 1',
       'novadb_cluster_replication_sync_peer_pull_cursor{peer="node-b",mode="pull"} 2',
+      'novadb_cluster_replication_sync_peer_pull_resets{peer="node-b",mode="pull"} 0',
       `novadb_cluster_replication_sync_peer_last_success_timestamp_seconds{peer="node-b",mode="pull"} ${Math.floor(BASE_MS / 1000)}`,
       'novadb_cluster_replication_directory_configured 2',
       'novadb_cluster_replication_directory_discovered 1',
@@ -255,6 +258,7 @@ test('cluster replication metrics render unset cursors, timestamps and escaped l
         pushed: 1,
         conflicts: 2,
         pullCursor: null,
+        pullResets: 4,
       },
     ],
     lastRound: null,
@@ -293,6 +297,12 @@ test('cluster replication metrics render unset cursors, timestamps and escaped l
   );
   assert.equal(
     text.includes('novadb_cluster_replication_sync_peer_pull_cursor{peer="node-\\"b\\"\\\\c\\nd",mode="pull"} 0'),
+    true,
+  );
+  assert.equal(
+    text.includes(
+      'novadb_cluster_replication_sync_peer_pull_resets{peer="node-\\"b\\"\\\\c\\nd",mode="pull"} 4',
+    ),
     true,
   );
   // A peer that has not succeeded yet contributes no success timestamp series.

@@ -122,6 +122,7 @@ export type NovaErrorCode =
   | 'E_CLUSTER_WATERMARK_STATE_FAILED'
   | 'E_CLUSTER_SESSION_STATE_FAILED'
   | 'E_CLUSTER_REPLICATION_STATE_FAILED'
+  | 'E_CLUSTER_REPLICATION_CURSOR_EXPIRED'
   | 'E_STORAGE_WRITE_LEDGER_STATE_FAILED'
   | 'E_RUN_PROGRESS_STATE_FAILED'
   | 'E_RUN_PROGRESS_TRANSITION'
@@ -719,6 +720,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
     status: 500,
     title: 'Cluster replication state could not be persisted',
     retryable: true,
+  },
+  E_CLUSTER_REPLICATION_CURSOR_EXPIRED: {
+    status: 410,
+    title: 'Cluster replication change cursor has expired',
+    retryable: false,
   },
   E_STORAGE_WRITE_LEDGER_STATE_FAILED: {
     status: 500,

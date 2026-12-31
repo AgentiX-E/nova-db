@@ -150,6 +150,9 @@ export function formatClusterReplicationMetricsPrometheus(
     '# HELP novadb_cluster_replication_revision Highest revision allocated in the register.',
     '# TYPE novadb_cluster_replication_revision gauge',
     `novadb_cluster_replication_revision ${replication.revision}`,
+    '# HELP novadb_cluster_replication_retained_from Highest evicted revision, 0 while every revision is still derivable.',
+    '# TYPE novadb_cluster_replication_retained_from gauge',
+    `novadb_cluster_replication_retained_from ${replication.retainedFrom}`,
   ];
   const sync = snapshot.sync;
   if (sync !== null) {
@@ -205,6 +208,15 @@ export function formatClusterReplicationMetricsPrometheus(
     for (const peer of sync.peers) {
       lines.push(
         `novadb_cluster_replication_sync_peer_pull_cursor{${peerLabels(peer)}} ${peer.pullCursor ?? 0}`,
+      );
+    }
+    lines.push(
+      '# HELP novadb_cluster_replication_sync_peer_pull_resets Pull cursor resets recovered after one peer reported an expired cursor.',
+      '# TYPE novadb_cluster_replication_sync_peer_pull_resets counter',
+    );
+    for (const peer of sync.peers) {
+      lines.push(
+        `novadb_cluster_replication_sync_peer_pull_resets{${peerLabels(peer)}} ${peer.pullResets}`,
       );
     }
     const succeeded = sync.peers.filter(

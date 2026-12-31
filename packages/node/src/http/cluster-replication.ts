@@ -27,6 +27,14 @@
  * `E_CLUSTER_REPLICATION_STATE_FAILED` and leaves memory untouched. A
  * missing, damaged or foreign document is ignored and the register starts
  * empty. The ledger is single-writer within one node process.
+ *
+ * The register retains at most `capacity` entries; evicting an entry drops its
+ * revision from the change feed forever. The highest evicted revision is kept
+ * as the retained floor: a change cursor below it reports
+ * `E_CLUSTER_REPLICATION_CURSOR_EXPIRED` (`410 Gone`) with the current cursor
+ * and epoch so a lagging peer knows to reconcile from a full export instead of
+ * silently missing entries. Fresh registers and documents written before the
+ * bound existed keep a floor of zero.
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -341,6 +349,12 @@ export interface ClusterReplicationChangesResult {
   readonly since: number;
   /** Highest revision currently allocated in the register. */
   readonly cursor: number;
+  /**
+   * Oldest cursor from which a complete incremental read is still possible.
+   * Any `since` below this bound has lost evicted revisions and is rejected
+   * with `E_CLUSTER_REPLICATION_CURSOR_EXPIRED`.
+   */
+  readonly retainedFrom: number;
   /** Cursor to pass as `since` to continue reading without losing entries. */
   readonly nextSince: number;
   /** Whether more matching entries remain after this page. */
@@ -370,6 +384,12 @@ export interface ClusterReplicationLedgerStats {
   readonly resolutions: number;
   /** Highest revision allocated so far, or `0` for an empty register. */
   readonly revision: number;
+  /**
+   * Highest evicted revision, or `0` while every revision is still derivable.
+   * A change cursor below this bound is expired and must resynchronize from a
+   * full export instead of an incremental page.
+   */
+  readonly retainedFrom: number;
   /** Opaque epoch regenerated whenever the register restarts from empty state. */
   readonly epoch: string;
 }
@@ -577,6 +597,26 @@ function compareEvictionOrder(
   if (stampOrder !== 0) return stampOrder;
   if (left.target !== right.target) return left.target < right.target ? -1 : 1;
   return left.key < right.key ? -1 : 1;
+}
+
+/**
+ * Highest revision among the entries removed when `after` is bounded from
+ * `before`, or `0` when nothing was evicted. Entries absent from `after` can
+ * no longer be served by the change feed, so a cursor below their revision is
+ * expired.
+ */
+function maxEvictedRevision(
+  before: ReadonlyMap<string, ClusterReplicationRecord>,
+  after: ReadonlyMap<string, ClusterReplicationRecord>,
+  revisions: ReadonlyMap<string, number>,
+): number {
+  let highest = 0;
+  for (const id of before.keys()) {
+    if (after.has(id)) continue;
+    const revision = revisions.get(id) as number;
+    if (revision > highest) highest = revision;
+  }
+  return highest;
 }
 
 function highestStamp(records: readonly ClusterReplicationRecord[]): ClusterClockStamp {
@@ -1119,6 +1159,7 @@ export class ClusterReplicationLedger {
   #nextConflictSeq = 1;
   #revision = 0;
   #revisions: Map<string, number> = new Map();
+  #retainedFrom = 0;
   #epoch: string = randomUUID();
   #writeSequence = 0;
 
@@ -1150,6 +1191,7 @@ export class ClusterReplicationLedger {
       conflicts: this.#conflicts.length,
       resolutions: this.#resolutions.length,
       revision: this.#revision,
+      retainedFrom: this.#retainedFrom,
       epoch: this.#epoch,
     });
   }
@@ -1227,6 +1269,17 @@ export class ClusterReplicationLedger {
         `query since must not exceed the current revision ${this.#revision}`,
       );
     }
+    if (options.since < this.#retainedFrom) {
+      throw new NovaError(
+        'E_CLUSTER_REPLICATION_CURSOR_EXPIRED',
+        `query since ${options.since} predates the oldest retained revision ${this.#retainedFrom}`,
+        Object.freeze({
+          retainedFrom: this.#retainedFrom,
+          cursor: this.#revision,
+          epoch: this.#epoch,
+        }),
+      );
+    }
     const matched: ClusterReplicationChangeRecord[] = [];
     for (const [id, record] of this.#records) {
       const revision = this.#revisions.get(id) as number;
@@ -1245,6 +1298,7 @@ export class ClusterReplicationLedger {
       epoch: this.#epoch,
       since: options.since,
       cursor,
+      retainedFrom: this.#retainedFrom,
       nextSince,
       hasMore,
       total: matched.length,
@@ -1296,6 +1350,7 @@ export class ClusterReplicationLedger {
     let nextRecords = this.#records;
     let nextRevision = this.#revision;
     let nextRevisions = this.#revisions;
+    let nextRetainedFrom = this.#retainedFrom;
     let record = nextRecords.get(recordKey(conflict.target, conflict.key)) ?? null;
     if (decision === 'loser') {
       this.#advanceClockPast(record === null ? conflict.winner.stamp : record.stamp);
@@ -1312,9 +1367,13 @@ export class ClusterReplicationLedger {
         floor: formatClusterClockStamp(floor),
       });
       const id = recordKey(conflict.target, conflict.key);
-      nextRecords = new Map(nextRecords);
-      nextRecords.set(id, record);
-      nextRecords = this.#boundRecords(nextRecords);
+      const unbounded = new Map(nextRecords);
+      unbounded.set(id, record);
+      nextRecords = this.#boundRecords(unbounded);
+      nextRetainedFrom = Math.max(
+        nextRetainedFrom,
+        maxEvictedRevision(unbounded, nextRecords, this.#revisions),
+      );
       nextRevision += 1;
       const revisions = new Map(this.#revisions);
       revisions.set(id, nextRevision);
@@ -1341,12 +1400,14 @@ export class ClusterReplicationLedger {
       nextResolutions,
       this.#nextConflictSeq,
       nextRevision,
+      nextRetainedFrom,
       nextRevisions,
     );
     this.#records = nextRecords;
     this.#conflicts = nextConflicts;
     this.#resolutions = nextResolutions;
     this.#revision = nextRevision;
+    this.#retainedFrom = nextRetainedFrom;
     this.#revisions = nextRevisions;
     return Object.freeze({
       resolution,
@@ -1449,6 +1510,10 @@ export class ClusterReplicationLedger {
     const finalRecords = this.#boundRecords(nextRecords);
     const finalConflicts = this.#boundConflicts(nextConflicts);
     const finalRevisions = this.#boundRevisions(finalRecords, nextRevisions);
+    const retainedFrom = Math.max(
+      this.#retainedFrom,
+      maxEvictedRevision(nextRecords, finalRecords, nextRevisions),
+    );
     if (applied > 0 || created.length > 0) {
       if (observe !== null) {
         const top = highestStamp(observe);
@@ -1462,12 +1527,14 @@ export class ClusterReplicationLedger {
         this.#resolutions,
         nextSeq,
         nextRevision,
+        retainedFrom,
         finalRevisions,
       );
       this.#records = finalRecords;
       this.#conflicts = finalConflicts;
       this.#nextConflictSeq = nextSeq;
       this.#revision = nextRevision;
+      this.#retainedFrom = retainedFrom;
       this.#revisions = finalRevisions;
     }
     return {
@@ -1525,6 +1592,20 @@ export class ClusterReplicationLedger {
           return;
         }
         cursor = rawRevision;
+      }
+      let retainedFrom = 0;
+      const rawRetainedFrom = raw['retainedFrom'];
+      if (rawRetainedFrom !== undefined) {
+        if (legacyRevisions) return;
+        if (
+          typeof rawRetainedFrom !== 'number' ||
+          !Number.isSafeInteger(rawRetainedFrom) ||
+          rawRetainedFrom < 0 ||
+          rawRetainedFrom > cursor
+        ) {
+          return;
+        }
+        retainedFrom = rawRetainedFrom;
       }
       const rawRecords = raw['records'];
       if (!Array.isArray(rawRecords) || rawRecords.length > this.#capacity) return;
@@ -1621,6 +1702,7 @@ export class ClusterReplicationLedger {
       this.#records = records;
       this.#revisions = revisions;
       this.#revision = cursor;
+      this.#retainedFrom = retainedFrom;
       this.#epoch = epoch;
       this.#conflicts = conflicts;
       this.#resolutions = resolutions;
@@ -1636,6 +1718,7 @@ export class ClusterReplicationLedger {
     resolutions: readonly ClusterReplicationResolution[],
     nextConflictSeq: number,
     revision: number,
+    retainedFrom: number,
     revisions: ReadonlyMap<string, number>,
   ): void {
     const file = this.#stateFile;
@@ -1649,6 +1732,7 @@ export class ClusterReplicationLedger {
         nodeId: this.#nodeId,
         epoch: this.#epoch,
         revision,
+        retainedFrom,
         nextConflictSeq,
         records: [...records.values()].sort(compareRecordIdentity).map((record) => ({
           target: record.target,
