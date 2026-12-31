@@ -16410,6 +16410,38 @@ document faces over committed ontology records, with an `ontology` startup block
   samples), saved views are not shared between nodes, and no new npm dependency, linking, API
   key or evaluation logic was introduced.
 
+## D-N13x corrections (cluster-wide merged overview history)
+
+- **Model.** `packages/extensions/workbench/src/overview.ts` adds
+  `parseWorkbenchOverviewHistory` (strict peer document validation, extra fields ignored,
+  malformed documents return `null`), `WorkbenchClusterPeerHistory`,
+  `WorkbenchClusterHistoryNode`, `WorkbenchClusterHistorySummary`, `WorkbenchClusterHistory`
+  and `summarizeWorkbenchClusterHistory`: per-node bounds filtering, duplicate-timestamp
+  collapsing, timestamp union with carry-forward fleet gauge sums, limit-before-deltas
+  semantics, clamped deltas, per-second rates, optional `step` bucketing with the seven bucket
+  statistics, accounting rows for local and peer nodes, and `RangeError` validation for
+  `limit`, `step`, `aggregate` and `since > until`.
+- **Collector.** `packages/node/src/http/workbench-cluster-history.ts` adds
+  `collectWorkbenchClusterHistory`, querying configured replication sync peers at
+  `GET /workbench/overview/history?limit=500` in parallel with configured headers and
+  per-peer timeouts; non-2xx, malformed, invalid, slow or unreachable peers become failed rows
+  and never block or fail the request. The server wires the local raw history and configured
+  peers, forwarding `fetch` and `now` when configured.
+- **Route and UI.** `GET /workbench/overview/history/cluster` shares the local history query
+  parser (`limit` 1..500 default 60, `since`/`until`, `step`, `aggregate`) and answers `null`
+  without a host hook. The Workbench page adds the `Scope` selector, cluster status text and
+  the `Cluster history nodes` table.
+- **Tests and verification.** `npm run verify` passes with typecheck, `lint: 568 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`, `release-gate: 11 packages checked, 0 violations, total tarball 1671382 bytes`, 2439 tests (2438 passed, 1 skipped, 0 failed) and per-file coverage of 239 source files with none below 95% and 192 at 100% in every dimension (overall 99.85% statements, 99.39% branches, 99.96% functions, 99.85% lines); `overview.ts`, `workbench-cluster-history.ts` and the Workbench gateway report 100% in all four dimensions and `server.ts` reports 99.34/98.05/100/99.34.
+- **Honest remaining.** Merging is a point-in-time fan-out over each node's retained ring (at
+  most 500 raw points per node, one HTTP round trip per peer, at most sixteen configured
+  replication peers); it does not contact directory or federated peers, does not align sample
+  clocks (carry-forward uses each node's latest point at or before a merged timestamp), does
+  not deduplicate identical timestamps from the same node beyond summing samples, does not
+  provide streaming percentile sketches, cross-node cancellation or causal snapshots, saved
+  views remain node-local and do not store the history scope, and the merged series still
+  resets node-locally on restart per node. No new npm dependency, linking, API key or
+  evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
