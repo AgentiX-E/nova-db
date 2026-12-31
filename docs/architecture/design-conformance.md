@@ -13198,6 +13198,76 @@ document faces over committed ontology records, with an `ontology` startup block
   lines 99.83 / statements 99.83 / functions 99.96 / branches 99.33 percent, lint 475 modules clean,
   layout gate 11 packages with zero deviations and docs gate OK.
 
+## D-N12y corrections (expired replication cursors and unified Prometheus scrape endpoint)
+
+- **Surface.** `packages/node/src/errors.ts` adds
+  `E_CLUSTER_REPLICATION_CURSOR_EXPIRED` (`410`, retryable `false`).
+  `packages/node/src/http/cluster-replication.ts` adds `retainedFrom` to
+  `ClusterReplicationChangesResult` and `ClusterReplicationLedgerStats`, tracks
+  the highest evicted revision in `ClusterReplicationLedger`, persists it as
+  `retainedFrom` in the schema 1 document and throws the new error from
+  `changes()`. `packages/node/src/http/cluster-replication-sync.ts` adds
+  `pullResets` to `ClusterReplicationSyncPeerStatus` and the runtime peer state,
+  persists and reloads it, and handles `410` in `#pull`.
+  `packages/node/src/http/cluster-replication-metrics.ts` emits
+  `novadb_cluster_replication_retained_from` and
+  `novadb_cluster_replication_sync_peer_pull_resets`.
+  `packages/node/src/http/metrics.ts` exports `GLOBAL_METRICS_QUERY_KEYS`,
+  `GLOBAL_METRICS_FORMATS`, `GlobalMetricsFormat`, `GlobalMetricsSources`,
+  `GlobalMetricsSnapshot`, `parseGlobalMetricsFormat`, `collectGlobalMetrics`
+  and `formatGlobalMetricsPrometheus`, and `server.ts` adds `GET /metrics`.
+- **Retention semantics.** The retained floor is the highest revision among
+  entries removed by the capacity bound, whether the bound is applied while
+  ingesting writes or merges or while adopting a loser resolution. Overwriting
+  a key never raises the floor because its old revision is superseded by a
+  newer one. A `since` below the floor is rejected with `410`
+  `E_CLUSTER_REPLICATION_CURSOR_EXPIRED` and context `{ retainedFrom, cursor,
+  epoch }`; a `since` above the current revision keeps answering `400
+  E_VALIDATION_FAILED`; the floor itself and everything above it stay valid.
+  The floor is persisted with `revision` and `epoch`, defaults to `0` for
+  legacy documents without revisions, and a stored floor that is negative,
+  fractional, non-numeric, larger than `revision` or present on a revision-less
+  document makes the whole document ignored.
+- **Synchronizer recovery.** On `410` the pull reads the problem
+  `context.cursor` and `context.epoch`, reconciles once from
+  `GET /cluster/replication/export`, re-anchors the persistent cursor and epoch
+  to the supplied hint, counts one `pullResets` increment and resumes
+  incremental pages from that cursor. A second `410` in the same pull fails
+  with `HTTP 410`; a missing, non-JSON or malformed hint fails with `remote
+  cluster replication expired cursor response is missing a resumable cursor`
+  after reconciliation; a failed export returns its own error. Failed
+  recoveries never advance the cursor or the counter, and `pullResets`
+  persists with the rest of the peer state.
+- **Unified scrape endpoint.** `GET /metrics` needs no configuration option,
+  accepts only the `format` query key, defaults to the Prometheus text
+  exposition format (version `0.0.4`) and accepts `format=json`; other values
+  answer `400 E_VALIDATION_FAILED` `query format must be "prometheus" or
+  "json"`. The document composes replication (when `clusterReplication` is
+  configured, including sync and directory), storage events (always) and run
+  progress (when `runProgress` is configured) in that fixed order, separated by
+  single newlines with one trailing newline. Unconfigured sections contribute
+  no lines and appear as `null` in the JSON snapshot. The endpoint is read-only
+  and never contacts peers.
+- **Tests.** `cluster-replication-changes.test.ts` adds 3 tests (retained floor
+  retirement on eviction and loser adoption; persistence and damaged floor
+  documents; HTTP `410`). `cluster-replication-sync-changes.test.ts` adds 3
+  tests (scripted recovery and persisted resets; hint, repeat and export
+  failure modes; two-node eviction reconciliation).
+  `packages/node/test/metrics.test.ts` adds 3 tests (format parser, section
+  composition, HTTP route). `npm run verify` exits 0 with 2177 tests (2176
+  pass, 1 `psql` skip, 0 fail), 206/206 files at or above 95 percent on all four
+  dimensions (159 at 100 percent), total lines 99.84, statements 99.84,
+  functions 99.96, branches 99.36, `lint: 494 modules clean` and `layout-gate:
+  11 documented packages checked, 0 known deviations`.
+- **Honest remaining.** The change feed is still derived from the living
+  register rather than an append-only log, so the retained floor can advance
+  under write pressure and lagging peers must reconcile with a full export; the
+  unified `/metrics` document covers replication, storage events and run
+  progress but not query latency histograms, byte counters, extension approvals
+  or the monitor extension, and it has no exemplars or authentication beyond
+  the existing request handling. Directory refresh still has no jitter or
+  backoff on repeated seed failures.
+
 ## D-N12x corrections (replication metrics export, single-flight directory refresh and background peer discovery)
 
 - **Surface.** `packages/node/src/http/cluster-replication.ts` exports
