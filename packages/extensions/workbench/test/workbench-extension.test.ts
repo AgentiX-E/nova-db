@@ -65,7 +65,7 @@ test('Workbench extension manifest matches the documented delivery unit', () => 
   assert.equal(manifest.dependencies?.['@agentix-e/db-node'], '3.3.0');
   assert.equal(manifest.dependencies?.['@agentix-e/novadb-specs'], 'workspace:*');
   for (const chart of ['core', 'openui', 'spec']) {
-    assert.equal(manifest.dependencies?.[`@agentix-e/nl2charts-${chart}`], '1.1.0');
+    assert.equal(manifest.dependencies?.[`@agentix-e/nl2charts-${chart}`], '1.1.1');
   }
   assert.equal('@agentix-e/novadb-node' in (manifest.dependencies ?? {}), false);
   assert.equal('@agentix-e/novadb-extension-ai' in (manifest.dependencies ?? {}), false);
