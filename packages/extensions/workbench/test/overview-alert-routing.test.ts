@@ -6,6 +6,7 @@ import {
   MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVER_NAME_LENGTH,
   MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVERS,
   MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS,
+  MAX_WORKBENCH_OVERVIEW_ALERT_ROUTE_DEPTH,
   MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES,
   buildWorkbenchOverviewAlertRepeatNotification,
   isWorkbenchOverviewAlertInhibited,
@@ -35,13 +36,14 @@ const WARNING = workbenchOverviewAlertLabels({
 });
 
 function route(
-  receiver: string,
+  receiver: string | null,
   ruleId: string | null,
   severity: 'warning' | 'critical' | null,
   matchers: readonly WorkbenchOverviewAlertMatcher[] = [],
   continues = false,
+  children: readonly WorkbenchOverviewAlertRoute[] = [],
 ): WorkbenchOverviewAlertRoute {
-  return { receiver, ruleId, severity, matchers, continue: continues };
+  return { receiver, ruleId, severity, matchers, continue: continues, children };
 }
 
 function labels(
@@ -68,6 +70,7 @@ test('routing limits and receiver names stay within the documented bounds', () =
   assert.equal(DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER, 'default');
   assert.equal(MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVERS, 16);
   assert.equal(MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES, 64);
+  assert.equal(MAX_WORKBENCH_OVERVIEW_ALERT_ROUTE_DEPTH, 4);
   assert.equal(MAX_WORKBENCH_OVERVIEW_ALERT_INHIBITIONS, 32);
   assert.equal(MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVER_NAME_LENGTH, 32);
   assert.equal(MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS, 604_800_000);
@@ -399,4 +402,92 @@ test('buildWorkbenchOverviewAlertRepeatNotification freezes a firing payload for
     at: 1234,
     firing: true,
   });
+});
+
+test('selectWorkbenchOverviewAlertReceivers evaluates nested routes before the parent receiver', () => {
+  const nested = route('default', null, 'critical', [], false, [
+    route('ops', 'errors', null),
+    route('pager', null, null, [{ label: 'metric', operator: '=', value: 'queries.errors' }]),
+  ]);
+  // The first child matches and stops the sibling walk.
+  assert.deepEqual(
+    selectWorkbenchOverviewAlertReceivers(NAMES, [nested], CRITICAL),
+    ['ops'],
+  );
+  // A child later in the list wins when earlier children do not match.
+  const latency = labels('latency', 'queries.total', 'gte', 'critical');
+  assert.deepEqual(
+    selectWorkbenchOverviewAlertReceivers(NAMES, [nested], latency),
+    ['default'],
+  );
+  const pagerChild = route('default', null, 'critical', [], false, [
+    route('ops', 'errors', null),
+    route('pager', null, null, [{ label: 'metric', operator: '=', value: 'queries.total' }]),
+  ]);
+  assert.deepEqual(
+    selectWorkbenchOverviewAlertReceivers(NAMES, [pagerChild], latency),
+    ['pager'],
+  );
+});
+
+test('selectWorkbenchOverviewAlertReceivers inherits parent constraints and supports grouping nodes', () => {
+  const tree = [
+    route('default', null, 'critical', [], false, [
+      route('ops', null, null, [{ label: 'metric', operator: '=~', value: 'queries\\..*' }]),
+    ]),
+  ];
+  // A warning alert never enters the critical parent even if the child matcher alone would hold.
+  assert.deepEqual(selectWorkbenchOverviewAlertReceivers(NAMES, tree, WARNING), ['default']);
+  assert.deepEqual(
+    selectWorkbenchOverviewAlertReceivers(NAMES, tree, CRITICAL),
+    ['ops'],
+  );
+
+  const grouping = route(null, null, 'critical', [], false, [
+    route('ops', 'errors', null),
+  ]);
+  assert.deepEqual(selectWorkbenchOverviewAlertReceivers(NAMES, [grouping], CRITICAL), ['ops']);
+  assert.deepEqual(
+    selectWorkbenchOverviewAlertReceivers(NAMES, [grouping], labels('latency')),
+    ['default'],
+  );
+  // A grouping node without a matching child and without a receiver falls through to default.
+  assert.deepEqual(
+    selectWorkbenchOverviewAlertReceivers(['ops'], [grouping], labels('latency')),
+    [],
+  );
+});
+
+test('selectWorkbenchOverviewAlertReceivers applies continue to nested siblings and deep trees', () => {
+  const deep = route('default', null, 'critical', [], true, [
+    route('ops', null, null, [{ label: 'metric', operator: '=', value: 'queries.errors' }]),
+  ]);
+  const sibling = route('pager', null, 'critical');
+  assert.deepEqual(
+    selectWorkbenchOverviewAlertReceivers(NAMES, [deep, sibling], CRITICAL),
+    ['ops', 'pager'],
+  );
+
+  const childContinue = route('default', null, 'critical', [], false, [
+    route('ops', null, null, [{ label: 'metric', operator: '=', value: 'queries.errors' }], true),
+    route('pager', null, null, [{ label: 'metric', operator: '=', value: 'queries.errors' }]),
+  ]);
+  assert.deepEqual(
+    selectWorkbenchOverviewAlertReceivers(NAMES, [childContinue], CRITICAL),
+    ['ops', 'pager'],
+  );
+
+  const deepLevel = route('default', null, null, [{ label: 'severity', operator: '=', value: 'critical' }], false, [
+    route(null, 'errors', null, [], false, [
+      route('pager', null, null, [{ label: 'metric', operator: '=', value: 'queries.errors' }]),
+    ]),
+  ]);
+  assert.deepEqual(
+    selectWorkbenchOverviewAlertReceivers(NAMES, [deepLevel], CRITICAL),
+    ['pager'],
+  );
+  assert.deepEqual(
+    selectWorkbenchOverviewAlertReceivers(NAMES, [deepLevel], labels('latency', 'queries.total', 'gte', 'critical')),
+    ['default'],
+  );
 });

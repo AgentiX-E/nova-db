@@ -1163,3 +1163,82 @@ test('workbench overview alert label-matcher inhibitions suppress warnings shari
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('workbench overview alert nested routes dispatch children before parent fallback', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-alert-nested-http-'));
+  const defaultHook = await startWebhook(() => ({ status: 200, body: 'default' }));
+  const opsHook = await startWebhook(() => ({ status: 200, body: 'ops' }));
+  const pagerHook = await startWebhook(() => ({ status: 200, body: 'pager' }));
+  const server = await startServer(dir, {
+    overviewAlertNotify: {
+      receivers: [
+        { name: 'default', url: defaultHook.url, maxAttempts: 1, baseDelayMs: 20, timeoutMs: 800 },
+        { name: 'ops', url: opsHook.url, maxAttempts: 1, baseDelayMs: 20, timeoutMs: 800 },
+        { name: 'pager', url: pagerHook.url, maxAttempts: 1, baseDelayMs: 20, timeoutMs: 800 },
+      ],
+      routes: [
+        {
+          severity: 'critical',
+          receiver: 'default',
+          children: [
+            { receiver: 'ops', ruleId: 'crit-errors' },
+            {
+              receiver: 'pager',
+              matchers: [{ label: 'metric', operator: '=', value: 'requests.total' }],
+            },
+          ],
+        },
+        {
+          severity: 'warning',
+          children: [{ receiver: 'ops', ruleId: 'warn-errors' }],
+        },
+      ],
+    },
+  });
+  try {
+    const put = await jsonRequest(server.base, 'PUT', '/workbench/overview/alerts', {
+      rules: [
+        { id: 'crit-errors', metric: 'queries.errors', comparator: 'gte', threshold: 0, severity: 'critical' },
+        { id: 'crit-requests', metric: 'requests.total', comparator: 'gte', threshold: 0, severity: 'critical' },
+        { id: 'warn-errors', metric: 'queries.errors', comparator: 'gte', threshold: 0, severity: 'warning' },
+        { id: 'warn-other', metric: 'requests.total', comparator: 'gte', threshold: 0, severity: 'warning' },
+      ],
+    });
+    assert.equal(put.status, 200);
+    const evaluation = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts');
+    assert.equal((evaluation.body.results as { firing: number }).firing, 4);
+
+    const outbox = await waitFor('nested route deliveries settled', async () => {
+      const response = await jsonRequest(server.base, 'GET', '/workbench/overview/alerts/outbox');
+      const body = response.body.results as OutboxBody;
+      return body.counts.delivered === 4 ? body : null;
+    });
+    const deliveredByRule = new Map(
+      outbox.entries.map((entry) => [entry.ruleId, entry.receiver]),
+    );
+    assert.deepEqual(
+      [...deliveredByRule.entries()],
+      [
+        ['crit-errors', 'ops'],
+        ['crit-requests', 'pager'],
+        ['warn-errors', 'ops'],
+        ['warn-other', 'default'],
+      ],
+    );
+    assert.equal(opsHook.requests.length, 2);
+    assert.equal(pagerHook.requests.length, 1);
+    assert.equal(defaultHook.requests.length, 1);
+    assert.deepEqual(
+      opsHook.requests.map((request) => JSON.parse(request.body).ruleId).sort(),
+      ['crit-errors', 'warn-errors'],
+    );
+    assert.equal(JSON.parse(pagerHook.requests[0]!.body).ruleId, 'crit-requests');
+    assert.equal(JSON.parse(defaultHook.requests[0]!.body).ruleId, 'warn-other');
+  } finally {
+    await server.server.close();
+    await defaultHook.close();
+    await pagerHook.close();
+    await opsHook.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

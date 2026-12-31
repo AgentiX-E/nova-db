@@ -37,6 +37,7 @@ import {
   MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVER_NAME_LENGTH,
   MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVERS,
   MAX_WORKBENCH_OVERVIEW_ALERT_REPEAT_INTERVAL_MS,
+  MAX_WORKBENCH_OVERVIEW_ALERT_ROUTE_DEPTH,
   MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES,
   WORKBENCH_OVERVIEW_ALERT_INHIBITION_EQUAL_LABELS,
   WORKBENCH_OVERVIEW_ALERT_NOTIFICATION_EVENTS,
@@ -180,6 +181,7 @@ const ROUTE_KEYS: ReadonlySet<string> = new Set([
   'severity',
   'matchers',
   'continue',
+  'children',
 ]);
 const INHIBITION_KEYS: ReadonlySet<string> = new Set([
   'sourceRuleId',
@@ -225,13 +227,18 @@ export interface WorkbenchOverviewAlertReceiverOptions {
   readonly repeatIntervalMs?: number;
 }
 
-/** Route entry accepted in the grouped configuration. */
+/**
+ * Route entry accepted in the grouped configuration. `receiver` may be omitted
+ * only when `children` is non-empty, making the route a grouping node that
+ * dispatches exclusively to its children.
+ */
 export interface WorkbenchOverviewAlertRouteOptions {
-  readonly receiver: string;
+  readonly receiver?: string | null;
   readonly ruleId?: string | null;
   readonly severity?: WorkbenchOverviewAlertSeverity | null;
   readonly matchers?: readonly WorkbenchOverviewAlertMatcher[];
   readonly continue?: boolean;
+  readonly children?: readonly WorkbenchOverviewAlertRouteOptions[];
 }
 
 /**
@@ -456,27 +463,47 @@ function parseNotifyMatchers(
   return Object.freeze(matchers);
 }
 
+function routeIdentity(route: WorkbenchOverviewAlertRoute): string {
+  const matcherKey = route.matchers
+    .map((matcher) => `${matcher.label}${matcher.operator}${matcher.value}`)
+    .join('&&');
+  const childKey = route.children.map(routeIdentity).join(',');
+  return `${route.receiver ?? ''}\u0000${route.ruleId ?? ''}\u0000${route.severity ?? ''}\u0000${matcherKey}\u0000${route.continue ? '1' : '0'}\u0000[${childKey}]`;
+}
+
 function parseRoute(
   value: unknown,
-  index: number,
+  path: string,
   receiverNames: ReadonlySet<string>,
+  depth: number,
+  budget: { count: number },
 ): WorkbenchOverviewAlertRoute {
-  const base = `overviewAlertNotify.routes[${index}]`;
   if (!isPlainObject(value)) {
-    throw new ConfigError(base, 'must be an object');
+    throw new ConfigError(path, 'must be an object');
   }
   for (const key of Object.keys(value)) {
     if (!ROUTE_KEYS.has(key)) {
-      throw new ConfigError(base, `option ${key} is not supported`);
+      throw new ConfigError(path, `option ${key} is not supported`);
     }
   }
-  const receiver = value['receiver'];
-  if (typeof receiver !== 'string' || !receiverNames.has(receiver)) {
-    throw new ConfigError(`${base}.receiver`, 'must reference a configured receiver');
+  budget.count += 1;
+  if (budget.count > MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES) {
+    throw new ConfigError(
+      path,
+      `routes must not exceed ${MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES} nodes in total`,
+    );
+  }
+  const receiverRaw = value['receiver'];
+  let receiver: string | null = null;
+  if (receiverRaw !== undefined && receiverRaw !== null) {
+    if (typeof receiverRaw !== 'string' || !receiverNames.has(receiverRaw)) {
+      throw new ConfigError(`${path}.receiver`, 'must reference a configured receiver');
+    }
+    receiver = receiverRaw;
   }
   const ruleIdRaw = value['ruleId'] === undefined ? null : value['ruleId'];
   if (ruleIdRaw !== null && !isWorkbenchOverviewAlertId(ruleIdRaw)) {
-    throw new ConfigError(`${base}.ruleId`, 'must be null or a valid alert rule identifier');
+    throw new ConfigError(`${path}.ruleId`, 'must be null or a valid alert rule identifier');
   }
   const severityRaw = value['severity'] === undefined ? null : value['severity'];
   if (
@@ -484,17 +511,47 @@ function parseRoute(
     !(WORKBENCH_OVERVIEW_ALERT_SEVERITIES as readonly unknown[]).includes(severityRaw)
   ) {
     throw new ConfigError(
-      `${base}.severity`,
+      `${path}.severity`,
       `must be one of ${WORKBENCH_OVERVIEW_ALERT_SEVERITIES.join(', ')}`,
     );
   }
-  const matchers = parseNotifyMatchers(value['matchers'], `${base}.matchers`);
+  const matchers = parseNotifyMatchers(value['matchers'], `${path}.matchers`);
   const continueRaw = value['continue'];
   if (continueRaw !== undefined && typeof continueRaw !== 'boolean') {
-    throw new ConfigError(`${base}.continue`, 'must be a boolean');
+    throw new ConfigError(`${path}.continue`, 'must be a boolean');
   }
   if (ruleIdRaw === null && severityRaw === null && matchers.length === 0) {
-    throw new ConfigError(base, 'must constrain ruleId, severity or matchers');
+    throw new ConfigError(path, 'must constrain ruleId, severity or matchers');
+  }
+  const rawChildren = value['children'];
+  const children: WorkbenchOverviewAlertRoute[] = [];
+  if (rawChildren !== undefined) {
+    if (!Array.isArray(rawChildren)) {
+      throw new ConfigError(`${path}.children`, 'must be an array of routes');
+    }
+    if (rawChildren.length > 0 && depth + 1 > MAX_WORKBENCH_OVERVIEW_ALERT_ROUTE_DEPTH) {
+      throw new ConfigError(
+        `${path}.children`,
+        `must not nest deeper than ${MAX_WORKBENCH_OVERVIEW_ALERT_ROUTE_DEPTH} levels`,
+      );
+    }
+    const seenChildren = new Set<string>();
+    for (let index = 0; index < rawChildren.length; index += 1) {
+      const childPath = `${path}.children[${index}]`;
+      const child = parseRoute(rawChildren[index], childPath, receiverNames, depth + 1, budget);
+      const key = routeIdentity(child);
+      if (seenChildren.has(key)) {
+        throw new ConfigError(childPath, 'duplicates an earlier route');
+      }
+      seenChildren.add(key);
+      children.push(child);
+    }
+  }
+  if (receiver === null && children.length === 0) {
+    throw new ConfigError(
+      `${path}.receiver`,
+      'must reference a configured receiver or define child routes',
+    );
   }
   return Object.freeze({
     receiver,
@@ -502,6 +559,7 @@ function parseRoute(
     severity: severityRaw as WorkbenchOverviewAlertSeverity | null,
     matchers,
     continue: continueRaw === true,
+    children: Object.freeze(children),
   });
 }
 
@@ -637,12 +695,16 @@ function parseGroupedNotifyOptions(
   }
   const routes: WorkbenchOverviewAlertRoute[] = [];
   const seenRoutes = new Set<string>();
+  const budget = { count: 0 };
   for (let index = 0; index < rawRoutes.length; index += 1) {
-    const route = parseRoute(rawRoutes[index], index, receiverNames);
-    const matcherKey = route.matchers
-      .map((matcher) => `${matcher.label}${matcher.operator}${matcher.value}`)
-      .join('&&');
-    const key = `${route.receiver}\u0000${route.ruleId ?? ''}\u0000${route.severity ?? ''}\u0000${matcherKey}\u0000${route.continue ? '1' : '0'}`;
+    const route = parseRoute(
+      rawRoutes[index],
+      `overviewAlertNotify.routes[${index}]`,
+      receiverNames,
+      1,
+      budget,
+    );
+    const key = routeIdentity(route);
     if (seenRoutes.has(key)) {
       throw new ConfigError(`overviewAlertNotify.routes[${index}]`, 'duplicates an earlier route');
     }

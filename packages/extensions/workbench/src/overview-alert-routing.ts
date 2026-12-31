@@ -3,12 +3,11 @@
  * payloads.
  *
  * Everything in this module is pure: receiver names are validated against a
- * bounded slug shape, routes turn a rule, severity and label matchers into the
- * receiver names that should be notified using Alertmanager-style first-match
- * evaluation with explicit `continue`, inhibitions suppress firing events
- * while a matching firing source rule is active, and sustained firing rules can
- * build repeat payloads. Configuration parsing, delivery and persistence live
- * in the node package.
+ * bounded slug shape, routes form an Alertmanager-style tree whose nodes match
+ * a rule, severity and label matchers and nest child routes, inhibitions
+ * suppress firing events while a matching firing source rule is active, and
+ * sustained firing rules can build repeat payloads. Configuration parsing,
+ * delivery and persistence live in the node package.
  */
 import {
   matchesWorkbenchOverviewAlertMatchers,
@@ -33,6 +32,9 @@ export const MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES = 64;
 /** Maximum number of inhibition pairs one node may configure. */
 export const MAX_WORKBENCH_OVERVIEW_ALERT_INHIBITIONS = 32;
 
+/** Maximum nesting depth of the route tree (top-level routes are depth 1). */
+export const MAX_WORKBENCH_OVERVIEW_ALERT_ROUTE_DEPTH = 4;
+
 /** Maximum length of a receiver name. */
 export const MAX_WORKBENCH_OVERVIEW_ALERT_RECEIVER_NAME_LENGTH = 32;
 
@@ -44,9 +46,14 @@ export const DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER = 'default';
 
 const RECEIVER_NAME_PATTERN = /^[a-z][a-z0-9_-]*$/;
 
-/** One route mapping a rule, severity and/or label matchers to a receiver name. */
+/** One route node mapping a rule, severity and/or label matchers to a receiver. */
 export interface WorkbenchOverviewAlertRoute {
-  readonly receiver: string;
+  /**
+   * Receiver notified when this node matches and none of its children
+   * selected a receiver, or `null` for a grouping node that only dispatches
+   * to its children.
+   */
+  readonly receiver: string | null;
   /** Rule the route matches, or `null` for every rule. */
   readonly ruleId: string | null;
   /** Severity the route matches, or `null` for every severity. */
@@ -54,10 +61,13 @@ export interface WorkbenchOverviewAlertRoute {
   /** Label matchers that must all match, or an empty list for no constraint. */
   readonly matchers: readonly WorkbenchOverviewAlertMatcher[];
   /**
-   * Whether evaluation continues with later routes after this route matched.
-   * The first matching route stops evaluation unless `continue` is `true`.
+   * Whether evaluation continues with later sibling routes after this route
+   * (or one of its children) selected receivers. The first matching sibling
+   * stops evaluation unless `continue` is `true`.
    */
   readonly continue: boolean;
+  /** Child routes evaluated before this node's own receiver is used. */
+  readonly children: readonly WorkbenchOverviewAlertRoute[];
 }
 
 /** Labels whose values must agree between an inhibiting source and its target. */
@@ -102,18 +112,52 @@ export function isWorkbenchOverviewAlertReceiverName(value: unknown): value is s
   );
 }
 
+function routeMatches(
+  route: WorkbenchOverviewAlertRoute,
+  labels: WorkbenchOverviewAlertLabels,
+): boolean {
+  if (route.ruleId !== null && route.ruleId !== labels.alertname) return false;
+  if (route.severity !== null && route.severity !== labels.severity) return false;
+  return matchesWorkbenchOverviewAlertMatchers(route.matchers, labels);
+}
+
+function selectFromRoutes(
+  routes: readonly WorkbenchOverviewAlertRoute[],
+  receiverNames: readonly string[],
+  labels: WorkbenchOverviewAlertLabels,
+  selected: string[],
+): boolean {
+  let anyMatched = false;
+  for (const route of routes) {
+    if (!routeMatches(route, labels)) continue;
+    const childMatched = selectFromRoutes(route.children, receiverNames, labels, selected);
+    let matched = childMatched;
+    if (!childMatched && route.receiver !== null && receiverNames.includes(route.receiver)) {
+      if (!selected.includes(route.receiver)) selected.push(route.receiver);
+      matched = true;
+    }
+    if (!matched) continue;
+    anyMatched = true;
+    if (!route.continue) break;
+  }
+  return anyMatched;
+}
+
 /**
  * Receiver names that should be notified for one alert label set.
  *
- * Without routes every configured receiver is notified. With routes, routes
- * are evaluated in order and a route matches when its `ruleId` (compared with
- * `alertname`), its `severity` and every label matcher all hold. The first
- * matching route selects its receiver and stops evaluation unless it sets
- * `continue`; continued routes accumulate receivers in order and skip
- * duplicates. A route naming a receiver that is not configured is ignored and
- * evaluation keeps going. When nothing matches (or every match was ignored)
- * the `default` receiver is used, and an unmatched event without a `default`
- * receiver yields no receivers.
+ * Without routes every configured receiver is notified. With routes, the
+ * top-level routes form an Alertmanager-style tree: a sibling list is walked
+ * in order, a node only applies when its `ruleId` (compared with `alertname`),
+ * its `severity` and every label matcher all hold, and matching nodes first
+ * evaluate their children (which therefore inherit the parent's constraints).
+ * When none of a node's children selected a receiver, the node's own receiver
+ * is used if it names a configured receiver; a node naming an unconfigured
+ * receiver selects nothing and evaluation keeps going. The first matching
+ * sibling that selected receivers stops the walk unless it sets `continue`, in
+ * which case later siblings accumulate receivers in order without duplicates.
+ * When nothing matches (or every match was ignored) the `default` receiver is
+ * used, and an unmatched event without a `default` receiver yields no receivers.
  */
 export function selectWorkbenchOverviewAlertReceivers(
   receiverNames: readonly string[],
@@ -122,14 +166,7 @@ export function selectWorkbenchOverviewAlertReceivers(
 ): readonly string[] {
   if (routes.length === 0) return Object.freeze([...receiverNames]);
   const selected: string[] = [];
-  for (const route of routes) {
-    if (route.ruleId !== null && route.ruleId !== labels.alertname) continue;
-    if (route.severity !== null && route.severity !== labels.severity) continue;
-    if (!matchesWorkbenchOverviewAlertMatchers(route.matchers, labels)) continue;
-    if (!receiverNames.includes(route.receiver)) continue;
-    if (!selected.includes(route.receiver)) selected.push(route.receiver);
-    if (!route.continue) break;
-  }
+  selectFromRoutes(routes, receiverNames, labels, selected);
   if (selected.length > 0) return Object.freeze(selected);
   return Object.freeze(
     receiverNames.includes(DEFAULT_WORKBENCH_OVERVIEW_ALERT_RECEIVER)

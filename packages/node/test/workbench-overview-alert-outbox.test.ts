@@ -783,14 +783,15 @@ test('parseWorkbenchOverviewAlertNotifyOptions validates receivers, routes and i
     },
   ]);
   assert.deepEqual(parsed.routes, [
-    { receiver: 'ops', ruleId: 'errors', severity: null, matchers: [], continue: false },
-    { receiver: 'default', ruleId: null, severity: 'critical', matchers: [], continue: false },
+    { receiver: 'ops', ruleId: 'errors', severity: null, matchers: [], continue: false, children: [] },
+    { receiver: 'default', ruleId: null, severity: 'critical', matchers: [], continue: false, children: [] },
     {
       receiver: 'ops',
       ruleId: null,
       severity: null,
       matchers: [{ label: 'metric', operator: '=~', value: 'queries\\.errors' }],
       continue: true,
+      children: [],
     },
   ]);
   assert.deepEqual(parsed.inhibitions, [
@@ -806,6 +807,68 @@ test('parseWorkbenchOverviewAlertNotifyOptions validates receivers, routes and i
   assert.equal(Object.isFrozen(parsed.routes[0]), true);
   assert.equal(Object.isFrozen(parsed.inhibitions), true);
   assert.equal(Object.isFrozen(parsed.inhibitions[0]), true);
+
+  const nested = parseWorkbenchOverviewAlertNotifyOptions({
+    receivers: [
+      { name: 'default', url: 'http://127.0.0.1:9/hook' },
+      { name: 'ops', url: 'http://127.0.0.1:9/hook' },
+      { name: 'pager', url: 'http://127.0.0.1:9/hook' },
+    ],
+    routes: [
+      {
+        severity: 'critical',
+        receiver: 'default',
+        children: [
+          { receiver: 'ops', ruleId: 'errors' },
+          { receiver: 'pager', matchers: [{ label: 'metric', operator: '=', value: 'queries.total' }] },
+        ],
+      },
+      {
+        severity: 'warning',
+        receiver: null,
+        children: [{ receiver: 'ops', ruleId: 'warn-errors' }],
+      },
+    ],
+  });
+  assert.deepEqual(nested.routes, [
+    {
+      receiver: 'default',
+      ruleId: null,
+      severity: 'critical',
+      matchers: [],
+      continue: false,
+      children: [
+        { receiver: 'ops', ruleId: 'errors', severity: null, matchers: [], continue: false, children: [] },
+        {
+          receiver: 'pager',
+          ruleId: null,
+          severity: null,
+          matchers: [{ label: 'metric', operator: '=', value: 'queries.total' }],
+          continue: false,
+          children: [],
+        },
+      ],
+    },
+    {
+      receiver: null,
+      ruleId: null,
+      severity: 'warning',
+      matchers: [],
+      continue: false,
+      children: [
+        {
+          receiver: 'ops',
+          ruleId: 'warn-errors',
+          severity: null,
+          matchers: [],
+          continue: false,
+          children: [],
+        },
+      ],
+    },
+  ]);
+  assert.equal(Object.isFrozen(nested.routes[0]!.children), true);
+  assert.equal(Object.isFrozen(nested.routes[0]!.children[0]), true);
 
   const minimal = parseWorkbenchOverviewAlertNotifyOptions({
     receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
@@ -1142,12 +1205,121 @@ test('parseWorkbenchOverviewAlertNotifyOptions validates receivers, routes and i
     [
       {
         receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
-        inhibitions: [
-          { sourceMatchers: [{ label: 'severity', operator: '=', value: 'critical' }] },
-          { sourceMatchers: [{ label: 'severity', operator: '=', value: 'critical' }] },
+        routes: [{ ruleId: 'errors' }],
+      },
+      'overviewAlertNotify.routes[0].receiver',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        routes: [{ ruleId: 'errors', children: [] }],
+      },
+      'overviewAlertNotify.routes[0].receiver',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        routes: [{ severity: 'critical', receiver: 'default', children: 'nope' }],
+      },
+      'overviewAlertNotify.routes[0].children',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        routes: [{ severity: 'critical', receiver: 'default', children: [null] }],
+      },
+      'overviewAlertNotify.routes[0].children[0]',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        routes: [
+          {
+            severity: 'critical',
+            receiver: 'default',
+            children: [{ receiver: 'ghost', ruleId: 'errors' }],
+          },
         ],
       },
-      'overviewAlertNotify.inhibitions[1]',
+      'overviewAlertNotify.routes[0].children[0].receiver',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        routes: [
+          {
+            severity: 'critical',
+            receiver: 'default',
+            children: [
+              { receiver: 'default', ruleId: 'errors' },
+              { receiver: 'default', ruleId: 'errors' },
+            ],
+          },
+        ],
+      },
+      'overviewAlertNotify.routes[0].children[1]',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        routes: [
+          {
+            severity: 'critical',
+            receiver: 'default',
+            children: [
+              { receiver: 'default', ruleId: 'errors', extra: true },
+            ],
+          },
+        ],
+      },
+      'overviewAlertNotify.routes[0].children[0]',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        routes: [
+          {
+            severity: 'critical',
+            receiver: 'default',
+            children: Array.from({ length: MAX_WORKBENCH_OVERVIEW_ALERT_ROUTES }, (_, index) => ({
+              receiver: 'default',
+              ruleId: `r${index}`,
+            })),
+          },
+        ],
+      },
+      'overviewAlertNotify.routes[0].children[63]',
+    ],
+    [
+      {
+        receivers: [{ name: 'default', url: 'http://127.0.0.1:9/hook' }],
+        routes: [
+          {
+            severity: 'critical',
+            receiver: 'default',
+            children: [
+              {
+                severity: 'critical',
+                receiver: 'default',
+                children: [
+                  {
+                    severity: 'critical',
+                    receiver: 'default',
+                    children: [
+                      {
+                        severity: 'critical',
+                        receiver: 'default',
+                        children: [{ receiver: 'default', ruleId: 'errors' }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      'overviewAlertNotify.routes[0].children[0].children[0].children[0].children',
     ],
   ];
   for (const [value, path] of rejected) {
