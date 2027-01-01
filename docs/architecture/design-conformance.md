@@ -17621,6 +17621,65 @@ document faces over committed ontology records, with an `ontology` startup block
   remain pending, and npm publication stays paused by request. No new npm dependency, linking,
   API key or evaluation logic was introduced.
 
+## D-N14u corrections (download approval notification runtime signing-secret rotation)
+
+- **Model.** `packages/extensions/workbench/src/download-approval-notifications.ts` exports
+  `MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS` (60000),
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS` (604800000),
+  `DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS` (86400000),
+  `WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_PREFIX` (`dlsec_`) and
+  `parseWorkbenchDownloadApprovalNotificationSecretRotationWindowMs`, which yields the default
+  window when absent and rejects anything but a safe integer inside the bounds with 422
+  `E_VIEW_BAD_INPUT`.
+- **Store.** `packages/node/src/http/workbench-download-approval-notify-rotations.ts` adds
+  `WorkbenchDownloadApprovalNotifySecretRotationStore` backed by one atomically replaced
+  `0600` schema 1 document (`target`, `configuredSecret`, `secret`, `previousSecret`,
+  `previousSecretExpiresAt`) bounded by `MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGETS`, kept
+  sorted by target, with at most one entry per target. Reading or writing collapses previous
+  secrets whose expiry fell at or before the passed instant and rewrites the document, malformed
+  documents load as empty and are replaced by the next write, and a failed write leaves the
+  in-memory table intact. The module also exports the pure
+  `applyWorkbenchDownloadApprovalNotifySecretRotations` overlay, which applies a rotation only
+  to the configured target still carrying the configured secret it replaced.
+- **Outbox.** `WorkbenchDownloadApprovalOutbox` keeps its target table in a replaceable field
+  and exposes `updateTargets(targets)`; enqueue fan-out, delivery signing and inbound receipt
+  verification consult the current table, and removing a target turns its pending entries into
+  dead letters on their next attempt. The persisted outbox schema and delivered body are
+  unchanged.
+- **Server and gateway.** `packages/node/src/http/server.ts` loads the persisted rotations at
+  startup, overlays them on the configured targets before constructing the outbox and exposes
+  `POST /workbench/download-approvals/notifications/rotate-secret?target=<id>`, guarded by the
+  approver roles and classified as `novadb.table:write`. The route validates the closed body
+  (`windowMs` only), the target identifier and the target configuration, generates a
+  `dlsec_<48 hex>` secret, records the rotation with the replaced secret (the current rotated
+  secret when one is already active), refreshes the outbox target table and returns
+  `{ target, secret, expiresAt }` with the new secret exactly once.
+- **Verification.** Model tests cover the rotation window constants, default, exact bounds and
+  every rejected value; node tests cover validation of each rotation field, sorting,
+  replacement, the entry bound, pruning at the exact expiry, persistence, malformed documents,
+  failed writes and every overlay matching rule; outbox tests with a real HTTP receiver and
+  virtual clock assert a runtime-updated target signs the next delivery with the new secret and
+  co-signs the replaced one, accepts receipts with either secret, lists the replaced target
+  inventory, fans out to the new table and retires pending entries of a removed target as dead
+  letters; the real HTTP flow rotates with an explicit and then the default window, covers the
+  forbidden, missing, malformed, unknown, unsigned and invalid-body and window errors, verifies
+  signatures and a receipt across two rotations, asserts the persisted rotation document and
+  confirms the rotation survives a restart. `npm run verify` stays green.
+- **Honest remaining.** Notification signing-secret rotation now works at runtime and persists
+  across restarts, but there is still no rotation endpoint that accepts an operator-supplied
+  secret (the generated secret is only returned once), no rotation audit trail, no Slack or
+  PagerDuty payload formats, no SMTP email transport, no cross-node outbox, receipt or
+  approval-store replication and no push updates; alert receivers still lack bearer token and
+  SMTP password rotation, cross-node receiver and silence synchronization, alert history
+  aggregation and scheduler leader election, per-attempt delivery audit events, HTML emails,
+  acknowledgement timeout escalation and multi-sink fan-out with receiver ACKs; cluster history
+  remains read-only and exports carry raw samples without sketch summaries; sketch summaries are
+  not persisted; saved views remain node-local without cross-node synchronization, tenant
+  isolation, export or read auditing; extension-level external call approvals, the fixed
+  DeepSeek competitor comparison, E statistical enhancements and the final release-gate rerun
+  remain pending, and npm publication stays paused by request. No new npm dependency, linking,
+  API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
