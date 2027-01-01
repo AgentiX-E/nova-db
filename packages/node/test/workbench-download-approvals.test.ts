@@ -3039,6 +3039,214 @@ test('real HTTP flow: approval notifications fan out to subscribed targets', asy
 });
 
 
+test('real HTTP flow: cancels a pending delivery, replays dead deliveries per target and purges terminal entries', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-notify-admin-'));
+  const notify: WorkbenchDownloadApprovalNotifyOptions = {
+    url: 'http://127.0.0.1:1/pending-hook',
+    maxAttempts: 5,
+    baseDelayMs: 60_000,
+    timeoutMs: 2_000,
+    targets: [
+      { id: 'pending-target' },
+      {
+        id: 'dead-target',
+        url: 'http://127.0.0.1:1/dead-hook',
+        maxAttempts: 1,
+        baseDelayMs: 10,
+      },
+    ],
+  };
+  const server = createNovaServer(configFor(dir), {
+    workbenchDownloadApproval: {
+      ttlMs: 60_000,
+      bypassRoles: ['workbench-operator'],
+      approverRoles: ['workbench-approver'],
+      readRoles: ['workbench-reader'],
+      notify,
+    },
+    workbenchDownloadApprovalDeliveryIntervalMs: 15,
+  });
+  try {
+    const { host, port } = await server.listen();
+    const base = `http://${host}:${port}`;
+    const readHeaders = { 'x-novadb-roles': 'workbench-reader' };
+    const approveHeaders = { 'x-novadb-roles': 'workbench-approver' };
+
+    const requested = await http(base, 'GET', '/workbench/overview/history/export', {
+      headers: { 'x-novadb-principal': 'alice@ops' },
+    });
+    assert.equal(requested.status, 202);
+
+    const listed = await http(base, 'GET', '/workbench/download-approvals/notifications', {
+      headers: readHeaders,
+    });
+    assert.equal(listed.status, 200);
+    const page = notificationsOf(listed);
+    assert.equal(page.length, 2);
+    const pendingEntry = page.find((entry) => entry.targetId === 'pending-target');
+    const deadEntry = page.find((entry) => entry.targetId === 'dead-target');
+    assert.ok(pendingEntry !== undefined);
+    assert.ok(deadEntry !== undefined);
+    assert.equal(pendingEntry.state, 'pending');
+    assert.equal(pendingEntry.attempts, 1);
+    assert.equal(deadEntry.state, 'dead');
+    assert.equal(deadEntry.attempts, 1);
+    assert.deepEqual(
+      (listed.json?.['results'] as { summaries?: unknown } | undefined)?.summaries,
+      [
+        { targetId: 'dead-target', total: 1, pending: 0, delivered: 0, dead: 1, cancelled: 0 },
+        { targetId: 'pending-target', total: 1, pending: 1, delivered: 0, dead: 0, cancelled: 0 },
+      ],
+    );
+
+    const cancelDenied = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/notifications/${pendingEntry.deliveryId}/cancel`,
+      { headers: readHeaders },
+    );
+    assert.equal(cancelDenied.status, 403);
+    const cancelUnknown = await http(
+      base,
+      'POST',
+      '/workbench/download-approvals/notifications/dln-ffffffffffffffff/cancel',
+      { headers: approveHeaders },
+    );
+    assert.equal(cancelUnknown.status, 404);
+    assert.equal(cancelUnknown.json?.['code'], 'E_VIEW_NOT_FOUND');
+    const cancelMalformed = await http(
+      base,
+      'POST',
+      '/workbench/download-approvals/notifications/dlv-ffffffffffffffff/cancel',
+      { headers: approveHeaders },
+    );
+    assert.equal(cancelMalformed.status, 422);
+    const cancelDead = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/notifications/${deadEntry.deliveryId}/cancel`,
+      { headers: approveHeaders },
+    );
+    assert.equal(cancelDead.status, 422);
+    assert.equal(cancelDead.json?.['code'], 'E_VIEW_BAD_INPUT');
+    const cancelled = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/notifications/${pendingEntry.deliveryId}/cancel`,
+      { headers: approveHeaders },
+    );
+    assert.equal(cancelled.status, 200);
+    const cancelledEntry = (
+      cancelled.json?.['results'] as { entry: WorkbenchDownloadApprovalNotificationEntry }
+    ).entry;
+    assert.equal(cancelledEntry.state, 'cancelled');
+    assert.equal(cancelledEntry.attempts, 1);
+    assert.equal(cancelledEntry.nextAttemptAt, null);
+    assert.equal(cancelledEntry.deliveredAt, null);
+
+    const afterCancel = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications?state=cancelled',
+      { headers: readHeaders },
+    );
+    assert.equal(afterCancel.status, 200);
+    assert.equal(notificationsOf(afterCancel).length, 1);
+    assert.equal(notificationsOf(afterCancel)[0]?.deliveryId, pendingEntry.deliveryId);
+
+    const purgeScoped = await http(
+      base,
+      'POST',
+      '/workbench/download-approvals/notifications/purge?target=pending-target',
+      { headers: approveHeaders },
+    );
+    assert.equal(purgeScoped.status, 200);
+    assert.deepEqual(purgeScoped.json?.['results'], { removed: 1 });
+    const afterPurgeScoped = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications',
+      { headers: readHeaders },
+    );
+    assert.equal(notificationsOf(afterPurgeScoped).length, 1);
+    assert.equal(notificationsOf(afterPurgeScoped)[0]?.targetId, 'dead-target');
+
+    const replayOther = await http(
+      base,
+      'POST',
+      '/workbench/download-approvals/notifications/replay-dead?target=pending-target',
+      { headers: approveHeaders },
+    );
+    assert.equal(replayOther.status, 200);
+    assert.deepEqual(replayOther.json?.['results'], { replayed: 0 });
+    const replayAll = await http(
+      base,
+      'POST',
+      '/workbench/download-approvals/notifications/replay-dead',
+      { headers: approveHeaders },
+    );
+    assert.equal(replayAll.status, 200);
+    assert.deepEqual(replayAll.json?.['results'], { replayed: 1 });
+    const afterReplay = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications',
+      { headers: readHeaders },
+    );
+    assert.equal(notificationsOf(afterReplay).length, 1);
+    assert.equal(notificationsOf(afterReplay)[0]?.state, 'dead');
+    assert.equal(notificationsOf(afterReplay)[0]?.attempts, 1);
+
+    const replayScoped = await http(
+      base,
+      'POST',
+      '/workbench/download-approvals/notifications/replay-dead?target=dead-target',
+      { headers: approveHeaders },
+    );
+    assert.equal(replayScoped.status, 200);
+    assert.deepEqual(replayScoped.json?.['results'], { replayed: 1 });
+    const afterReplayScoped = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications',
+      { headers: readHeaders },
+    );
+    assert.equal(notificationsOf(afterReplayScoped)[0]?.state, 'dead');
+    const purgeAll = await http(
+      base,
+      'POST',
+      '/workbench/download-approvals/notifications/purge',
+      { headers: approveHeaders },
+    );
+    assert.equal(purgeAll.status, 200);
+    assert.deepEqual(purgeAll.json?.['results'], { removed: 1 });
+    const afterPurgeAll = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications',
+      { headers: readHeaders },
+    );
+    assert.equal(afterPurgeAll.status, 200);
+    assert.deepEqual(notificationsOf(afterPurgeAll), []);
+    assert.deepEqual(
+      (afterPurgeAll.json?.['results'] as { summaries?: unknown } | undefined)?.summaries,
+      [
+        { targetId: 'dead-target', total: 0, pending: 0, delivered: 0, dead: 0, cancelled: 0 },
+        { targetId: 'pending-target', total: 0, pending: 0, delivered: 0, dead: 0, cancelled: 0 },
+      ],
+    );
+
+    const document = JSON.parse(
+      readFileSync(join(dir, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE), 'utf8'),
+    ) as { schema: number; entries: unknown[] };
+    assert.equal(document.schema, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA);
+    assert.deepEqual(document.entries, []);
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('download approval notify configuration rejects every malformed target field', () => {
   const cases: Array<[unknown, string]> = [
     [{ notify: null }, 'workbenchDownloadApproval.notify'],

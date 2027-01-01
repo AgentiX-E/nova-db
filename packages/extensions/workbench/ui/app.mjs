@@ -80,6 +80,18 @@ const downloadApprovalNotificationsSearchEl = document.querySelector(
 const downloadApprovalNotificationsSearchButtonEl = document.querySelector(
   '#download-approval-notifications-search',
 );
+const downloadApprovalNotificationsReplayDeadEl = document.querySelector(
+  '#download-approval-notifications-replay-dead',
+);
+const downloadApprovalNotificationsPurgeEl = document.querySelector(
+  '#download-approval-notifications-purge',
+);
+const downloadApprovalNotificationSummaryBlockEl = document.querySelector(
+  '#download-approval-notification-summary-block',
+);
+const downloadApprovalNotificationSummaryEl = document.querySelector(
+  '#download-approval-notification-summary',
+);
 const downloadApprovalNotificationDetailEl = document.querySelector(
   '#download-approval-notification-detail',
 );
@@ -4559,6 +4571,7 @@ let downloadApprovalLedgerNextBefore = null;
 let downloadApprovalNotificationsCache = [];
 let downloadApprovalNotificationsTotal = 0;
 let downloadApprovalNotificationSelectedId = null;
+let downloadApprovalNotificationSummaries = [];
 
 function renderDownloadApprovalPending() {
   downloadApprovalRetryEl.disabled = pendingDownload === null;
@@ -4860,6 +4873,17 @@ function downloadApprovalNotificationFilter(element) {
   return element instanceof HTMLSelectElement && element.value !== '' ? element.value : null;
 }
 
+function renderDownloadApprovalNotificationSummary() {
+  const items = downloadApprovalNotificationSummaries.map((summary) => {
+    const item = document.createElement('li');
+    item.dataset.downloadApprovalNotificationSummary = String(summary.targetId);
+    item.textContent = `${String(summary.targetId)}: ${String(summary.pending)} pending, ${String(summary.delivered)} delivered, ${String(summary.dead)} dead, ${String(summary.cancelled)} cancelled (${String(summary.total)} total).`;
+    return item;
+  });
+  downloadApprovalNotificationSummaryEl.replaceChildren(...items);
+  downloadApprovalNotificationSummaryBlockEl.hidden = items.length === 0;
+}
+
 function renderDownloadApprovalNotificationRows() {
   if (downloadApprovalNotificationsCache.length === 0) {
     const row = document.createElement('tr');
@@ -4911,6 +4935,18 @@ function renderDownloadApprovalNotificationRows() {
       );
       actions.append(' ');
       actions.append(replayButton);
+    }
+    if (entry.state === 'pending') {
+      const cancelButton = document.createElement('button');
+      cancelButton.type = 'button';
+      cancelButton.dataset.downloadApprovalNotificationCancel = String(entry.deliveryId);
+      cancelButton.textContent = 'Cancel';
+      cancelButton.setAttribute(
+        'aria-label',
+        `Cancel notification delivery ${String(entry.deliveryId)}`,
+      );
+      actions.append(' ');
+      actions.append(cancelButton);
     }
     row.append(actions);
     return row;
@@ -5021,7 +5057,9 @@ async function loadDownloadApprovalNotificationPage(append) {
     if (results === null || typeof results !== 'object') {
       downloadApprovalNotificationsCache = [];
       downloadApprovalNotificationsTotal = 0;
+      downloadApprovalNotificationSummaries = [];
       renderDownloadApprovalNotificationTargetOptions([]);
+      renderDownloadApprovalNotificationSummary();
       renderDownloadApprovalNotificationRows();
       downloadApprovalNotificationsMoreEl.disabled = true;
       downloadApprovalNotificationsStatusEl.dataset.state = 'idle';
@@ -5030,6 +5068,10 @@ async function loadDownloadApprovalNotificationPage(append) {
       return;
     }
     renderDownloadApprovalNotificationTargetOptions(results.targets);
+    downloadApprovalNotificationSummaries = Array.isArray(results.summaries)
+      ? results.summaries
+      : [];
+    renderDownloadApprovalNotificationSummary();
     const entries = Array.isArray(results.notifications) ? results.notifications : [];
     downloadApprovalNotificationsCache = append
       ? downloadApprovalNotificationsCache.concat(entries)
@@ -5042,6 +5084,8 @@ async function loadDownloadApprovalNotificationPage(append) {
     if (!append) {
       downloadApprovalNotificationsCache = [];
       downloadApprovalNotificationsTotal = 0;
+      downloadApprovalNotificationSummaries = [];
+      renderDownloadApprovalNotificationSummary();
       renderDownloadApprovalNotificationRows();
     }
     downloadApprovalNotificationsMoreEl.disabled = true;
@@ -5076,6 +5120,104 @@ async function replayDownloadApprovalNotification(deliveryId) {
     downloadApprovalNotificationsStatusEl.dataset.state = 'error';
     downloadApprovalNotificationsStatusEl.textContent =
       'The notification delivery could not be replayed.';
+    downloadApprovalNotificationsErrorEl.hidden = false;
+    downloadApprovalNotificationsErrorEl.textContent =
+      error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function cancelDownloadApprovalNotification(deliveryId) {
+  downloadApprovalNotificationsErrorEl.hidden = true;
+  downloadApprovalNotificationsErrorEl.textContent = '';
+  downloadApprovalNotificationsStatusEl.dataset.state = 'saving';
+  downloadApprovalNotificationsStatusEl.textContent =
+    `Cancelling notification delivery ${deliveryId}...`;
+  try {
+    const response = await fetch(
+      `/workbench/download-approvals/notifications/${encodeURIComponent(deliveryId)}/cancel`,
+      { method: 'POST', headers: { accept: 'application/json' } },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'notification cancellation failed');
+    await loadDownloadApprovalNotificationPage(false);
+    downloadApprovalNotificationsStatusEl.dataset.state = 'ready';
+    downloadApprovalNotificationsStatusEl.textContent =
+      `Notification delivery ${deliveryId} cancelled: ${String(downloadApprovalNotificationsCache.length)} of ${String(downloadApprovalNotificationsTotal)} delivery(s) loaded.`;
+  } catch (error) {
+    downloadApprovalNotificationsMoreEl.disabled = downloadApprovalNotificationsCache.length >= downloadApprovalNotificationsTotal;
+    downloadApprovalNotificationsStatusEl.dataset.state = 'error';
+    downloadApprovalNotificationsStatusEl.textContent =
+      'The notification delivery could not be cancelled.';
+    downloadApprovalNotificationsErrorEl.hidden = false;
+    downloadApprovalNotificationsErrorEl.textContent =
+      error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function replayDeadDownloadApprovalNotifications() {
+  downloadApprovalNotificationsErrorEl.hidden = true;
+  downloadApprovalNotificationsErrorEl.textContent = '';
+  downloadApprovalNotificationsStatusEl.dataset.state = 'saving';
+  downloadApprovalNotificationsStatusEl.textContent = 'Replaying dead notification deliveries...';
+  try {
+    const target = downloadApprovalNotificationFilter(downloadApprovalNotificationsTargetEl);
+    const query = target === null ? '' : `?target=${encodeURIComponent(target)}`;
+    const response = await fetch(
+      `/workbench/download-approvals/notifications/replay-dead${query}`,
+      { method: 'POST', headers: { accept: 'application/json' } },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'dead notification replay failed');
+    const results =
+      body !== null && typeof body === 'object' && body.results !== undefined ? body.results : null;
+    const replayed =
+      results !== null && typeof results === 'object' && typeof results.replayed === 'number'
+        ? results.replayed
+        : 0;
+    await loadDownloadApprovalNotificationPage(false);
+    downloadApprovalNotificationsStatusEl.dataset.state = 'ready';
+    downloadApprovalNotificationsStatusEl.textContent =
+      `Replayed ${String(replayed)} dead notification delivery(s): ${String(downloadApprovalNotificationsCache.length)} of ${String(downloadApprovalNotificationsTotal)} delivery(s) loaded.`;
+  } catch (error) {
+    downloadApprovalNotificationsMoreEl.disabled = downloadApprovalNotificationsCache.length >= downloadApprovalNotificationsTotal;
+    downloadApprovalNotificationsStatusEl.dataset.state = 'error';
+    downloadApprovalNotificationsStatusEl.textContent =
+      'Dead notification deliveries could not be replayed.';
+    downloadApprovalNotificationsErrorEl.hidden = false;
+    downloadApprovalNotificationsErrorEl.textContent =
+      error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function purgeDownloadApprovalNotifications() {
+  downloadApprovalNotificationsErrorEl.hidden = true;
+  downloadApprovalNotificationsErrorEl.textContent = '';
+  downloadApprovalNotificationsStatusEl.dataset.state = 'saving';
+  downloadApprovalNotificationsStatusEl.textContent = 'Purging terminal notification deliveries...';
+  try {
+    const target = downloadApprovalNotificationFilter(downloadApprovalNotificationsTargetEl);
+    const query = target === null ? '' : `?target=${encodeURIComponent(target)}`;
+    const response = await fetch(
+      `/workbench/download-approvals/notifications/purge${query}`,
+      { method: 'POST', headers: { accept: 'application/json' } },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'notification purge failed');
+    const results =
+      body !== null && typeof body === 'object' && body.results !== undefined ? body.results : null;
+    const removed =
+      results !== null && typeof results === 'object' && typeof results.removed === 'number'
+        ? results.removed
+        : 0;
+    await loadDownloadApprovalNotificationPage(false);
+    downloadApprovalNotificationsStatusEl.dataset.state = 'ready';
+    downloadApprovalNotificationsStatusEl.textContent =
+      `Purged ${String(removed)} terminal notification delivery(s): ${String(downloadApprovalNotificationsCache.length)} of ${String(downloadApprovalNotificationsTotal)} delivery(s) loaded.`;
+  } catch (error) {
+    downloadApprovalNotificationsMoreEl.disabled = downloadApprovalNotificationsCache.length >= downloadApprovalNotificationsTotal;
+    downloadApprovalNotificationsStatusEl.dataset.state = 'error';
+    downloadApprovalNotificationsStatusEl.textContent =
+      'Terminal notification deliveries could not be purged.';
     downloadApprovalNotificationsErrorEl.hidden = false;
     downloadApprovalNotificationsErrorEl.textContent =
       error instanceof Error ? error.message : String(error);
@@ -6928,6 +7070,12 @@ downloadApprovalNotificationsTargetEl.addEventListener('change', () => {
 downloadApprovalNotificationsMoreEl.addEventListener('click', () => {
   void loadDownloadApprovalNotificationPage(true);
 });
+downloadApprovalNotificationsReplayDeadEl.addEventListener('click', () => {
+  void replayDeadDownloadApprovalNotifications();
+});
+downloadApprovalNotificationsPurgeEl.addEventListener('click', () => {
+  void purgeDownloadApprovalNotifications();
+});
 downloadApprovalNotificationsRowsEl.addEventListener('click', (event) => {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
@@ -6937,6 +7085,14 @@ downloadApprovalNotificationsRowsEl.addEventListener('click', (event) => {
     if (deliveryId !== undefined && deliveryId !== '') {
       downloadApprovalNotificationSelectedId = deliveryId;
       renderDownloadApprovalNotificationDetail();
+    }
+    return;
+  }
+  const cancelButton = target.closest('button[data-download-approval-notification-cancel]');
+  if (cancelButton !== null) {
+    const deliveryId = cancelButton.dataset.downloadApprovalNotificationCancel;
+    if (deliveryId !== undefined && deliveryId !== '') {
+      void cancelDownloadApprovalNotification(deliveryId);
     }
     return;
   }

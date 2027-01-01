@@ -1,22 +1,25 @@
 /**
  * Durable webhook outbox for Workbench download approval notifications.
  *
- * One atomically replaced schema 2 document (`0600`) under `dataDir` holds the
+ * One atomically replaced schema 3 document (`0600`) under `dataDir` holds the
  * bounded delivery table in creation order. When the composition root
  * configures `workbenchDownloadApproval.notify`, requesting, approving,
  * rejecting or withdrawing an approval fans the notification out to every
  * subscribed target as one entry per target and a periodic scheduler flushes
  * due entries over HTTP. Failed attempts stay pending with an exponentially
  * growing next-attempt timestamp until the target attempt budget is spent and
- * the entry becomes a dead letter; dead entries can be replayed explicitly. A
- * delivery whose target is no longer configured becomes a dead letter
- * immediately. Targets with an HMAC signing secret sign the exact body with
- * HMAC-SHA256; a previous secret retained by a rotation still at the outbox
- * clock is co-signed until its expiry. Successful deliveries become delivered. A malformed document
- * loads as an empty outbox instead of failing startup; schema 1 documents
- * written by the single-target outbox load as deliveries for the `default`
- * target, and persistence is best effort: a failed write leaves the in-memory
- * table intact.
+ * the entry becomes a dead letter; dead entries can be replayed explicitly,
+ * individually or in bulk per target, and pending entries can be cancelled
+ * before they are delivered. Terminal entries (delivered, dead or cancelled)
+ * can be purged, optionally scoped to one target. A delivery whose target is
+ * no longer configured becomes a dead letter immediately. Targets with an HMAC
+ * signing secret sign the exact body with HMAC-SHA256; a previous secret
+ * retained by a rotation still at the outbox clock is co-signed until its
+ * expiry. Successful deliveries become delivered. A malformed document loads
+ * as an empty outbox instead of failing startup; schema 1 documents written by
+ * the single-target outbox and schema 2 documents written before cancellation
+ * existed load with their entries, and persistence is best effort: a failed
+ * write leaves the in-memory table intact.
  */
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -41,6 +44,7 @@ import {
   isWorkbenchDownloadApprovalNotificationDeliveryState,
   isWorkbenchDownloadApprovalNotificationEvent,
   isWorkbenchDownloadApprovalNotificationTargetId,
+  summarizeWorkbenchDownloadApprovalNotifications,
   workbenchOverviewAlertRetryDelayMs,
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalNotificationEntry,
@@ -60,10 +64,10 @@ export const WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE =
   'workbench-download-approval-outbox.json';
 
 /** Schema version written to the notification outbox document. */
-export const WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA = 2;
+export const WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA = 3;
 
 const DOCUMENT_KEYS: ReadonlySet<string> = new Set(['schema', 'entries']);
-const ACCEPTED_SCHEMAS: ReadonlySet<unknown> = new Set([1, 2]);
+const ACCEPTED_SCHEMAS: ReadonlySet<unknown> = new Set([1, 2, 3]);
 const ENTRY_KEYS_V1: ReadonlySet<string> = new Set([
   'deliveryId',
   'approvalId',
@@ -185,7 +189,9 @@ function decodeEntry(
     if (nextAttemptAt === null || deliveredAt !== null || attempts >= maxAttempts) return null;
   } else if (state === 'delivered') {
     if (nextAttemptAt !== null || deliveredAt === null || attempts < 1) return null;
-  } else if (nextAttemptAt !== null || deliveredAt !== null || attempts < maxAttempts) {
+  } else if (state === 'dead') {
+    if (nextAttemptAt !== null || deliveredAt !== null || attempts < maxAttempts) return null;
+  } else if (nextAttemptAt !== null || deliveredAt !== null || attempts >= maxAttempts) {
     return null;
   }
   return Object.freeze({
@@ -504,6 +510,9 @@ export class WorkbenchDownloadApprovalOutbox {
     const index = this.#entries.findIndex((entry) => entry.deliveryId === deliveryId);
     if (index < 0) return;
     const entry = this.#entries[index]!;
+    // A cancellation that landed while the HTTP attempt was in flight wins:
+    // the attempt outcome is discarded and the entry stays cancelled.
+    if (entry.state !== 'pending') return;
     const at = this.#now();
     const attempts = entry.attempts + 1;
     let updated: WorkbenchDownloadApprovalNotificationEntry;
@@ -584,6 +593,83 @@ export class WorkbenchDownloadApprovalOutbox {
     return updated;
   }
 
+  /**
+   * Cancel one pending delivery so no further attempt is made. Returns the
+   * cancelled entry, or `null` when the delivery does not exist. Deliveries in
+   * any other state are rejected with 422 `E_VIEW_BAD_INPUT`; a cancellation
+   * that lands while an attempt is in flight discards that attempt's outcome.
+   */
+  cancel(deliveryId: string): WorkbenchDownloadApprovalNotificationEntry | null {
+    const index = this.#entries.findIndex((entry) => entry.deliveryId === deliveryId);
+    if (index < 0) return null;
+    const entry = this.#entries[index]!;
+    if (entry.state !== 'pending') {
+      throw new NovaError(
+        'E_VIEW_BAD_INPUT',
+        `download approval notification ${deliveryId} is ${entry.state}; only pending deliveries can be cancelled`,
+      );
+    }
+    const updated: WorkbenchDownloadApprovalNotificationEntry = Object.freeze({
+      ...entry,
+      state: 'cancelled',
+      nextAttemptAt: null,
+    });
+    this.#entries = Object.freeze(
+      this.#entries.map((current, position) => (position === index ? updated : current)),
+    );
+    this.#save();
+    return updated;
+  }
+
+  /**
+   * Remove terminal deliveries (`delivered`, `dead` and `cancelled`) from the
+   * retained table, optionally scoped to one target. Pending deliveries are
+   * kept. Returns the number of removed entries; nothing is written when no
+   * entry matches.
+   */
+  purge(target: string | null = null): number {
+    const kept = this.#entries.filter(
+      (entry) =>
+        entry.state === 'pending' || (target !== null && entry.targetId !== target),
+    );
+    const removed = this.#entries.length - kept.length;
+    if (removed === 0) return 0;
+    this.#entries = Object.freeze(kept);
+    this.#save();
+    return removed;
+  }
+
+  /**
+   * Return every dead delivery, optionally scoped to one target, to `pending`
+   * with a fresh attempt budget and an immediate schedule. Deliveries in other
+   * states are left untouched. Returns the number of replayed entries; nothing
+   * is written when no entry matches.
+   */
+  replayDead(target: string | null = null): number {
+    const now = this.#now();
+    let replayed = 0;
+    const next = this.#entries.map((entry) => {
+      if (entry.state !== 'dead' || (target !== null && entry.targetId !== target)) {
+        return entry;
+      }
+      replayed += 1;
+      return Object.freeze({
+        ...entry,
+        state: 'pending' as const,
+        attempts: 0,
+        nextAttemptAt: now,
+        lastAttemptAt: null,
+        deliveredAt: null,
+        lastStatusCode: null,
+        lastError: null,
+      });
+    });
+    if (replayed === 0) return 0;
+    this.#entries = Object.freeze(next);
+    this.#save();
+    return replayed;
+  }
+
   /** Return the requested newest-first page of retained notification deliveries. */
   list(
     query: WorkbenchDownloadApprovalNotificationListQuery,
@@ -592,6 +678,10 @@ export class WorkbenchDownloadApprovalOutbox {
     return Object.freeze({
       ...page,
       targets: Object.freeze(this.#settings.targets.map((target) => target.id).sort()),
+      summaries: summarizeWorkbenchDownloadApprovalNotifications(
+        this.#entries,
+        this.#settings.targets.map((target) => target.id),
+      ),
     });
   }
 }

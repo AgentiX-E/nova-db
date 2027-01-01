@@ -4179,6 +4179,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                             workbenchDownloadApprovalOutbox.list(query),
                           replay: (deliveryId: string) =>
                             workbenchDownloadApprovalOutbox.replay(deliveryId),
+                          cancel: (deliveryId: string) =>
+                            workbenchDownloadApprovalOutbox.cancel(deliveryId),
+                          purge: (target: string | null) => workbenchDownloadApprovalOutbox.purge(target),
+                          replayDead: (target: string | null) =>
+                            workbenchDownloadApprovalOutbox.replayDead(target),
                           flush: () => workbenchDownloadApprovalOutbox.flush(),
                         },
                       }),

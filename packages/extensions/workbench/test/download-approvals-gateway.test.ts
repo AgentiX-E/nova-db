@@ -966,6 +966,21 @@ test('download approval decision routes are data plane writes', () => {
     'novadb.table:write',
   );
   assert.equal(
+    gateway.dataPlaneOperation(
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/cancel',
+    ),
+    'novadb.table:write',
+  );
+  assert.equal(
+    gateway.dataPlaneOperation('POST', '/workbench/download-approvals/notifications/purge'),
+    'novadb.table:write',
+  );
+  assert.equal(
+    gateway.dataPlaneOperation('POST', '/workbench/download-approvals/notifications/replay-dead'),
+    'novadb.table:write',
+  );
+  assert.equal(
     gateway.dataPlaneOperation('GET', '/workbench/download-approvals/notifications'),
     'novadb.view:read',
   );
@@ -1028,6 +1043,9 @@ test('notification listing answers null without a configured outbox, is role gat
         return page;
       },
       replay: () => null,
+      cancel: () => null,
+      purge: () => 0,
+      replayDead: () => 0,
       flush: () => {
         order.push('flush');
       },
@@ -1087,7 +1105,7 @@ test('notification listing answers null without a configured outbox, is role gat
     ),
     'E_VIEW_BAD_INPUT',
     422,
-    /query\.state must be one of pending, delivered, dead/,
+    /query\.state must be one of pending, delivered, dead, cancelled/,
   );
   await expectRouteError(
     callRoute(
@@ -1159,6 +1177,9 @@ test('notification replay route validates configuration, roles, identifiers and 
         replayedIds.push(deliveryId);
         return deliveryId === 'dln-0123456789abcdef' ? replayed : null;
       },
+      cancel: () => null,
+      purge: () => 0,
+      replayDead: () => 0,
     },
   });
   await expectRouteError(
@@ -1205,6 +1226,213 @@ test('notification replay route validates configuration, roles, identifiers and 
     404,
     /download approval notification dln-ffffffffffffffff does not exist/,
   );
+});
+
+test('notification cancel, bulk replay and purge routes validate configuration, roles and host results', async () => {
+  await expectRouteError(
+    callRoute(
+      {},
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/cancel',
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /download approvals are not configured on this node/,
+  );
+  const { hooks: withoutOutbox } = hooks();
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: withoutOutbox },
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/cancel',
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /download approval notifications are not configured on this node/,
+  );
+  const cancelledIds: string[] = [];
+  const purgedTargets: Array<string | null> = [];
+  const replayedTargets: Array<string | null> = [];
+  const cancelled = notificationEntry({ state: 'cancelled', nextAttemptAt: null });
+  const configured = hooks({
+    approverRoles: ['workbench-approver'],
+    notifications: {
+      list: () => ({ notifications: [], total: 0, limit: 50, offset: 0 }),
+      replay: () => null,
+      cancel: (deliveryId) => {
+        cancelledIds.push(deliveryId);
+        return deliveryId === 'dln-0123456789abcdef' ? cancelled : null;
+      },
+      purge: (target) => {
+        purgedTargets.push(target);
+        return target === null ? 4 : 2;
+      },
+      replayDead: (target) => {
+        replayedTargets.push(target);
+        return target === null ? 3 : 1;
+      },
+    },
+  });
+  const approveHeaders = { 'x-novadb-roles': 'workbench-approver' };
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/cancel',
+    ),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /cancelling download approval notifications requires one of the roles: workbench-approver/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/cancel?force=1',
+      undefined,
+      { headers: approveHeaders },
+    ),
+    'E_VALIDATION_FAILED',
+    400,
+    /query parameter force is not supported here/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/dlv-0123456789abcdef/cancel',
+      undefined,
+      { headers: approveHeaders },
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /deliveryId must be a valid download approval notification delivery identifier/,
+  );
+  const cancelAccepted = await callRoute(
+    { downloadApproval: configured.hooks },
+    'POST',
+    '/workbench/download-approvals/notifications/dln-0123456789abcdef/cancel',
+    undefined,
+    { headers: approveHeaders },
+  );
+  assert.deepEqual(cancelAccepted, { status: 200, results: { entry: cancelled }, applied: 9 });
+  assert.deepEqual(cancelledIds, ['dln-0123456789abcdef']);
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/dln-ffffffffffffffff/cancel',
+      undefined,
+      { headers: approveHeaders },
+    ),
+    'E_VIEW_NOT_FOUND',
+    404,
+    /download approval notification dln-ffffffffffffffff does not exist/,
+  );
+
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/replay-dead',
+    ),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /replaying dead download approval notifications requires one of the roles: workbench-approver/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/replay-dead?state=dead',
+      undefined,
+      { headers: approveHeaders },
+    ),
+    'E_VALIDATION_FAILED',
+    400,
+    /query parameter state is not supported here/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/replay-dead?target=Security',
+      undefined,
+      { headers: approveHeaders },
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /query\.target must be a lower-case notification target identifier of 1\.\.32 characters/,
+  );
+  const replayAll = await callRoute(
+    { downloadApproval: configured.hooks },
+    'POST',
+    '/workbench/download-approvals/notifications/replay-dead',
+    undefined,
+    { headers: approveHeaders },
+  );
+  assert.deepEqual(replayAll, { status: 200, results: { replayed: 3 }, applied: 9 });
+  const replayTarget = await callRoute(
+    { downloadApproval: configured.hooks },
+    'POST',
+    '/workbench/download-approvals/notifications/replay-dead?target=security-team',
+    undefined,
+    { headers: approveHeaders },
+  );
+  assert.deepEqual(replayTarget, { status: 200, results: { replayed: 1 }, applied: 9 });
+  assert.deepEqual(replayedTargets, [null, 'security-team']);
+
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/purge',
+    ),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /purging download approval notifications requires one of the roles: workbench-approver/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/purge?state=dead',
+      undefined,
+      { headers: approveHeaders },
+    ),
+    'E_VALIDATION_FAILED',
+    400,
+    /query parameter state is not supported here/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/purge?target=',
+      undefined,
+      { headers: approveHeaders },
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /query\.target must be a lower-case notification target identifier of 1\.\.32 characters/,
+  );
+  const purgeAll = await callRoute(
+    { downloadApproval: configured.hooks },
+    'POST',
+    '/workbench/download-approvals/notifications/purge',
+    undefined,
+    { headers: approveHeaders },
+  );
+  assert.deepEqual(purgeAll, { status: 200, results: { removed: 4 }, applied: 9 });
+  const purgeTarget = await callRoute(
+    { downloadApproval: configured.hooks },
+    'POST',
+    '/workbench/download-approvals/notifications/purge?target=security-team',
+    undefined,
+    { headers: approveHeaders },
+  );
+  assert.deepEqual(purgeTarget, { status: 200, results: { removed: 2 }, applied: 9 });
+  assert.deepEqual(purgedTargets, [null, 'security-team']);
 });
 
 const LEDGER_RECORDS: readonly WorkbenchDownloadApproval[] = Object.freeze([

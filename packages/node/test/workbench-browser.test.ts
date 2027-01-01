@@ -4264,3 +4264,283 @@ test('workbench notification panel filters, pages and replays download approval 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('workbench notification panel cancels pending deliveries, replays dead deliveries per target and purges terminal entries', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-notifications-admin-'));
+  const receivedBodies: string[] = [];
+  const receiver = createServer((request, response) => {
+    let data = '';
+    request.setEncoding('utf8');
+    request.on('data', (chunk: string) => {
+      data += chunk;
+    });
+    request.on('end', () => {
+      receivedBodies.push(data);
+      response.writeHead(204);
+      response.end();
+    });
+  });
+  await new Promise<void>((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+  const receiverPort = (receiver.address() as { port: number }).port;
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+    workbench: { overview: { sampleIntervalMs: 0 } },
+  });
+  const server = createNovaServer(config, {
+    workbenchDownloadApproval: {
+      ttlMs: 60_000,
+      notify: {
+        url: `http://127.0.0.1:${receiverPort}/healthy-hook`,
+        maxAttempts: 1,
+        baseDelayMs: 10,
+        timeoutMs: 2_000,
+        targets: [
+          { id: 'healthy' },
+          {
+            id: 'stalled',
+            url: 'http://127.0.0.1:1/stalled-hook',
+            maxAttempts: 5,
+            baseDelayMs: 60_000,
+          },
+          {
+            id: 'dead',
+            url: 'http://127.0.0.1:1/dead-hook',
+            maxAttempts: 1,
+            baseDelayMs: 10,
+          },
+        ],
+      },
+    },
+    workbenchDownloadApprovalDeliveryIntervalMs: 15,
+  });
+  const { host, port } = await server.listen();
+  const base = `http://${host}:${port}`;
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  const listNotifications = async (query = ''): Promise<NotificationPageView> => {
+    const response = await fetch(`${base}/workbench/download-approvals/notifications${query}`, {
+      headers: { accept: 'application/json' },
+    });
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as { results: NotificationPageView | null };
+    assert.ok(body.results !== null);
+    return body.results;
+  };
+  const waitForNotifications = async (
+    predicate: (page: NotificationPageView) => boolean,
+  ): Promise<NotificationPageView> => {
+    let latest: NotificationPageView | null = null;
+    for (let attempt = 0; attempt < 150; attempt += 1) {
+      latest = await listNotifications();
+      if (predicate(latest)) return latest;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`notification state not reached: ${JSON.stringify(latest)}`);
+  };
+  try {
+    const requested = await fetch(`${base}/workbench/overview/history/export`, {
+      headers: { 'x-novadb-principal': 'alice@ops' },
+    });
+    assert.equal(requested.status, 202);
+    await requested.text();
+    const initial = await waitForNotifications(
+      (view) =>
+        view.notifications.length === 3 &&
+        view.notifications.some((entry) => entry.state === 'delivered') &&
+        view.notifications.some((entry) => entry.state === 'pending') &&
+        view.notifications.some((entry) => entry.state === 'dead'),
+    );
+    const stalledEntry = initial.notifications.find((entry) => entry.targetId === 'stalled');
+    const deadEntry = initial.notifications.find((entry) => entry.targetId === 'dead');
+    assert.ok(stalledEntry !== undefined);
+    assert.ok(deadEntry !== undefined);
+    assert.equal(stalledEntry.attempts, 1);
+    assert.equal(deadEntry.attempts, 1);
+
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+    await page.goto(`${base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    await page.waitForSelector('#download-approval-notifications-status[data-state="ready"]');
+    const runAxe = await attachAxe(page);
+    assert.equal(await page.locator('#download-approval-notification-summary li').count(), 3);
+    assert.deepEqual(
+      await page.locator('#download-approval-notification-summary li').allTextContents(),
+      [
+        'dead: 0 pending, 0 delivered, 1 dead, 0 cancelled (1 total).',
+        'healthy: 0 pending, 1 delivered, 0 dead, 0 cancelled (1 total).',
+        'stalled: 1 pending, 0 delivered, 0 dead, 0 cancelled (1 total).',
+      ],
+    );
+    assert.equal(
+      await page
+        .locator(
+          `#download-approval-notifications-rows button[data-download-approval-notification-cancel="${stalledEntry.deliveryId}"]`,
+        )
+        .count(),
+      1,
+    );
+    assert.equal(
+      await page
+        .locator(
+          `#download-approval-notifications-rows button[data-download-approval-notification-cancel="${deadEntry.deliveryId}"]`,
+        )
+        .count(),
+      0,
+    );
+
+    await page.click(
+      `#download-approval-notifications-rows button[data-download-approval-notification-cancel="${stalledEntry.deliveryId}"]`,
+    );
+    await page.waitForFunction(
+      (deliveryId: string) => {
+        const scope = globalThis as unknown as {
+          document: { querySelector(selector: string): { textContent: string | null } | null };
+        };
+        const row = scope.document.querySelector(
+          `#download-approval-notifications-rows tr[data-download-approval-notification="${deliveryId}"]`,
+        );
+        return row !== null && (row.textContent ?? '').includes('cancelled');
+      },
+      stalledEntry.deliveryId,
+    );
+    assert.equal(
+      await page.locator('#download-approval-notifications-status').textContent(),
+      `Notification delivery ${stalledEntry.deliveryId} cancelled: 3 of 3 delivery(s) loaded.`,
+    );
+    assert.deepEqual(
+      await page.locator('#download-approval-notification-summary li').allTextContents(),
+      [
+        'dead: 0 pending, 0 delivered, 1 dead, 0 cancelled (1 total).',
+        'healthy: 0 pending, 1 delivered, 0 dead, 0 cancelled (1 total).',
+        'stalled: 0 pending, 0 delivered, 0 dead, 1 cancelled (1 total).',
+      ],
+    );
+
+    await page.selectOption('#download-approval-notifications-state', 'cancelled');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#download-approval-notifications-status')?.textContent ===
+        'Notification deliveries loaded: 1 of 1 delivery(s).'
+      );
+    });
+    assert.equal(await page.locator('#download-approval-notifications-rows tr').count(), 1);
+    await page.selectOption('#download-approval-notifications-state', '');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#download-approval-notifications-status')?.textContent ===
+        'Notification deliveries loaded: 3 of 3 delivery(s).'
+      );
+    });
+
+    await page.selectOption('#download-approval-notifications-target', 'dead');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#download-approval-notifications-status')?.textContent ===
+        'Notification deliveries loaded: 1 of 1 delivery(s).'
+      );
+    });
+    await page.click('#download-approval-notifications-replay-dead');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#download-approval-notifications-status')?.textContent ===
+        'Replayed 1 dead notification delivery(s): 1 of 1 delivery(s) loaded.'
+      );
+    });
+    const replayedRow =
+      (await page
+        .locator(
+          `#download-approval-notifications-rows tr[data-download-approval-notification="${deadEntry.deliveryId}"]`,
+        )
+        .textContent()) ?? '';
+    assert.match(replayedRow, /dead/);
+    assert.equal(
+      await page
+        .locator(
+          `#download-approval-notifications-rows button[data-download-approval-notification-replay="${deadEntry.deliveryId}"]`,
+        )
+        .count(),
+      1,
+    );
+
+    await page.click('#download-approval-notifications-purge');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#download-approval-notifications-status')?.textContent ===
+        'Purged 1 terminal notification delivery(s): 0 of 0 delivery(s) loaded.'
+      );
+    });
+    assert.match(
+      (await page.locator('#download-approval-notifications-rows').textContent()) ?? '',
+      /No download approval notifications recorded\./,
+    );
+    assert.deepEqual(
+      await page.locator('#download-approval-notification-summary li').allTextContents(),
+      [
+        'dead: 0 pending, 0 delivered, 0 dead, 0 cancelled (0 total).',
+        'healthy: 0 pending, 1 delivered, 0 dead, 0 cancelled (1 total).',
+        'stalled: 0 pending, 0 delivered, 0 dead, 1 cancelled (1 total).',
+      ],
+    );
+
+    await page.selectOption('#download-approval-notifications-target', '');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#download-approval-notifications-status')?.textContent ===
+        'Notification deliveries loaded: 2 of 2 delivery(s).'
+      );
+    });
+    await page.click('#download-approval-notifications-purge');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#download-approval-notifications-status')?.textContent ===
+        'Purged 2 terminal notification delivery(s): 0 of 0 delivery(s) loaded.'
+      );
+    });
+    assert.equal(await page.locator('#download-approval-notifications-rows tr').count(), 1);
+    assert.deepEqual(
+      await page.locator('#download-approval-notification-summary li').allTextContents(),
+      [
+        'dead: 0 pending, 0 delivered, 0 dead, 0 cancelled (0 total).',
+        'healthy: 0 pending, 0 delivered, 0 dead, 0 cancelled (0 total).',
+        'stalled: 0 pending, 0 delivered, 0 dead, 0 cancelled (0 total).',
+      ],
+    );
+
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    receiver.closeAllConnections();
+    await new Promise<void>((resolve) => receiver.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

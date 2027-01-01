@@ -38,6 +38,7 @@ export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_STATES = Object.f
   'pending',
   'delivered',
   'dead',
+  'cancelled',
 ] as const);
 
 /** Delivery state of one notification entry. */
@@ -216,6 +217,16 @@ export interface WorkbenchDownloadApprovalNotificationListQueryInput {
   readonly offset?: string | number | null;
 }
 
+/** Per-target counts over every retained notification delivery. */
+export interface WorkbenchDownloadApprovalNotificationTargetSummary {
+  readonly targetId: string;
+  readonly total: number;
+  readonly pending: number;
+  readonly delivered: number;
+  readonly dead: number;
+  readonly cancelled: number;
+}
+
 /** One newest-first page of matching notification deliveries. */
 export interface WorkbenchDownloadApprovalNotificationListPage {
   readonly notifications: readonly WorkbenchDownloadApprovalNotificationEntry[];
@@ -228,6 +239,12 @@ export interface WorkbenchDownloadApprovalNotificationListPage {
    * the durable outbox so callers can offer target filters.
    */
   readonly targets?: readonly string[];
+  /**
+   * Per-target delivery counts across every retained entry regardless of the
+   * listing filters, covering configured targets and targets still present in
+   * retained entries. Supplied by the durable outbox.
+   */
+  readonly summaries?: readonly WorkbenchDownloadApprovalNotificationTargetSummary[];
 }
 
 function reject(detail: string): never {
@@ -450,4 +467,51 @@ export function filterWorkbenchDownloadApprovalNotifications(
     limit: query.limit,
     offset: query.offset,
   });
+}
+
+/**
+ * Count retained notification deliveries per target identifier across every
+ * state. Every supplied target identifier appears in the result even when it
+ * has no retained entries, and targets observed in entries but absent from
+ * `targetIds` (for example a target removed from configuration while its
+ * deliveries are still retained) are reported too. Summaries are sorted by
+ * target identifier and frozen.
+ */
+export function summarizeWorkbenchDownloadApprovalNotifications(
+  notifications: readonly WorkbenchDownloadApprovalNotificationEntry[],
+  targetIds: readonly string[],
+): readonly WorkbenchDownloadApprovalNotificationTargetSummary[] {
+  const counts = new Map<
+    string,
+    { pending: number; delivered: number; dead: number; cancelled: number }
+  >();
+  const slot = (targetId: string) => {
+    let current = counts.get(targetId);
+    if (current === undefined) {
+      current = { pending: 0, delivered: 0, dead: 0, cancelled: 0 };
+      counts.set(targetId, current);
+    }
+    return current;
+  };
+  for (const targetId of targetIds) slot(targetId);
+  for (const entry of notifications) {
+    const current = slot(entry.targetId);
+    if (entry.state === 'pending') current.pending += 1;
+    else if (entry.state === 'delivered') current.delivered += 1;
+    else if (entry.state === 'dead') current.dead += 1;
+    else current.cancelled += 1;
+  }
+  return Object.freeze(
+    [...counts.keys()].sort().map((targetId) => {
+      const count = counts.get(targetId)!;
+      return Object.freeze({
+        targetId,
+        total: count.pending + count.delivered + count.dead + count.cancelled,
+        pending: count.pending,
+        delivered: count.delivered,
+        dead: count.dead,
+        cancelled: count.cancelled,
+      });
+    }),
+  );
 }

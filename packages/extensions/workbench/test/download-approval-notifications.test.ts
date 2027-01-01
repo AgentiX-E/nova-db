@@ -22,6 +22,7 @@ import {
   isWorkbenchDownloadApprovalNotificationEvent,
   isWorkbenchDownloadApprovalNotificationTargetId,
   parseWorkbenchDownloadApprovalNotificationListQuery,
+  summarizeWorkbenchDownloadApprovalNotifications,
   type WorkbenchDownloadApprovalNotificationEntry,
 } from '../src/download-approval-notifications.ts';
 
@@ -90,6 +91,7 @@ test('notification constants and validators accept only closed values', () => {
     'pending',
     'delivered',
     'dead',
+    'cancelled',
   ]);
   assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATIONS, 128);
   assert.equal(DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_LIST_LIMIT, 50);
@@ -256,7 +258,7 @@ test('notification listing query parses defaults, filters and window values', ()
   );
   badInput(
     () => parseWorkbenchDownloadApprovalNotificationListQuery({ state: 'suppressed' }),
-    /query\.state must be one of pending, delivered, dead/,
+    /query\.state must be one of pending, delivered, dead, cancelled/,
   );
   badInput(
     () => parseWorkbenchDownloadApprovalNotificationListQuery({ approvalId: 'dlv-1' }),
@@ -616,4 +618,40 @@ test('notification listing searches metadata, errors and payload case-insensitiv
     paged.notifications.map((item) => item.deliveryId),
     ['dln-2222222222222222'],
   );
+});
+
+test('target summaries count every delivery state across retained entries and configured targets', () => {
+  const listing = [
+    entry({ deliveryId: 'dln-0000000000000001', targetId: 'zeta', state: 'pending' }),
+    entry({ deliveryId: 'dln-0000000000000002', targetId: 'alpha', state: 'delivered' }),
+    entry({ deliveryId: 'dln-0000000000000003', targetId: 'alpha', state: 'dead' }),
+    entry({ deliveryId: 'dln-0000000000000004', targetId: 'alpha', state: 'cancelled' }),
+    entry({ deliveryId: 'dln-0000000000000005', targetId: 'removed', state: 'dead' }),
+  ];
+  const summaries = summarizeWorkbenchDownloadApprovalNotifications(listing, [
+    'zeta',
+    'alpha',
+    'empty',
+  ]);
+  assert.deepEqual(summaries, [
+    { targetId: 'alpha', total: 3, pending: 0, delivered: 1, dead: 1, cancelled: 1 },
+    { targetId: 'empty', total: 0, pending: 0, delivered: 0, dead: 0, cancelled: 0 },
+    { targetId: 'removed', total: 1, pending: 0, delivered: 0, dead: 1, cancelled: 0 },
+    { targetId: 'zeta', total: 1, pending: 1, delivered: 0, dead: 0, cancelled: 0 },
+  ]);
+  assert.equal(Object.isFrozen(summaries), true);
+  assert.equal(summaries.every((summary) => Object.isFrozen(summary)), true);
+  assert.deepEqual(summarizeWorkbenchDownloadApprovalNotifications([], []), []);
+  const cancelled = filterWorkbenchDownloadApprovalNotifications(listing, {
+    state: 'cancelled',
+    approvalId: null,
+    event: null,
+    kind: null,
+    target: null,
+    q: 'cancelled',
+    limit: 50,
+    offset: 0,
+  });
+  assert.equal(cancelled.total, 1);
+  assert.equal(cancelled.notifications[0]?.deliveryId, 'dln-0000000000000004');
 });

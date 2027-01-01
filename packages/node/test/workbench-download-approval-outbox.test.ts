@@ -859,7 +859,7 @@ test('outbox validates generators, bounds, corrupt documents and failed writes',
       [],
       { schema: 2, entries: undefined },
       { schema: 2, entries: [], extra: true },
-      { schema: 3, entries: [] },
+      { schema: 4, entries: [] },
       { schema: 2, entries: 'nope' },
       { schema: 2, entries: Array.from({ length: 129 }, () => pendingEntry) },
       { schema: 2, entries: [pendingEntry, pendingEntry] },
@@ -955,6 +955,43 @@ test('outbox validates generators, bounds, corrupt documents and failed writes',
           { ...pendingEntry, state: 'dead', attempts: 1, nextAttemptAt: null, deliveredAt: null },
         ],
       },
+      {
+        schema: 3,
+        entries: [
+          {
+            ...pendingEntry,
+            state: 'cancelled',
+            attempts: 1,
+            nextAttemptAt: 1_000,
+            lastAttemptAt: 1_000,
+          },
+        ],
+      },
+      {
+        schema: 3,
+        entries: [
+          {
+            ...pendingEntry,
+            state: 'cancelled',
+            attempts: 1,
+            nextAttemptAt: null,
+            deliveredAt: 1_000,
+            lastAttemptAt: 1_000,
+          },
+        ],
+      },
+      {
+        schema: 3,
+        entries: [
+          {
+            ...pendingEntry,
+            state: 'cancelled',
+            attempts: 2,
+            nextAttemptAt: null,
+            lastAttemptAt: 1_000,
+          },
+        ],
+      },
       { schema: 2, entries: [{ ...pendingEntry, targetId: 'Ops' }] },
       { schema: 2, entries: [{ ...pendingEntry, targetId: '' }] },
       { schema: 2, entries: [{ ...pendingEntry, targetId: 5 }] },
@@ -992,6 +1029,33 @@ test('outbox validates generators, bounds, corrupt documents and failed writes',
       settings: notifySettings(),
     });
     assert.equal(restoredDelivered.list(ALL_QUERY).notifications[0]?.state, 'delivered');
+
+    writeFileSync(
+      validFile,
+      `${JSON.stringify({
+        schema: 3,
+        entries: [
+          {
+            ...pendingEntry,
+            state: 'cancelled',
+            attempts: 1,
+            nextAttemptAt: null,
+            lastAttemptAt: 1_000,
+            lastStatusCode: 500,
+            lastError: 'previous attempt failed',
+          },
+        ],
+      })}\n`,
+      'utf8',
+    );
+    const restoredCancelled = new WorkbenchDownloadApprovalOutbox({
+      filePath: validFile,
+      settings: notifySettings(),
+    });
+    assert.equal(restoredCancelled.list(ALL_QUERY).notifications[0]?.state, 'cancelled');
+    assert.equal(restoredCancelled.list(ALL_QUERY).notifications[0]?.attempts, 1);
+    assert.equal(restoredCancelled.list(ALL_QUERY).notifications[0]?.nextAttemptAt, null);
+    assert.equal(restoredCancelled.list(ALL_QUERY).notifications[0]?.lastError, 'previous attempt failed');
 
     const { targetId: _ignoredTarget, ...legacyEntry } = pendingEntry as Record<string, unknown>;
     writeFileSync(
@@ -1316,4 +1380,188 @@ test('outbox signs notification deliveries with HMAC-SHA256 and co-signs rotated
     await unsignedReceiver.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('outbox cancels pending deliveries, replays dead deliveries in bulk per target and purges terminal entries', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-approval-outbox-admin-'));
+  const approverReceiver = await startReceiver((_request, respond) => respond(500, 'down'));
+  let securityStatus = 500;
+  const securityReceiver = await startReceiver((_request, respond) =>
+    respond(securityStatus, securityStatus === 204 ? '' : 'busy'),
+  );
+  const settings: WorkbenchDownloadApprovalNotifySettings = Object.freeze({
+    targets: Object.freeze([
+      targetSettings({
+        id: 'approvers',
+        url: approverReceiver.url,
+        maxAttempts: 1,
+        baseDelayMs: 10,
+      }),
+      targetSettings({
+        id: 'security-team',
+        url: securityReceiver.url,
+        maxAttempts: 2,
+        baseDelayMs: 10,
+      }),
+    ]),
+  });
+  let now = 1_000;
+  try {
+    const filePath = join(dir, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE);
+    const outbox = new WorkbenchDownloadApprovalOutbox({
+      filePath,
+      settings,
+      now: () => now,
+      newId: idGenerator(),
+    });
+    const created = outbox.enqueue(approval(), 'requested', 'alice@ops', null, 1_000);
+    assert.equal(created.length, 2);
+    assert.deepEqual(outbox.list(ALL_QUERY).summaries, [
+      { targetId: 'approvers', total: 1, pending: 1, delivered: 0, dead: 0, cancelled: 0 },
+      { targetId: 'security-team', total: 1, pending: 1, delivered: 0, dead: 0, cancelled: 0 },
+    ]);
+
+    const cancelled = outbox.cancel(created[0]!.deliveryId);
+    assert.ok(cancelled !== null);
+    assert.equal(cancelled.state, 'cancelled');
+    assert.equal(cancelled.attempts, 0);
+    assert.equal(cancelled.nextAttemptAt, null);
+    assert.equal(cancelled.deliveredAt, null);
+    assert.equal(cancelled.lastError, null);
+    assert.throws(
+      () => outbox.cancel(created[0]!.deliveryId),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_VIEW_BAD_INPUT' &&
+        error.status === 422 &&
+        /is cancelled; only pending deliveries can be cancelled/.test(error.detail ?? ''),
+    );
+    assert.equal(outbox.cancel('dln-ffffffffffffffff'), null);
+    assert.equal(outbox.list({ ...ALL_QUERY, state: 'cancelled' }).total, 1);
+    const stored = JSON.parse(readFileSync(filePath, 'utf8')) as {
+      schema: number;
+      entries: Array<{ deliveryId: string; state: string }>;
+    };
+    assert.equal(stored.schema, 3);
+    assert.equal(stored.entries[0]?.state, 'cancelled');
+    const restored = new WorkbenchDownloadApprovalOutbox({
+      filePath,
+      settings,
+      now: () => now,
+    });
+    assert.equal(restored.list({ ...ALL_QUERY, state: 'cancelled' }).total, 1);
+
+    // Scoped purge keeps a pending entry of the scoped target and terminal
+    // entries of every other target.
+    assert.equal(outbox.purge('security-team'), 0);
+    assert.equal(outbox.list(ALL_QUERY).total, 2);
+
+    now = 1_000;
+    await outbox.flush();
+    assert.equal(approverReceiver.requests.length, 0);
+    assert.equal(securityReceiver.requests.length, 1);
+    const pendingSecurity = outbox
+      .list({ ...ALL_QUERY, state: 'pending' })
+      .notifications.find((entry) => entry.targetId === 'security-team');
+    assert.ok(pendingSecurity !== undefined);
+    assert.equal(pendingSecurity.attempts, 1);
+    assert.equal(pendingSecurity.nextAttemptAt, 1_010);
+
+    now = 1_010;
+    await outbox.flush();
+    assert.equal(securityReceiver.requests.length, 2);
+    assert.equal(outbox.list({ ...ALL_QUERY, state: 'dead' }).total, 1);
+
+    assert.equal(outbox.replayDead('approvers'), 0);
+    assert.equal(outbox.replayDead('security-team'), 1);
+    const replayed = outbox
+      .list({ ...ALL_QUERY, state: 'pending' })
+      .notifications.find((entry) => entry.targetId === 'security-team');
+    assert.ok(replayed !== undefined);
+    assert.equal(replayed.attempts, 0);
+    assert.equal(replayed.nextAttemptAt, 1_010);
+    assert.equal(replayed.lastAttemptAt, null);
+    assert.equal(replayed.lastError, null);
+    assert.equal(replayed.lastStatusCode, null);
+
+    securityStatus = 204;
+    await outbox.flush();
+    assert.equal(securityReceiver.requests.length, 3);
+    assert.equal(outbox.list({ ...ALL_QUERY, state: 'delivered' }).total, 1);
+    assert.throws(
+      () => outbox.cancel(replayed.deliveryId),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_VIEW_BAD_INPUT' &&
+        /is delivered; only pending deliveries can be cancelled/.test(error.detail ?? ''),
+    );
+
+    now = 2_000;
+    const second = outbox.enqueue(
+      approval({ state: 'approved' }),
+      'approved',
+      'bob@ops',
+      'ok',
+      2_000,
+    );
+    assert.equal(second.length, 2);
+    await outbox.flush();
+    assert.equal(approverReceiver.requests.length, 1);
+    assert.equal(securityReceiver.requests.length, 4);
+    assert.equal(outbox.list(ALL_QUERY).total, 4);
+    assert.equal(outbox.list({ ...ALL_QUERY, state: 'dead' }).total, 1);
+
+    assert.equal(outbox.replayDead('security-team'), 0);
+    assert.equal(outbox.replayDead(null), 1);
+    await outbox.flush();
+    assert.equal(outbox.list({ ...ALL_QUERY, state: 'dead' }).total, 1);
+    assert.equal(outbox.replayDead('approvers'), 1);
+    await outbox.flush();
+    assert.equal(outbox.list({ ...ALL_QUERY, state: 'dead' }).total, 1);
+
+    assert.deepEqual(outbox.list(ALL_QUERY).summaries, [
+      { targetId: 'approvers', total: 2, pending: 0, delivered: 0, dead: 1, cancelled: 1 },
+      { targetId: 'security-team', total: 2, pending: 0, delivered: 2, dead: 0, cancelled: 0 },
+    ]);
+    assert.equal(outbox.purge('approvers'), 2);
+    assert.equal(outbox.list(ALL_QUERY).total, 2);
+    assert.equal(outbox.purge(null), 2);
+    assert.equal(outbox.list(ALL_QUERY).total, 0);
+    assert.equal(outbox.purge('approvers'), 0);
+    const finalRestored = new WorkbenchDownloadApprovalOutbox({
+      filePath,
+      settings,
+      now: () => now,
+    });
+    assert.equal(finalRestored.list(ALL_QUERY).total, 0);
+  } finally {
+    await approverReceiver.close();
+    await securityReceiver.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('outbox discards the outcome of an attempt cancelled while in flight', async () => {
+  let outbox: WorkbenchDownloadApprovalOutbox | null = null;
+  const fetchStub = (async () => {
+    outbox!.cancel('dln-0000000000000001');
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+  const outboxInstance = new WorkbenchDownloadApprovalOutbox({
+    settings: notifySettings({ url: 'http://127.0.0.1:1/approvals' }),
+    now: () => 1_000,
+    newId: idGenerator(),
+    fetch: fetchStub,
+  });
+  outbox = outboxInstance;
+  const created = outboxInstance.enqueue(approval(), 'requested', 'alice@ops', null, 1_000);
+  assert.equal(created.length, 1);
+  await outboxInstance.flush();
+  const entry = outboxInstance.list(ALL_QUERY).notifications[0];
+  assert.equal(entry?.state, 'cancelled');
+  assert.equal(entry?.attempts, 0);
+  assert.equal(entry?.deliveredAt, null);
+  assert.equal(entry?.nextAttemptAt, null);
+  await outboxInstance.flush();
+  assert.equal(outboxInstance.list(ALL_QUERY).notifications[0]?.state, 'cancelled');
 });
