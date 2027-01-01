@@ -17319,7 +17319,10 @@ document faces over committed ontology records, with an `ontology` startup block
 - **Tests.** Model tests cover defaults, kind values, unknown kinds and combined filtering; gateway tests
   cover parameter forwarding and 422 validation; the outbox and real HTTP tests cover kind filters; a
   Playwright browser test covers delivered rows, event and kind filters, the empty state, dead-lettering,
-  replay after receiver recovery, offset paging past twenty rows and axe-core checks.
+  replay after receiver recovery, offset paging past twenty rows and axe-core checks. The approval
+  notification HTTP flow compares the delivered decision snapshot with the stored approval decisions
+  instead of assuming that a decision and its notification share one clock reading, removing a
+  one-millisecond boundary flake observed on CI.
 - **Honest remaining.** The panel has no free-text search, no delivery detail drill-down, no cancel or
   purge action and no push updates; notifications still use one node-level webhook instead of per-kind or
   per-receiver targets and have no SMTP email transport, no HMAC signature header, no secret rotation, no
