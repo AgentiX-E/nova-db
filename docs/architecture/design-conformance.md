@@ -16718,6 +16718,70 @@ document faces over committed ontology records, with an `ontology` startup block
   pending, and npm publication stays paused by request. No new npm dependency, linking, API key or
   evaluation logic was introduced.
 
+## D-N14e corrections (external alert audit sink)
+
+- **Model.** `packages/extensions/workbench/src/overview-alert-audit-sink.ts` adds
+  `parseWorkbenchOverviewAlertAuditSinkInput` (strict keys `url`, `token`, `secret`,
+  `timeoutMs`, `batchSize`, `intervalMs`, `baseDelayMs`, `maxDelayMs`, `jitterMs`; http or
+  https endpoint without credentials, query or fragment; whitespace-free credentials of at
+  most 512 characters; bounded integers with `maxDelayMs >= baseDelayMs`; every violation raises
+  422 `E_VIEW_BAD_INPUT`), `isWorkbenchOverviewAlertAuditSinkBatchId`,
+  `formatWorkbenchOverviewAlertAuditSinkBatch` (schema 1 `{ schema, batchId, events }` with
+  1..100 events validated through `parseWorkbenchOverviewAlertAuditEvent` and ordered by strictly
+  increasing sequence) and `workbenchOverviewAlertAuditSinkSignature` (`sha256=<hex>`
+  HMAC-SHA256 over the exact body). The frozen `WorkbenchOverviewAlertAuditSinkConfig` and the
+  `WorkbenchOverviewAlertAuditSinkView` shape are exported from the package index.
+- **Dispatcher and persistence.** `packages/node/src/http/workbench-overview-alert-audit-sink.ts`
+  validates the `overviewAlertAuditSink` server option (wrapping failures in `ConfigError` with
+  path `overviewAlertAuditSink`) and implements `WorkbenchOverviewAlertAuditSink`: a bounded
+  500-event backlog with oldest-event eviction counted as `droppedEvents`, a schema 1 document
+  `workbench-overview-alert-audit-sink.json` (`0600`, atomic rename, malformed/inconsistent or
+  unreadable documents ignored, write failures keep the in-memory state), content-derived batch
+  ids so retries and restarts replay identical requests, `x-novadb-audit-batch` plus optional
+  `Authorization: Bearer` and `x-novadb-audit-signature` headers, retries through
+  `workbenchOverviewAlertRetryDelayMs` (consecutive-failure attempts reset on success), coalesced
+  concurrent flushes with a queued rerun when events arrive mid-delivery and a `view()` snapshot
+  free of token and secret values.
+- **Wire-up and UI.** `server.ts` parses the option at startup, constructs the sink beside the
+  audit store, funnels every audit write (silence mutations, receiver create/replace/delete,
+  secret rotation, delivery replay and inbound receipt) through `recordOverviewAlertAudit` which
+  enqueues the recorded event and starts a flush, drives a `WorkbenchOverviewAlertScheduler` at
+  the configured interval and stops it on close. The Workbench gateway adds
+  `GET /workbench/overview/alerts/audit/sink` behind `requireAlertRead` with no query keys and a
+  `null` answer when the host hook is absent; the audit panel adds the `External audit sink`
+  heading, status line (`#overview-audit-sink-status`), error region and refresh hooks on
+  `Apply filters`, `Reset filters` and `Refresh alert receivers`.
+- **Bugs found and fixed.** (1) Backlog restoration first reused
+  `parseWorkbenchOverviewAlertAuditEvents`, which caps arrays at 200 events, while the sink
+  buffer holds up to 500: a restart with 201..500 pending events would have discarded the whole
+  backlog and counters. Recovery now validates each pending event individually under the 500
+  bound, and the deep-backlog test restores 250 pending events. (2) A redundant
+  `pending.length > 500` check after the 200-capped parse was unreachable and was removed.
+  (3) Batch ids were first minted with a fresh UUID per attempt, which made retries
+  non-idempotent for an append-only collector: ids are now derived from the batch content so a
+  retry or restart replays the identical body and key.
+- **Tests and verification.** New extension tests cover option parsing, batch formatting,
+  idempotency-key validation and signatures; gateway tests cover the sink route, read roles,
+  query keys and the unconfigured answer; new node tests cover persistence, retry backoff,
+  restart restoration, malformed-document matrices, overflow, write failures, transport and
+  HTTP errors, concurrent flushes and default clock/transport injection; real HTTP tests drive
+  a real collector through an injected 500 retry and a seeded-backlog restart; the Chromium
+  suite drains 43 audit events through a real sink and checks headers, sequence order, status
+  line and axe. `npm run verify` passes with 2518 tests (2517 passed, 1 skipped, 0 failed), coverage gate measured 246 source files with every dimension at or above 95% and 199 files at 100% in all four dimensions (overall 99.86% statements, 99.4% branches, 99.96% functions, 99.86% lines), `lint: 584 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`, `release-gate: 11 packages checked, 0 violations, total tarball 1705112 bytes`;
+  `overview-alert-audit-sink.ts`, `workbench-overview-alert-audit-sink.ts`, the Workbench
+  gateway and `overview-alert-audit.ts` report 100% in all four dimensions and `server.ts`
+  reports lines=99.35%, statements=99.35%, functions=100%, branches=98.04%.
+- **Honest remaining.** Audit events still originate on one node and the sink ships them from
+  that node only; alerts still lack bearer token and SMTP password rotation, cross-node
+  receiver and silence synchronization, alert history aggregation and scheduler leader
+  election, per-attempt delivery audit events, HTML emails and acknowledgement timeout
+  escalation. Overview history still lacks range deletion and server-side export; sketch
+  summaries are not persisted or attached to history documents; saved views remain node-local
+  without cross-node synchronization, tenant isolation, export or read auditing; the fixed
+  DeepSeek competitor comparison, E statistical enhancements, the generic download approval
+  interceptor and the final release-gate rerun remain pending, and npm publication stays paused
+  by request. No new npm dependency, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
