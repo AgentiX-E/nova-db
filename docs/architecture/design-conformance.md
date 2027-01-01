@@ -17302,6 +17302,39 @@ document faces over committed ontology records, with an `ontology` startup block
   the final release-gate rerun remain pending, and npm publication stays paused by request. No new npm
   dependency, linking, API key or evaluation logic was introduced.
 
+## D-N14n corrections (notification delivery panel and kind filter)
+
+- **Model.** `packages/extensions/workbench/src/download-approval-notifications.ts` adds `kind` to the
+  notification listing query: absent or null means every kind, a recognised kind narrows the listing and
+  any other value raises 422 `E_VIEW_BAD_INPUT` with the closed kind list. The filter applies `kind`
+  alongside `state`, `approvalId` and `event` before the offset window and `total` counts matching rows.
+- **Gateway.** `GET /workbench/download-approvals/notifications` accepts the `kind` query key, forwards it
+  to the query parser and has no other change; the replay route keeps the node approver role gate.
+- **Workbench UI.** The reference page adds a Notification deliveries section after the decision ledger:
+  state, event and kind selects, a Refresh notification deliveries button, a Load older deliveries button
+  disabled once every matching delivery is shown, live status and error regions, and a table with ten
+  columns including the Replay action for dead deliveries. The panel requests twenty rows per page,
+  appends further pages by offset and reloads after decisions, withdrawals, exports, replays and the
+  shared refresh button.
+- **Tests.** Model tests cover defaults, kind values, unknown kinds and combined filtering; gateway tests
+  cover parameter forwarding and 422 validation; the outbox and real HTTP tests cover kind filters; a
+  Playwright browser test covers delivered rows, event and kind filters, the empty state, dead-lettering,
+  replay after receiver recovery, offset paging past twenty rows and axe-core checks.
+- **Honest remaining.** The panel has no free-text search, no delivery detail drill-down, no cancel or
+  purge action and no push updates; notifications still use one node-level webhook instead of per-kind or
+  per-receiver targets and have no SMTP email transport, no HMAC signature header, no secret rotation, no
+  inbound acknowledgement receipts and no cross-node outbox replication; the derived `expired` state
+  raises no event because expiry is lazy; the approval store stays node-local with no cross-node approval
+  replication. Alerts still lack bearer token and SMTP password rotation, cross-node receiver and silence
+  synchronization, alert history aggregation and scheduler leader election, per-attempt delivery audit
+  events, HTML emails, acknowledgement timeout escalation and multi-sink fan-out with receiver ACKs;
+  cluster history remains read-only and exports carry raw samples without sketch summaries; sketch
+  summaries are not persisted; saved views remain node-local without cross-node synchronization, tenant
+  isolation, export or read auditing; extension-level external call approvals, the fixed DeepSeek
+  competitor comparison, E statistical enhancements and the final release-gate rerun remain pending, and
+  npm publication stays paused by request. No new npm dependency, linking, API key or evaluation logic was
+  introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
