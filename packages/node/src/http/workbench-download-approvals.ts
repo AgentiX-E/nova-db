@@ -23,12 +23,18 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { dirname } from 'node:path';
 import {
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_DELIVERY_INTERVAL_MS,
+  DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMAT,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_MAX_ATTEMPTS,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_PAGERDUTY_ROUTING_KEY_LENGTH,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_CHANNEL_LENGTH,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_ICON_EMOJI_LENGTH,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_USERNAME_LENGTH,
+  MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_PAGERDUTY_ROUTING_KEY_LENGTH,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_DELIVERY_INTERVAL_MS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_MAX_ATTEMPTS,
@@ -48,10 +54,12 @@ import {
   MIN_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
   WORKBENCH_DOWNLOAD_APPROVAL_KINDS,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENTS,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMATS,
   formatWorkbenchDownloadApproval,
   isWorkbenchDownloadApprovalId,
   isWorkbenchDownloadApprovalKind,
   isWorkbenchDownloadApprovalNotificationEvent,
+  isWorkbenchDownloadApprovalNotificationFormat,
   isWorkbenchDownloadApprovalNotificationTargetId,
   parseWorkbenchDownloadApprovalRecords,
   resolveWorkbenchDownloadApprovalState,
@@ -61,6 +69,9 @@ import {
   type WorkbenchDownloadApprovalDecisionEntry,
   type WorkbenchDownloadApprovalKind,
   type WorkbenchDownloadApprovalNotificationEvent,
+  type WorkbenchDownloadApprovalNotificationFormat,
+  type WorkbenchDownloadApprovalNotificationPagerDutySettings,
+  type WorkbenchDownloadApprovalNotificationSlackSettings,
   type WorkbenchDownloadApprovalPolicy,
   type WorkbenchDownloadApprovalRecord,
 } from '@agentix-e/novadb-extension-workbench';
@@ -94,6 +105,9 @@ const NOTIFY_OPTION_KEYS: ReadonlySet<string> = new Set([
   'maxAttempts',
   'baseDelayMs',
   'timeoutMs',
+  'format',
+  'slack',
+  'pagerduty',
   'targets',
 ]);
 const NOTIFY_TARGET_OPTION_KEYS: ReadonlySet<string> = new Set([
@@ -108,7 +122,15 @@ const NOTIFY_TARGET_OPTION_KEYS: ReadonlySet<string> = new Set([
   'timeoutMs',
   'events',
   'kinds',
+  'format',
+  'slack',
+  'pagerduty',
 ]);
+const SLACK_OPTION_KEYS: ReadonlySet<string> = new Set(['channel', 'username', 'iconEmoji']);
+const SLACK_CHANNEL_PATTERN = /^[#@]?[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const SLACK_USERNAME_PATTERN = /^[\x21-\x7e]+$/;
+const SLACK_ICON_EMOJI_PATTERN = /^:[A-Za-z0-9_+-]+:$/;
+const PAGERDUTY_ROUTING_KEY_PATTERN = /^[A-Za-z0-9]+$/;
 const POLICY_OPTION_KEYS: ReadonlySet<string> = new Set([
   'kind',
   'ttlMs',
@@ -169,6 +191,12 @@ export interface WorkbenchDownloadApprovalNotifyOptions {
   readonly baseDelayMs?: number;
   /** Timeout of one webhook attempt in milliseconds (100..30000, default 5000). */
   readonly timeoutMs?: number;
+  /** Default payload format; targets without one inherit it (default `generic`). */
+  readonly format?: WorkbenchDownloadApprovalNotificationFormat;
+  /** Default Slack Block Kit presentation overrides for `slack`-format targets. */
+  readonly slack?: WorkbenchDownloadApprovalNotificationSlackSettings | null;
+  /** Default PagerDuty Events API v2 routing; required by `pagerduty`-format targets. */
+  readonly pagerduty?: WorkbenchDownloadApprovalNotificationPagerDutySettings | null;
   /**
    * Named delivery targets (1..8). Absent configures one implicit `default`
    * target that uses the node-wide fields above.
@@ -200,6 +228,12 @@ export interface WorkbenchDownloadApprovalNotifyTargetOptions {
   readonly events?: readonly WorkbenchDownloadApprovalNotificationEvent[];
   /** Optional non-empty subset of download kinds this target subscribes to. */
   readonly kinds?: readonly WorkbenchDownloadApprovalKind[];
+  /** Optional payload format overriding `notify.format`. */
+  readonly format?: WorkbenchDownloadApprovalNotificationFormat;
+  /** Optional Slack Block Kit presentation overrides; `null` disables inheritance. */
+  readonly slack?: WorkbenchDownloadApprovalNotificationSlackSettings | null;
+  /** Optional PagerDuty routing; `null` disables inheritance. */
+  readonly pagerduty?: WorkbenchDownloadApprovalNotificationPagerDutySettings | null;
 }
 
 /** Validated, frozen outbound notification target settings. */
@@ -220,6 +254,12 @@ export interface WorkbenchDownloadApprovalNotifyTargetSettings {
   readonly events: readonly WorkbenchDownloadApprovalNotificationEvent[] | null;
   /** Subscribed download kinds; `null` subscribes to every kind. */
   readonly kinds: readonly WorkbenchDownloadApprovalKind[] | null;
+  /** Payload format delivered to this target. */
+  readonly format: WorkbenchDownloadApprovalNotificationFormat;
+  /** Slack Block Kit presentation overrides; only present for `slack` targets. */
+  readonly slack: WorkbenchDownloadApprovalNotificationSlackSettings | null;
+  /** PagerDuty routing settings; only present for `pagerduty` targets. */
+  readonly pagerduty: WorkbenchDownloadApprovalNotificationPagerDutySettings | null;
 }
 
 /** Validated, frozen outbound notification webhook settings. */
@@ -536,6 +576,122 @@ function parseNotifyTargetSubset<T extends string>(
   return Object.freeze(list);
 }
 
+function parseNotifyFormat(
+  value: unknown,
+  path: string,
+): WorkbenchDownloadApprovalNotificationFormat {
+  if (!isWorkbenchDownloadApprovalNotificationFormat(value)) {
+    throw new ConfigError(
+      path,
+      `must be one of ${WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMATS.join(', ')}`,
+    );
+  }
+  return value;
+}
+
+function parseOptionalSlackField(
+  value: unknown,
+  path: string,
+  maxLength: number,
+  pattern: RegExp,
+  label: string,
+): string | null {
+  if (value === undefined || value === null) return null;
+  if (
+    typeof value !== 'string' ||
+    value.length < 1 ||
+    value.length > maxLength ||
+    !pattern.test(value)
+  ) {
+    throw new ConfigError(path, `must be 1..${maxLength} ${label}`);
+  }
+  return value;
+}
+
+function parseNotifySlack(
+  value: unknown,
+  path: string,
+): WorkbenchDownloadApprovalNotificationSlackSettings | null {
+  if (value === undefined || value === null) return null;
+  if (!isPlainObject(value)) {
+    throw new ConfigError(path, 'must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!SLACK_OPTION_KEYS.has(key)) {
+      throw new ConfigError(`${path}.${key}`, 'is not a supported option');
+    }
+  }
+  return Object.freeze({
+    channel: parseOptionalSlackField(
+      value['channel'],
+      `${path}.channel`,
+      MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_CHANNEL_LENGTH,
+      SLACK_CHANNEL_PATTERN,
+      'Slack channel override of visible characters',
+    ),
+    username: parseOptionalSlackField(
+      value['username'],
+      `${path}.username`,
+      MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_USERNAME_LENGTH,
+      SLACK_USERNAME_PATTERN,
+      'Slack username override of visible ASCII characters',
+    ),
+    iconEmoji: parseOptionalSlackField(
+      value['iconEmoji'],
+      `${path}.iconEmoji`,
+      MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_ICON_EMOJI_LENGTH,
+      SLACK_ICON_EMOJI_PATTERN,
+      'Slack icon emoji shortcode of the form :name:',
+    ),
+  });
+}
+
+function parseNotifyPagerDuty(
+  value: unknown,
+  path: string,
+): WorkbenchDownloadApprovalNotificationPagerDutySettings | null {
+  if (value === undefined || value === null) return null;
+  if (!isPlainObject(value)) {
+    throw new ConfigError(path, 'must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== 'routingKey') {
+      throw new ConfigError(`${path}.${key}`, 'is not a supported option');
+    }
+  }
+  const routingKey = value['routingKey'];
+  if (
+    typeof routingKey !== 'string' ||
+    routingKey.length < MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_PAGERDUTY_ROUTING_KEY_LENGTH ||
+    routingKey.length > MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_PAGERDUTY_ROUTING_KEY_LENGTH ||
+    !PAGERDUTY_ROUTING_KEY_PATTERN.test(routingKey)
+  ) {
+    throw new ConfigError(
+      `${path}.routingKey`,
+      `must be ${MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_PAGERDUTY_ROUTING_KEY_LENGTH}..${MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_PAGERDUTY_ROUTING_KEY_LENGTH} alphanumeric characters`,
+    );
+  }
+  return Object.freeze({ routingKey });
+}
+
+function validateNotifyFormatShape(
+  format: WorkbenchDownloadApprovalNotificationFormat,
+  slack: WorkbenchDownloadApprovalNotificationSlackSettings | null,
+  pagerduty: WorkbenchDownloadApprovalNotificationPagerDutySettings | null,
+  path: string,
+  requirePagerDuty: boolean,
+): void {
+  if (format !== 'slack' && slack !== null) {
+    throw new ConfigError(`${path}.slack`, 'is only supported when format is slack');
+  }
+  if (format !== 'pagerduty' && pagerduty !== null) {
+    throw new ConfigError(`${path}.pagerduty`, 'is only supported when format is pagerduty');
+  }
+  if (requirePagerDuty && format === 'pagerduty' && pagerduty === null) {
+    throw new ConfigError(`${path}.pagerduty`, 'is required when format is pagerduty');
+  }
+}
+
 function parseDownloadApprovalNotify(
   value: unknown,
 ): WorkbenchDownloadApprovalNotifySettings | null {
@@ -583,7 +739,17 @@ function parseDownloadApprovalNotify(
     MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
     DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
   );
+  const topFormat =
+    value['format'] === undefined
+      ? DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMAT
+      : parseNotifyFormat(value['format'], `${path}.format`);
+  const topSlack = parseNotifySlack(value['slack'], `${path}.slack`);
+  const topPagerDuty = parseNotifyPagerDuty(value['pagerduty'], `${path}.pagerduty`);
   const rawTargets = value['targets'];
+  // A top-level pagerduty routing key is only required when the single implicit
+  // target inherits the top-level format; named targets check their own
+  // resolved format and pagerduty settings below.
+  validateNotifyFormatShape(topFormat, topSlack, topPagerDuty, path, rawTargets === undefined);
   if (rawTargets === undefined) {
     if (topUrl === null) throw notifyUrlError(`${path}.url`);
     if (topSecret === null && topRotation.previousSecret !== null) {
@@ -606,6 +772,9 @@ function parseDownloadApprovalNotify(
           timeoutMs: topTimeoutMs,
           events: null,
           kinds: null,
+          format: topFormat,
+          slack: topSlack,
+          pagerduty: topPagerDuty,
         }),
       ]),
     });
@@ -674,6 +843,25 @@ function parseDownloadApprovalNotify(
         'requires this target to have a signing secret',
       );
     }
+    const inheritsTopFormat = entry['format'] === undefined;
+    const entryFormat = inheritsTopFormat
+      ? topFormat
+      : parseNotifyFormat(entry['format'], `${entryPath}.format`);
+    const entryRawSlack = entry['slack'];
+    const entrySlack =
+      entryRawSlack === undefined
+        ? inheritsTopFormat
+          ? topSlack
+          : null
+        : parseNotifySlack(entryRawSlack, `${entryPath}.slack`);
+    const entryRawPagerDuty = entry['pagerduty'];
+    const entryPagerDuty =
+      entryRawPagerDuty === undefined
+        ? inheritsTopFormat
+          ? topPagerDuty
+          : null
+        : parseNotifyPagerDuty(entryRawPagerDuty, `${entryPath}.pagerduty`);
+    validateNotifyFormatShape(entryFormat, entrySlack, entryPagerDuty, entryPath, true);
     targets.push(
       Object.freeze({
         id,
@@ -717,6 +905,9 @@ function parseDownloadApprovalNotify(
           isWorkbenchDownloadApprovalKind,
           'download kinds',
         ),
+        format: entryFormat,
+        slack: entrySlack,
+        pagerduty: entryPagerDuty,
       }),
     );
   }

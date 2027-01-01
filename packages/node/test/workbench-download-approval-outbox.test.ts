@@ -96,6 +96,9 @@ function targetSettings(
     timeoutMs: 5_000,
     events: null,
     kinds: null,
+    format: 'generic',
+    slack: null,
+    pagerduty: null,
     ...overrides,
   });
 }
@@ -201,6 +204,9 @@ test('notification options parse closed webhook settings and reject invalid valu
         timeoutMs: 5_000,
         events: null,
         kinds: null,
+        format: 'generic',
+        slack: null,
+        pagerduty: null,
       },
     ],
   });
@@ -230,6 +236,9 @@ test('notification options parse closed webhook settings and reject invalid valu
         timeoutMs: 30_000,
         events: null,
         kinds: null,
+        format: 'generic',
+        slack: null,
+        pagerduty: null,
       },
     ],
   });
@@ -275,6 +284,9 @@ test('notification options parse closed webhook settings and reject invalid valu
         timeoutMs: 5_000,
         events: null,
         kinds: null,
+        format: 'generic',
+        slack: null,
+        pagerduty: null,
       },
       {
         id: 'unsigned',
@@ -288,6 +300,9 @@ test('notification options parse closed webhook settings and reject invalid valu
         timeoutMs: 5_000,
         events: null,
         kinds: null,
+        format: 'generic',
+        slack: null,
+        pagerduty: null,
       },
       {
         id: 'rotated',
@@ -301,6 +316,9 @@ test('notification options parse closed webhook settings and reject invalid valu
         timeoutMs: 5_000,
         events: null,
         kinds: null,
+        format: 'generic',
+        slack: null,
+        pagerduty: null,
       },
       {
         id: 'no-rotation',
@@ -314,6 +332,9 @@ test('notification options parse closed webhook settings and reject invalid valu
         timeoutMs: 5_000,
         events: null,
         kinds: null,
+        format: 'generic',
+        slack: null,
+        pagerduty: null,
       },
     ],
   });
@@ -2228,6 +2249,164 @@ test('outbox applies runtime target updates to signing, receipts and target reti
     assert.equal(receiver.requests.length, 3);
   } finally {
     await receiver.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('outbox renders slack and pagerduty payloads per target and injects pagerduty routing keys only at delivery', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-approval-outbox-formats-'));
+  const slackReceiver = await startReceiver((_request, respond) => respond(200, 'ok'));
+  const pagerReceiver = await startReceiver((_request, respond) => respond(202, ''));
+  const genericReceiver = await startReceiver((_request, respond) => respond(204, ''));
+  const routingKey = 'R0123456789ABCDEF';
+  const settings: WorkbenchDownloadApprovalNotifySettings = Object.freeze({
+    targets: Object.freeze([
+      targetSettings({
+        id: 'slack-ops',
+        url: slackReceiver.url,
+        format: 'slack',
+        slack: { channel: '#sec-ops', username: 'NovaDB', iconEmoji: ':shield:' },
+      }),
+      targetSettings({
+        id: 'oncall',
+        url: pagerReceiver.url,
+        format: 'pagerduty',
+        pagerduty: { routingKey },
+        secret: 'pager-secret',
+        maxAttempts: 1,
+      }),
+      targetSettings({ id: 'generic', url: genericReceiver.url }),
+    ]),
+  });
+  let now = 1_000;
+  try {
+    const outbox = new WorkbenchDownloadApprovalOutbox({
+      settings,
+      filePath: join(dir, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE),
+      now: () => now,
+      newId: idGenerator(),
+    });
+    const created = outbox.enqueue(
+      approval(),
+      'requested',
+      'alice@ops',
+      'audit <needed> & signed',
+      1_000,
+    );
+    assert.deepEqual(
+      created.map((entry) => entry.targetId),
+      ['slack-ops', 'oncall', 'generic'],
+    );
+    assert.equal(created[0]!.body.includes('"blocks"'), true);
+    assert.equal(created[1]!.body.includes('routing_key'), false);
+    assert.equal(created[1]!.body.includes(routingKey), false);
+    assert.equal(created[2]!.body.startsWith('{"event":"requested"'), true);
+    const persisted = readFileSync(
+      join(dir, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE),
+      'utf8',
+    );
+    assert.equal(persisted.includes(routingKey), false);
+
+    now = 5_000;
+    await outbox.flush();
+    assert.equal(slackReceiver.requests.length, 1);
+    assert.equal(pagerReceiver.requests.length, 1);
+    assert.equal(genericReceiver.requests.length, 1);
+
+    const slackRequest = slackReceiver.requests[0]!;
+    assert.equal(slackRequest.headers['content-type'], 'application/json');
+    assert.equal(
+      slackRequest.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER],
+      created[0]!.deliveryId,
+    );
+    assert.equal(created[0]!.body, slackRequest.body);
+    const slackPayload = JSON.parse(slackRequest.body) as Record<string, unknown>;
+    assert.equal(
+      slackPayload['text'],
+      'Download approval requested: dlv-0123456789abcdef (overview-history-export)',
+    );
+    assert.equal(slackPayload['channel'], '#sec-ops');
+    assert.equal(slackPayload['username'], 'NovaDB');
+    assert.equal(slackPayload['icon_emoji'], ':shield:');
+    const slackBlocks = slackPayload['blocks'] as Array<Record<string, unknown>>;
+    assert.equal(slackBlocks.length, 4);
+    assert.deepEqual(slackBlocks[2], {
+      type: 'section',
+      text: { type: 'mrkdwn', text: '*Reason*\naudit &lt;needed&gt; &amp; signed' },
+    });
+
+    const pagerRequest = pagerReceiver.requests[0]!;
+    assert.equal(created[1]!.body.includes(routingKey), false);
+    const pagerPayload = JSON.parse(pagerRequest.body) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(pagerPayload), [
+      'event_action',
+      'dedup_key',
+      'payload',
+      'routing_key',
+    ]);
+    assert.equal(pagerPayload['routing_key'], routingKey);
+    assert.equal(pagerPayload['event_action'], 'trigger');
+    assert.equal(pagerPayload['dedup_key'], 'novadb-download-approval:dlv-0123456789abcdef');
+    assert.equal((pagerPayload['payload'] as Record<string, unknown>)['source'], 'novadb-workbench');
+    assert.equal((pagerPayload['payload'] as Record<string, unknown>)['severity'], 'warning');
+    const pagerTimestamp = parseWorkbenchDownloadApprovalNotificationSignatureTimestamp(
+      pagerRequest.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER],
+      now,
+    );
+    assert.equal(pagerTimestamp, 5_000);
+    assert.equal(
+      verifyWorkbenchDownloadApprovalNotificationSignature(
+        'pager-secret',
+        { deliveryId: created[1]!.deliveryId, event: 'requested', body: pagerRequest.body },
+        pagerTimestamp,
+        pagerRequest.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER] as string,
+      ),
+      true,
+    );
+    assert.equal(
+      verifyWorkbenchDownloadApprovalNotificationSignature(
+        'pager-secret',
+        { deliveryId: created[1]!.deliveryId, event: 'requested', body: created[1]!.body },
+        pagerTimestamp,
+        pagerRequest.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER] as string,
+      ),
+      false,
+    );
+
+    const genericRequest = genericReceiver.requests[0]!;
+    assert.equal(created[2]!.body, genericRequest.body);
+    assert.equal(JSON.parse(genericRequest.body)['event'], 'requested');
+
+    now = 5_100;
+    const resolved = outbox.enqueue(
+      approval({ state: 'approved' }),
+      'approved',
+      'bob@ops',
+      null,
+      5_100,
+    );
+    assert.equal(resolved.length, 3);
+    await outbox.flush();
+    assert.equal(slackReceiver.requests.length, 2);
+    assert.equal(pagerReceiver.requests.length, 2);
+    assert.equal(genericReceiver.requests.length, 2);
+    const resolvedPager = JSON.parse(pagerReceiver.requests[1]!.body) as Record<string, unknown>;
+    assert.deepEqual(resolvedPager, {
+      event_action: 'resolve',
+      dedup_key: 'novadb-download-approval:dlv-0123456789abcdef',
+      routing_key: routingKey,
+    });
+    const resolvedSlack = JSON.parse(slackReceiver.requests[1]!.body) as Record<string, unknown>;
+    assert.equal(
+      resolvedSlack['text'],
+      'Download approval approved: dlv-0123456789abcdef (overview-history-export)',
+    );
+    assert.equal((resolvedSlack['blocks'] as Array<Record<string, unknown>>).length, 3);
+    assert.equal(outbox.list({ ...ALL_QUERY, state: 'delivered' }).total, 6);
+  } finally {
+    await slackReceiver.close();
+    await pagerReceiver.close();
+    await genericReceiver.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

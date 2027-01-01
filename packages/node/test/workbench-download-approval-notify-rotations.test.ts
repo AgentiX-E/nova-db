@@ -42,6 +42,9 @@ function target(
     timeoutMs: 1_000,
     events: null,
     kinds: null,
+    format: 'generic',
+    slack: null,
+    pagerduty: null,
   });
 }
 

@@ -28,8 +28,20 @@ import {
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS,
   MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_PREFIX,
+  DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMAT,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMATS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_PAGERDUTY_ROUTING_KEY_LENGTH,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_CHANNEL_LENGTH,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_ICON_EMOJI_LENGTH,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_USERNAME_LENGTH,
+  MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_PAGERDUTY_ROUTING_KEY_LENGTH,
+  attachWorkbenchDownloadApprovalNotificationPagerDutyRoutingKey,
   buildWorkbenchDownloadApprovalNotification,
+  buildWorkbenchDownloadApprovalNotificationPagerDutyPayload,
+  buildWorkbenchDownloadApprovalNotificationSlackPayload,
   filterWorkbenchDownloadApprovalNotifications,
+  isWorkbenchDownloadApprovalNotificationFormat,
+  renderWorkbenchDownloadApprovalNotificationBody,
   isWorkbenchDownloadApprovalNotificationDeliveryId,
   isWorkbenchDownloadApprovalNotificationDeliveryState,
   isWorkbenchDownloadApprovalNotificationEvent,
@@ -1184,4 +1196,217 @@ test('secret rotation window validates bounds and defaults', () => {
       /^windowMs must be an integer between 60000 and 604800000$/,
     );
   }
+});
+
+test('notification payload formats declare generic by default and recognise every format', () => {
+  assert.deepEqual(WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMATS, [
+    'generic',
+    'slack',
+    'pagerduty',
+  ]);
+  assert.equal(Object.isFrozen(WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMATS), true);
+  assert.equal(DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMAT, 'generic');
+  assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_CHANNEL_LENGTH, 80);
+  assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_USERNAME_LENGTH, 80);
+  assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_ICON_EMOJI_LENGTH, 64);
+  assert.equal(MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_PAGERDUTY_ROUTING_KEY_LENGTH, 16);
+  assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_PAGERDUTY_ROUTING_KEY_LENGTH, 64);
+  const notification = buildWorkbenchDownloadApprovalNotification(
+    approval(),
+    'requested',
+    'alice@ops',
+    null,
+    2_000,
+  );
+  for (const format of WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMATS) {
+    assert.equal(isWorkbenchDownloadApprovalNotificationFormat(format), true);
+    assert.equal(typeof renderWorkbenchDownloadApprovalNotificationBody(notification, format, null), 'string');
+  }
+  for (const value of [undefined, null, 'http', 'Slack', 1, {}, []]) {
+    assert.equal(isWorkbenchDownloadApprovalNotificationFormat(value), false);
+  }
+});
+
+test('slack payload renders an escaped block kit with optional reason and overrides', () => {
+  const notification = buildWorkbenchDownloadApprovalNotification(
+    approval({ subject: 'export <all> & more' }),
+    'requested',
+    'alice@ops',
+    'too <risky> & loud',
+    2_000,
+  );
+  const payload = buildWorkbenchDownloadApprovalNotificationSlackPayload(notification, {
+    channel: '#sec-ops',
+    username: 'NovaDB Alerts',
+    iconEmoji: ':shield:',
+  });
+  assert.equal(payload['text'], 'Download approval requested: dlv-0123456789abcdef (overview-history-export)');
+  assert.equal(payload['channel'], '#sec-ops');
+  assert.equal(payload['username'], 'NovaDB Alerts');
+  assert.equal(payload['icon_emoji'], ':shield:');
+  const blocks = payload['blocks'] as Array<Record<string, unknown>>;
+  assert.equal(blocks.length, 4);
+  assert.deepEqual(blocks[0], {
+    type: 'header',
+    text: { type: 'plain_text', text: 'Download approval requested', emoji: true },
+  });
+  assert.equal(blocks[1]!['type'], 'section');
+  const fields = blocks[1]!['fields'] as Array<Record<string, unknown>>;
+  assert.deepEqual(fields, [
+    { type: 'mrkdwn', text: '*Approval*\n`dlv-0123456789abcdef`' },
+    { type: 'mrkdwn', text: '*Kind*\noverview-history-export' },
+    { type: 'mrkdwn', text: '*State*\npending' },
+    { type: 'mrkdwn', text: '*Subject*\nexport &lt;all&gt; &amp; more' },
+    { type: 'mrkdwn', text: '*Requested by*\nalice@ops' },
+    { type: 'mrkdwn', text: '*Actor*\nalice@ops' },
+    { type: 'mrkdwn', text: `*Expires*\n${new Date(61_000).toISOString()}` },
+    { type: 'mrkdwn', text: '*Decisions*\n1/2' },
+  ]);
+  assert.deepEqual(blocks[2], {
+    type: 'section',
+    text: { type: 'mrkdwn', text: '*Reason*\ntoo &lt;risky&gt; &amp; loud' },
+  });
+  assert.deepEqual(blocks[3], {
+    type: 'context',
+    elements: [
+      {
+        type: 'mrkdwn',
+        text: `NovaDB Workbench | requested | ${new Date(2_000).toISOString()}`,
+      },
+    ],
+  });
+
+  const plain = buildWorkbenchDownloadApprovalNotificationSlackPayload(
+    buildWorkbenchDownloadApprovalNotification(approval(), 'approved', 'bob@ops', null, 3_000),
+    null,
+  );
+  assert.equal(plain['text'], 'Download approval approved: dlv-0123456789abcdef (overview-history-export)');
+  assert.equal('channel' in plain, false);
+  assert.equal('username' in plain, false);
+  assert.equal('icon_emoji' in plain, false);
+  const plainBlocks = plain['blocks'] as Array<Record<string, unknown>>;
+  assert.equal(plainBlocks.length, 3);
+  assert.equal(plainBlocks[1]!['type'], 'section');
+  assert.equal(
+    (plainBlocks[2]!['elements'] as Array<Record<string, unknown>>)[0]!['text'],
+    `NovaDB Workbench | approved | ${new Date(3_000).toISOString()}`,
+  );
+
+  const emptyOverrides = buildWorkbenchDownloadApprovalNotificationSlackPayload(
+    buildWorkbenchDownloadApprovalNotification(
+      approval({ subject: 'x' }),
+      'rejected',
+      'bob@ops',
+      null,
+      4_000,
+    ),
+    { channel: null, username: null, iconEmoji: null },
+  );
+  assert.equal('channel' in emptyOverrides, false);
+  assert.equal('username' in emptyOverrides, false);
+  assert.equal('icon_emoji' in emptyOverrides, false);
+  const headerText = (emptyOverrides['blocks'] as Array<Record<string, unknown>>)[0]![
+    'text'
+  ] as { text: string };
+  assert.equal(headerText.text, 'Download approval rejected');
+});
+
+test('pagerduty envelope triggers on request and resolves later events without a routing key', () => {
+  const requested = buildWorkbenchDownloadApprovalNotification(
+    approval(),
+    'requested',
+    'alice@ops',
+    null,
+    2_000,
+  );
+  const triggered = buildWorkbenchDownloadApprovalNotificationPagerDutyPayload(requested);
+  assert.deepEqual(Object.keys(triggered), ['event_action', 'dedup_key', 'payload']);
+  assert.equal(triggered['event_action'], 'trigger');
+  assert.equal(triggered['dedup_key'], 'novadb-download-approval:dlv-0123456789abcdef');
+  assert.deepEqual(triggered['payload'], {
+    summary: 'Download approval requested: overview-history-export dlv-0123456789abcdef',
+    source: 'novadb-workbench',
+    severity: 'warning',
+    timestamp: new Date(2_000).toISOString(),
+    custom_details: {
+      event: 'requested',
+      approvalId: 'dlv-0123456789abcdef',
+      kind: 'overview-history-export',
+      state: 'pending',
+      subject: 'overview-history-export since=1',
+      fingerprint: 'a'.repeat(24),
+      requestedBy: 'alice@ops',
+      requestedAt: new Date(1_000).toISOString(),
+      expiresAt: new Date(61_000).toISOString(),
+      requiredApprovals: 2,
+      decisions: [{ actor: 'bob@ops', decision: 'approve', reason: 'audited', at: 1_500 }],
+      actor: 'alice@ops',
+      reason: null,
+      occurredAt: new Date(2_000).toISOString(),
+    },
+  });
+  for (const event of ['approved', 'rejected', 'withdrawn'] as const) {
+    const resolved = buildWorkbenchDownloadApprovalNotificationPagerDutyPayload(
+      buildWorkbenchDownloadApprovalNotification(approval(), event, 'bob@ops', 'done', 3_000),
+    );
+    assert.deepEqual(resolved, {
+      event_action: 'resolve',
+      dedup_key: 'novadb-download-approval:dlv-0123456789abcdef',
+    });
+  }
+});
+
+test('rendered bodies dispatch by format and pagerduty routing keys inject at delivery', () => {
+  const notification = buildWorkbenchDownloadApprovalNotification(
+    approval(),
+    'requested',
+    'alice@ops',
+    null,
+    2_000,
+  );
+  assert.deepEqual(
+    JSON.parse(renderWorkbenchDownloadApprovalNotificationBody(notification, 'generic', null)),
+    JSON.parse(JSON.stringify(notification)),
+  );
+  assert.deepEqual(
+    JSON.parse(
+      renderWorkbenchDownloadApprovalNotificationBody(notification, 'slack', {
+        channel: '#ops',
+        username: null,
+        iconEmoji: null,
+      }),
+    ),
+    buildWorkbenchDownloadApprovalNotificationSlackPayload(notification, {
+      channel: '#ops',
+      username: null,
+      iconEmoji: null,
+    }),
+  );
+  const pagerDutyBody = renderWorkbenchDownloadApprovalNotificationBody(
+    notification,
+    'pagerduty',
+    null,
+  );
+  const envelope = JSON.parse(pagerDutyBody) as Record<string, unknown>;
+  assert.deepEqual(envelope, buildWorkbenchDownloadApprovalNotificationPagerDutyPayload(notification));
+  assert.equal('routing_key' in envelope, false);
+  const delivered = JSON.parse(
+    attachWorkbenchDownloadApprovalNotificationPagerDutyRoutingKey(
+      pagerDutyBody,
+      'R0123456789ABCDEF',
+    ),
+  ) as Record<string, unknown>;
+  assert.equal(delivered['routing_key'], 'R0123456789ABCDEF');
+  assert.equal(delivered['event_action'], 'trigger');
+  assert.equal(delivered['dedup_key'], 'novadb-download-approval:dlv-0123456789abcdef');
+  const overridden = JSON.parse(
+    attachWorkbenchDownloadApprovalNotificationPagerDutyRoutingKey(
+      '{"routing_key":"stale","event_action":"resolve"}',
+      'R9876543210FEDCBA',
+    ),
+  ) as Record<string, unknown>;
+  assert.deepEqual(overridden, {
+    routing_key: 'R9876543210FEDCBA',
+    event_action: 'resolve',
+  });
 });

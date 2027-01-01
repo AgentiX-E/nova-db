@@ -3079,6 +3079,232 @@ test('real HTTP flow: approval notifications fan out to subscribed targets', asy
 });
 
 
+test('real HTTP flow: approval notifications deliver Slack Block Kit and PagerDuty Events payloads', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-format-http-'));
+  interface ReceivedDelivery {
+    readonly headers: Record<string, string | string[] | undefined>;
+    readonly body: string;
+  }
+  const slackReceived: ReceivedDelivery[] = [];
+  const pagerReceived: ReceivedDelivery[] = [];
+  const receiverFor = (
+    sink: ReceivedDelivery[],
+    status: number,
+    reply: string,
+  ) =>
+    createServer((req, res) => {
+      let data = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk: string) => {
+        data += chunk;
+      });
+      req.on('end', () => {
+        sink.push({ headers: req.headers, body: data });
+        res.writeHead(status);
+        res.end(reply);
+      });
+    });
+  const slackServer = receiverFor(slackReceived, 200, 'ok');
+  const pagerServer = receiverFor(pagerReceived, 202, '');
+  await new Promise<void>((resolve) => slackServer.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => pagerServer.listen(0, '127.0.0.1', resolve));
+  const slackPort = (slackServer.address() as { port: number }).port;
+  const pagerPort = (pagerServer.address() as { port: number }).port;
+  const routingKey = 'R0123456789ABCDEF';
+  const server = createNovaServer(configFor(dir), {
+    workbenchDownloadApproval: {
+      ttlMs: 60_000,
+      bypassRoles: ['workbench-operator'],
+      approverRoles: ['workbench-approver'],
+      readRoles: ['workbench-reader'],
+      notify: {
+        maxAttempts: 1,
+        baseDelayMs: 10,
+        timeoutMs: 2_000,
+        targets: [
+          {
+            id: 'slack-ops',
+            url: `http://127.0.0.1:${slackPort}/slack`,
+            format: 'slack',
+            slack: { channel: '#sec-ops', username: 'NovaDB', iconEmoji: ':shield:' },
+          },
+          {
+            id: 'pager-oncall',
+            url: `http://127.0.0.1:${pagerPort}/pagerduty`,
+            format: 'pagerduty',
+            pagerduty: { routingKey },
+            secret: 'pager-secret',
+          },
+        ],
+      },
+    },
+    workbenchDownloadApprovalDeliveryIntervalMs: 15,
+  });
+  try {
+    const { host, port } = await server.listen();
+    const base = `http://${host}:${port}`;
+    const readHeaders = { 'x-novadb-roles': 'workbench-reader' };
+    const approveHeaders = {
+      'x-novadb-roles': 'workbench-approver',
+      'x-novadb-principal': 'bob@ops',
+    };
+    const listNotifications = async (): Promise<WorkbenchDownloadApprovalNotificationEntry[]> => {
+      const response = await http(base, 'GET', '/workbench/download-approvals/notifications', {
+        headers: readHeaders,
+      });
+      assert.equal(response.status, 200);
+      return notificationsOf(response);
+    };
+    const waitForDelivered = async (
+      count: number,
+    ): Promise<WorkbenchDownloadApprovalNotificationEntry[]> => {
+      let latest: WorkbenchDownloadApprovalNotificationEntry[] = [];
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        latest = await listNotifications();
+        if (latest.length === count && latest.every((entry) => entry.state === 'delivered')) {
+          return latest;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error(`deliveries not reached: ${JSON.stringify(latest)}`);
+    };
+
+    const requested = await http(base, 'GET', '/workbench/overview/history/export', {
+      headers: { 'x-novadb-principal': 'alice@ops' },
+    });
+    assert.equal(requested.status, 202);
+    const approval = approvalOf(requested.json);
+    const delivered = await waitForDelivered(2);
+    const slackEntry = delivered.find((entry) => entry.targetId === 'slack-ops')!;
+    const pagerEntry = delivered.find((entry) => entry.targetId === 'pager-oncall')!;
+    assert.ok(slackEntry !== undefined);
+    assert.ok(pagerEntry !== undefined);
+
+    assert.equal(slackReceived.length, 1);
+    assert.equal(slackReceived[0]!.body, slackEntry.body);
+    const slackPayload = JSON.parse(slackReceived[0]!.body) as Record<string, unknown>;
+    assert.equal(
+      slackPayload['text'],
+      `Download approval requested: ${approval.approvalId} (overview-history-export)`,
+    );
+    assert.equal(slackPayload['channel'], '#sec-ops');
+    assert.equal(slackPayload['username'], 'NovaDB');
+    assert.equal(slackPayload['icon_emoji'], ':shield:');
+    const slackBlocks = slackPayload['blocks'] as Array<Record<string, unknown>>;
+    assert.equal(slackBlocks[0]!['type'], 'header');
+    assert.deepEqual(slackBlocks[0]!['text'], {
+      type: 'plain_text',
+      text: 'Download approval requested',
+      emoji: true,
+    });
+    assert.equal(slackBlocks.length, 3);
+    assert.equal(
+      slackReceived[0]!.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER],
+      'slack-ops',
+    );
+
+    assert.equal(pagerReceived.length, 1);
+    assert.equal(pagerEntry.body.includes(routingKey), false);
+    const pagerPayload = JSON.parse(pagerReceived[0]!.body) as Record<string, unknown>;
+    assert.equal(pagerPayload['routing_key'], routingKey);
+    assert.equal(pagerPayload['event_action'], 'trigger');
+    assert.equal(
+      pagerPayload['dedup_key'],
+      `novadb-download-approval:${approval.approvalId}`,
+    );
+    const pagerDetails = (pagerPayload['payload'] as Record<string, unknown>)[
+      'custom_details'
+    ] as Record<string, unknown>;
+    assert.equal(pagerDetails['approvalId'], approval.approvalId);
+    assert.equal(pagerDetails['subject'], approval.subject);
+    const timestamp = parseWorkbenchDownloadApprovalNotificationSignatureTimestamp(
+      pagerReceived[0]!.headers[
+        WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER
+      ],
+      Date.now(),
+    );
+    assert.equal(
+      verifyWorkbenchDownloadApprovalNotificationSignature(
+        'pager-secret',
+        {
+          deliveryId: pagerEntry.deliveryId,
+          event: 'requested',
+          body: pagerReceived[0]!.body,
+        },
+        timestamp,
+        pagerReceived[0]!.headers[
+          WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER
+        ] as string,
+      ),
+      true,
+    );
+    assert.equal(
+      verifyWorkbenchDownloadApprovalNotificationSignature(
+        'pager-secret',
+        {
+          deliveryId: pagerEntry.deliveryId,
+          event: 'requested',
+          body: pagerEntry.body,
+        },
+        timestamp,
+        pagerReceived[0]!.headers[
+          WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER
+        ] as string,
+      ),
+      false,
+    );
+
+    const approved = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approval.approvalId}/approve`,
+      { body: { decision: 'approve', reason: 'audited' }, headers: approveHeaders },
+    );
+    assert.equal(approved.status, 200);
+    const afterApprove = await waitForDelivered(4);
+    assert.equal(
+      afterApprove.filter((entry) => entry.event === 'approved').length,
+      2,
+    );
+    assert.equal(slackReceived.length, 2);
+    assert.equal(pagerReceived.length, 2);
+    const slackResolved = JSON.parse(slackReceived[1]!.body) as Record<string, unknown>;
+    assert.equal(
+      slackResolved['text'],
+      `Download approval approved: ${approval.approvalId} (overview-history-export)`,
+    );
+    assert.deepEqual(JSON.parse(pagerReceived[1]!.body), {
+      event_action: 'resolve',
+      dedup_key: `novadb-download-approval:${approval.approvalId}`,
+      routing_key: routingKey,
+    });
+    const stored = readFileSync(join(dir, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE), 'utf8');
+    assert.equal(stored.includes(routingKey), false);
+    const storedDocument = JSON.parse(stored) as {
+      entries: Array<{ targetId: string; body: string }>;
+    };
+    assert.equal(
+      storedDocument.entries
+        .filter((entry) => entry.targetId === 'slack-ops')
+        .every((entry) => entry.body.includes('"blocks"')),
+      true,
+    );
+    assert.equal(
+      storedDocument.entries
+        .filter((entry) => entry.targetId === 'pager-oncall')
+        .every((entry) => entry.body.includes('"event_action"')),
+      true,
+    );
+  } finally {
+    await server.close();
+    slackServer.closeAllConnections();
+    pagerServer.closeAllConnections();
+    await new Promise<void>((resolve) => slackServer.close(() => resolve()));
+    await new Promise<void>((resolve) => pagerServer.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('real HTTP flow: cancels a pending delivery, replays dead deliveries per target and purges terminal entries', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-notify-admin-'));
   const notify: WorkbenchDownloadApprovalNotifyOptions = {
@@ -3385,6 +3611,109 @@ test('download approval notify configuration rejects every malformed target fiel
       },
       'workbenchDownloadApproval.notify.targets[0].previousSecret',
     ],
+    [{ notify: { url: 'http://host', format: 'email' } }, 'workbenchDownloadApproval.notify.format'],
+    [{ notify: { url: 'http://host', format: 5 } }, 'workbenchDownloadApproval.notify.format'],
+    [{ notify: { url: 'http://host', slack: [] } }, 'workbenchDownloadApproval.notify.slack'],
+    [
+      { notify: { url: 'http://host', format: 'slack', slack: { extra: 1 } } },
+      'workbenchDownloadApproval.notify.slack.extra',
+    ],
+    [
+      { notify: { url: 'http://host', format: 'slack', slack: { channel: 'bad channel' } } },
+      'workbenchDownloadApproval.notify.slack.channel',
+    ],
+    [
+      { notify: { url: 'http://host', format: 'slack', slack: { channel: 'x'.repeat(81) } } },
+      'workbenchDownloadApproval.notify.slack.channel',
+    ],
+    [
+      { notify: { url: 'http://host', format: 'slack', slack: { username: 5 } } },
+      'workbenchDownloadApproval.notify.slack.username',
+    ],
+    [
+      { notify: { url: 'http://host', format: 'slack', slack: { iconEmoji: 'shield' } } },
+      'workbenchDownloadApproval.notify.slack.iconEmoji',
+    ],
+    [
+      { notify: { url: 'http://host', slack: { channel: '#ops' } } },
+      'workbenchDownloadApproval.notify.slack',
+    ],
+    [
+      { notify: { url: 'http://host', format: 'pagerduty' } },
+      'workbenchDownloadApproval.notify.pagerduty',
+    ],
+    [
+      { notify: { url: 'http://host', format: 'pagerduty', pagerduty: [] } },
+      'workbenchDownloadApproval.notify.pagerduty',
+    ],
+    [
+      { notify: { url: 'http://host', format: 'pagerduty', pagerduty: { routingKey: 'short' } } },
+      'workbenchDownloadApproval.notify.pagerduty.routingKey',
+    ],
+    [
+      {
+        notify: {
+          url: 'http://host',
+          format: 'pagerduty',
+          pagerduty: { routingKey: 'R'.repeat(65) },
+        },
+      },
+      'workbenchDownloadApproval.notify.pagerduty.routingKey',
+    ],
+    [
+      {
+        notify: {
+          url: 'http://host',
+          format: 'pagerduty',
+          pagerduty: { routingKey: `${'R'.repeat(16)}-bad` },
+        },
+      },
+      'workbenchDownloadApproval.notify.pagerduty.routingKey',
+    ],
+    [
+      {
+        notify: {
+          url: 'http://host',
+          format: 'pagerduty',
+          pagerduty: { routingKey: 'R'.repeat(32), extra: 1 },
+        },
+      },
+      'workbenchDownloadApproval.notify.pagerduty.extra',
+    ],
+    [
+      { notify: { url: 'http://host', pagerduty: { routingKey: 'R'.repeat(32) } } },
+      'workbenchDownloadApproval.notify.pagerduty',
+    ],
+    [
+      {
+        notify: {
+          url: 'http://host',
+          format: 'pagerduty',
+          targets: [{ id: 'ops', url: 'http://host/ops' }],
+        },
+      },
+      'workbenchDownloadApproval.notify.targets[0].pagerduty',
+    ],
+    [
+      {
+        notify: {
+          url: 'http://host',
+          format: 'slack',
+          targets: [{ id: 'ops', url: 'http://host/ops', format: 'pagerduty' }],
+        },
+      },
+      'workbenchDownloadApproval.notify.targets[0].pagerduty',
+    ],
+    [
+      {
+        notify: {
+          url: 'http://host',
+          format: 'slack',
+          targets: [{ id: 'ops', url: 'http://host/ops', slack: [] }],
+        },
+      },
+      'workbenchDownloadApproval.notify.targets[0].slack',
+    ],
   ];
   for (const [value, path] of cases) {
     assert.throws(
@@ -3412,6 +3741,61 @@ test('download approval notify configuration rejects every malformed target fiel
   );
 });
 
+
+test('download approval notify configuration resolves payload formats and inheritance', () => {
+  const generic = parseWorkbenchDownloadApprovalOptions({ notify: { url: 'http://host' } })!;
+  const defaultTarget = generic.notify!.targets[0]!;
+  assert.equal(defaultTarget.id, 'default');
+  assert.equal(defaultTarget.format, 'generic');
+  assert.equal(defaultTarget.slack, null);
+  assert.equal(defaultTarget.pagerduty, null);
+
+  const slackDefault = parseWorkbenchDownloadApprovalOptions({
+    notify: {
+      url: 'http://host',
+      format: 'slack',
+      slack: { channel: '#ops', username: 'NovaDB', iconEmoji: ':shield:' },
+      targets: [
+        { id: 'ops', url: 'http://host/ops' },
+        { id: 'plain', url: 'http://host/plain', format: 'generic' },
+      ],
+    },
+  })!;
+  const ops = slackDefault.notify!.targets[0]!;
+  assert.equal(ops.format, 'slack');
+  assert.deepEqual(ops.slack, { channel: '#ops', username: 'NovaDB', iconEmoji: ':shield:' });
+  assert.equal(ops.pagerduty, null);
+  const plain = slackDefault.notify!.targets[1]!;
+  assert.equal(plain.format, 'generic');
+  assert.equal(plain.slack, null);
+  assert.equal(plain.pagerduty, null);
+
+  const pagerDuty = parseWorkbenchDownloadApprovalOptions({
+    notify: {
+      format: 'pagerduty',
+      pagerduty: { routingKey: 'R'.repeat(32) },
+      targets: [
+        { id: 'oncall', url: 'http://host/oncall' },
+        { id: 'slack-ops', url: 'http://host/slack', format: 'slack', slack: { channel: '@ops' } },
+      ],
+    },
+  })!;
+  const oncall = pagerDuty.notify!.targets[0]!;
+  assert.equal(oncall.format, 'pagerduty');
+  assert.deepEqual(oncall.pagerduty, { routingKey: 'R'.repeat(32) });
+  assert.equal(oncall.slack, null);
+  const slackOps = pagerDuty.notify!.targets[1]!;
+  assert.equal(slackOps.format, 'slack');
+  assert.deepEqual(slackOps.slack, { channel: '@ops', username: null, iconEmoji: null });
+  assert.equal(slackOps.pagerduty, null);
+
+  const single = parseWorkbenchDownloadApprovalOptions({
+    notify: { url: 'http://host', format: 'slack', slack: null },
+  })!;
+  assert.equal(single.notify!.targets[0]!.format, 'slack');
+  assert.equal(single.notify!.targets[0]!.slack, null);
+  assert.equal(single.notify!.targets[0]!.pagerduty, null);
+});
 
 test('real HTTP flow: receivers acknowledge delivered approval notifications with signed receipts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-receipt-http-'));

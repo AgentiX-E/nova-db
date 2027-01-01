@@ -201,6 +201,60 @@ export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_FINGERPRINT_PREFIX 
 /** Number of hexadecimal digest digits kept in one signing-secret fingerprint. */
 export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_FINGERPRINT_LENGTH = 16;
 
+/** Webhook payload formats a notification target can be configured with. */
+export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMATS = Object.freeze([
+  'generic',
+  'slack',
+  'pagerduty',
+] as const);
+
+/** One recognised webhook payload format. */
+export type WorkbenchDownloadApprovalNotificationFormat =
+  (typeof WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMATS)[number];
+
+/** Payload format used when a target configures none. */
+export const DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMAT: WorkbenchDownloadApprovalNotificationFormat =
+  'generic';
+
+/**
+ * Whether `value` is a recognised webhook payload format.
+ */
+export function isWorkbenchDownloadApprovalNotificationFormat(
+  value: unknown,
+): value is WorkbenchDownloadApprovalNotificationFormat {
+  return (
+    typeof value === 'string' &&
+    (WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMATS as readonly string[]).includes(value)
+  );
+}
+
+/** Largest accepted Slack channel override length. */
+export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_CHANNEL_LENGTH = 80;
+
+/** Largest accepted Slack username override length. */
+export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_USERNAME_LENGTH = 80;
+
+/** Largest accepted Slack icon emoji shortcode length. */
+export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_ICON_EMOJI_LENGTH = 64;
+
+/** Smallest accepted PagerDuty Events API v2 routing key length. */
+export const MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_PAGERDUTY_ROUTING_KEY_LENGTH = 16;
+
+/** Largest accepted PagerDuty Events API v2 routing key length. */
+export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_PAGERDUTY_ROUTING_KEY_LENGTH = 64;
+
+/** Optional presentation overrides of a Slack-format webhook target. */
+export interface WorkbenchDownloadApprovalNotificationSlackSettings {
+  readonly channel: string | null;
+  readonly username: string | null;
+  readonly iconEmoji: string | null;
+}
+
+/** Delivery settings of a PagerDuty-format webhook target. */
+export interface WorkbenchDownloadApprovalNotificationPagerDutySettings {
+  readonly routingKey: string;
+}
+
 const DELIVERY_ID_PATTERN = /^dln-[0-9a-f]{16}$/;
 const TARGET_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const POSITIVE_INTEGER_PATTERN = /^[0-9]+$/;
@@ -810,6 +864,154 @@ export function buildWorkbenchDownloadApprovalNotification(
     actor,
     reason,
     occurredAt,
+  });
+}
+
+const SLACK_EVENT_HEADLINES: Readonly<
+  Record<WorkbenchDownloadApprovalNotificationEvent, string>
+> = Object.freeze({
+  requested: 'Download approval requested',
+  approved: 'Download approval approved',
+  rejected: 'Download approval rejected',
+  withdrawn: 'Download approval withdrawn',
+});
+
+/** Escape the three characters Slack mrkdwn reserves. */
+function escapeSlackText(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/**
+ * Build the Slack Block Kit payload of one approval event: a header naming the
+ * event, one section of approval fields, an optional reason section and a
+ * context line, plus the plain-text fallback Slack shows in notifications.
+ * Configured channel, username and icon emoji overrides are copied into the
+ * payload only when present.
+ */
+export function buildWorkbenchDownloadApprovalNotificationSlackPayload(
+  notification: WorkbenchDownloadApprovalNotification,
+  slack: WorkbenchDownloadApprovalNotificationSlackSettings | null,
+): Record<string, unknown> {
+  const headline = SLACK_EVENT_HEADLINES[notification.event];
+  const fields = [
+    ['Approval', `\`${notification.approvalId}\``],
+    ['Kind', notification.kind],
+    ['State', notification.state],
+    ['Subject', escapeSlackText(notification.subject)],
+    ['Requested by', escapeSlackText(notification.requestedBy)],
+    ['Actor', escapeSlackText(notification.actor)],
+    ['Expires', new Date(notification.expiresAt).toISOString()],
+    ['Decisions', `${notification.decisions.length}/${notification.requiredApprovals}`],
+  ].map(([label, value]) => ({ type: 'mrkdwn', text: `*${label}*\n${value}` }));
+  const blocks: Record<string, unknown>[] = [
+    { type: 'header', text: { type: 'plain_text', text: headline, emoji: true } },
+    { type: 'section', fields },
+  ];
+  if (notification.reason !== null) {
+    blocks.push({
+      type: 'section',
+      text: { type: 'mrkdwn', text: `*Reason*\n${escapeSlackText(notification.reason)}` },
+    });
+  }
+  blocks.push({
+    type: 'context',
+    elements: [
+      {
+        type: 'mrkdwn',
+        text: `NovaDB Workbench | ${notification.event} | ${new Date(notification.occurredAt).toISOString()}`,
+      },
+    ],
+  });
+  const payload: Record<string, unknown> = {
+    text: `${headline}: ${notification.approvalId} (${notification.kind})`,
+    blocks,
+  };
+  if (slack !== null) {
+    if (slack.channel !== null) payload['channel'] = slack.channel;
+    if (slack.username !== null) payload['username'] = slack.username;
+    if (slack.iconEmoji !== null) payload['icon_emoji'] = slack.iconEmoji;
+  }
+  return payload;
+}
+
+/**
+ * Build the PagerDuty Events API v2 envelope of one approval event without
+ * its routing key. A `requested` event triggers a warning incident whose
+ * `dedup_key` is scoped to the approval and carries the full notification as
+ * `custom_details`; every later event resolves the same `dedup_key` with no
+ * payload. The routing key is injected at delivery time by
+ * {@link attachWorkbenchDownloadApprovalNotificationPagerDutyRoutingKey} so it
+ * never lands in the stored delivery body.
+ */
+export function buildWorkbenchDownloadApprovalNotificationPagerDutyPayload(
+  notification: WorkbenchDownloadApprovalNotification,
+): Record<string, unknown> {
+  const action = notification.event === 'requested' ? 'trigger' : 'resolve';
+  const envelope: Record<string, unknown> = {
+    event_action: action,
+    dedup_key: `novadb-download-approval:${notification.approvalId}`,
+  };
+  if (action === 'trigger') {
+    envelope['payload'] = {
+      summary: `Download approval requested: ${notification.kind} ${notification.approvalId}`,
+      source: 'novadb-workbench',
+      severity: 'warning',
+      timestamp: new Date(notification.occurredAt).toISOString(),
+      custom_details: {
+        event: notification.event,
+        approvalId: notification.approvalId,
+        kind: notification.kind,
+        state: notification.state,
+        subject: notification.subject,
+        fingerprint: notification.fingerprint,
+        requestedBy: notification.requestedBy,
+        requestedAt: new Date(notification.requestedAt).toISOString(),
+        expiresAt: new Date(notification.expiresAt).toISOString(),
+        requiredApprovals: notification.requiredApprovals,
+        decisions: notification.decisions,
+        actor: notification.actor,
+        reason: notification.reason,
+        occurredAt: new Date(notification.occurredAt).toISOString(),
+      },
+    };
+  }
+  return envelope;
+}
+
+/**
+ * Serialize the stored webhook body of one approval notification in the
+ * requested payload format. `generic` serializes the notification itself,
+ * `slack` serializes its Block Kit payload and `pagerduty` serializes its
+ * Events API v2 envelope without a routing key.
+ */
+export function renderWorkbenchDownloadApprovalNotificationBody(
+  notification: WorkbenchDownloadApprovalNotification,
+  format: WorkbenchDownloadApprovalNotificationFormat,
+  slack: WorkbenchDownloadApprovalNotificationSlackSettings | null,
+): string {
+  if (format === 'slack') {
+    return JSON.stringify(
+      buildWorkbenchDownloadApprovalNotificationSlackPayload(notification, slack),
+    );
+  }
+  if (format === 'pagerduty') {
+    return JSON.stringify(buildWorkbenchDownloadApprovalNotificationPagerDutyPayload(notification));
+  }
+  return JSON.stringify(notification);
+}
+
+/**
+ * Inject the PagerDuty Events API v2 routing key into a stored PagerDuty
+ * envelope at delivery time. The routing key wins over a same-named property
+ * of the envelope, which is always rendered without one.
+ */
+export function attachWorkbenchDownloadApprovalNotificationPagerDutyRoutingKey(
+  body: string,
+  routingKey: string,
+): string {
+  return JSON.stringify({
+    ...(JSON.parse(body) as Record<string, unknown>),
+    routing_key: routingKey,
   });
 }
 

@@ -17,7 +17,11 @@
  * identifier, event and exact body with HMAC-SHA256 so receivers can reject
  * replays; each attempt carries the attempt instant, a previous secret
  * retained by a rotation still at the outbox clock co-signs the same string
- * until its expiry, and unsigned targets receive no signature headers. Successful deliveries become delivered and can afterwards carry one
+ * until its expiry, and unsigned targets receive no signature headers. Each
+ * target renders its stored body in its configured format: the generic
+ * notification JSON, a Slack Block Kit payload or a PagerDuty Events API v2
+ * envelope whose routing key is injected only when the envelope is sent and is
+ * therefore covered by the signature but absent from the stored body. Successful deliveries become delivered and can afterwards carry one
  * signed inbound receipt (`acknowledged` or `rejected`) posted back by the
  * target: the receipt signature covers its canonical fields and a signed
  * timestamp bounded by an accepted clock skew window, is verified against the
@@ -47,6 +51,7 @@ import {
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER,
+  attachWorkbenchDownloadApprovalNotificationPagerDutyRoutingKey,
   buildWorkbenchDownloadApprovalNotification,
   filterWorkbenchDownloadApprovalNotifications,
   isWorkbenchDownloadApprovalId,
@@ -58,6 +63,7 @@ import {
   parseWorkbenchDownloadApprovalNotificationReceipt,
   parseWorkbenchDownloadApprovalNotificationReceiptInput,
   parseWorkbenchDownloadApprovalNotificationReceiptTimestamp,
+  renderWorkbenchDownloadApprovalNotificationBody,
   resolveWorkbenchDownloadApprovalNotificationReceipt,
   summarizeWorkbenchDownloadApprovalNotifications,
   verifyWorkbenchDownloadApprovalNotificationReceiptSignature,
@@ -429,7 +435,6 @@ export class WorkbenchDownloadApprovalOutbox {
       reason,
       occurredAt,
     );
-    const body = JSON.stringify(payload);
     const deliveryIds = this.#allocateIds(matchingTargets.length);
     const created = matchingTargets.map((target, index) =>
       Object.freeze({
@@ -447,7 +452,11 @@ export class WorkbenchDownloadApprovalOutbox {
         deliveredAt: null,
         lastStatusCode: null,
         lastError: null,
-        body,
+        body: renderWorkbenchDownloadApprovalNotificationBody(
+          payload,
+          target.format,
+          target.slack,
+        ),
         receipt: null,
       }),
     );
@@ -520,12 +529,22 @@ export class WorkbenchDownloadApprovalOutbox {
       [WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER]: entry.event,
       [WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER]: entry.targetId,
     };
+    // A PagerDuty routing key never lands in the stored delivery body; it is
+    // injected into the envelope actually sent, and the HMAC signature covers
+    // those injected bytes.
+    const body =
+      target.pagerduty === null
+        ? entry.body
+        : attachWorkbenchDownloadApprovalNotificationPagerDutyRoutingKey(
+            entry.body,
+            target.pagerduty.routingKey,
+          );
     if (target.token !== null) {
       headers['authorization'] = `Bearer ${target.token}`;
     }
     if (target.secret !== null) {
       const signedAt = this.#now();
-      const signed = { deliveryId: entry.deliveryId, event: entry.event, body: entry.body };
+      const signed = { deliveryId: entry.deliveryId, event: entry.event, body };
       headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER] =
         String(signedAt);
       headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER] =
@@ -547,7 +566,7 @@ export class WorkbenchDownloadApprovalOutbox {
       const response = await this.#fetch(target.url, {
         method: 'POST',
         headers,
-        body: entry.body,
+        body,
         signal: AbortSignal.timeout(target.timeoutMs),
       });
       const text = await response.text();
