@@ -1,0 +1,816 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer, type IncomingHttpHeaders, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER,
+  buildWorkbenchDownloadApprovalNotification,
+  filterWorkbenchDownloadApprovalNotifications,
+  type WorkbenchDownloadApproval,
+} from '@agentix-e/novadb-extension-workbench';
+import { ConfigError, NovaError } from '../src/errors.ts';
+import {
+  WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE,
+  WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA,
+  WorkbenchDownloadApprovalOutbox,
+} from '../src/http/workbench-download-approval-outbox.ts';
+import {
+  parseWorkbenchDownloadApprovalOptions,
+  resolveWorkbenchDownloadApprovalDeliveryInterval,
+  type WorkbenchDownloadApprovalNotifySettings,
+} from '../src/http/workbench-download-approvals.ts';
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve: () => void = () => undefined;
+  const promise = new Promise<void>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+const ALL_QUERY = {
+  state: null,
+  approvalId: null,
+  event: null,
+  limit: 50,
+  offset: 0,
+} as const;
+
+function approval(overrides: Partial<WorkbenchDownloadApproval> = {}): WorkbenchDownloadApproval {
+  return {
+    approvalId: 'dlv-0123456789abcdef',
+    kind: 'overview-history-export',
+    fingerprint: 'b'.repeat(24),
+    subject: 'overview-history-export since=1',
+    requestedBy: 'alice@ops',
+    requestedAt: 1_000,
+    expiresAt: 61_000,
+    requiredApprovals: 2,
+    state: 'pending',
+    decidedBy: null,
+    decidedAt: null,
+    reason: null,
+    decisions: [],
+    consumedAt: null,
+    ...overrides,
+  };
+}
+
+function notifySettings(
+  overrides: Partial<WorkbenchDownloadApprovalNotifySettings> = {},
+): WorkbenchDownloadApprovalNotifySettings {
+  return Object.freeze({
+    url: 'http://127.0.0.1:1/approvals',
+    token: null,
+    maxAttempts: 5,
+    baseDelayMs: 100,
+    timeoutMs: 5_000,
+    ...overrides,
+  });
+}
+
+function idGenerator(): () => string {
+  let counter = 0;
+  return () => {
+    counter += 1;
+    return `dln-${counter.toString(16).padStart(16, '0')}`;
+  };
+}
+
+interface ReceivedRequest {
+  readonly method: string;
+  readonly url: string;
+  readonly headers: IncomingHttpHeaders;
+  readonly body: string;
+}
+
+interface Receiver {
+  readonly url: string;
+  readonly requests: ReceivedRequest[];
+  close(): Promise<void>;
+}
+
+async function startReceiver(
+  handler: (
+    request: ReceivedRequest,
+    respond: (status: number, body: string) => void,
+  ) => void | Promise<void>,
+): Promise<Receiver> {
+  const requests: ReceivedRequest[] = [];
+  const server = createServer((req, res: ServerResponse) => {
+    let data = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk: string) => {
+      data += chunk;
+    });
+    req.on('end', () => {
+      const entry: ReceivedRequest = {
+        method: req.method ?? '',
+        url: req.url ?? '',
+        headers: req.headers,
+        body: data,
+      };
+      requests.push(entry);
+      const respond = (status: number, body: string): void => {
+        if (res.writableEnded) return;
+        res.writeHead(status, { 'content-type': 'text/plain' });
+        res.end(body);
+      };
+      void Promise.resolve(handler(entry, respond)).catch(() => respond(500, 'handler failed'));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    url: `http://127.0.0.1:${port}/approvals`,
+    requests,
+    close: async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+function expectNovaError(fn: () => unknown, code: string, status: number, pattern: RegExp): void {
+  assert.throws(
+    fn,
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === code &&
+      error.status === status &&
+      pattern.test(error.detail ?? ''),
+  );
+}
+
+test('notification options parse closed webhook settings and reject invalid values', () => {
+  const defaults = parseWorkbenchDownloadApprovalOptions({});
+  assert.equal(defaults?.notify, null);
+  const minimal = parseWorkbenchDownloadApprovalOptions({
+    notify: { url: 'https://hooks.example.com/approvals?source=workbench' },
+  });
+  assert.deepEqual(minimal?.notify, {
+    url: 'https://hooks.example.com/approvals?source=workbench',
+    token: null,
+    maxAttempts: 5,
+    baseDelayMs: 1_000,
+    timeoutMs: 5_000,
+  });
+  assert.equal(Object.isFrozen(minimal?.notify), true);
+  const full = parseWorkbenchDownloadApprovalOptions({
+    notify: {
+      url: 'http://127.0.0.1:9000/hook',
+      token: 'secret-token_123',
+      maxAttempts: 10,
+      baseDelayMs: 10,
+      timeoutMs: 30_000,
+    },
+  });
+  assert.deepEqual(full?.notify, {
+    url: 'http://127.0.0.1:9000/hook',
+    token: 'secret-token_123',
+    maxAttempts: 10,
+    baseDelayMs: 10,
+    timeoutMs: 30_000,
+  });
+  assert.equal(parseWorkbenchDownloadApprovalOptions({ notify: { url: 'HTTP://host/x' } })?.notify?.url, 'HTTP://host/x');
+
+  const cases: Array<[unknown, string]> = [
+    [{ notify: null }, 'workbenchDownloadApproval.notify'],
+    [{ notify: [] }, 'workbenchDownloadApproval.notify'],
+    [{ notify: 'http://host' }, 'workbenchDownloadApproval.notify'],
+    [{ notify: { url: 'http://host', extra: 1 } }, 'workbenchDownloadApproval.notify.extra'],
+    [{ notify: {} }, 'workbenchDownloadApproval.notify.url'],
+    [{ notify: { url: 5 } }, 'workbenchDownloadApproval.notify.url'],
+    [{ notify: { url: '' } }, 'workbenchDownloadApproval.notify.url'],
+    [{ notify: { url: `http://${'a'.repeat(2_048)}` } }, 'workbenchDownloadApproval.notify.url'],
+    [{ notify: { url: 'http://host/a b' } }, 'workbenchDownloadApproval.notify.url'],
+    [{ notify: { url: 'ftp://host/approvals' } }, 'workbenchDownloadApproval.notify.url'],
+    [{ notify: { url: 'http://' } }, 'workbenchDownloadApproval.notify.url'],
+    [{ notify: { url: 'http://host', token: 5 } }, 'workbenchDownloadApproval.notify.token'],
+    [{ notify: { url: 'http://host', token: '' } }, 'workbenchDownloadApproval.notify.token'],
+    [{ notify: { url: 'http://host', token: 'a b' } }, 'workbenchDownloadApproval.notify.token'],
+    [{ notify: { url: 'http://host', token: 'caf\u00e9' } }, 'workbenchDownloadApproval.notify.token'],
+    [{ notify: { url: 'http://host', token: 'x'.repeat(513) } }, 'workbenchDownloadApproval.notify.token'],
+    [{ notify: { url: 'http://host', maxAttempts: 0 } }, 'workbenchDownloadApproval.notify.maxAttempts'],
+    [{ notify: { url: 'http://host', maxAttempts: 11 } }, 'workbenchDownloadApproval.notify.maxAttempts'],
+    [{ notify: { url: 'http://host', maxAttempts: 1.5 } }, 'workbenchDownloadApproval.notify.maxAttempts'],
+    [{ notify: { url: 'http://host', maxAttempts: '2' } }, 'workbenchDownloadApproval.notify.maxAttempts'],
+    [{ notify: { url: 'http://host', baseDelayMs: 9 } }, 'workbenchDownloadApproval.notify.baseDelayMs'],
+    [{ notify: { url: 'http://host', baseDelayMs: 60_001 } }, 'workbenchDownloadApproval.notify.baseDelayMs'],
+    [{ notify: { url: 'http://host', baseDelayMs: 1.5 } }, 'workbenchDownloadApproval.notify.baseDelayMs'],
+    [{ notify: { url: 'http://host', timeoutMs: 99 } }, 'workbenchDownloadApproval.notify.timeoutMs'],
+    [{ notify: { url: 'http://host', timeoutMs: 30_001 } }, 'workbenchDownloadApproval.notify.timeoutMs'],
+    [{ notify: { url: 'http://host', timeoutMs: '10' } }, 'workbenchDownloadApproval.notify.timeoutMs'],
+  ];
+  for (const [value, path] of cases) {
+    assert.throws(
+      () => parseWorkbenchDownloadApprovalOptions(value),
+      (error: unknown) => error instanceof ConfigError && error.path === path,
+      `expected ConfigError at ${path}`,
+    );
+  }
+});
+
+test('notification delivery interval defaults only with a configured webhook and validates bounds', () => {
+  const plain = parseWorkbenchDownloadApprovalOptions({});
+  const configured = parseWorkbenchDownloadApprovalOptions({
+    notify: { url: 'http://127.0.0.1:1/hook' },
+  });
+  assert.equal(resolveWorkbenchDownloadApprovalDeliveryInterval(undefined, null), null);
+  assert.equal(resolveWorkbenchDownloadApprovalDeliveryInterval(undefined, plain), null);
+  assert.equal(resolveWorkbenchDownloadApprovalDeliveryInterval(undefined, configured), 5_000);
+  assert.equal(resolveWorkbenchDownloadApprovalDeliveryInterval(10, configured), 10);
+  assert.equal(resolveWorkbenchDownloadApprovalDeliveryInterval(3_600_000, configured), 3_600_000);
+  const invalid: unknown[] = ['50', 9, 3_600_001, 1.5, null];
+  for (const value of invalid) {
+    assert.throws(
+      () => resolveWorkbenchDownloadApprovalDeliveryInterval(value, configured),
+      (error: unknown) =>
+        error instanceof ConfigError &&
+        error.path === 'workbenchDownloadApprovalDeliveryIntervalMs' &&
+        /must be an integer between 10 and 3600000/.test(error.message),
+    );
+  }
+  assert.throws(
+    () => resolveWorkbenchDownloadApprovalDeliveryInterval(50, null),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === 'workbenchDownloadApprovalDeliveryIntervalMs' &&
+      /requires workbenchDownloadApproval\.notify/.test(error.message),
+  );
+  assert.throws(
+    () => resolveWorkbenchDownloadApprovalDeliveryInterval(50, plain),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === 'workbenchDownloadApprovalDeliveryIntervalMs' &&
+      /requires workbenchDownloadApproval\.notify/.test(error.message),
+  );
+});
+
+test('outbox delivers notification payloads with delivery headers and persists them', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-approval-outbox-deliver-'));
+  const receiver = await startReceiver((_request, respond) => respond(204, ''));
+  const filePath = join(dir, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE);
+  const outbox = new WorkbenchDownloadApprovalOutbox({
+    filePath,
+    settings: notifySettings({ url: receiver.url, token: 'notify-secret' }),
+    newId: idGenerator(),
+  });
+  try {
+    const source = approval({
+      decisions: [{ actor: 'bob@ops', decision: 'approve', reason: 'checked', at: 1_200 }],
+    });
+    const first = outbox.enqueue(source, 'requested', 'alice@ops', null, 1_000);
+    assert.deepEqual(
+      outbox.list(ALL_QUERY).notifications.map((entry) => entry.deliveryId),
+      [first.deliveryId],
+    );
+    assert.equal(outbox.list({ ...ALL_QUERY, state: 'pending' }).total, 1);
+    assert.equal(outbox.list({ ...ALL_QUERY, approvalId: source.approvalId }).total, 1);
+    assert.equal(outbox.list({ ...ALL_QUERY, event: 'approved' }).total, 0);
+    const pastEnd = filterWorkbenchDownloadApprovalNotifications(
+      outbox.list(ALL_QUERY).notifications,
+      { ...ALL_QUERY, limit: 1, offset: 5 },
+    );
+    assert.equal(pastEnd.total, 1);
+    assert.deepEqual(pastEnd.notifications, []);
+    await outbox.flush();
+    assert.equal(receiver.requests.length, 1);
+    const request = receiver.requests[0]!;
+    assert.equal(request.method, 'POST');
+    assert.equal(request.url, '/approvals');
+    assert.equal(request.headers['content-type'], 'application/json');
+    assert.equal(request.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER], first.deliveryId);
+    assert.equal(request.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER], 'requested');
+    assert.equal(request.headers['authorization'], 'Bearer notify-secret');
+    assert.deepEqual(
+      JSON.parse(request.body),
+      buildWorkbenchDownloadApprovalNotification(source, 'requested', 'alice@ops', null, 1_000),
+    );
+    const delivered = outbox.list(ALL_QUERY).notifications[0]!;
+    assert.equal(delivered.state, 'delivered');
+    assert.equal(delivered.attempts, 1);
+    assert.equal(delivered.lastStatusCode, 204);
+    assert.notEqual(delivered.deliveredAt, null);
+    assert.equal(delivered.nextAttemptAt, null);
+    assert.equal(delivered.lastError, null);
+    assert.equal(delivered.lastAttemptAt, delivered.deliveredAt);
+
+    const second = outbox.enqueue(
+      approval({ state: 'approved', decidedBy: 'bob@ops', decidedAt: 1_500, reason: 'ok' }),
+      'approved',
+      'bob@ops',
+      'ok',
+      1_500,
+    );
+    assert.notEqual(second.deliveryId, first.deliveryId);
+    await outbox.flush();
+    assert.equal(receiver.requests.length, 2);
+    assert.equal(receiver.requests[1]?.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER], 'approved');
+    const newest = outbox.list(ALL_QUERY);
+    assert.deepEqual(
+      newest.notifications.map((entry) => entry.deliveryId),
+      [second.deliveryId, first.deliveryId],
+    );
+    assert.equal(newest.total, 2);
+    const paged = outbox.list({ ...ALL_QUERY, limit: 1, offset: 1 });
+    assert.deepEqual(
+      paged.notifications.map((entry) => entry.deliveryId),
+      [first.deliveryId],
+    );
+
+    const restoredDocument = JSON.parse(readFileSync(filePath, 'utf8')) as {
+      schema: number;
+      entries: Array<{ deliveryId: string; state: string }>;
+    };
+    assert.equal(restoredDocument.schema, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA);
+    assert.equal(restoredDocument.entries.length, 2);
+    assert.equal(statSync(filePath).mode & 0o777, 0o600);
+    const restored = new WorkbenchDownloadApprovalOutbox({
+      filePath,
+      settings: notifySettings({ url: receiver.url, token: 'notify-secret' }),
+      newId: idGenerator(),
+    });
+    assert.equal(restored.list(ALL_QUERY).notifications[0]?.deliveryId, second.deliveryId);
+    assert.equal(restored.list(ALL_QUERY).notifications[0]?.state, 'delivered');
+  } finally {
+    await receiver.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('outbox retries failed deliveries with backoff and dead-letters then replays them', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-approval-outbox-retry-'));
+  const script: Array<[number, string]> = [
+    [503, 'busy'],
+    [500, ''],
+    [204, ''],
+  ];
+  const receiver = await startReceiver((_request, respond) => {
+    const [code, text] = script.shift() ?? [204, ''];
+    respond(code, text);
+  });
+  let now = 1_000;
+  const outbox = new WorkbenchDownloadApprovalOutbox({
+    filePath: join(dir, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE),
+    settings: notifySettings({ url: receiver.url, maxAttempts: 3, baseDelayMs: 100 }),
+    now: () => now,
+    newId: idGenerator(),
+  });
+  try {
+    const source = approval();
+    outbox.enqueue(source, 'requested', 'alice@ops', null, 1_000);
+    await outbox.flush();
+    assert.equal(receiver.requests.length, 1);
+    let entry = outbox.list(ALL_QUERY).notifications[0]!;
+    assert.equal(entry.state, 'pending');
+    assert.equal(entry.attempts, 1);
+    assert.equal(entry.lastStatusCode, 503);
+    assert.equal(entry.lastError, 'webhook responded 503: busy');
+    assert.equal(entry.nextAttemptAt, 1_100);
+    assert.equal(entry.lastAttemptAt, 1_000);
+    assert.equal(entry.deliveredAt, null);
+
+    await outbox.flush();
+    assert.equal(receiver.requests.length, 1);
+    now = 1_099;
+    await outbox.flush();
+    assert.equal(receiver.requests.length, 1);
+    now = 1_100;
+    await outbox.flush();
+    assert.equal(receiver.requests.length, 2);
+    entry = outbox.list(ALL_QUERY).notifications[0]!;
+    assert.equal(entry.attempts, 2);
+    assert.equal(entry.lastStatusCode, 500);
+    assert.equal(entry.lastError, 'webhook responded 500');
+    assert.equal(entry.nextAttemptAt, 1_300);
+    now = 1_300;
+    await outbox.flush();
+    assert.equal(receiver.requests.length, 3);
+    entry = outbox.list(ALL_QUERY).notifications[0]!;
+    assert.equal(entry.state, 'delivered');
+    assert.equal(entry.attempts, 3);
+    assert.equal(entry.lastStatusCode, 204);
+    assert.equal(entry.deliveredAt, 1_300);
+    assert.equal(entry.lastError, null);
+
+    script.push(
+      [502, 'downstream down'],
+      [502, 'downstream down'],
+      [502, 'downstream down'],
+      [200, 'ok'],
+    );
+    const doomed = outbox.enqueue(
+      approval({ approvalId: 'dlv-ffffffffffffffff' }),
+      'approved',
+      'bob@ops',
+      'ok',
+      2_000,
+    );
+    now = 2_000;
+    await outbox.flush();
+    now = 2_100;
+    await outbox.flush();
+    now = 2_300;
+    await outbox.flush();
+    const dead = outbox
+      .list({ ...ALL_QUERY, approvalId: 'dlv-ffffffffffffffff' })
+      .notifications[0]!;
+    assert.equal(dead.state, 'dead');
+    assert.equal(dead.attempts, 3);
+    assert.equal(dead.maxAttempts, 3);
+    assert.equal(dead.nextAttemptAt, null);
+    assert.equal(dead.deliveredAt, null);
+    assert.equal(dead.lastStatusCode, 502);
+    assert.equal(dead.lastError, 'webhook responded 502: downstream down');
+    assert.equal(outbox.replay(doomed.deliveryId)?.state, 'pending');
+    const replayed = outbox.list({ ...ALL_QUERY, state: 'pending' }).notifications[0]!;
+    assert.equal(replayed.deliveryId, doomed.deliveryId);
+    assert.equal(replayed.attempts, 0);
+    assert.equal(replayed.nextAttemptAt, 2_300);
+    assert.equal(replayed.lastAttemptAt, null);
+    assert.equal(replayed.lastStatusCode, null);
+    assert.equal(replayed.lastError, null);
+    now = 2_300;
+    await outbox.flush();
+    const recovered = outbox
+      .list({ ...ALL_QUERY, approvalId: 'dlv-ffffffffffffffff' })
+      .notifications[0]!;
+    assert.equal(recovered.state, 'delivered');
+    assert.equal(recovered.attempts, 1);
+    expectNovaError(
+      () => outbox.replay(doomed.deliveryId),
+      'E_VIEW_BAD_INPUT',
+      422,
+      /is delivered; only dead deliveries can be replayed/,
+    );
+    assert.equal(outbox.replay('dln-ffffffffffffffff'), null);
+    const persistedDead = JSON.parse(
+      readFileSync(join(dir, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE), 'utf8'),
+    ) as { entries: Array<{ deliveryId: string; state: string }> };
+    assert.equal(
+      persistedDead.entries.find((item) => item.deliveryId === doomed.deliveryId)?.state,
+      'delivered',
+    );
+  } finally {
+    await receiver.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('outbox records network failures, timeouts, serializes flushes and survives eviction races', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-approval-outbox-fail-'));
+  try {
+    const failingFetch: typeof fetch = () => {
+      throw new Error('socket closed');
+    };
+    let failingNow = 1_000;
+    const outbox = new WorkbenchDownloadApprovalOutbox({
+      settings: notifySettings({ url: 'http://127.0.0.1:1/hook', maxAttempts: 2, baseDelayMs: 100 }),
+      now: () => failingNow,
+      newId: idGenerator(),
+      fetch: failingFetch,
+    });
+    outbox.enqueue(approval(), 'requested', 'alice@ops', null, 1_000);
+    await outbox.flush();
+    let entry = outbox.list(ALL_QUERY).notifications[0]!;
+    assert.equal(entry.state, 'pending');
+    assert.equal(entry.lastError, 'webhook delivery failed: socket closed');
+    assert.equal(entry.lastStatusCode, null);
+    failingNow = 1_100;
+    await outbox.flush();
+    entry = outbox.list(ALL_QUERY).notifications[0]!;
+    assert.equal(entry.state, 'dead');
+    assert.equal(entry.attempts, 2);
+
+    const stringThrowingFetch: typeof fetch = (() => {
+      throw 'plain failure';
+    }) as unknown as typeof fetch;
+    const stringOutbox = new WorkbenchDownloadApprovalOutbox({
+      settings: notifySettings({ url: 'http://127.0.0.1:1/hook' }),
+      newId: idGenerator(),
+      fetch: stringThrowingFetch,
+    });
+    stringOutbox.enqueue(approval(), 'requested', 'alice@ops', null, 1_000);
+    await stringOutbox.flush();
+    assert.equal(
+      stringOutbox.list(ALL_QUERY).notifications[0]?.lastError,
+      'webhook delivery failed: plain failure',
+    );
+
+    const hanging = await startReceiver(() => {
+      // Never respond so the client timeout aborts the attempt.
+    });
+    try {
+      const timeoutOutbox = new WorkbenchDownloadApprovalOutbox({
+        settings: notifySettings({
+          url: hanging.url,
+          timeoutMs: 100,
+          maxAttempts: 2,
+          baseDelayMs: 10,
+        }),
+        newId: idGenerator(),
+      });
+      timeoutOutbox.enqueue(approval(), 'requested', 'alice@ops', null, Date.now());
+      await timeoutOutbox.flush();
+      const timedOut = timeoutOutbox.list(ALL_QUERY).notifications[0]!;
+      assert.equal(timedOut.state, 'pending');
+      assert.equal(timedOut.lastStatusCode, null);
+      assert.match(String(timedOut.lastError), /webhook delivery failed: /);
+    } finally {
+      await hanging.close();
+    }
+
+    const firstSeen = deferred();
+    const release = deferred();
+    const receiver = await startReceiver(async (_request, respond) => {
+      firstSeen.resolve();
+      await release.promise;
+      respond(204, '');
+    });
+    try {
+      const concurrent = new WorkbenchDownloadApprovalOutbox({
+        settings: notifySettings({ url: receiver.url }),
+        newId: idGenerator(),
+      });
+      concurrent.enqueue(approval(), 'requested', 'alice@ops', null, 1_000);
+      const flushes = Promise.all([concurrent.flush(), concurrent.flush()]);
+      await firstSeen.promise;
+      release.resolve();
+      await flushes;
+      assert.equal(receiver.requests.length, 1);
+      const delivered = concurrent.list(ALL_QUERY).notifications[0]!;
+      assert.equal(delivered.state, 'delivered');
+      assert.equal(delivered.attempts, 1);
+
+      const slowSeen = deferred();
+      const slowRelease = deferred();
+      let first = true;
+      const slowReceiver = await startReceiver(async (_request, respond) => {
+        if (first) {
+          first = false;
+          slowSeen.resolve();
+          await slowRelease.promise;
+        }
+        respond(204, '');
+      });
+      try {
+        let racingNow = 1_000;
+        const racing = new WorkbenchDownloadApprovalOutbox({
+          settings: notifySettings({ url: slowReceiver.url }),
+          maxEntries: 1,
+          now: () => racingNow,
+          newId: idGenerator(),
+        });
+        const dropped = racing.enqueue(approval(), 'requested', 'alice@ops', null, 1_000);
+        const flushing = racing.flush();
+        await slowSeen.promise;
+        const replacement = racing.enqueue(
+          approval({ approvalId: 'dlv-ffffffffffffffff' }),
+          'approved',
+          'bob@ops',
+          'ok',
+          1_100,
+        );
+        assert.notEqual(dropped.deliveryId, replacement.deliveryId);
+        slowRelease.resolve();
+        await flushing;
+        const retained = racing.list(ALL_QUERY);
+        assert.equal(retained.total, 1);
+        assert.equal(retained.notifications[0]?.deliveryId, replacement.deliveryId);
+        assert.equal(retained.notifications[0]?.state, 'pending');
+        racingNow = 1_100;
+        await racing.flush();
+        assert.equal(slowReceiver.requests.length, 2);
+        assert.equal(racing.list(ALL_QUERY).notifications[0]?.state, 'delivered');
+      } finally {
+        await slowReceiver.close();
+      }
+    } finally {
+      await receiver.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('outbox validates generators, bounds, corrupt documents and failed writes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-approval-outbox-restore-'));
+  try {
+    assert.throws(
+      () => new WorkbenchDownloadApprovalOutbox({ settings: notifySettings(), maxEntries: 0 }),
+      /maxEntries must be an integer between 1 and 128/,
+    );
+    assert.throws(
+      () => new WorkbenchDownloadApprovalOutbox({ settings: notifySettings(), maxEntries: 129 }),
+      /maxEntries must be an integer between 1 and 128/,
+    );
+    assert.throws(
+      () => new WorkbenchDownloadApprovalOutbox({ settings: notifySettings(), maxEntries: 1.5 }),
+      /maxEntries must be an integer between 1 and 128/,
+    );
+    const malformed = new WorkbenchDownloadApprovalOutbox({
+      settings: notifySettings(),
+      newId: () => 'dln-not-hex',
+    });
+    assert.throws(
+      () => malformed.enqueue(approval(), 'requested', 'alice@ops', null, 1_000),
+      /returned a malformed identifier/,
+    );
+    const exhausted = new WorkbenchDownloadApprovalOutbox({
+      settings: notifySettings(),
+      newId: () => 'dln-0123456789abcdef',
+    });
+    exhausted.enqueue(approval(), 'requested', 'alice@ops', null, 1_000);
+    assert.throws(
+      () => exhausted.enqueue(approval(), 'requested', 'alice@ops', null, 1_001),
+      /exhausted unique identifiers/,
+    );
+
+    const validFile = join(dir, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE);
+    writeFileSync(validFile, '{not json', 'utf8');
+    const fromBrokenJson = new WorkbenchDownloadApprovalOutbox({
+      filePath: validFile,
+      settings: notifySettings(),
+    });
+    assert.equal(fromBrokenJson.list(ALL_QUERY).total, 0);
+    rmSync(validFile);
+
+    const seed = new WorkbenchDownloadApprovalOutbox({
+      filePath: validFile,
+      settings: notifySettings({ maxAttempts: 2 }),
+      now: () => 1_000,
+      newId: idGenerator(),
+    });
+    seed.enqueue(approval(), 'requested', 'alice@ops', null, 1_000);
+    const pendingEntry = (
+      JSON.parse(readFileSync(validFile, 'utf8')) as { entries: Array<Record<string, unknown>> }
+    ).entries[0]!;
+
+    const invalidDocuments: unknown[] = [
+      null,
+      [],
+      { schema: 1 },
+      { schema: 1, entries: [], extra: true },
+      { schema: 2, entries: [] },
+      { schema: 1, entries: 'nope' },
+      { schema: 1, entries: Array.from({ length: 129 }, () => pendingEntry) },
+      { schema: 1, entries: [pendingEntry, pendingEntry] },
+      { schema: 1, entries: [null] },
+      { schema: 1, entries: [{ ...pendingEntry, extra: true }] },
+      { schema: 1, entries: [{ ...pendingEntry, deliveryId: 'bad' }] },
+      { schema: 1, entries: [{ ...pendingEntry, approvalId: 'bad' }] },
+      { schema: 1, entries: [{ ...pendingEntry, kind: 'bad-kind' }] },
+      { schema: 1, entries: [{ ...pendingEntry, event: 'expired' }] },
+      { schema: 1, entries: [{ ...pendingEntry, state: 'suppressed' }] },
+      { schema: 1, entries: [{ ...pendingEntry, maxAttempts: 0 }] },
+      { schema: 1, entries: [{ ...pendingEntry, maxAttempts: 11 }] },
+      { schema: 1, entries: [{ ...pendingEntry, attempts: 3 }] },
+      { schema: 1, entries: [{ ...pendingEntry, attempts: -1 }] },
+      { schema: 1, entries: [{ ...pendingEntry, createdAt: -1 }] },
+      { schema: 1, entries: [{ ...pendingEntry, nextAttemptAt: -1 }] },
+      { schema: 1, entries: [{ ...pendingEntry, lastAttemptAt: 1.5 }] },
+      { schema: 1, entries: [{ ...pendingEntry, deliveredAt: 'soon' }] },
+      { schema: 1, entries: [{ ...pendingEntry, lastStatusCode: 99 }] },
+      { schema: 1, entries: [{ ...pendingEntry, lastStatusCode: 600 }] },
+      { schema: 1, entries: [{ ...pendingEntry, lastError: 5 }] },
+      { schema: 1, entries: [{ ...pendingEntry, lastError: '' }] },
+      { schema: 1, entries: [{ ...pendingEntry, lastError: 'x'.repeat(513) }] },
+      { schema: 1, entries: [{ ...pendingEntry, body: 5 }] },
+      { schema: 1, entries: [{ ...pendingEntry, body: '' }] },
+      { schema: 1, entries: [{ ...pendingEntry, body: 'x'.repeat(16_385) }] },
+      { schema: 1, entries: [{ ...pendingEntry, nextAttemptAt: null }] },
+      { schema: 1, entries: [{ ...pendingEntry, deliveredAt: 1_000 }] },
+      { schema: 1, entries: [{ ...pendingEntry, attempts: 2 }] },
+      {
+        schema: 1,
+        entries: [
+          {
+            ...pendingEntry,
+            state: 'delivered',
+            attempts: 1,
+            nextAttemptAt: 1_000,
+            deliveredAt: 1_000,
+          },
+        ],
+      },
+      {
+        schema: 1,
+        entries: [
+          {
+            ...pendingEntry,
+            state: 'delivered',
+            attempts: 1,
+            nextAttemptAt: null,
+            deliveredAt: null,
+          },
+        ],
+      },
+      {
+        schema: 1,
+        entries: [
+          {
+            ...pendingEntry,
+            state: 'delivered',
+            attempts: 0,
+            nextAttemptAt: null,
+            deliveredAt: 1_000,
+          },
+        ],
+      },
+      {
+        schema: 1,
+        entries: [
+          {
+            ...pendingEntry,
+            state: 'dead',
+            attempts: 2,
+            nextAttemptAt: 1_000,
+            deliveredAt: null,
+          },
+        ],
+      },
+      {
+        schema: 1,
+        entries: [
+          {
+            ...pendingEntry,
+            state: 'dead',
+            attempts: 2,
+            nextAttemptAt: null,
+            deliveredAt: 1_000,
+          },
+        ],
+      },
+      {
+        schema: 1,
+        entries: [
+          { ...pendingEntry, state: 'dead', attempts: 1, nextAttemptAt: null, deliveredAt: null },
+        ],
+      },
+    ];
+    for (const document of invalidDocuments) {
+      writeFileSync(validFile, `${JSON.stringify(document)}\n`, 'utf8');
+      const restored = new WorkbenchDownloadApprovalOutbox({
+        filePath: validFile,
+        settings: notifySettings(),
+      });
+      assert.equal(restored.list(ALL_QUERY).total, 0, JSON.stringify(document).slice(0, 120));
+    }
+
+    writeFileSync(
+      validFile,
+      `${JSON.stringify({
+        schema: 1,
+        entries: [
+          {
+            ...pendingEntry,
+            state: 'delivered',
+            attempts: 1,
+            nextAttemptAt: null,
+            deliveredAt: 1_000,
+            lastAttemptAt: 1_000,
+            lastStatusCode: 200,
+          },
+        ],
+      })}\n`,
+      'utf8',
+    );
+    const restoredDelivered = new WorkbenchDownloadApprovalOutbox({
+      filePath: validFile,
+      settings: notifySettings(),
+    });
+    assert.equal(restoredDelivered.list(ALL_QUERY).notifications[0]?.state, 'delivered');
+
+    const blockedRoot = join(dir, 'blocked');
+    writeFileSync(blockedRoot, 'not a directory', 'utf8');
+    const blocked = new WorkbenchDownloadApprovalOutbox({
+      filePath: join(blockedRoot, 'outbox.json'),
+      settings: notifySettings(),
+    });
+    blocked.enqueue(approval(), 'requested', 'alice@ops', null, 1_000);
+    assert.equal(blocked.list(ALL_QUERY).total, 1);
+
+    const directoryAtPath = join(dir, 'directory-outbox');
+    mkdirSync(directoryAtPath);
+    const directoryTarget = new WorkbenchDownloadApprovalOutbox({
+      filePath: directoryAtPath,
+      settings: notifySettings(),
+    });
+    directoryTarget.enqueue(approval(), 'requested', 'alice@ops', null, 1_000);
+    assert.equal(directoryTarget.list(ALL_QUERY).total, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

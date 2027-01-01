@@ -22,12 +22,25 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
+  DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_DELIVERY_INTERVAL_MS,
+  DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
+  DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_MAX_ATTEMPTS,
+  DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_DELIVERY_INTERVAL_MS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_MAX_ATTEMPTS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TOKEN_LENGTH,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_URL_LENGTH,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_POLICIES,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_RECORDS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
+  MIN_WORKBENCH_DOWNLOAD_APPROVAL_DELIVERY_INTERVAL_MS,
+  MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
+  MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
   MIN_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
   WORKBENCH_DOWNLOAD_APPROVAL_KINDS,
   formatWorkbenchDownloadApproval,
@@ -62,6 +75,14 @@ const OPTION_KEYS: ReadonlySet<string> = new Set([
   'approverRoles',
   'readRoles',
   'policies',
+  'notify',
+]);
+const NOTIFY_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'url',
+  'token',
+  'maxAttempts',
+  'baseDelayMs',
+  'timeoutMs',
 ]);
 const POLICY_OPTION_KEYS: ReadonlySet<string> = new Set([
   'kind',
@@ -97,6 +118,31 @@ export interface WorkbenchDownloadApprovalOptions {
   readonly readRoles?: readonly string[];
   /** Per-kind overrides of lifetime, quorum, self-approval and approver roles. */
   readonly policies?: readonly WorkbenchDownloadApprovalPolicyOptions[];
+  /** Optional outbound webhook notified about approval lifecycle events. */
+  readonly notify?: WorkbenchDownloadApprovalNotifyOptions;
+}
+
+/** Raw outbound notification webhook accepted as a server option. */
+export interface WorkbenchDownloadApprovalNotifyOptions {
+  /** Absolute http or https URL that receives one JSON payload per event. */
+  readonly url: string;
+  /** Optional bearer token sent in the `authorization` header. */
+  readonly token?: string;
+  /** Attempts before a notification becomes dead (1..10, default 5). */
+  readonly maxAttempts?: number;
+  /** First retry delay in milliseconds (10..60000, default 1000). */
+  readonly baseDelayMs?: number;
+  /** Timeout of one webhook attempt in milliseconds (100..30000, default 5000). */
+  readonly timeoutMs?: number;
+}
+
+/** Validated, frozen outbound notification webhook settings. */
+export interface WorkbenchDownloadApprovalNotifySettings {
+  readonly url: string;
+  readonly token: string | null;
+  readonly maxAttempts: number;
+  readonly baseDelayMs: number;
+  readonly timeoutMs: number;
 }
 
 /** Raw per-kind approval policy override accepted as a server option. */
@@ -117,6 +163,7 @@ export interface WorkbenchDownloadApprovalSettings {
   readonly approverRoles: readonly string[];
   readonly readRoles: readonly string[];
   readonly policies: readonly WorkbenchDownloadApprovalPolicy[];
+  readonly notify: WorkbenchDownloadApprovalNotifySettings | null;
 }
 
 /** One download awaiting or holding an approval. */
@@ -260,6 +307,135 @@ function parseDownloadApprovalPolicies(
   return Object.freeze(policies);
 }
 
+function notifyUrlError(path: string): ConfigError {
+  return new ConfigError(
+    path,
+    `must be an http or https URL of at most ${MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_URL_LENGTH} characters`,
+  );
+}
+
+function parseNotifyInteger(
+  value: unknown,
+  path: string,
+  minimum: number,
+  maximum: number,
+  fallback: number,
+): number {
+  if (value === undefined) return fallback;
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < minimum ||
+    value > maximum
+  ) {
+    throw new ConfigError(path, `must be an integer between ${minimum} and ${maximum}`);
+  }
+  return value;
+}
+
+function parseDownloadApprovalNotify(
+  value: unknown,
+): WorkbenchDownloadApprovalNotifySettings | null {
+  if (value === undefined) return null;
+  const path = 'workbenchDownloadApproval.notify';
+  if (!isPlainObject(value)) {
+    throw new ConfigError(path, 'must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!NOTIFY_OPTION_KEYS.has(key)) {
+      throw new ConfigError(`${path}.${key}`, 'is not a supported option');
+    }
+  }
+  const url = value['url'];
+  if (typeof url !== 'string') throw notifyUrlError(`${path}.url`);
+  if (
+    url.length < 1 ||
+    url.length > MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_URL_LENGTH ||
+    /\s/.test(url) ||
+    !/^https?:\/\//i.test(url)
+  ) {
+    throw notifyUrlError(`${path}.url`);
+  }
+  try {
+    new URL(url);
+  } catch {
+    throw notifyUrlError(`${path}.url`);
+  }
+  const rawToken = value['token'];
+  let token: string | null = null;
+  if (rawToken !== undefined) {
+    if (
+      typeof rawToken !== 'string' ||
+      rawToken.length < 1 ||
+      rawToken.length > MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TOKEN_LENGTH ||
+      !/^[\x21-\x7e]+$/.test(rawToken)
+    ) {
+      throw new ConfigError(
+        `${path}.token`,
+        `must be 1..${MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TOKEN_LENGTH} visible ASCII characters`,
+      );
+    }
+    token = rawToken;
+  }
+  const maxAttempts = parseNotifyInteger(
+    value['maxAttempts'],
+    `${path}.maxAttempts`,
+    1,
+    MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_MAX_ATTEMPTS,
+    DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_MAX_ATTEMPTS,
+  );
+  const baseDelayMs = parseNotifyInteger(
+    value['baseDelayMs'],
+    `${path}.baseDelayMs`,
+    MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
+    MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
+    DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
+  );
+  const timeoutMs = parseNotifyInteger(
+    value['timeoutMs'],
+    `${path}.timeoutMs`,
+    MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
+    MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
+    DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
+  );
+  return Object.freeze({ url, token, maxAttempts, baseDelayMs, timeoutMs });
+}
+
+/**
+ * Resolve the optional `workbenchDownloadApprovalDeliveryIntervalMs` server
+ * option. Absent leaves the default interval (5000 ms) when notification
+ * delivery is configured and `null` otherwise; any provided value must be an
+ * integer between the minimum and maximum scheduler intervals, and requires a
+ * configured `workbenchDownloadApproval.notify` webhook.
+ */
+export function resolveWorkbenchDownloadApprovalDeliveryInterval(
+  value: unknown,
+  settings: WorkbenchDownloadApprovalSettings | null,
+): number | null {
+  const configured = settings !== null && settings.notify !== null;
+  if (value === undefined) {
+    return configured ? DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_DELIVERY_INTERVAL_MS : null;
+  }
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < MIN_WORKBENCH_DOWNLOAD_APPROVAL_DELIVERY_INTERVAL_MS ||
+    value > MAX_WORKBENCH_DOWNLOAD_APPROVAL_DELIVERY_INTERVAL_MS
+  ) {
+    throw new ConfigError(
+      'workbenchDownloadApprovalDeliveryIntervalMs',
+      `must be an integer between ${MIN_WORKBENCH_DOWNLOAD_APPROVAL_DELIVERY_INTERVAL_MS} and ${MAX_WORKBENCH_DOWNLOAD_APPROVAL_DELIVERY_INTERVAL_MS}`,
+    );
+  }
+  if (!configured) {
+    throw new ConfigError(
+      'workbenchDownloadApprovalDeliveryIntervalMs',
+      'requires workbenchDownloadApproval.notify to be configured',
+    );
+  }
+  return value;
+}
+
 /**
  * Validate the optional `workbenchDownloadApproval` server option. Returns
  * `null` when the option is absent or disabled; invalid values raise
@@ -313,6 +489,7 @@ export function parseWorkbenchDownloadApprovalOptions(
     allowSelfApproval,
     approverRoles,
   });
+  const notify = parseDownloadApprovalNotify(value['notify']);
   return Object.freeze({
     ttlMs,
     requiredApprovals,
@@ -321,6 +498,7 @@ export function parseWorkbenchDownloadApprovalOptions(
     approverRoles,
     readRoles,
     policies,
+    notify,
   });
 }
 

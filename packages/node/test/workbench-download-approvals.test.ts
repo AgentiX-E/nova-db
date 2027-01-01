@@ -1,15 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   WORKBENCH_DOWNLOAD_APPROVAL_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER,
   type WorkbenchDownloadApproval,
+  type WorkbenchDownloadApprovalNotificationEntry,
 } from '@agentix-e/novadb-extension-workbench';
 import { parseUserConfig } from '../src/config.ts';
 import { ConfigError, NovaError } from '../src/errors.ts';
 import { createNovaServer } from '../src/http/server.ts';
+import {
+  WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE,
+  WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA,
+} from '../src/http/workbench-download-approval-outbox.ts';
 import {
   WORKBENCH_DOWNLOAD_APPROVAL_FILE,
   WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA,
@@ -29,6 +37,7 @@ function settings(
     approverRoles: [],
     readRoles: [],
     policies: [],
+    notify: null,
     ...overrides,
   });
 }
@@ -69,6 +78,7 @@ test('option parsing validates the closed option shape', () => {
     approverRoles: [],
     readRoles: [],
     policies: [],
+    notify: null,
   });
   assert.equal(Object.isFrozen(defaults), true);
   const full = parseWorkbenchDownloadApprovalOptions({
@@ -97,6 +107,7 @@ test('option parsing validates the closed option shape', () => {
         approverRoles: ['workbench-approver', 'workbench-admin'],
       },
     ],
+    notify: null,
   });
   assert.equal(parseWorkbenchDownloadApprovalOptions({ ttlMs: 86_400_000 })?.ttlMs, 86_400_000);
   assert.equal(parseWorkbenchDownloadApprovalOptions({ requiredApprovals: 5 })?.requiredApprovals, 5);
@@ -2364,6 +2375,335 @@ test('real HTTP flow: requester withdraws a pending download and the ledger reco
     assert.equal((ledgerAfterRestart.json?.['results'] as LedgerPage).total, 1);
   } finally {
     await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function notificationsOf(result: HttpResult): WorkbenchDownloadApprovalNotificationEntry[] {
+  const results = result.json?.['results'] as
+    | { notifications?: WorkbenchDownloadApprovalNotificationEntry[] }
+    | null
+    | undefined;
+  assert.ok(results?.notifications !== undefined, 'expected results.notifications');
+  return results.notifications;
+}
+
+test('real HTTP flow: approval notifications deliver lifecycle events and replay dead deliveries', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-notify-'));
+  const received: Array<{
+    method: string;
+    url: string;
+    headers: Record<string, string | string[] | undefined>;
+    body: string;
+  }> = [];
+  let responseMode: 'ok' | 'fail' = 'ok';
+  const receiver = createServer((req, res) => {
+    let data = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk: string) => {
+      data += chunk;
+    });
+    req.on('end', () => {
+      received.push({
+        method: req.method ?? '',
+        url: req.url ?? '',
+        headers: req.headers,
+        body: data,
+      });
+      if (responseMode === 'ok') {
+        res.writeHead(204);
+        res.end();
+      } else {
+        res.writeHead(500, { 'content-type': 'text/plain' });
+        res.end('hook down');
+      }
+    });
+  });
+  await new Promise<void>((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+  const receiverPort = (receiver.address() as { port: number }).port;
+  const notify = {
+    url: `http://127.0.0.1:${receiverPort}/approval-hook`,
+    token: 'approval-hook-token',
+    maxAttempts: 2,
+    baseDelayMs: 10,
+    timeoutMs: 2_000,
+  };
+  assert.throws(
+    () =>
+      createNovaServer(configFor(dir), {
+        workbenchDownloadApproval: { notify: { url: 'ftp://hook.example.com' } },
+      }),
+    (error: unknown) =>
+      error instanceof ConfigError && error.path === 'workbenchDownloadApproval.notify.url',
+  );
+  assert.throws(
+    () =>
+      createNovaServer(configFor(dir), {
+        workbenchDownloadApproval: {},
+        workbenchDownloadApprovalDeliveryIntervalMs: 25,
+      }),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === 'workbenchDownloadApprovalDeliveryIntervalMs',
+  );
+  const approvalOptions = {
+    ttlMs: 60_000,
+    bypassRoles: ['workbench-operator'],
+    approverRoles: ['workbench-approver'],
+    readRoles: ['workbench-reader'],
+    notify,
+  };
+  let server = createNovaServer(configFor(dir), {
+    workbenchDownloadApproval: approvalOptions,
+    workbenchDownloadApprovalDeliveryIntervalMs: 15,
+  });
+  try {
+    let { host, port } = await server.listen();
+    let base = `http://${host}:${port}`;
+    const readHeaders = { 'x-novadb-roles': 'workbench-reader' };
+    const approveHeaders = { 'x-novadb-roles': 'workbench-approver' };
+
+    const requested = await http(base, 'GET', '/workbench/overview/history/export', {
+      headers: { 'x-novadb-principal': 'alice@ops' },
+    });
+    assert.equal(requested.status, 202);
+    const firstApproval = approvalOf(requested.json);
+    const listed = await http(base, 'GET', '/workbench/download-approvals/notifications', {
+      headers: readHeaders,
+    });
+    assert.equal(listed.status, 200);
+    const firstPage = notificationsOf(listed);
+    assert.equal(firstPage.length, 1);
+    assert.equal(firstPage[0]?.event, 'requested');
+    assert.equal(firstPage[0]?.state, 'delivered');
+    assert.equal(firstPage[0]?.approvalId, firstApproval.approvalId);
+    assert.equal(received.length, 1);
+    const firstRequest = received[0]!;
+    assert.equal(firstRequest.method, 'POST');
+    assert.equal(firstRequest.url, '/approval-hook');
+    assert.equal(firstRequest.headers['authorization'], 'Bearer approval-hook-token');
+    assert.equal(
+      firstRequest.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER],
+      firstPage[0]?.deliveryId,
+    );
+    assert.equal(
+      firstRequest.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER],
+      'requested',
+    );
+    const firstPayload = JSON.parse(firstRequest.body) as Record<string, unknown>;
+    assert.equal(firstPayload['event'], 'requested');
+    assert.equal(firstPayload['approvalId'], firstApproval.approvalId);
+    assert.equal(firstPayload['actor'], 'alice@ops');
+    assert.equal(firstPayload['reason'], null);
+    assert.equal(firstPayload['state'], 'pending');
+
+    const approved = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${firstApproval.approvalId}/approve`,
+      {
+        body: { decision: 'approve', reason: 'audited' },
+        headers: { ...approveHeaders, 'x-novadb-principal': 'bob@ops' },
+      },
+    );
+    assert.equal(approved.status, 200);
+    const repeated = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${firstApproval.approvalId}/approve`,
+      {
+        body: { decision: 'approve', reason: 'audited' },
+        headers: { ...approveHeaders, 'x-novadb-principal': 'bob@ops' },
+      },
+    );
+    assert.equal(repeated.status, 200);
+    const afterApprove = notificationsOf(
+      await http(base, 'GET', '/workbench/download-approvals/notifications', {
+        headers: readHeaders,
+      }),
+    );
+    assert.equal(afterApprove.length, 2);
+    assert.equal(afterApprove[0]?.event, 'approved');
+    assert.equal(afterApprove[0]?.state, 'delivered');
+    assert.equal(afterApprove[1]?.event, 'requested');
+    const approvedPayload = JSON.parse(received[1]!.body) as Record<string, unknown>;
+    assert.equal(approvedPayload['event'], 'approved');
+    assert.equal(approvedPayload['actor'], 'bob@ops');
+    assert.equal(approvedPayload['reason'], 'audited');
+    assert.equal(approvedPayload['state'], 'approved');
+    assert.deepEqual(approvedPayload['decisions'], [
+      { actor: 'bob@ops', decision: 'approve', reason: 'audited', at: approvedPayload['occurredAt'] },
+    ]);
+
+    const withdrawnRequest = await http(base, 'GET', '/workbench/overview/history/export?since=1', {
+      headers: { 'x-novadb-principal': 'carol@ops' },
+    });
+    assert.equal(withdrawnRequest.status, 202);
+    const withdrawnApproval = approvalOf(withdrawnRequest.json);
+    const withdrawn = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${withdrawnApproval.approvalId}/withdraw`,
+      {
+        body: { reason: 'changed my mind' },
+        headers: { 'x-novadb-principal': 'carol@ops' },
+      },
+    );
+    assert.equal(withdrawn.status, 200);
+    const afterWithdraw = notificationsOf(
+      await http(base, 'GET', '/workbench/download-approvals/notifications', {
+        headers: readHeaders,
+      }),
+    );
+    assert.equal(afterWithdraw[0]?.event, 'withdrawn');
+    assert.equal(afterWithdraw[0]?.state, 'delivered');
+    const withdrawPayload = JSON.parse(received[received.length - 1]!.body) as Record<string, unknown>;
+    assert.equal(withdrawPayload['event'], 'withdrawn');
+    assert.equal(withdrawPayload['actor'], 'carol@ops');
+    assert.equal(withdrawPayload['reason'], 'changed my mind');
+    assert.equal(withdrawPayload['state'], 'withdrawn');
+
+    const rejectedRequest = await http(base, 'GET', '/workbench/overview/history/export?since=2', {
+      headers: { 'x-novadb-principal': 'dave@ops' },
+    });
+    assert.equal(rejectedRequest.status, 202);
+    const rejectedApproval = approvalOf(rejectedRequest.json);
+    const rejected = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${rejectedApproval.approvalId}/reject`,
+      {
+        body: { decision: 'reject', reason: 'too broad' },
+        headers: { ...approveHeaders, 'x-novadb-principal': 'erin@ops' },
+      },
+    );
+    assert.equal(rejected.status, 200);
+    const afterReject = notificationsOf(
+      await http(base, 'GET', '/workbench/download-approvals/notifications', {
+        headers: readHeaders,
+      }),
+    );
+    assert.equal(afterReject[0]?.event, 'rejected');
+    assert.equal(afterReject[0]?.state, 'delivered');
+    const rejectedPayload = JSON.parse(received[received.length - 1]!.body) as Record<string, unknown>;
+    assert.equal(rejectedPayload['event'], 'rejected');
+    assert.equal(rejectedPayload['actor'], 'erin@ops');
+    assert.equal(rejectedPayload['reason'], 'too broad');
+    assert.equal(rejectedPayload['state'], 'rejected');
+
+    const filtered = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications?event=withdrawn&limit=1',
+      { headers: readHeaders },
+    );
+    assert.equal(filtered.status, 200);
+    const filteredPage = notificationsOf(filtered);
+    assert.equal(filteredPage.length, 1);
+    assert.equal(filteredPage[0]?.event, 'withdrawn');
+    const badQuery = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications?state=suppressed',
+      { headers: readHeaders },
+    );
+    assert.equal(badQuery.status, 422);
+
+    responseMode = 'fail';
+    const deadRequest = await http(base, 'GET', '/workbench/overview/history/export?since=3', {
+      headers: { 'x-novadb-principal': 'frank@ops' },
+    });
+    assert.equal(deadRequest.status, 202);
+    const deadApproval = approvalOf(deadRequest.json);
+    let deadEntry: WorkbenchDownloadApprovalNotificationEntry | undefined;
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const pageResult = await http(base, 'GET', '/workbench/download-approvals/notifications', {
+        headers: readHeaders,
+      });
+      deadEntry = notificationsOf(pageResult).find(
+        (entry) => entry.approvalId === deadApproval.approvalId,
+      );
+      if (deadEntry?.state === 'dead') break;
+    }
+    assert.equal(deadEntry?.state, 'dead');
+    assert.equal(deadEntry?.attempts, 2);
+    assert.equal(deadEntry?.lastStatusCode, 500);
+    assert.equal(deadEntry?.lastError, 'webhook responded 500: hook down');
+    const replayDenied = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/notifications/${deadEntry!.deliveryId}/replay`,
+      { headers: readHeaders },
+    );
+    assert.equal(replayDenied.status, 403);
+    responseMode = 'ok';
+    const replayed = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/notifications/${deadEntry!.deliveryId}/replay`,
+      { headers: approveHeaders },
+    );
+    assert.equal(replayed.status, 200);
+    const replayedEntry = (
+      replayed.json?.['results'] as { entry: WorkbenchDownloadApprovalNotificationEntry }
+    ).entry;
+    assert.equal(replayedEntry.state, 'pending');
+    assert.equal(replayedEntry.attempts, 0);
+    let recovered: WorkbenchDownloadApprovalNotificationEntry | undefined;
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      const pageResult = await http(base, 'GET', '/workbench/download-approvals/notifications', {
+        headers: readHeaders,
+      });
+      recovered = notificationsOf(pageResult).find(
+        (entry) => entry.deliveryId === deadEntry!.deliveryId,
+      );
+      if (recovered?.state === 'delivered') break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(recovered?.state, 'delivered');
+    assert.equal(recovered?.attempts, 1);
+    const unknownReplay = await http(
+      base,
+      'POST',
+      '/workbench/download-approvals/notifications/dln-ffffffffffffffff/replay',
+      { headers: approveHeaders },
+    );
+    assert.equal(unknownReplay.status, 404);
+    assert.equal(unknownReplay.json?.['code'], 'E_VIEW_NOT_FOUND');
+    const malformedReplay = await http(
+      base,
+      'POST',
+      '/workbench/download-approvals/notifications/dlv-ffffffffffffffff/replay',
+      { headers: approveHeaders },
+    );
+    assert.equal(malformedReplay.status, 422);
+
+    const outboxDocument = JSON.parse(
+      readFileSync(join(dir, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE), 'utf8'),
+    ) as { schema: number; entries: Array<{ event: string; state: string }> };
+    assert.equal(outboxDocument.schema, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA);
+    assert.equal(
+      outboxDocument.entries.some((entry) => entry.event === 'requested' && entry.state === 'delivered'),
+      true,
+    );
+
+    await server.close();
+    server = createNovaServer(configFor(dir), { workbenchDownloadApproval: approvalOptions });
+    ({ host, port } = await server.listen());
+    base = `http://${host}:${port}`;
+    const restored = await http(base, 'GET', '/workbench/download-approvals/notifications', {
+      headers: readHeaders,
+    });
+    assert.equal(restored.status, 200);
+    assert.equal(
+      notificationsOf(restored).some((entry) => entry.deliveryId === deadEntry!.deliveryId),
+      true,
+    );
+  } finally {
+    await server.close();
+    receiver.closeAllConnections();
+    await new Promise<void>((resolve) => receiver.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }
 });

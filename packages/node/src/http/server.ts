@@ -304,8 +304,13 @@ import {
   WORKBENCH_DOWNLOAD_APPROVAL_FILE,
   WorkbenchDownloadApprovalStore,
   parseWorkbenchDownloadApprovalOptions,
+  resolveWorkbenchDownloadApprovalDeliveryInterval,
   type WorkbenchDownloadApprovalOptions,
 } from './workbench-download-approvals.ts';
+import {
+  WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE,
+  WorkbenchDownloadApprovalOutbox,
+} from './workbench-download-approval-outbox.ts';
 import {
   WORKBENCH_OVERVIEW_ALERT_RULES_FILE,
   WorkbenchOverviewAlertStore,
@@ -444,8 +449,11 @@ import {
   summarizeWorkbenchOverview,
   WorkbenchOverviewAlertTracker,
   type WorkbenchAssetLoader,
+  type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalDecision,
   type WorkbenchDownloadApprovalKind,
+  type WorkbenchDownloadApprovalNotificationEvent,
+  type WorkbenchDownloadApprovalNotificationListQuery,
   type WorkbenchOverviewAlertAuditAction,
   type WorkbenchOverviewAlertAuditReceiverField,
   type WorkbenchOverviewAlertAuditSinkInput,
@@ -1528,6 +1536,13 @@ export interface NovaServerOptions {
    * disable the interceptor.
    */
   readonly workbenchDownloadApproval?: WorkbenchDownloadApprovalOptions;
+  /**
+   * Optional interval in milliseconds for a background scheduler that flushes
+   * due download approval notification deliveries and retries without waiting
+   * for a request. Requires `workbenchDownloadApproval.notify`; an integer in
+   * 10..3600000, defaulting to 5000 when notifications are configured.
+   */
+  readonly workbenchDownloadApprovalDeliveryIntervalMs?: number;
   /** Optional tuning for the monitor metrics-index snapshot store. */
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
@@ -1805,6 +1820,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   );
   const workbenchDownloadApproval = parseWorkbenchDownloadApprovalOptions(
     options.workbenchDownloadApproval,
+  );
+  const workbenchDownloadApprovalDeliveryInterval = resolveWorkbenchDownloadApprovalDeliveryInterval(
+    options.workbenchDownloadApprovalDeliveryIntervalMs,
+    workbenchDownloadApproval,
   );
   const rawOverviewAlertSilenceOwnerActions: unknown =
     options.overviewAlertSilenceOwnerActions;
@@ -3709,7 +3728,25 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             filePath: join(config.dataDir, WORKBENCH_DOWNLOAD_APPROVAL_FILE),
             settings: workbenchDownloadApproval,
           }),
+          outbox:
+            workbenchDownloadApproval.notify === null
+              ? null
+              : new WorkbenchDownloadApprovalOutbox({
+                  filePath: join(config.dataDir, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE),
+                  settings: workbenchDownloadApproval.notify,
+                }),
         };
+  const workbenchDownloadApprovalOutbox = workbenchDownloadApprovals?.outbox ?? null;
+  const enqueueDownloadApprovalNotification = (
+    approval: WorkbenchDownloadApproval,
+    event: WorkbenchDownloadApprovalNotificationEvent,
+    actor: string,
+    reason: string | null,
+  ): void => {
+    if (workbenchDownloadApprovalOutbox === null) return;
+    workbenchDownloadApprovalOutbox.enqueue(approval, event, actor, reason, Date.now());
+    void workbenchDownloadApprovalOutbox.flush();
+  };
   const overviewAlertStore = new WorkbenchOverviewAlertStore({
     filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_RULES_FILE),
   });
@@ -3957,6 +3994,18 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     });
     overviewAlertScheduler.start();
   }
+  let workbenchDownloadApprovalScheduler: WorkbenchOverviewAlertScheduler | null = null;
+  if (
+    workbenchDownloadApprovalOutbox !== null &&
+    workbenchDownloadApprovalDeliveryInterval !== null
+  ) {
+    const outbox = workbenchDownloadApprovalOutbox;
+    workbenchDownloadApprovalScheduler = new WorkbenchOverviewAlertScheduler({
+      intervalMs: workbenchDownloadApprovalDeliveryInterval,
+      tick: () => outbox.flush(),
+    });
+    workbenchDownloadApprovalScheduler.start();
+  }
   let overviewAlertAuditSinkScheduler: WorkbenchOverviewAlertScheduler | null = null;
   if (overviewAlertAuditSink !== null) {
     const sink = overviewAlertAuditSink;
@@ -4122,31 +4171,67 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                   approverRoles: workbenchDownloadApprovals.settings.approverRoles,
                   readRoles: workbenchDownloadApprovals.settings.readRoles,
                   policies: workbenchDownloadApprovals.settings.policies,
+                  ...(workbenchDownloadApprovalOutbox === null
+                    ? {}
+                    : {
+                        notifications: {
+                          list: (query: WorkbenchDownloadApprovalNotificationListQuery) =>
+                            workbenchDownloadApprovalOutbox.list(query),
+                          replay: (deliveryId: string) =>
+                            workbenchDownloadApprovalOutbox.replay(deliveryId),
+                          flush: () => workbenchDownloadApprovalOutbox.flush(),
+                        },
+                      }),
                   list: () => workbenchDownloadApprovals.store.list(),
                   request: (
                     kind: WorkbenchDownloadApprovalKind,
                     fingerprint: string,
                     subject: string,
                     actor: string,
-                  ) =>
-                    workbenchDownloadApprovals.store.request({
+                  ) => {
+                    const store = workbenchDownloadApprovals.store;
+                    const known =
+                      workbenchDownloadApprovalOutbox === null
+                        ? null
+                        : store.list().map((entry) => entry.approvalId);
+                    const approval = store.request({
                       kind,
                       fingerprint,
                       subject,
                       actor,
-                    }),
+                    });
+                    if (known !== null && !known.includes(approval.approvalId)) {
+                      enqueueDownloadApprovalNotification(approval, 'requested', actor, null);
+                    }
+                    return approval;
+                  },
                   decide: (
                     approvalId: string,
                     decision: WorkbenchDownloadApprovalDecision,
                     reason: string | null,
                     actor: string,
-                  ) =>
-                    workbenchDownloadApprovals.store.decide(
+                  ) => {
+                    const store = workbenchDownloadApprovals.store;
+                    const before = store.get(approvalId);
+                    const approval = store.decide(
                       approvalId,
                       decision,
                       reason,
                       actor,
-                    ),
+                    );
+                    if (
+                      before?.state === 'pending' &&
+                      (approval.state === 'approved' || approval.state === 'rejected')
+                    ) {
+                      enqueueDownloadApprovalNotification(
+                        approval,
+                        approval.state,
+                        actor,
+                        approval.reason,
+                      );
+                    }
+                    return approval;
+                  },
                   authorize: (
                     approvalId: string,
                     kind: WorkbenchDownloadApprovalKind,
@@ -4157,8 +4242,20 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                       kind,
                       fingerprint,
                     ),
-                  withdraw: (approvalId: string, reason: string | null, actor: string) =>
-                    workbenchDownloadApprovals.store.withdraw(approvalId, reason, actor),
+                  withdraw: (approvalId: string, reason: string | null, actor: string) => {
+                    const store = workbenchDownloadApprovals.store;
+                    const before = store.get(approvalId);
+                    const approval = store.withdraw(approvalId, reason, actor);
+                    if (before?.state === 'pending' && approval.state === 'withdrawn') {
+                      enqueueDownloadApprovalNotification(
+                        approval,
+                        'withdrawn',
+                        actor,
+                        approval.reason,
+                      );
+                    }
+                    return approval;
+                  },
                 },
               }),
           evaluateOverviewAlerts,
@@ -8589,6 +8686,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       if (approvalOutboxTimer !== null) clearInterval(approvalOutboxTimer);
       overviewSampler?.stop();
       overviewAlertScheduler?.stop();
+      workbenchDownloadApprovalScheduler?.stop();
       overviewAlertAuditSinkScheduler?.stop();
       fleetReplicator?.dispose();
       clusterReplicationSync?.dispose();

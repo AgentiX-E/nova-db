@@ -10,6 +10,11 @@ import {
   type WorkbenchHttpReply,
 } from '../src/gateway.ts';
 import {
+  type WorkbenchDownloadApprovalNotificationEntry,
+  type WorkbenchDownloadApprovalNotificationListPage,
+  type WorkbenchDownloadApprovalNotificationListQuery,
+} from '../src/download-approval-notifications.ts';
+import {
   WORKBENCH_DOWNLOAD_APPROVAL_HEADER,
   workbenchDownloadApprovalFingerprint,
   workbenchDownloadApprovalSubject,
@@ -952,6 +957,212 @@ test('download approval decision routes are data plane writes', () => {
   assert.equal(
     gateway.dataPlaneOperation('GET', '/workbench/download-approvals/decisions/export'),
     'novadb.view:read',
+  );
+  assert.equal(
+    gateway.dataPlaneOperation(
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/replay',
+    ),
+    'novadb.table:write',
+  );
+  assert.equal(
+    gateway.dataPlaneOperation('GET', '/workbench/download-approvals/notifications'),
+    'novadb.view:read',
+  );
+});
+
+function notificationEntry(
+  overrides: Partial<WorkbenchDownloadApprovalNotificationEntry> = {},
+): WorkbenchDownloadApprovalNotificationEntry {
+  return {
+    deliveryId: 'dln-0123456789abcdef',
+    approvalId: APPROVAL_ID,
+    kind: 'overview-history-export',
+    event: 'requested',
+    state: 'pending',
+    attempts: 0,
+    maxAttempts: 5,
+    createdAt: 1_000,
+    nextAttemptAt: 1_000,
+    lastAttemptAt: null,
+    deliveredAt: null,
+    lastStatusCode: null,
+    lastError: null,
+    body: '{}',
+    ...overrides,
+  };
+}
+
+test('notification listing answers null without a configured outbox, is role gated and flushes before listing', async () => {
+  const withoutApproval = await callRoute(
+    {},
+    'GET',
+    '/workbench/download-approvals/notifications',
+  );
+  assert.deepEqual(withoutApproval, { status: 200, results: null, applied: 9 });
+
+  const { hooks: withoutOutbox } = hooks();
+  const plain = await callRoute(
+    { downloadApproval: withoutOutbox },
+    'GET',
+    '/workbench/download-approvals/notifications',
+  );
+  assert.deepEqual(plain, { status: 200, results: null, applied: 9 });
+
+  const order: string[] = [];
+  const queries: WorkbenchDownloadApprovalNotificationListQuery[] = [];
+  const page: WorkbenchDownloadApprovalNotificationListPage = {
+    notifications: [notificationEntry()],
+    total: 1,
+    limit: 50,
+    offset: 0,
+  };
+  const gated = hooks({
+    readRoles: ['workbench-reader'],
+    notifications: {
+      list: (query) => {
+        order.push('list');
+        queries.push(query);
+        return page;
+      },
+      replay: () => null,
+      flush: () => {
+        order.push('flush');
+      },
+    },
+  });
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: gated.hooks },
+      'GET',
+      '/workbench/download-approvals/notifications',
+    ),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /reading download approvals requires one of the roles: workbench-reader/,
+  );
+  const listed = await callRoute(
+    { downloadApproval: gated.hooks },
+    'GET',
+    '/workbench/download-approvals/notifications?state=dead&approvalId=dlv-0123456789abcdef&event=approved&limit=10&offset=2',
+    undefined,
+    { headers: { 'x-novadb-roles': 'workbench-reader' } },
+  );
+  assert.deepEqual(listed, { status: 200, results: page, applied: 9 });
+  assert.deepEqual(order, ['flush', 'list']);
+  assert.deepEqual(queries, [
+    {
+      state: 'dead',
+      approvalId: 'dlv-0123456789abcdef',
+      event: 'approved',
+      limit: 10,
+      offset: 2,
+    },
+  ]);
+
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: gated.hooks },
+      'GET',
+      '/workbench/download-approvals/notifications?scope=all',
+      undefined,
+      { headers: { 'x-novadb-roles': 'workbench-reader' } },
+    ),
+    'E_VALIDATION_FAILED',
+    400,
+    /query parameter scope is not supported here/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: gated.hooks },
+      'GET',
+      '/workbench/download-approvals/notifications?state=suppressed',
+      undefined,
+      { headers: { 'x-novadb-roles': 'workbench-reader' } },
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /query\.state must be one of pending, delivered, dead/,
+  );
+});
+
+test('notification replay route validates configuration, roles, identifiers and host results', async () => {
+  await expectRouteError(
+    callRoute(
+      {},
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/replay',
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /download approvals are not configured on this node/,
+  );
+  const { hooks: noOutbox } = hooks();
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: noOutbox },
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/replay',
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /download approval notifications are not configured on this node/,
+  );
+  const replayedIds: string[] = [];
+  const replayed = notificationEntry({ state: 'pending', attempts: 0 });
+  const configured = hooks({
+    approverRoles: ['workbench-approver'],
+    notifications: {
+      list: () => ({ notifications: [], total: 0, limit: 50, offset: 0 }),
+      replay: (deliveryId) => {
+        replayedIds.push(deliveryId);
+        return deliveryId === 'dln-0123456789abcdef' ? replayed : null;
+      },
+    },
+  });
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/replay',
+    ),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /replaying download approval notifications requires one of the roles: workbench-approver/,
+  );
+  const approveHeaders = { 'x-novadb-roles': 'workbench-approver' };
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/dlv-0123456789abcdef/replay',
+      undefined,
+      { headers: approveHeaders },
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /deliveryId must be a valid download approval notification delivery identifier/,
+  );
+  const accepted = await callRoute(
+    { downloadApproval: configured.hooks },
+    'POST',
+    '/workbench/download-approvals/notifications/dln-0123456789abcdef/replay',
+    undefined,
+    { headers: approveHeaders },
+  );
+  assert.deepEqual(accepted, { status: 200, results: { entry: replayed }, applied: 9 });
+  assert.deepEqual(replayedIds, ['dln-0123456789abcdef']);
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/dln-ffffffffffffffff/replay',
+      undefined,
+      { headers: approveHeaders },
+    ),
+    'E_VIEW_NOT_FOUND',
+    404,
+    /download approval notification dln-ffffffffffffffff does not exist/,
   );
 });
 

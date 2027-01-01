@@ -19,6 +19,13 @@ import {
   type WorkbenchDownloadApprovalPolicy,
 } from './download-approvals.ts';
 import {
+  isWorkbenchDownloadApprovalNotificationDeliveryId,
+  parseWorkbenchDownloadApprovalNotificationListQuery,
+  type WorkbenchDownloadApprovalNotificationEntry,
+  type WorkbenchDownloadApprovalNotificationListPage,
+  type WorkbenchDownloadApprovalNotificationListQuery,
+} from './download-approval-notifications.ts';
+import {
   WORKBENCH_DOWNLOAD_APPROVAL_LEDGER_EXPORT_CONTENT_TYPE,
   buildWorkbenchDownloadApprovalLedger,
   buildWorkbenchDownloadApprovalLedgerExport,
@@ -596,6 +603,20 @@ export interface WorkbenchGatewayOptions {
   readonly downloadApproval?: WorkbenchDownloadApprovalGatewayOptions;
 }
 
+/** Host hooks backing the download approval notification delivery routes. */
+export interface WorkbenchDownloadApprovalNotificationsGatewayOptions {
+  /** Return one newest-first page of retained notification deliveries. */
+  readonly list: (
+    query: WorkbenchDownloadApprovalNotificationListQuery,
+  ) => WorkbenchDownloadApprovalNotificationListPage;
+  /** Return a dead delivery to pending, or `null` when the identifier is unknown. */
+  readonly replay: (
+    deliveryId: string,
+  ) => WorkbenchDownloadApprovalNotificationEntry | null;
+  /** Flush due deliveries before the listing is served. */
+  readonly flush?: () => void | Promise<void>;
+}
+
 /** Host hooks and role gates backing the download approval interceptor. */
 export interface WorkbenchDownloadApprovalGatewayOptions {
   /** Roles allowed to download without an approval; empty bypasses nobody. */
@@ -606,6 +627,12 @@ export interface WorkbenchDownloadApprovalGatewayOptions {
   readonly readRoles: readonly string[];
   /** Resolved per-kind policy overrides; kinds without a policy use the node defaults. */
   readonly policies: readonly WorkbenchDownloadApprovalPolicy[];
+  /**
+   * Optional outbox view backing the approval notification routes. Without it
+   * `GET /workbench/download-approvals/notifications` answers `null` and the
+   * replay route answers 422 `E_VIEW_BAD_INPUT`.
+   */
+  readonly notifications?: WorkbenchDownloadApprovalNotificationsGatewayOptions;
   /** Pending and recorded approvals, most recent first. */
   readonly list: () => readonly WorkbenchDownloadApproval[];
   /** Open (or reuse) the pending approval of one download. */
@@ -716,6 +743,13 @@ const DOWNLOAD_APPROVAL_LEDGER_EXPORT_QUERY_KEYS: ReadonlySet<string> = new Set(
   'actor',
   'kind',
   'approvalId',
+]);
+const DOWNLOAD_APPROVAL_NOTIFICATION_QUERY_KEYS: ReadonlySet<string> = new Set([
+  'state',
+  'approvalId',
+  'event',
+  'limit',
+  'offset',
 ]);
 
 const OVERVIEW_ALERT_OUTBOX_FILTERS: ReadonlySet<string> = new Set([
@@ -930,6 +964,71 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           applied: lsn(),
         };
       });
+      host.add('GET', '/workbench/download-approvals/notifications', async (_params, ctx) => {
+        checkQueryKeys(ctx.url, DOWNLOAD_APPROVAL_NOTIFICATION_QUERY_KEYS);
+        if (downloadApproval === undefined) {
+          return { status: 200, results: null, applied: lsn() };
+        }
+        requireRoles(ctx.headers, downloadApproval.readRoles, 'reading download approvals');
+        const notifications = downloadApproval.notifications;
+        if (notifications === undefined) {
+          return { status: 200, results: null, applied: lsn() };
+        }
+        const query = parseWorkbenchDownloadApprovalNotificationListQuery({
+          state: ctx.url.searchParams.get('state'),
+          approvalId: ctx.url.searchParams.get('approvalId'),
+          event: ctx.url.searchParams.get('event'),
+          limit: ctx.url.searchParams.get('limit'),
+          offset: ctx.url.searchParams.get('offset'),
+        });
+        await notifications.flush?.();
+        return {
+          status: 200,
+          results: notifications.list(query),
+          applied: lsn(),
+        };
+      });
+      host.add(
+        'POST',
+        '/workbench/download-approvals/notifications/:deliveryId/replay',
+        (params, ctx) => {
+          checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+          if (downloadApproval === undefined) {
+            throw new NovaError(
+              'E_VIEW_BAD_INPUT',
+              'download approvals are not configured on this node',
+            );
+          }
+          const notifications = downloadApproval.notifications;
+          if (notifications === undefined) {
+            throw new NovaError(
+              'E_VIEW_BAD_INPUT',
+              'download approval notifications are not configured on this node',
+            );
+          }
+          requireRoles(
+            ctx.headers,
+            downloadApproval.approverRoles,
+            'replaying download approval notifications',
+          );
+          const deliveryId = params.deliveryId!;
+          if (!isWorkbenchDownloadApprovalNotificationDeliveryId(deliveryId)) {
+            throw new NovaError(
+              'E_VIEW_BAD_INPUT',
+              'deliveryId must be a valid download approval notification delivery identifier',
+            );
+          }
+          const entry = notifications.replay(deliveryId);
+          if (entry === null) {
+            throw new NovaError(
+              'E_VIEW_NOT_FOUND',
+              `download approval notification ${deliveryId} does not exist`,
+              { deliveryId },
+            );
+          }
+          return { status: 200, results: { entry }, applied: lsn() };
+        },
+      );
       host.add('GET', '/workbench/download-approvals/decisions', (_params, ctx) => {
         checkQueryKeys(ctx.url, DOWNLOAD_APPROVAL_LEDGER_QUERY_KEYS);
         if (downloadApproval === undefined) {
@@ -2734,6 +2833,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         method === 'POST' &&
         (/^\/workbench\/extensions\/approvals\/[^/]+\/(approve|reject)$/.test(pathname) ||
           /^\/workbench\/download-approvals\/[^/]+\/(approve|reject|withdraw)$/.test(pathname) ||
+          /^\/workbench\/download-approvals\/notifications\/[^/]+\/replay$/.test(pathname) ||
           EXTENSION_LIFECYCLE_ACTION_PATH.test(pathname))
       ) {
         return 'novadb.table:write';
