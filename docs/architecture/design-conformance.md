@@ -16590,6 +16590,84 @@ document faces over committed ontology records, with an `ontology` startup block
   remain pending, and npm publication stays paused by request. No new npm dependency,
   linking, API key or evaluation logic was introduced.
 
+## D-N14c corrections (signed alert delivery receipts)
+
+- **Receipt model.** `packages/extensions/workbench/src/overview-alert-receipts.ts` exports
+  `WORKBENCH_OVERVIEW_ALERT_RECEIPT_STATUSES` (`['acknowledged', 'resolved', 'rejected']`),
+  `WORKBENCH_OVERVIEW_ALERT_RECEIPT_TIMESTAMP_HEADER` (`x-nova-alert-receipt-timestamp`),
+  `WORKBENCH_OVERVIEW_ALERT_RECEIPT_SIGNATURE_HEADER` (`x-nova-alert-receipt-signature`),
+  `MAX_WORKBENCH_OVERVIEW_ALERT_RECEIPTS = 200`,
+  `MAX_WORKBENCH_OVERVIEW_ALERT_RECEIPT_ACTOR_LENGTH = 128`,
+  `MAX_WORKBENCH_OVERVIEW_ALERT_RECEIPT_NOTE_LENGTH = 200`,
+  `MAX_WORKBENCH_OVERVIEW_ALERT_RECEIPT_SKEW_MS = 300000` and the validation helpers
+  `parseWorkbenchOverviewAlertReceiptInput`, `parseWorkbenchOverviewAlertReceipt`,
+  `parseWorkbenchOverviewAlertReceipts`, `workbenchOverviewAlertReceiptSignatureInput`,
+  `workbenchOverviewAlertReceiptSignature`, `verifyWorkbenchOverviewAlertReceiptSignature`,
+  `parseWorkbenchOverviewAlertReceiptTimestamp` and `resolveWorkbenchOverviewAlertReceipt`.
+  `deliveryId` is a bounded `d<digits>` identifier, `actor` and `note` default to empty strings,
+  control characters are rejected, and the canonical signature string is
+  `receipt.v1\n<timestampMs>\n<receiver>\n<deliveryId>\n<status>\n<actor>\n<note>` hashed with
+  HMAC-SHA256 into `sha256=<hex>` and compared in constant time. The timestamp header must be a
+  positive integer millisecond instant within 300000 ms of the node clock; violations raise 401
+  `E_UNAUTHORIZED`. The state machine accepts a first receipt, treats a repeated state as
+  `duplicate` and a receiver change or a state change after the terminal `resolved`/`rejected`
+  state as `conflict`.
+- **Audit and error catalogue.** `overview-alert-audit.ts` adds the `receipt.recorded` action and
+  the `receiptStatus` event field (`null` for every other action, required for `receipt.recorded`
+  together with an empty `changedFields` list, and legacy events normalize to `null`);
+  `workbenchOverviewAlertReceiptAuditInput` maps a receipt to an audit input whose actor falls
+  back to `receipt:<receiver>` and whose format falls back to `json`. The extension error
+  catalogue adds `E_UNAUTHORIZED` (401) and `E_VIEW_CONFLICT` (409) and the node error catalogue
+  adds `E_VIEW_CONFLICT` (409).
+- **Gateway and node routes.** `createWorkbenchGateway` accepts optional
+  `recordOverviewAlertReceipt` and `overviewAlertReceipts` host hooks.
+  `POST /workbench/overview/alerts/receipts` (no query parameters, otherwise 400) forwards the
+  timestamp and signature headers and answers 201 for a new receipt, 200 for an idempotent
+  duplicate, 422 `E_VIEW_BAD_INPUT` when receipts are not configured and the host's 401/409
+  errors otherwise. `GET /workbench/overview/alerts/receipts` requires the alert read role (403
+  `E_VIEW_FORBIDDEN`), accepts no query parameters and returns `null` when unconfigured,
+  otherwise the retained receipts most recent first.
+  `packages/node/src/http/workbench-overview-alert-receipts.ts` exports
+  `WORKBENCH_OVERVIEW_ALERT_RECEIPTS_FILE = 'workbench-overview-alert-receipts.json'`,
+  `WORKBENCH_OVERVIEW_ALERT_RECEIPTS_SCHEMA = 1`, `verifyWorkbenchOverviewAlertReceiptRequest`
+  and `WorkbenchOverviewAlertReceiptStore`. Request verification validates the body (422), finds
+  the receiver and its non-null secret (401), validates the timestamp header (401), requires the
+  signature header (401) and tests the signature against the current secret plus every rotation
+  for that receiver whose `expiresAt` is still in the future (401 otherwise). The store keeps at
+  most one receipt per delivery and at most 200 receipts, writes schema 1 documents atomically
+  with mode `0600` (best-effort persistence keeps the in-memory table on write failure), and
+  rejects malformed or inconsistent documents (wrong schema, unknown keys, non-increasing
+  sequence, duplicate delivery, missing tail, empty table with non-zero sequence) back to an
+  empty table. `server.ts` wires the hooks through the configured alert receivers and rotation
+  store, records a `receipt.recorded` audit event only for accepted receipts and exposes the
+  local list to `GET`.
+- **UI and browser evidence.** The Workbench UI adds the `Alert receipts` panel
+  (`#overview-receipts-refresh`, `#overview-receipts-status`, `#overview-receipt-rows` with
+  columns `Received at`, `Delivery`, `Receiver`, `Status`, `Actor`, `Note`), the
+  `receipt.recorded` option in the audit action filter and the `Receipt status` audit column. The
+  browser suite signs a real acknowledgement and resolution, verifies the idempotent duplicate
+  and 409 conflict over HTTP, observes the receipt rows and audit filter in Chromium and runs
+  axe with no violations.
+- **Tests and verification.** `npm run verify` passes with typecheck,
+  `lint: 580 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`,
+  `release-gate: 11 packages checked, 0 violations, total tarball 1695637 bytes`, 2498 tests
+  (2497 passed, 1 skipped, 0 failed) and per-file coverage of 255 source files with none below
+  95% and 197 at 100% in every dimension (overall 99.85% statements, 99.39% branches, 99.96%
+  functions, 99.85% lines); `overview-alert-receipts.ts`, `overview-alert-audit.ts`, the
+  Workbench gateway, `errors.ts` and `workbench-overview-alert-receipts.ts` report 100% in all
+  four dimensions and `server.ts` reports lines=99.35%, statements=99.35%, functions=100%,
+  branches=98.07%.
+- **Honest remaining.** Receipts are node-local (no cross-node aggregation or replication);
+  alerts still lack an external audit sink, bearer token or SMTP password rotation, cross-node
+  receiver synchronization, alert history aggregation and scheduler leader election plus
+  per-attempt delivery and silence audit events; overview history still lacks range deletion and
+  server-side export; sketch summaries are not persisted or attached to history documents; saved
+  views remain node-local without cross-node synchronization, tenant isolation, export or read
+  auditing; HTML emails, the fixed DeepSeek competitor comparison, E statistical enhancements,
+  the generic download approval interceptor and the final release-gate rerun remain pending, and
+  npm publication stays paused by request. No new npm dependency, linking, API key or evaluation
+  logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
