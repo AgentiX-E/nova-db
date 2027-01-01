@@ -17392,6 +17392,38 @@ document faces over committed ontology records, with an `ontology` startup block
   release-gate rerun remain pending, and npm publication stays paused by request. No new npm dependency,
   linking, API key or evaluation logic was introduced.
 
+## D-N14p corrections (download approval notification search and delivery detail)
+
+- **Model.** `packages/extensions/workbench/src/download-approval-notifications.ts` exports
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SEARCH_LENGTH` (128). The listing query adds `q`:
+  absent or null keeps the previous behaviour, a non-empty string of at most 128 characters is kept
+  verbatim and any other value (including the empty string) raises 422 `E_VIEW_BAD_INPUT` with
+  `query.q must be a non-empty string of at most 128 characters`. Filtering applies the lower-cased
+  term as a substring test over delivery id, target id, approval id, kind, event, state, last error
+  and serialized body, after the exact filters and before the offset window; `total` counts matching
+  deliveries.
+- **Gateway and panel.** `GET /workbench/download-approvals/notifications` accepts and forwards `q`.
+  The Workbench Notification deliveries panel gains a Search deliveries input, a Search notification
+  deliveries button and Enter/native-search triggers; each row gains a View button and the new
+  Delivery details section renders the delivery metadata and a pretty-printed payload with a Close
+  button. Details render from the listing page already loaded, without an extra endpoint, and hide
+  when the selected delivery is no longer present.
+- **Honest remaining.** Notifications still have no SMTP email transport, no Slack or PagerDuty
+  payload formats, no HMAC signature header or secret rotation, no inbound acknowledgement receipts,
+  no cross-node outbox replication and no per-target dead-letter administration beyond
+  single-delivery replay; the notification panel still has no cancel or purge action and no push
+  updates, and delivery details come from the loaded listing page rather than a dedicated detail
+  endpoint; the derived `expired` state raises no event because expiry is lazy; the approval store
+  stays node-local with no cross-node approval replication. Alerts still lack bearer token and SMTP
+  password rotation, cross-node receiver and silence synchronization, alert history aggregation and
+  scheduler leader election, per-attempt delivery audit events, HTML emails, acknowledgement timeout
+  escalation and multi-sink fan-out with receiver ACKs; cluster history remains read-only and
+  exports carry raw samples without sketch summaries; sketch summaries are not persisted; saved views
+  remain node-local without cross-node synchronization, tenant isolation, export or read auditing;
+  extension-level external call approvals, the fixed DeepSeek competitor comparison, E statistical
+  enhancements and the final release-gate rerun remain pending, and npm publication stays paused by
+  request. No new npm dependency, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
