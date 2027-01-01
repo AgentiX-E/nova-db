@@ -8,6 +8,7 @@ import {
   WORKBENCH_DOWNLOAD_APPROVAL_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER,
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalNotificationEntry,
 } from '@agentix-e/novadb-extension-workbench';
@@ -23,6 +24,8 @@ import {
   WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA,
   WorkbenchDownloadApprovalStore,
   parseWorkbenchDownloadApprovalOptions,
+  resolveWorkbenchDownloadApprovalDeliveryInterval,
+  type WorkbenchDownloadApprovalNotifyOptions,
   type WorkbenchDownloadApprovalSettings,
 } from '../src/http/workbench-download-approvals.ts';
 
@@ -2477,11 +2480,20 @@ test('real HTTP flow: approval notifications deliver lifecycle events and replay
     assert.equal(firstPage[0]?.event, 'requested');
     assert.equal(firstPage[0]?.state, 'delivered');
     assert.equal(firstPage[0]?.approvalId, firstApproval.approvalId);
+    assert.equal(firstPage[0]?.targetId, 'default');
+    assert.deepEqual(
+      (listed.json?.['results'] as { targets?: string[] } | undefined)?.targets,
+      ['default'],
+    );
     assert.equal(received.length, 1);
     const firstRequest = received[0]!;
     assert.equal(firstRequest.method, 'POST');
     assert.equal(firstRequest.url, '/approval-hook');
     assert.equal(firstRequest.headers['authorization'], 'Bearer approval-hook-token');
+    assert.equal(
+      firstRequest.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER],
+      'default',
+    );
     assert.equal(
       firstRequest.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER],
       firstPage[0]?.deliveryId,
@@ -2637,6 +2649,30 @@ test('real HTTP flow: approval notifications deliver lifecycle events and replay
       { headers: readHeaders },
     );
     assert.equal(badQuery.status, 422);
+    const byTarget = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications?target=default&limit=1',
+      { headers: readHeaders },
+    );
+    assert.equal(byTarget.status, 200);
+    assert.equal(notificationsOf(byTarget).length, 1);
+    assert.equal(notificationsOf(byTarget)[0]?.targetId, 'default');
+    const otherTarget = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications?target=security-team',
+      { headers: readHeaders },
+    );
+    assert.equal(otherTarget.status, 200);
+    assert.deepEqual(notificationsOf(otherTarget), []);
+    const badTarget = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications?target=Security',
+      { headers: readHeaders },
+    );
+    assert.equal(badTarget.status, 422);
 
     responseMode = 'fail';
     const deadRequest = await http(base, 'GET', '/workbench/overview/history/export?since=3', {
@@ -2735,4 +2771,262 @@ test('real HTTP flow: approval notifications deliver lifecycle events and replay
     await new Promise<void>((resolve) => receiver.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+
+test('real HTTP flow: approval notifications fan out to subscribed targets', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-fanout-'));
+  const approverReceived: Array<{ headers: Record<string, string | string[] | undefined>; body: string }> = [];
+  const securityReceived: Array<{ headers: Record<string, string | string[] | undefined>; body: string }> = [];
+  const receiverFor = (
+    sink: Array<{ headers: Record<string, string | string[] | undefined>; body: string }>,
+  ) => {
+    const server = createServer((req, res) => {
+      let data = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk: string) => {
+        data += chunk;
+      });
+      req.on('end', () => {
+        sink.push({ headers: req.headers, body: data });
+        res.writeHead(204);
+        res.end();
+      });
+    });
+    return server;
+  };
+  const approverServer = receiverFor(approverReceived);
+  const securityServer = receiverFor(securityReceived);
+  await new Promise<void>((resolve) => approverServer.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => securityServer.listen(0, '127.0.0.1', resolve));
+  const approverPort = (approverServer.address() as { port: number }).port;
+  const securityPort = (securityServer.address() as { port: number }).port;
+  const notify: WorkbenchDownloadApprovalNotifyOptions = {
+    url: `http://127.0.0.1:${approverPort}/approvers`,
+    token: 'approver-token',
+    maxAttempts: 2,
+    baseDelayMs: 10,
+    timeoutMs: 2_000,
+    targets: [
+      { id: 'approvers' },
+      {
+        id: 'security-team',
+        url: `http://127.0.0.1:${securityPort}/security`,
+        token: null,
+        maxAttempts: 3,
+        baseDelayMs: 15,
+        events: ['requested', 'withdrawn'],
+        kinds: ['overview-history-export'],
+      },
+    ],
+  };
+  assert.throws(
+    () =>
+      createNovaServer(configFor(dir), {
+        workbenchDownloadApproval: { notify: { targets: [{ id: 'security-team' }] } },
+      }),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === 'workbenchDownloadApproval.notify.targets[0].url',
+  );
+  const server = createNovaServer(configFor(dir), {
+    workbenchDownloadApproval: {
+      ttlMs: 60_000,
+      bypassRoles: ['workbench-operator'],
+      approverRoles: ['workbench-approver'],
+      readRoles: ['workbench-reader'],
+      notify,
+    },
+    workbenchDownloadApprovalDeliveryIntervalMs: 15,
+  });
+  try {
+    const { host, port } = await server.listen();
+    const base = `http://${host}:${port}`;
+    const readHeaders = { 'x-novadb-roles': 'workbench-reader' };
+    const approveHeaders = { 'x-novadb-roles': 'workbench-approver' };
+
+    const requested = await http(base, 'GET', '/workbench/overview/history/export', {
+      headers: { 'x-novadb-principal': 'alice@ops' },
+    });
+    assert.equal(requested.status, 202);
+    const firstApproval = approvalOf(requested.json);
+    const listed = await http(base, 'GET', '/workbench/download-approvals/notifications', {
+      headers: readHeaders,
+    });
+    assert.equal(listed.status, 200);
+    const page = notificationsOf(listed);
+    assert.equal(page.length, 2);
+    assert.deepEqual(
+      page.map((entry) => entry.targetId).sort(),
+      ['approvers', 'security-team'],
+    );
+    assert.deepEqual(page.map((entry) => entry.event), ['requested', 'requested']);
+    assert.deepEqual(page.map((entry) => entry.state), ['delivered', 'delivered']);
+    assert.deepEqual(
+      (listed.json?.['results'] as { targets?: string[] } | undefined)?.targets,
+      ['approvers', 'security-team'],
+    );
+    assert.equal(approverReceived.length, 1);
+    assert.equal(securityReceived.length, 1);
+    assert.equal(
+      approverReceived[0]?.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER],
+      'approvers',
+    );
+    assert.equal(approverReceived[0]?.headers['authorization'], 'Bearer approver-token');
+    assert.equal(
+      securityReceived[0]?.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER],
+      'security-team',
+    );
+    assert.equal(securityReceived[0]?.headers['authorization'], undefined);
+
+    const securityOnly = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications?target=security-team',
+      { headers: readHeaders },
+    );
+    assert.equal(notificationsOf(securityOnly).length, 1);
+    assert.equal(notificationsOf(securityOnly)[0]?.targetId, 'security-team');
+
+    const approved = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${firstApproval.approvalId}/approve`,
+      {
+        body: { decision: 'approve', reason: 'audited' },
+        headers: { ...approveHeaders, 'x-novadb-principal': 'bob@ops' },
+      },
+    );
+    assert.equal(approved.status, 200);
+    const afterApprove = notificationsOf(
+      await http(base, 'GET', '/workbench/download-approvals/notifications', {
+        headers: readHeaders,
+      }),
+    );
+    assert.equal(afterApprove.length, 3);
+    assert.equal(afterApprove[0]?.event, 'approved');
+    assert.equal(afterApprove[0]?.targetId, 'approvers');
+    assert.equal(approverReceived.length, 2);
+    assert.equal(securityReceived.length, 1);
+
+    const secondRequest = await http(base, 'GET', '/workbench/overview/history/export?since=1', {
+      headers: { 'x-novadb-principal': 'carol@ops' },
+    });
+    assert.equal(secondRequest.status, 202);
+    const secondApproval = approvalOf(secondRequest.json);
+    const withdrawn = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${secondApproval.approvalId}/withdraw`,
+      { headers: { 'x-novadb-principal': 'carol@ops' } },
+    );
+    assert.equal(withdrawn.status, 200);
+    const afterWithdraw = notificationsOf(
+      await http(base, 'GET', '/workbench/download-approvals/notifications', {
+        headers: readHeaders,
+      }),
+    );
+    assert.equal(afterWithdraw.length, 7);
+    assert.equal(approverReceived.length, 4);
+    assert.equal(securityReceived.length, 3);
+    const securityWithdrawn = afterWithdraw.find(
+      (entry) => entry.event === 'withdrawn' && entry.targetId === 'security-team',
+    );
+    assert.ok(securityWithdrawn !== undefined);
+    assert.equal(securityWithdrawn.state, 'delivered');
+
+    const document = JSON.parse(
+      readFileSync(join(dir, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE), 'utf8'),
+    ) as { schema: number; entries: Array<{ targetId: string }> };
+    assert.equal(document.schema, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA);
+    assert.equal(
+      document.entries.every((entry) => typeof entry.targetId === 'string'),
+      true,
+    );
+  } finally {
+    await server.close();
+    approverServer.closeAllConnections();
+    securityServer.closeAllConnections();
+    await new Promise<void>((resolve) => approverServer.close(() => resolve()));
+    await new Promise<void>((resolve) => securityServer.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('download approval notify configuration rejects every malformed target field', () => {
+  const cases: Array<[unknown, string]> = [
+    [{ notify: null }, 'workbenchDownloadApproval.notify'],
+    [{ notify: [] }, 'workbenchDownloadApproval.notify'],
+    [{ notify: { url: 'http://host', extra: 1 } }, 'workbenchDownloadApproval.notify.extra'],
+    [{ notify: {} }, 'workbenchDownloadApproval.notify.url'],
+    [{ notify: { url: 5 } }, 'workbenchDownloadApproval.notify.url'],
+    [{ notify: { url: 'http://' } }, 'workbenchDownloadApproval.notify.url'],
+    [{ notify: { url: 'http://host', token: '' } }, 'workbenchDownloadApproval.notify.token'],
+    [
+      { notify: { url: 'http://host', maxAttempts: 0 } },
+      'workbenchDownloadApproval.notify.maxAttempts',
+    ],
+    [
+      { notify: { url: 'http://host', baseDelayMs: 9 } },
+      'workbenchDownloadApproval.notify.baseDelayMs',
+    ],
+    [
+      { notify: { url: 'http://host', timeoutMs: 99 } },
+      'workbenchDownloadApproval.notify.timeoutMs',
+    ],
+    [{ notify: { url: 'http://host', targets: [] } }, 'workbenchDownloadApproval.notify.targets'],
+    [
+      { notify: { url: 'http://host', targets: [null] } },
+      'workbenchDownloadApproval.notify.targets[0]',
+    ],
+    [
+      { notify: { url: 'http://host', targets: [{ id: 'ops', extra: 1 }] } },
+      'workbenchDownloadApproval.notify.targets[0].extra',
+    ],
+    [
+      { notify: { url: 'http://host', targets: [{ id: 'Ops' }] } },
+      'workbenchDownloadApproval.notify.targets[0].id',
+    ],
+    [
+      { notify: { url: 'http://host', targets: [{ id: 'ops' }, { id: 'ops' }] } },
+      'workbenchDownloadApproval.notify.targets[1].id',
+    ],
+    [
+      { notify: { targets: [{ id: 'ops' }] } },
+      'workbenchDownloadApproval.notify.targets[0].url',
+    ],
+    [
+      { notify: { url: 'http://host', targets: [{ id: 'ops', events: ['bogus'] }] } },
+      'workbenchDownloadApproval.notify.targets[0].events',
+    ],
+    [
+      { notify: { url: 'http://host', targets: [{ id: 'ops', kinds: 'transcript-export' }] } },
+      'workbenchDownloadApproval.notify.targets[0].kinds',
+    ],
+  ];
+  for (const [value, path] of cases) {
+    assert.throws(
+      () => parseWorkbenchDownloadApprovalOptions(value),
+      (error: unknown) => error instanceof ConfigError && error.path === path,
+      `expected ConfigError at ${path}`,
+    );
+  }
+  const configured = parseWorkbenchDownloadApprovalOptions({
+    notify: { targets: [{ id: 'ops', url: 'http://host/hook' }] },
+  });
+  assert.throws(
+    () => resolveWorkbenchDownloadApprovalDeliveryInterval(9, configured),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === 'workbenchDownloadApprovalDeliveryIntervalMs' &&
+      /must be an integer between 10 and 3600000/.test(error.message),
+  );
+  assert.throws(
+    () => resolveWorkbenchDownloadApprovalDeliveryInterval(50, null),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.path === 'workbenchDownloadApprovalDeliveryIntervalMs' &&
+      /requires workbenchDownloadApproval\.notify to be configured/.test(error.message),
+  );
 });

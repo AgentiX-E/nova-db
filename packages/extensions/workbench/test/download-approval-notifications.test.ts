@@ -4,8 +4,11 @@ import { NovaError } from '../src/errors.ts';
 import type { WorkbenchDownloadApproval } from '../src/download-approvals.ts';
 import {
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_LIST_LIMIT,
+  DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_LIST_LIMIT,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATIONS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGETS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID_LENGTH,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_STATES,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENTS,
   buildWorkbenchDownloadApprovalNotification,
@@ -13,6 +16,7 @@ import {
   isWorkbenchDownloadApprovalNotificationDeliveryId,
   isWorkbenchDownloadApprovalNotificationDeliveryState,
   isWorkbenchDownloadApprovalNotificationEvent,
+  isWorkbenchDownloadApprovalNotificationTargetId,
   parseWorkbenchDownloadApprovalNotificationListQuery,
   type WorkbenchDownloadApprovalNotificationEntry,
 } from '../src/download-approval-notifications.ts';
@@ -53,6 +57,7 @@ function entry(
 ): WorkbenchDownloadApprovalNotificationEntry {
   return {
     deliveryId: 'dln-0123456789abcdef',
+    targetId: 'default',
     approvalId: 'dlv-0123456789abcdef',
     kind: 'overview-history-export',
     event: 'requested',
@@ -85,6 +90,9 @@ test('notification constants and validators accept only closed values', () => {
   assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATIONS, 128);
   assert.equal(DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_LIST_LIMIT, 50);
   assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_LIST_LIMIT, 200);
+  assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGETS, 8);
+  assert.equal(DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID, 'default');
+  assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID_LENGTH, 32);
 
   for (const event of WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENTS) {
     assert.equal(isWorkbenchDownloadApprovalNotificationEvent(event), true);
@@ -103,6 +111,16 @@ test('notification constants and validators accept only closed values', () => {
   assert.equal(isWorkbenchDownloadApprovalNotificationDeliveryId('dlv-0123456789abcdef'), false);
   assert.equal(isWorkbenchDownloadApprovalNotificationDeliveryId('dln-0123'), false);
   assert.equal(isWorkbenchDownloadApprovalNotificationDeliveryId(12), false);
+
+  assert.equal(isWorkbenchDownloadApprovalNotificationTargetId('default'), true);
+  assert.equal(isWorkbenchDownloadApprovalNotificationTargetId('security-team-1'), true);
+  assert.equal(isWorkbenchDownloadApprovalNotificationTargetId('0'), true);
+  assert.equal(isWorkbenchDownloadApprovalNotificationTargetId(''), false);
+  assert.equal(isWorkbenchDownloadApprovalNotificationTargetId('Ops'), false);
+  assert.equal(isWorkbenchDownloadApprovalNotificationTargetId('-ops'), false);
+  assert.equal(isWorkbenchDownloadApprovalNotificationTargetId('ops_team'), false);
+  assert.equal(isWorkbenchDownloadApprovalNotificationTargetId('a'.repeat(33)), false);
+  assert.equal(isWorkbenchDownloadApprovalNotificationTargetId(7), false);
 });
 
 test('notification payload snapshots the approval and copies its decisions', () => {
@@ -152,6 +170,7 @@ test('notification listing query parses defaults, filters and window values', ()
     approvalId: null,
     event: null,
     kind: null,
+    target: null,
     limit: 50,
     offset: 0,
   });
@@ -161,6 +180,7 @@ test('notification listing query parses defaults, filters and window values', ()
       approvalId: 'dlv-0123456789abcdef',
       event: 'approved',
       kind: 'transcript-export',
+      target: 'security-team',
       limit: '25',
       offset: 4,
     }),
@@ -169,6 +189,7 @@ test('notification listing query parses defaults, filters and window values', ()
       approvalId: 'dlv-0123456789abcdef',
       event: 'approved',
       kind: 'transcript-export',
+      target: 'security-team',
       limit: 25,
       offset: 4,
     },
@@ -179,9 +200,18 @@ test('notification listing query parses defaults, filters and window values', ()
       approvalId: null,
       event: null,
       kind: null,
+      target: null,
       limit: 200,
     }),
-    { state: null, approvalId: null, event: null, kind: null, limit: 200, offset: 0 },
+    {
+      state: null,
+      approvalId: null,
+      event: null,
+      kind: null,
+      target: null,
+      limit: 200,
+      offset: 0,
+    },
   );
 
   badInput(
@@ -220,6 +250,18 @@ test('notification listing query parses defaults, filters and window values', ()
   badInput(
     () => parseWorkbenchDownloadApprovalNotificationListQuery({ kind: 'overview-export' }),
     /query\.kind must be one of overview-history-export, alarm-activity-export, transcript-export, download-approval-export/,
+  );
+  badInput(
+    () => parseWorkbenchDownloadApprovalNotificationListQuery({ target: 'Security' }),
+    /query\.target must be a lower-case notification target identifier of 1\.\.32 characters/,
+  );
+  badInput(
+    () => parseWorkbenchDownloadApprovalNotificationListQuery({ target: 'a'.repeat(33) }),
+    /query\.target must be a lower-case notification target identifier of 1\.\.32 characters/,
+  );
+  badInput(
+    () => parseWorkbenchDownloadApprovalNotificationListQuery({ target: 5 as unknown as string }),
+    /query\.target must be a lower-case notification target identifier of 1\.\.32 characters/,
   );
   badInput(
     () => parseWorkbenchDownloadApprovalNotificationListQuery({ limit: 0 }),
@@ -273,6 +315,7 @@ test('notification listing filters by delivery state, approval and event and pag
     approvalId: null,
     event: null,
     kind: null,
+    target: null,
     limit: 2,
     offset: 1,
   });
@@ -291,6 +334,7 @@ test('notification listing filters by delivery state, approval and event and pag
     approvalId: null,
     event: null,
     kind: null,
+    target: null,
     limit: 50,
     offset: 0,
   });
@@ -305,6 +349,7 @@ test('notification listing filters by delivery state, approval and event and pag
     approvalId: 'dlv-1111111111111111',
     event: null,
     kind: null,
+    target: null,
     limit: 50,
     offset: 0,
   });
@@ -315,6 +360,7 @@ test('notification listing filters by delivery state, approval and event and pag
     approvalId: null,
     event: 'approved',
     kind: null,
+    target: null,
     limit: 50,
     offset: 0,
   });
@@ -339,6 +385,7 @@ test('notification listing filters by delivery state, approval and event and pag
       approvalId: null,
       event: null,
       kind: 'transcript-export',
+      target: null,
       limit: 50,
       offset: 0,
     },
@@ -354,6 +401,7 @@ test('notification listing filters by delivery state, approval and event and pag
     approvalId: null,
     event: null,
     kind: 'alarm-activity-export',
+    target: null,
     limit: 50,
     offset: 0,
   });
@@ -365,9 +413,63 @@ test('notification listing filters by delivery state, approval and event and pag
     approvalId: 'dlv-0123456789abcdef',
     event: 'requested',
     kind: null,
+    target: null,
     limit: 1,
     offset: 0,
   });
   assert.equal(empty.total, 0);
   assert.deepEqual(empty.notifications, []);
+
+  const byTarget = filterWorkbenchDownloadApprovalNotifications(
+    [
+      ...listing,
+      entry({
+        deliveryId: 'dln-0000000000000006',
+        targetId: 'security-team',
+        approvalId: 'dlv-2222222222222222',
+        event: 'requested',
+        state: 'delivered',
+      }),
+    ],
+    {
+      state: null,
+      approvalId: null,
+      event: null,
+      kind: null,
+      target: 'security-team',
+      limit: 50,
+      offset: 0,
+    },
+  );
+  assert.equal(byTarget.total, 1);
+  assert.deepEqual(
+    byTarget.notifications.map((item) => item.deliveryId),
+    ['dln-0000000000000006'],
+  );
+
+  const combined = filterWorkbenchDownloadApprovalNotifications(
+    [
+      ...listing,
+      entry({
+        deliveryId: 'dln-0000000000000007',
+        targetId: 'security-team',
+        approvalId: 'dlv-2222222222222222',
+        event: 'approved',
+        state: 'delivered',
+      }),
+    ],
+    {
+      state: 'delivered',
+      approvalId: 'dlv-2222222222222222',
+      event: 'approved',
+      kind: 'overview-history-export',
+      target: 'security-team',
+      limit: 50,
+      offset: 0,
+    },
+  );
+  assert.deepEqual(
+    combined.notifications.map((item) => item.deliveryId),
+    ['dln-0000000000000007'],
+  );
 });

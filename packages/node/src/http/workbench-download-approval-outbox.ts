@@ -1,22 +1,26 @@
 /**
  * Durable webhook outbox for Workbench download approval notifications.
  *
- * One atomically replaced schema 1 document (`0600`) under `dataDir` holds the
+ * One atomically replaced schema 2 document (`0600`) under `dataDir` holds the
  * bounded delivery table in creation order. When the composition root
  * configures `workbenchDownloadApproval.notify`, requesting, approving,
- * rejecting or withdrawing an approval enqueues one notification entry and a
- * periodic scheduler flushes due entries over HTTP. Failed attempts stay
- * pending with an exponentially growing next-attempt timestamp until the
- * configured attempt budget is spent and the entry becomes a dead letter;
- * dead entries can be replayed explicitly. Successful deliveries become
- * delivered. A malformed document loads as an empty outbox instead of
- * failing startup, and persistence is best effort: a failed write leaves the
- * in-memory table intact.
+ * rejecting or withdrawing an approval fans the notification out to every
+ * subscribed target as one entry per target and a periodic scheduler flushes
+ * due entries over HTTP. Failed attempts stay pending with an exponentially
+ * growing next-attempt timestamp until the target attempt budget is spent and
+ * the entry becomes a dead letter; dead entries can be replayed explicitly. A
+ * delivery whose target is no longer configured becomes a dead letter
+ * immediately. Successful deliveries become delivered. A malformed document
+ * loads as an empty outbox instead of failing startup; schema 1 documents
+ * written by the single-target outbox load as deliveries for the `default`
+ * target, and persistence is best effort: a failed write leaves the in-memory
+ * table intact.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
+  DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATIONS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_BODY_LENGTH,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_ERROR_LENGTH,
@@ -24,6 +28,7 @@ import {
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_RETRY_DELAY_MS,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER,
   buildWorkbenchDownloadApprovalNotification,
   filterWorkbenchDownloadApprovalNotifications,
   isWorkbenchDownloadApprovalId,
@@ -31,6 +36,7 @@ import {
   isWorkbenchDownloadApprovalNotificationDeliveryId,
   isWorkbenchDownloadApprovalNotificationDeliveryState,
   isWorkbenchDownloadApprovalNotificationEvent,
+  isWorkbenchDownloadApprovalNotificationTargetId,
   workbenchOverviewAlertRetryDelayMs,
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalNotificationEntry,
@@ -40,17 +46,21 @@ import {
 } from '@agentix-e/novadb-extension-workbench';
 import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
-import type { WorkbenchDownloadApprovalNotifySettings } from './workbench-download-approvals.ts';
+import type {
+  WorkbenchDownloadApprovalNotifySettings,
+  WorkbenchDownloadApprovalNotifyTargetSettings,
+} from './workbench-download-approvals.ts';
 
 /** File inside `dataDir` holding the persisted notification deliveries. */
 export const WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE =
   'workbench-download-approval-outbox.json';
 
 /** Schema version written to the notification outbox document. */
-export const WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA = 1;
+export const WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA = 2;
 
 const DOCUMENT_KEYS: ReadonlySet<string> = new Set(['schema', 'entries']);
-const ENTRY_KEYS: ReadonlySet<string> = new Set([
+const ACCEPTED_SCHEMAS: ReadonlySet<unknown> = new Set([1, 2]);
+const ENTRY_KEYS_V1: ReadonlySet<string> = new Set([
   'deliveryId',
   'approvalId',
   'kind',
@@ -66,6 +76,7 @@ const ENTRY_KEYS: ReadonlySet<string> = new Set([
   'lastError',
   'body',
 ]);
+const ENTRY_KEYS_V2: ReadonlySet<string> = new Set(['targetId', ...ENTRY_KEYS_V1]);
 
 /** Options accepted by {@link WorkbenchDownloadApprovalOutbox}. */
 export interface WorkbenchDownloadApprovalOutboxOptions {
@@ -97,12 +108,17 @@ function isBoundedInteger(value: unknown, minimum: number, maximum: number): val
   );
 }
 
-function decodeEntry(value: unknown): WorkbenchDownloadApprovalNotificationEntry | null {
+function decodeEntry(
+  value: unknown,
+  schema: unknown,
+): WorkbenchDownloadApprovalNotificationEntry | null {
   if (!isPlainObject(value)) return null;
+  const entryKeys = schema === 1 ? ENTRY_KEYS_V1 : ENTRY_KEYS_V2;
   for (const key of Object.keys(value)) {
-    if (!ENTRY_KEYS.has(key)) return null;
+    if (!entryKeys.has(key)) return null;
   }
   const deliveryId = value['deliveryId'];
+  const targetId = schema === 1 ? DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID : value['targetId'];
   const approvalId = value['approvalId'];
   const kind = value['kind'];
   const event = value['event'];
@@ -110,6 +126,7 @@ function decodeEntry(value: unknown): WorkbenchDownloadApprovalNotificationEntry
   const attempts = value['attempts'];
   const maxAttempts = value['maxAttempts'];
   if (!isWorkbenchDownloadApprovalNotificationDeliveryId(deliveryId)) return null;
+  if (!isWorkbenchDownloadApprovalNotificationTargetId(targetId)) return null;
   if (!isWorkbenchDownloadApprovalId(approvalId)) return null;
   if (!isWorkbenchDownloadApprovalKind(kind)) return null;
   if (!isWorkbenchDownloadApprovalNotificationEvent(event)) return null;
@@ -169,6 +186,7 @@ function decodeEntry(value: unknown): WorkbenchDownloadApprovalNotificationEntry
   }
   return Object.freeze({
     deliveryId,
+    targetId,
     approvalId,
     kind,
     event,
@@ -192,14 +210,15 @@ function decodeDocument(
   for (const key of Object.keys(value)) {
     if (!DOCUMENT_KEYS.has(key)) return null;
   }
-  if (value['schema'] !== WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA) return null;
+  const schema = value['schema'];
+  if (!ACCEPTED_SCHEMAS.has(schema)) return null;
   const rawEntries = value['entries'];
   if (!Array.isArray(rawEntries)) return null;
   if (rawEntries.length > MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATIONS) return null;
   const seen = new Set<string>();
   const entries: WorkbenchDownloadApprovalNotificationEntry[] = [];
   for (const raw of rawEntries) {
-    const entry = decodeEntry(raw);
+    const entry = decodeEntry(raw, schema);
     if (entry === null) return null;
     if (seen.has(entry.deliveryId)) return null;
     seen.add(entry.deliveryId);
@@ -287,20 +306,39 @@ export class WorkbenchDownloadApprovalOutbox {
     }
   }
 
-  #allocateId(): string {
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      const candidate = this.#newId();
-      if (!isWorkbenchDownloadApprovalNotificationDeliveryId(candidate)) {
-        throw new RangeError('notification delivery identifier generator returned a malformed identifier');
+  #allocateIds(count: number): string[] {
+    const taken = new Set(this.#entries.map((entry) => entry.deliveryId));
+    const ids: string[] = [];
+    for (let position = 0; position < count; position += 1) {
+      let allocated: string | null = null;
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const candidate = this.#newId();
+        if (!isWorkbenchDownloadApprovalNotificationDeliveryId(candidate)) {
+          throw new RangeError('notification delivery identifier generator returned a malformed identifier');
+        }
+        if (!taken.has(candidate)) {
+          allocated = candidate;
+          break;
+        }
       }
-      if (!this.#entries.some((entry) => entry.deliveryId === candidate)) return candidate;
+      if (allocated === null) {
+        throw new Error('notification delivery identifier generator exhausted unique identifiers');
+      }
+      taken.add(allocated);
+      ids.push(allocated);
     }
-    throw new Error('notification delivery identifier generator exhausted unique identifiers');
+    return ids;
+  }
+
+  #targetFor(targetId: string): WorkbenchDownloadApprovalNotifyTargetSettings | undefined {
+    return this.#settings.targets.find((target) => target.id === targetId);
   }
 
   /**
-   * Record one notification for an approval event. Returns the frozen delivery
-   * entry; when the table is full the oldest entry is dropped.
+   * Fan one approval event out to every subscribed target. Returns the frozen
+   * delivery entries created for the matching targets, or an empty array when
+   * no target subscribes to the event and download kind. When the table is
+   * full the oldest entries are dropped.
    */
   enqueue(
     approval: WorkbenchDownloadApproval,
@@ -308,7 +346,13 @@ export class WorkbenchDownloadApprovalOutbox {
     actor: string,
     reason: string | null,
     occurredAt: number,
-  ): WorkbenchDownloadApprovalNotificationEntry {
+  ): readonly WorkbenchDownloadApprovalNotificationEntry[] {
+    const matchingTargets = this.#settings.targets.filter(
+      (target) =>
+        (target.events === null || target.events.includes(event)) &&
+        (target.kinds === null || target.kinds.includes(approval.kind)),
+    );
+    if (matchingTargets.length === 0) return Object.freeze([]);
     const payload = buildWorkbenchDownloadApprovalNotification(
       approval,
       event,
@@ -316,27 +360,32 @@ export class WorkbenchDownloadApprovalOutbox {
       reason,
       occurredAt,
     );
-    const entry: WorkbenchDownloadApprovalNotificationEntry = Object.freeze({
-      deliveryId: this.#allocateId(),
-      approvalId: approval.approvalId,
-      kind: approval.kind,
-      event,
-      state: 'pending',
-      attempts: 0,
-      maxAttempts: this.#settings.maxAttempts,
-      createdAt: occurredAt,
-      nextAttemptAt: occurredAt,
-      lastAttemptAt: null,
-      deliveredAt: null,
-      lastStatusCode: null,
-      lastError: null,
-      body: JSON.stringify(payload),
-    });
-    const next = [...this.#entries, entry];
+    const body = JSON.stringify(payload);
+    const deliveryIds = this.#allocateIds(matchingTargets.length);
+    const created = matchingTargets.map((target, index) =>
+      Object.freeze({
+        deliveryId: deliveryIds[index]!,
+        targetId: target.id,
+        approvalId: approval.approvalId,
+        kind: approval.kind,
+        event,
+        state: 'pending' as const,
+        attempts: 0,
+        maxAttempts: target.maxAttempts,
+        createdAt: occurredAt,
+        nextAttemptAt: occurredAt,
+        lastAttemptAt: null,
+        deliveredAt: null,
+        lastStatusCode: null,
+        lastError: null,
+        body,
+      }),
+    );
+    const next = [...this.#entries, ...created];
     while (next.length > this.#maxEntries) next.shift();
     this.#entries = Object.freeze(next);
     this.#save();
-    return entry;
+    return Object.freeze(created);
   }
 
   /**
@@ -363,26 +412,53 @@ export class WorkbenchDownloadApprovalOutbox {
           entry.nextAttemptAt <= now,
       );
       if (due === undefined) return;
-      const outcome = await this.#deliver(due);
-      this.#applyOutcome(due.deliveryId, outcome);
+      const target = this.#targetFor(due.targetId);
+      if (target === undefined) {
+        this.#retireUnconfigured(due.deliveryId);
+        continue;
+      }
+      const outcome = await this.#deliver(due, target);
+      this.#applyOutcome(due.deliveryId, outcome, target);
     }
   }
 
-  async #deliver(entry: WorkbenchDownloadApprovalNotificationEntry): Promise<DeliveryOutcome> {
+  #retireUnconfigured(deliveryId: string): void {
+    const index = this.#entries.findIndex((entry) => entry.deliveryId === deliveryId);
+    const entry = this.#entries[index]!;
+    const updated: WorkbenchDownloadApprovalNotificationEntry = Object.freeze({
+      ...entry,
+      state: 'dead',
+      attempts: entry.maxAttempts,
+      nextAttemptAt: null,
+      lastAttemptAt: this.#now(),
+      lastStatusCode: null,
+      lastError: `notification target "${entry.targetId}" is not configured`,
+    });
+    this.#entries = Object.freeze(
+      this.#entries.map((current, position) => (position === index ? updated : current)),
+    );
+    this.#save();
+  }
+
+  async #deliver(
+    entry: WorkbenchDownloadApprovalNotificationEntry,
+    target: WorkbenchDownloadApprovalNotifyTargetSettings,
+  ): Promise<DeliveryOutcome> {
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       [WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER]: entry.deliveryId,
       [WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER]: entry.event,
+      [WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER]: entry.targetId,
     };
-    if (this.#settings.token !== null) {
-      headers['authorization'] = `Bearer ${this.#settings.token}`;
+    if (target.token !== null) {
+      headers['authorization'] = `Bearer ${target.token}`;
     }
     try {
-      const response = await this.#fetch(this.#settings.url, {
+      const response = await this.#fetch(target.url, {
         method: 'POST',
         headers,
         body: entry.body,
-        signal: AbortSignal.timeout(this.#settings.timeoutMs),
+        signal: AbortSignal.timeout(target.timeoutMs),
       });
       const text = await response.text();
       if (response.ok) {
@@ -404,7 +480,11 @@ export class WorkbenchDownloadApprovalOutbox {
     }
   }
 
-  #applyOutcome(deliveryId: string, outcome: DeliveryOutcome): void {
+  #applyOutcome(
+    deliveryId: string,
+    outcome: DeliveryOutcome,
+    target: WorkbenchDownloadApprovalNotifyTargetSettings,
+  ): void {
     const index = this.#entries.findIndex((entry) => entry.deliveryId === deliveryId);
     if (index < 0) return;
     const entry = this.#entries[index]!;
@@ -440,7 +520,7 @@ export class WorkbenchDownloadApprovalOutbox {
           at +
           workbenchOverviewAlertRetryDelayMs({
             attempts,
-            baseDelayMs: this.#settings.baseDelayMs,
+            baseDelayMs: target.baseDelayMs,
             maxDelayMs: MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_RETRY_DELAY_MS,
             jitterMs: 0,
             key: deliveryId,
@@ -492,6 +572,10 @@ export class WorkbenchDownloadApprovalOutbox {
   list(
     query: WorkbenchDownloadApprovalNotificationListQuery,
   ): WorkbenchDownloadApprovalNotificationListPage {
-    return filterWorkbenchDownloadApprovalNotifications([...this.#entries].reverse(), query);
+    const page = filterWorkbenchDownloadApprovalNotifications([...this.#entries].reverse(), query);
+    return Object.freeze({
+      ...page,
+      targets: Object.freeze(this.#settings.targets.map((target) => target.id).sort()),
+    });
   }
 }

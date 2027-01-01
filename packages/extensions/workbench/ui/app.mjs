@@ -56,6 +56,9 @@ const downloadApprovalNotificationsEventEl = document.querySelector(
 const downloadApprovalNotificationsKindEl = document.querySelector(
   '#download-approval-notifications-kind',
 );
+const downloadApprovalNotificationsTargetEl = document.querySelector(
+  '#download-approval-notifications-target',
+);
 const downloadApprovalNotificationsRefreshEl = document.querySelector(
   '#download-approval-notifications-refresh',
 );
@@ -4839,7 +4842,7 @@ function renderDownloadApprovalNotificationRows() {
   if (downloadApprovalNotificationsCache.length === 0) {
     const row = document.createElement('tr');
     const cell = document.createElement('td');
-    cell.colSpan = 10;
+    cell.colSpan = 11;
     cell.textContent = 'No download approval notifications recorded.';
     row.append(cell);
     downloadApprovalNotificationsRowsEl.replaceChildren(row);
@@ -4850,6 +4853,7 @@ function renderDownloadApprovalNotificationRows() {
     row.dataset.downloadApprovalNotification = String(entry.deliveryId);
     const cells = [
       String(entry.deliveryId),
+      String(entry.targetId),
       String(entry.approvalId),
       String(entry.kind),
       String(entry.event),
@@ -4884,6 +4888,17 @@ function renderDownloadApprovalNotificationRows() {
   downloadApprovalNotificationsRowsEl.replaceChildren(...rows);
 }
 
+function renderDownloadApprovalNotificationTargetOptions(targets) {
+  if (!Array.isArray(targets)) return;
+  const current = downloadApprovalNotificationsTargetEl.value;
+  const options = [new Option('All targets', '')];
+  for (const target of targets) {
+    if (typeof target === 'string' && target !== '') options.push(new Option(target, target));
+  }
+  downloadApprovalNotificationsTargetEl.replaceChildren(...options);
+  downloadApprovalNotificationsTargetEl.value = targets.includes(current) ? current : '';
+}
+
 function renderDownloadApprovalNotificationStatus() {
   const shown = downloadApprovalNotificationsCache.length;
   downloadApprovalNotificationsMoreEl.disabled = shown >= downloadApprovalNotificationsTotal;
@@ -4901,9 +4916,11 @@ async function loadDownloadApprovalNotificationPage(append) {
     const state = downloadApprovalNotificationFilter(downloadApprovalNotificationsStateEl);
     const event = downloadApprovalNotificationFilter(downloadApprovalNotificationsEventEl);
     const kind = downloadApprovalNotificationFilter(downloadApprovalNotificationsKindEl);
+    const target = downloadApprovalNotificationFilter(downloadApprovalNotificationsTargetEl);
     if (state !== null) params.set('state', state);
     if (event !== null) params.set('event', event);
     if (kind !== null) params.set('kind', kind);
+    if (target !== null) params.set('target', target);
     params.set('limit', String(DOWNLOAD_APPROVAL_NOTIFICATION_PAGE_SIZE));
     params.set(
       'offset',
@@ -4920,6 +4937,7 @@ async function loadDownloadApprovalNotificationPage(append) {
     if (results === null || typeof results !== 'object') {
       downloadApprovalNotificationsCache = [];
       downloadApprovalNotificationsTotal = 0;
+      renderDownloadApprovalNotificationTargetOptions([]);
       renderDownloadApprovalNotificationRows();
       downloadApprovalNotificationsMoreEl.disabled = true;
       downloadApprovalNotificationsStatusEl.dataset.state = 'idle';
@@ -4927,6 +4945,7 @@ async function loadDownloadApprovalNotificationPage(append) {
         'Notification deliveries are not configured on this node.';
       return;
     }
+    renderDownloadApprovalNotificationTargetOptions(results.targets);
     const entries = Array.isArray(results.notifications) ? results.notifications : [];
     downloadApprovalNotificationsCache = append
       ? downloadApprovalNotificationsCache.concat(entries)
@@ -6806,6 +6825,9 @@ downloadApprovalNotificationsEventEl.addEventListener('change', () => {
   void loadDownloadApprovalNotificationPage(false);
 });
 downloadApprovalNotificationsKindEl.addEventListener('change', () => {
+  void loadDownloadApprovalNotificationPage(false);
+});
+downloadApprovalNotificationsTargetEl.addEventListener('change', () => {
   void loadDownloadApprovalNotificationPage(false);
 });
 downloadApprovalNotificationsMoreEl.addEventListener('click', () => {

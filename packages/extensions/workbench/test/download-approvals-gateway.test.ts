@@ -976,6 +976,7 @@ function notificationEntry(
 ): WorkbenchDownloadApprovalNotificationEntry {
   return {
     deliveryId: 'dln-0123456789abcdef',
+    targetId: 'default',
     approvalId: APPROVAL_ID,
     kind: 'overview-history-export',
     event: 'requested',
@@ -1016,6 +1017,7 @@ test('notification listing answers null without a configured outbox, is role gat
     total: 1,
     limit: 50,
     offset: 0,
+    targets: ['default', 'security-team'],
   };
   const gated = hooks({
     readRoles: ['workbench-reader'],
@@ -1044,7 +1046,7 @@ test('notification listing answers null without a configured outbox, is role gat
   const listed = await callRoute(
     { downloadApproval: gated.hooks },
     'GET',
-    '/workbench/download-approvals/notifications?state=dead&approvalId=dlv-0123456789abcdef&event=approved&kind=overview-history-export&limit=10&offset=2',
+    '/workbench/download-approvals/notifications?state=dead&approvalId=dlv-0123456789abcdef&event=approved&kind=overview-history-export&target=security-team&limit=10&offset=2',
     undefined,
     { headers: { 'x-novadb-roles': 'workbench-reader' } },
   );
@@ -1056,6 +1058,7 @@ test('notification listing answers null without a configured outbox, is role gat
       approvalId: 'dlv-0123456789abcdef',
       event: 'approved',
       kind: 'overview-history-export',
+      target: 'security-team',
       limit: 10,
       offset: 2,
     },
@@ -1096,6 +1099,18 @@ test('notification listing answers null without a configured outbox, is role gat
     'E_VIEW_BAD_INPUT',
     422,
     /query\.kind must be one of overview-history-export, alarm-activity-export, transcript-export, download-approval-export/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: gated.hooks },
+      'GET',
+      '/workbench/download-approvals/notifications?target=Security',
+      undefined,
+      { headers: { 'x-novadb-roles': 'workbench-reader' } },
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /query\.target must be a lower-case notification target identifier of 1\.\.32 characters/,
   );
 });
 

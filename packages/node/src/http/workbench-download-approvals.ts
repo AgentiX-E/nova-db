@@ -25,12 +25,15 @@ import {
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_DELIVERY_INTERVAL_MS,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_MAX_ATTEMPTS,
+  DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_DELIVERY_INTERVAL_MS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_MAX_ATTEMPTS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGETS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID_LENGTH,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TOKEN_LENGTH,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_URL_LENGTH,
@@ -43,9 +46,12 @@ import {
   MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
   MIN_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
   WORKBENCH_DOWNLOAD_APPROVAL_KINDS,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENTS,
   formatWorkbenchDownloadApproval,
   isWorkbenchDownloadApprovalId,
   isWorkbenchDownloadApprovalKind,
+  isWorkbenchDownloadApprovalNotificationEvent,
+  isWorkbenchDownloadApprovalNotificationTargetId,
   parseWorkbenchDownloadApprovalRecords,
   resolveWorkbenchDownloadApprovalState,
   workbenchDownloadApprovalPolicyFor,
@@ -53,6 +59,7 @@ import {
   type WorkbenchDownloadApprovalDecision,
   type WorkbenchDownloadApprovalDecisionEntry,
   type WorkbenchDownloadApprovalKind,
+  type WorkbenchDownloadApprovalNotificationEvent,
   type WorkbenchDownloadApprovalPolicy,
   type WorkbenchDownloadApprovalRecord,
 } from '@agentix-e/novadb-extension-workbench';
@@ -83,6 +90,17 @@ const NOTIFY_OPTION_KEYS: ReadonlySet<string> = new Set([
   'maxAttempts',
   'baseDelayMs',
   'timeoutMs',
+  'targets',
+]);
+const NOTIFY_TARGET_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'id',
+  'url',
+  'token',
+  'maxAttempts',
+  'baseDelayMs',
+  'timeoutMs',
+  'events',
+  'kinds',
 ]);
 const POLICY_OPTION_KEYS: ReadonlySet<string> = new Set([
   'kind',
@@ -124,9 +142,13 @@ export interface WorkbenchDownloadApprovalOptions {
 
 /** Raw outbound notification webhook accepted as a server option. */
 export interface WorkbenchDownloadApprovalNotifyOptions {
-  /** Absolute http or https URL that receives one JSON payload per event. */
-  readonly url: string;
-  /** Optional bearer token sent in the `authorization` header. */
+  /**
+   * Absolute http or https URL that receives one JSON payload per event.
+   * Required unless every entry of `targets` supplies its own URL; otherwise
+   * serves as the default URL inherited by targets without one.
+   */
+  readonly url?: string;
+  /** Default bearer token; targets without one inherit it. */
   readonly token?: string;
   /** Attempts before a notification becomes dead (1..10, default 5). */
   readonly maxAttempts?: number;
@@ -134,15 +156,50 @@ export interface WorkbenchDownloadApprovalNotifyOptions {
   readonly baseDelayMs?: number;
   /** Timeout of one webhook attempt in milliseconds (100..30000, default 5000). */
   readonly timeoutMs?: number;
+  /**
+   * Named delivery targets (1..8). Absent configures one implicit `default`
+   * target that uses the node-wide fields above.
+   */
+  readonly targets?: readonly WorkbenchDownloadApprovalNotifyTargetOptions[];
 }
 
-/** Validated, frozen outbound notification webhook settings. */
-export interface WorkbenchDownloadApprovalNotifySettings {
+/** Raw named delivery target accepted inside `notify.targets`. */
+export interface WorkbenchDownloadApprovalNotifyTargetOptions {
+  /** Lower-case target identifier (1..32 characters, unique). */
+  readonly id: string;
+  /** Optional URL overriding `notify.url` for this target. */
+  readonly url?: string;
+  /** Optional bearer token; `null` disables an inherited token. */
+  readonly token?: string | null;
+  /** Optional attempt budget overriding `notify.maxAttempts`. */
+  readonly maxAttempts?: number;
+  /** Optional retry base delay overriding `notify.baseDelayMs`. */
+  readonly baseDelayMs?: number;
+  /** Optional attempt timeout overriding `notify.timeoutMs`. */
+  readonly timeoutMs?: number;
+  /** Optional non-empty subset of events this target subscribes to. */
+  readonly events?: readonly WorkbenchDownloadApprovalNotificationEvent[];
+  /** Optional non-empty subset of download kinds this target subscribes to. */
+  readonly kinds?: readonly WorkbenchDownloadApprovalKind[];
+}
+
+/** Validated, frozen outbound notification target settings. */
+export interface WorkbenchDownloadApprovalNotifyTargetSettings {
+  readonly id: string;
   readonly url: string;
   readonly token: string | null;
   readonly maxAttempts: number;
   readonly baseDelayMs: number;
   readonly timeoutMs: number;
+  /** Subscribed events sorted as declared; `null` subscribes to every event. */
+  readonly events: readonly WorkbenchDownloadApprovalNotificationEvent[] | null;
+  /** Subscribed download kinds; `null` subscribes to every kind. */
+  readonly kinds: readonly WorkbenchDownloadApprovalKind[] | null;
+}
+
+/** Validated, frozen outbound notification webhook settings. */
+export interface WorkbenchDownloadApprovalNotifySettings {
+  readonly targets: readonly WorkbenchDownloadApprovalNotifyTargetSettings[];
 }
 
 /** Raw per-kind approval policy override accepted as a server option. */
@@ -333,6 +390,65 @@ function parseNotifyInteger(
   return value;
 }
 
+function parseNotifyUrl(value: unknown, path: string): string {
+  if (typeof value !== 'string') throw notifyUrlError(path);
+  if (
+    value.length < 1 ||
+    value.length > MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_URL_LENGTH ||
+    /\s/.test(value) ||
+    !/^https?:\/\//i.test(value)
+  ) {
+    throw notifyUrlError(path);
+  }
+  try {
+    new URL(value);
+  } catch {
+    throw notifyUrlError(path);
+  }
+  return value;
+}
+
+function parseNotifyToken(value: unknown, path: string): string {
+  if (
+    typeof value !== 'string' ||
+    value.length < 1 ||
+    value.length > MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TOKEN_LENGTH ||
+    !/^[\x21-\x7e]+$/.test(value)
+  ) {
+    throw new ConfigError(
+      path,
+      `must be 1..${MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TOKEN_LENGTH} visible ASCII characters`,
+    );
+  }
+  return value;
+}
+
+function parseNotifyTargetSubset<T extends string>(
+  value: unknown,
+  path: string,
+  allowed: readonly T[],
+  isMember: (candidate: unknown) => candidate is T,
+  label: string,
+): readonly T[] | null {
+  if (value === undefined) return null;
+  if (!Array.isArray(value) || value.length < 1 || value.length > allowed.length) {
+    throw new ConfigError(path, `must be an array of 1..${allowed.length} ${label}`);
+  }
+  const seen = new Set<T>();
+  const list: T[] = [];
+  for (const item of value) {
+    if (!isMember(item)) {
+      throw new ConfigError(path, `must contain only ${allowed.join(', ')}`);
+    }
+    if (seen.has(item)) {
+      throw new ConfigError(path, `must not repeat ${item}`);
+    }
+    seen.add(item);
+    list.push(item);
+  }
+  return Object.freeze(list);
+}
+
 function parseDownloadApprovalNotify(
   value: unknown,
 ): WorkbenchDownloadApprovalNotifySettings | null {
@@ -346,59 +462,137 @@ function parseDownloadApprovalNotify(
       throw new ConfigError(`${path}.${key}`, 'is not a supported option');
     }
   }
-  const url = value['url'];
-  if (typeof url !== 'string') throw notifyUrlError(`${path}.url`);
-  if (
-    url.length < 1 ||
-    url.length > MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_URL_LENGTH ||
-    /\s/.test(url) ||
-    !/^https?:\/\//i.test(url)
-  ) {
-    throw notifyUrlError(`${path}.url`);
-  }
-  try {
-    new URL(url);
-  } catch {
-    throw notifyUrlError(`${path}.url`);
-  }
+  const rawUrl = value['url'];
+  const topUrl = rawUrl === undefined ? null : parseNotifyUrl(rawUrl, `${path}.url`);
   const rawToken = value['token'];
-  let token: string | null = null;
-  if (rawToken !== undefined) {
-    if (
-      typeof rawToken !== 'string' ||
-      rawToken.length < 1 ||
-      rawToken.length > MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TOKEN_LENGTH ||
-      !/^[\x21-\x7e]+$/.test(rawToken)
-    ) {
-      throw new ConfigError(
-        `${path}.token`,
-        `must be 1..${MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TOKEN_LENGTH} visible ASCII characters`,
-      );
-    }
-    token = rawToken;
-  }
-  const maxAttempts = parseNotifyInteger(
+  const topToken = rawToken === undefined ? null : parseNotifyToken(rawToken, `${path}.token`);
+  const topMaxAttempts = parseNotifyInteger(
     value['maxAttempts'],
     `${path}.maxAttempts`,
     1,
     MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_MAX_ATTEMPTS,
     DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_MAX_ATTEMPTS,
   );
-  const baseDelayMs = parseNotifyInteger(
+  const topBaseDelayMs = parseNotifyInteger(
     value['baseDelayMs'],
     `${path}.baseDelayMs`,
     MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
     MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
     DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
   );
-  const timeoutMs = parseNotifyInteger(
+  const topTimeoutMs = parseNotifyInteger(
     value['timeoutMs'],
     `${path}.timeoutMs`,
     MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
     MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
     DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
   );
-  return Object.freeze({ url, token, maxAttempts, baseDelayMs, timeoutMs });
+  const rawTargets = value['targets'];
+  if (rawTargets === undefined) {
+    if (topUrl === null) throw notifyUrlError(`${path}.url`);
+    return Object.freeze({
+      targets: Object.freeze([
+        Object.freeze({
+          id: DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID,
+          url: topUrl,
+          token: topToken,
+          maxAttempts: topMaxAttempts,
+          baseDelayMs: topBaseDelayMs,
+          timeoutMs: topTimeoutMs,
+          events: null,
+          kinds: null,
+        }),
+      ]),
+    });
+  }
+  if (
+    !Array.isArray(rawTargets) ||
+    rawTargets.length < 1 ||
+    rawTargets.length > MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGETS
+  ) {
+    throw new ConfigError(
+      `${path}.targets`,
+      `must be an array of 1..${MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGETS} targets`,
+    );
+  }
+  const seenIds = new Set<string>();
+  const targets: WorkbenchDownloadApprovalNotifyTargetSettings[] = [];
+  for (let index = 0; index < rawTargets.length; index += 1) {
+    const entry = rawTargets[index];
+    const entryPath = `${path}.targets[${index}]`;
+    if (!isPlainObject(entry)) {
+      throw new ConfigError(entryPath, 'must be an object');
+    }
+    for (const key of Object.keys(entry)) {
+      if (!NOTIFY_TARGET_OPTION_KEYS.has(key)) {
+        throw new ConfigError(`${entryPath}.${key}`, 'is not a supported option');
+      }
+    }
+    const id = entry['id'];
+    if (!isWorkbenchDownloadApprovalNotificationTargetId(id)) {
+      throw new ConfigError(
+        `${entryPath}.id`,
+        `must be a lower-case identifier of 1..${MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID_LENGTH} characters`,
+      );
+    }
+    if (seenIds.has(id)) {
+      throw new ConfigError(`${entryPath}.id`, `duplicates the target ${id}`);
+    }
+    seenIds.add(id);
+    const entryUrl =
+      entry['url'] === undefined ? topUrl : parseNotifyUrl(entry['url'], `${entryPath}.url`);
+    if (entryUrl === null) throw notifyUrlError(`${entryPath}.url`);
+    const entryRawToken = entry['token'];
+    const entryToken =
+      entryRawToken === undefined
+        ? topToken
+        : entryRawToken === null
+          ? null
+          : parseNotifyToken(entryRawToken, `${entryPath}.token`);
+    targets.push(
+      Object.freeze({
+        id,
+        url: entryUrl,
+        token: entryToken,
+        maxAttempts: parseNotifyInteger(
+          entry['maxAttempts'],
+          `${entryPath}.maxAttempts`,
+          1,
+          MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_MAX_ATTEMPTS,
+          topMaxAttempts,
+        ),
+        baseDelayMs: parseNotifyInteger(
+          entry['baseDelayMs'],
+          `${entryPath}.baseDelayMs`,
+          MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
+          MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
+          topBaseDelayMs,
+        ),
+        timeoutMs: parseNotifyInteger(
+          entry['timeoutMs'],
+          `${entryPath}.timeoutMs`,
+          MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
+          MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
+          topTimeoutMs,
+        ),
+        events: parseNotifyTargetSubset(
+          entry['events'],
+          `${entryPath}.events`,
+          WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENTS,
+          isWorkbenchDownloadApprovalNotificationEvent,
+          'notification events',
+        ),
+        kinds: parseNotifyTargetSubset(
+          entry['kinds'],
+          `${entryPath}.kinds`,
+          WORKBENCH_DOWNLOAD_APPROVAL_KINDS,
+          isWorkbenchDownloadApprovalKind,
+          'download kinds',
+        ),
+      }),
+    );
+  }
+  return Object.freeze({ targets: Object.freeze(targets) });
 }
 
 /**

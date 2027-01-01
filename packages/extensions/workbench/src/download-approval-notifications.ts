@@ -59,6 +59,15 @@ export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_URL_LENGTH = 2_048;
 /** Largest accepted webhook bearer token length. */
 export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TOKEN_LENGTH = 512;
 
+/** Largest number of outbound notification targets configurable on one node. */
+export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGETS = 8;
+
+/** Identifier of the single implicit webhook target used without `targets`. */
+export const DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID = 'default';
+
+/** Largest accepted notification target identifier length. */
+export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID_LENGTH = 32;
+
 /** Default attempts before one notification becomes a dead letter. */
 export const DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_MAX_ATTEMPTS = 5;
 
@@ -109,13 +118,19 @@ export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER =
 export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER =
   'x-nova-download-approval-event';
 
+/** Header carrying the delivery target identifier. */
+export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER =
+  'x-nova-download-approval-target';
+
 const DELIVERY_ID_PATTERN = /^dln-[0-9a-f]{16}$/;
+const TARGET_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const POSITIVE_INTEGER_PATTERN = /^[0-9]+$/;
 const LIST_QUERY_KEYS: ReadonlySet<string> = new Set([
   'state',
   'approvalId',
   'event',
   'kind',
+  'target',
   'limit',
   'offset',
 ]);
@@ -143,6 +158,8 @@ export interface WorkbenchDownloadApprovalNotification {
 /** Persisted state of one notification delivery. */
 export interface WorkbenchDownloadApprovalNotificationEntry {
   readonly deliveryId: string;
+  /** Identifier of the configured notification target this delivery is for. */
+  readonly targetId: string;
   readonly approvalId: string;
   readonly kind: WorkbenchDownloadApprovalKind;
   readonly event: WorkbenchDownloadApprovalNotificationEvent;
@@ -165,6 +182,7 @@ export interface WorkbenchDownloadApprovalNotificationListQuery {
   readonly approvalId: string | null;
   readonly event: WorkbenchDownloadApprovalNotificationEvent | null;
   readonly kind: WorkbenchDownloadApprovalKind | null;
+  readonly target: string | null;
   readonly limit: number;
   readonly offset: number;
 }
@@ -175,6 +193,7 @@ export interface WorkbenchDownloadApprovalNotificationListQueryInput {
   readonly approvalId?: string | null;
   readonly event?: string | null;
   readonly kind?: string | null;
+  readonly target?: string | null;
   readonly limit?: string | number | null;
   readonly offset?: string | number | null;
 }
@@ -186,6 +205,11 @@ export interface WorkbenchDownloadApprovalNotificationListPage {
   readonly total: number;
   readonly limit: number;
   readonly offset: number;
+  /**
+   * Configured delivery target identifiers, sorted and unique. Supplied by
+   * the durable outbox so callers can offer target filters.
+   */
+  readonly targets?: readonly string[];
 }
 
 function reject(detail: string): never {
@@ -217,6 +241,13 @@ export function isWorkbenchDownloadApprovalNotificationDeliveryId(
   value: unknown,
 ): value is string {
   return typeof value === 'string' && DELIVERY_ID_PATTERN.test(value);
+}
+
+/** Whether `value` is a well-formed notification target identifier. */
+export function isWorkbenchDownloadApprovalNotificationTargetId(
+  value: unknown,
+): value is string {
+  return typeof value === 'string' && TARGET_ID_PATTERN.test(value);
 }
 
 /**
@@ -324,6 +355,16 @@ export function parseWorkbenchDownloadApprovalNotificationListQuery(
     }
     kind = rawKind;
   }
+  const rawTarget = input.target;
+  let target: string | null = null;
+  if (rawTarget !== undefined && rawTarget !== null) {
+    if (!isWorkbenchDownloadApprovalNotificationTargetId(rawTarget)) {
+      reject(
+        `query.target must be a lower-case notification target identifier of 1..${MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID_LENGTH} characters`,
+      );
+    }
+    target = rawTarget;
+  }
   const limit = parseListInteger(
     input.limit,
     'query.limit',
@@ -332,14 +373,14 @@ export function parseWorkbenchDownloadApprovalNotificationListQuery(
     DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_LIST_LIMIT,
   );
   const offset = parseListInteger(input.offset, 'query.offset', 0, Number.MAX_SAFE_INTEGER, 0);
-  return Object.freeze({ state, approvalId, event, kind, limit, offset });
+  return Object.freeze({ state, approvalId, event, kind, target, limit, offset });
 }
 
 /**
  * Filter a newest-first delivery listing by exact delivery state, approval
- * identifier, event and download kind and return the requested window.
- * `total` counts every retained delivery matching the filters before the
- * window is applied.
+ * identifier, event, download kind and delivery target and return the
+ * requested window. `total` counts every retained delivery matching the
+ * filters before the window is applied.
  */
 export function filterWorkbenchDownloadApprovalNotifications(
   notifications: readonly WorkbenchDownloadApprovalNotificationEntry[],
@@ -350,7 +391,8 @@ export function filterWorkbenchDownloadApprovalNotifications(
       (query.state === null || entry.state === query.state) &&
       (query.approvalId === null || entry.approvalId === query.approvalId) &&
       (query.event === null || entry.event === query.event) &&
-      (query.kind === null || entry.kind === query.kind),
+      (query.kind === null || entry.kind === query.kind) &&
+      (query.target === null || entry.targetId === query.target),
   );
   const page = matching.slice(query.offset, query.offset + query.limit);
   return Object.freeze({

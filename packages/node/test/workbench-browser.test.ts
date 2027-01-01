@@ -3801,6 +3801,7 @@ test('workbench download approval withdrawal clears the pending request and reco
 
 interface NotificationEntryView {
   deliveryId: string;
+  targetId: string;
   approvalId: string;
   kind: string;
   event: string;
@@ -3817,6 +3818,7 @@ interface NotificationPageView {
   total: number;
   limit: number;
   offset: number;
+  targets: string[];
 }
 
 test('workbench notification panel filters, pages and replays download approval deliveries', async () => {
@@ -3857,6 +3859,7 @@ test('workbench notification panel filters, pages and replays download approval 
         maxAttempts: 1,
         baseDelayMs: 10,
         timeoutMs: 2_000,
+        targets: [{ id: 'default' }, { id: 'digest', events: ['withdrawn'] }],
       },
     },
   });
@@ -3922,6 +3925,7 @@ test('workbench notification panel filters, pages and replays download approval 
     assert.equal(delivered.notifications[0]?.event, 'approved');
     assert.equal(delivered.notifications[1]?.event, 'requested');
     assert.equal(delivered.notifications[0]?.approvalId, firstApproval);
+    assert.deepEqual(delivered.targets, ['default', 'digest']);
 
     const page = await browser.newPage();
     const pageErrors: string[] = [];
@@ -3942,6 +3946,77 @@ test('workbench notification panel filters, pages and replays download approval 
     assert.match(firstRow, /1 of 1/);
     assert.match(firstRow, /204/);
     assert.match(firstRow, new RegExp(firstApproval));
+    assert.match(firstRow, /default/);
+    assert.deepEqual(
+      await page.locator('#download-approval-notifications-target option').allTextContents(),
+      ['All targets', 'default', 'digest'],
+    );
+
+    const [targetFiltered] = await Promise.all([
+      page.waitForResponse(
+        (response) =>
+          response.url().includes('/workbench/download-approvals/notifications?') &&
+          response.url().includes('target=default'),
+      ),
+      page.selectOption('#download-approval-notifications-target', 'default'),
+    ]);
+    assert.equal(targetFiltered.status(), 200);
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#download-approval-notifications-status')?.textContent ===
+        'Notification deliveries loaded: 2 of 2 delivery(s).'
+      );
+    });
+    assert.equal(await page.locator('#download-approval-notifications-rows tr').count(), 2);
+
+    const [digestFiltered] = await Promise.all([
+      page.waitForResponse(
+        (response) =>
+          response.url().includes('/workbench/download-approvals/notifications?') &&
+          response.url().includes('target=digest'),
+      ),
+      page.selectOption('#download-approval-notifications-target', 'digest'),
+    ]);
+    assert.equal(digestFiltered.status(), 200);
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#download-approval-notifications-status')?.textContent ===
+        'Notification deliveries loaded: 0 of 0 delivery(s).'
+      );
+    });
+    assert.equal(
+      await page.locator('#download-approval-notifications-rows').textContent(),
+      'No download approval notifications recorded.',
+    );
+
+    const [targetCleared] = await Promise.all([
+      page.waitForResponse((response) => {
+        const url = response.url();
+        return (
+          url.includes('/workbench/download-approvals/notifications?') &&
+          !url.includes('target=') &&
+          !url.includes('event=') &&
+          !url.includes('kind=')
+        );
+      }),
+      page.selectOption('#download-approval-notifications-target', ''),
+    ]);
+    assert.equal(targetCleared.status(), 200);
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#download-approval-notifications-status')?.textContent ===
+        'Notification deliveries loaded: 2 of 2 delivery(s).'
+      );
+    });
 
     await page.selectOption('#download-approval-notifications-event', 'approved');
     await page.waitForFunction(() => {
