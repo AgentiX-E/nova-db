@@ -16838,6 +16838,96 @@ document faces over committed ontology records, with an `ontology` startup block
   npm publication stays paused by request. No new npm dependency, linking, API key or
   evaluation logic was introduced.
 
+## D-N14h corrections (overview history deletion preview and audit trail)
+
+- **Model.** `packages/extensions/workbench/src/overview-history-audit.ts` defines
+  `WORKBENCH_OVERVIEW_HISTORY_AUDIT_ACTIONS` (`history.previewed`, `history.deleted`),
+  `MAX_WORKBENCH_OVERVIEW_HISTORY_AUDIT_EVENTS` (500),
+  `DEFAULT_WORKBENCH_OVERVIEW_HISTORY_AUDIT_LIMIT` (50),
+  `MAX_WORKBENCH_OVERVIEW_HISTORY_AUDIT_LIMIT` (200),
+  `MAX_WORKBENCH_OVERVIEW_HISTORY_AUDIT_ACTOR_LENGTH` (128),
+  `WorkbenchOverviewHistoryAuditEvent`, `WorkbenchOverviewHistoryAuditRecordInput`,
+  `WorkbenchOverviewHistoryAuditQuery`, `WorkbenchOverviewHistoryAuditQueryInput`,
+  `WorkbenchOverviewHistoryAuditPage`, the guards `isWorkbenchOverviewHistoryAuditAction`
+  and `isWorkbenchOverviewHistoryAuditActor`, the parsers
+  `parseWorkbenchOverviewHistoryAuditEvent`, `parseWorkbenchOverviewHistoryAuditEvents`
+  and `parseWorkbenchOverviewHistoryAuditQuery`, and
+  `filterWorkbenchOverviewHistoryAuditEvents` for newest-first exclusive-cursor paging.
+  Events carry `sequence`, `at`, `action`, `actor`, `since`, `until` and `removed`; a
+  window must have at least one bound and `since` must not exceed `until`. The helpers are
+  re-exported from the package index.
+- **Dry runs.** `parseWorkbenchOverviewHistoryDryRun` in
+  `packages/extensions/workbench/src/overview-history-retention.ts` treats an absent
+  `dryRun` flag as false, accepts only the exact strings `true` and `false` and rejects
+  anything else with 422 `E_VIEW_BAD_INPUT` before any host hook runs.
+- **Gateway.** `WorkbenchGatewayOptions` adds `overviewHistoryPreview`,
+  `recordOverviewHistoryAudit` and `overviewHistoryAudit`.
+  `DELETE /workbench/overview/history` accepts the closed `dryRun` key, keeps its
+  mandatory bound and its `overviewHistoryRetainRoles` gate, answers the preview hook's
+  count without mutating on a dry run and the retention hook's count otherwise, and
+  records one audit event (`history.previewed` or `history.deleted`) naming the acting
+  principal (empty when unknown), the inclusive window and the sample count. The route
+  answers `{ removed, range, dryRun }` plus `audit` when a recorder is configured.
+  `GET /workbench/overview/history/audit` accepts the closed `limit` and `before` keys,
+  forwards the validated query and answers `null` without a host reader.
+- **Store and wiring.** `packages/node/src/http/workbench-overview-history-audit.ts`
+  persists the bounded trail in `workbench-overview-history-audit.json` (`0600`, schema 1
+  `{schema, sequence, events}`, atomic temporary file and rename, best-effort writes
+  that keep the in-memory trail, corrupt or inconsistent documents loading empty,
+  newest 500 events kept) through `WorkbenchOverviewHistoryAuditStore` (`record`, `page`,
+  `size`). `WorkbenchOverviewHistoryStore.previewRange` counts a window without mutating
+  samples, counters or the persisted document. `server.ts` wires the preview, recorder
+  and reader into the workbench gateway.
+- **UI.** The Workbench history panel adds a `Preview range deletion` button
+  (`#overview-history-preview`, reporting `Overview history preview: N sample(s) would be
+  removed.`) and a `Deletion audit` panel with `#overview-history-audit-refresh`,
+  `#overview-history-audit-status`, `#overview-history-audit-error` and
+  `#overview-history-audit-rows` (Sequence, At, Action, Actor, Since, Until, Samples).
+  Empty actors render as a dash and open bounds render as `open`. The panel loads at
+  startup and refreshes after every preview and deletion.
+- **Semantics.** A preview is strictly read-only: it leaves the ring, the `removed`
+  counter and the document untouched while still being audited as an operator intent.
+  Previews and deletions share the same bound and role gate, so an attacker cannot probe
+  windows without the retention role. Audit sequence numbers are monotonic, events are
+  bounded to the newest 500, and a failed persistence write never fails the retention
+  action that produced the event.
+- **Tests and verification.** Model tests cover the closed action set, actor bounds,
+  every valid window shape, an eighteen-case invalid-event matrix with exact messages,
+  list bounds and entry paths, query parsing bounds and filters, and cursor pagination
+  including empty and beyond-cursor pages; retention tests cover the `dryRun` flag.
+  Gateway tests cover preview and delete behaviour, audit propagation, actor fallback,
+  missing hooks, invalid flags and the audit route with and without hooks. Node tests
+  cover the persisted store (record, trim, paging, reload, corrupt document matrix,
+  directory and parent failures, rejected records) and `previewRange` purity, and a real
+  HTTP flow previews, verifies the ring is unchanged, deletes, reads the audit trail and
+  confirms both events survive a node restart. The Chromium suite clicks the preview
+  button, asserts the status line and that rows remain, clicks delete, asserts the
+  two-event audit table with actions and counts and refresh, with zero axe violations.
+  `npm run verify` passes with 2571 tests (2570 passed, 1 skipped, 0 failed), coverage
+  gate measured 262 source files with every dimension at or above 95% and 204 files at
+  100% in all four dimensions (overall 99.86% statements, 99.4% branches, 99.96%
+  functions, 99.86% lines), `lint: 596 modules clean`, `layout-gate: 11 documented
+  packages checked, 0 known deviations`, `release-gate: 11 packages checked, 0
+  violations, total tarball 1725640 bytes`; `overview-history-audit.ts`,
+  `workbench-overview-history-audit.ts`, `overview-history-retention.ts`,
+  `workbench-overview-history.ts` and the workbench gateway report 100% in all four
+  dimensions and `server.ts` reports lines=99.36%, statements=99.36%, functions=100%,
+  branches=98.05%.
+- **Honest remaining.** Cluster history remains read-only and deletion audit records
+  carry no request identifiers or client address; there is no cross-node audit
+  replication, no audit export, no retention policy scheduling for the trail itself and
+  no audit event for history exports. The download approval ledger is node-local with no
+  cross-node replication, approver notification, pagination filtering or alert audit
+  integration; alerts still lack bearer token and SMTP password rotation, cross-node
+  receiver and silence synchronization, alert history aggregation and scheduler leader
+  election, per-attempt delivery audit events, HTML emails, acknowledgement timeout
+  escalation and multi-sink fan-out with receiver ACKs; sketch summaries are not
+  persisted; saved views remain node-local without cross-node synchronization, tenant
+  isolation, export or read auditing; extension-level external call approvals, the fixed
+  DeepSeek competitor comparison, E statistical enhancements and the final release-gate
+  rerun remain pending, and npm publication stays paused by request. No new npm
+  dependency, linking, API key or evaluation logic was introduced.
+
 ## D-N14g corrections (generic download approval interceptor)
 
 - **Model.** `packages/extensions/workbench/src/download-approvals.ts` defines
