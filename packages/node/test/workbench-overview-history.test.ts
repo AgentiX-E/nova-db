@@ -68,7 +68,7 @@ test('WorkbenchOverviewHistoryStore records bounded samples with injected timest
   assert.equal(summary.truncated, true);
   assert.deepEqual(summary.points.map((point) => point.at), [2000, 3000]);
   assert.deepEqual(summary.points.map((point) => point.deltas.requests), [0, 3]);
-  assert.deepEqual(summary.query, { limit: 60, since: null, until: null, step: null, aggregate: 'last', before: null });
+  assert.deepEqual(summary.query, { limit: 60, since: null, until: null, step: null, aggregate: 'last', quantiles: 'exact', before: null });
 
   const limited = store.query({ limit: 1, since: 2000, until: 3000 });
   assert.equal(limited.points.length, 1);
@@ -180,7 +180,7 @@ test('workbench overview history route records local reads and filters by bound'
     assert.equal(history.dropped, 0);
     assert.equal(history.matched, 3);
     assert.equal(history.truncated, false);
-    assert.deepEqual(history.query, { limit: 60, since: null, until: null, step: null, aggregate: 'last', before: null });
+    assert.deepEqual(history.query, { limit: 60, since: null, until: null, step: null, aggregate: 'last', quantiles: 'exact', before: null });
     assert.equal(history.points.length, 3);
     const times = history.points.map((point) => point.at);
     assert.equal(times.every((at) => Number.isSafeInteger(at) && at > 0), true);
@@ -196,7 +196,7 @@ test('workbench overview history route records local reads and filters by bound'
     assert.equal(limited.results.points.length, 1);
     assert.equal(limited.results.matched, 3);
     assert.equal(limited.results.truncated, true);
-    assert.deepEqual(limited.results.query, { limit: 1, since: null, until: null, step: null, aggregate: 'last', before: null });
+    assert.deepEqual(limited.results.query, { limit: 1, since: null, until: null, step: null, aggregate: 'last', quantiles: 'exact', before: null });
     assert.equal(limited.results.nextBefore, times[2]);
 
     const pagedResponse = await fetch(
@@ -235,6 +235,36 @@ test('workbench overview history route records local reads and filters by bound'
     assert.equal(aggregateBody.results.query.aggregate, 'avg');
     assert.equal(aggregateBody.results.query.step, 60000);
 
+    const exactP95Response = await fetch(
+      `${base}/workbench/overview/history?step=60000&aggregate=p95`,
+    );
+    assert.equal(exactP95Response.status, 200);
+    const exactP95 = (await exactP95Response.json()) as typeof historyBody;
+    assert.equal((exactP95.results.query as { aggregate?: string }).aggregate, 'p95');
+    const sketchP95Response = await fetch(
+      `${base}/workbench/overview/history?step=60000&aggregate=p95&quantiles=sketch`,
+    );
+    assert.equal(sketchP95Response.status, 200);
+    const sketchP95 = (await sketchP95Response.json()) as typeof historyBody & {
+      results: { query: { quantiles: string } };
+    };
+    assert.equal(sketchP95.results.query.quantiles, 'sketch');
+    assert.equal(sketchP95.results.points.length, exactP95.results.points.length);
+    for (let index = 0; index < exactP95.results.points.length; index += 1) {
+      const reference = exactP95.results.points[index]!;
+      const estimate = sketchP95.results.points[index]!;
+      assert.equal(estimate.at, reference.at);
+      for (const gauge of ['requests', 'queries', 'rows', 'errors', 'pendingApprovals'] as const) {
+        if (reference[gauge] === 0) assert.equal(estimate[gauge], 0);
+        else {
+          assert.ok(
+            Math.abs(estimate[gauge] - reference[gauge]) / reference[gauge] <= 0.01 + 1e-12,
+            `${gauge} bucket ${index}`,
+          );
+        }
+      }
+    }
+
     for (const [path, code, status] of [
       ['/workbench/overview/history?limit=0', 'E_VIEW_BAD_INPUT', 422],
       ['/workbench/overview/history?limit=501', 'E_VIEW_BAD_INPUT', 422],
@@ -244,6 +274,7 @@ test('workbench overview history route records local reads and filters by bound'
       ['/workbench/overview/history?before=-1', 'E_VIEW_BAD_INPUT', 422],
       ['/workbench/overview/history?before=abc', 'E_VIEW_BAD_INPUT', 422],
       ['/workbench/overview/history?aggregate=median', 'E_VIEW_BAD_INPUT', 422],
+      ['/workbench/overview/history?quantiles=median', 'E_VIEW_BAD_INPUT', 422],
       ['/workbench/overview/history?foo=1', 'E_VALIDATION_FAILED', 400],
     ] as const) {
       const response = await fetch(`${base}${path}`);

@@ -9,6 +9,7 @@ import {
   summarizeWorkbenchOverviewHistory,
   type WorkbenchOverview,
   type WorkbenchOverviewHistory,
+  type WorkbenchOverviewHistoryQuery,
   type WorkbenchOverviewMetrics,
   type WorkbenchOverviewSample,
 } from '@agentix-e/novadb-extension-workbench';
@@ -371,6 +372,7 @@ test('workbench cluster overview history route merges a live peer node', async (
       until: null,
       step: null,
       aggregate: 'last',
+      quantiles: 'exact',
       before: null,
     });
 
@@ -421,6 +423,7 @@ test('workbench cluster overview history route merges a live peer node', async (
       until: null,
       step: 60000,
       aggregate: 'p95',
+      quantiles: 'exact',
       before: null,
     });
     assert.equal(aggregated.points.length, 1);
@@ -442,5 +445,134 @@ test('workbench cluster overview history route merges a live peer node', async (
     await serverB.close();
     rmSync(dirA, { recursive: true, force: true });
     rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+function entriesOf(
+  samples: ReadonlyArray<readonly [at: number, requests: number, queries: number, rows: number]>,
+): WorkbenchOverviewSample[] {
+  return samples.map(([at, requests, queries, rows]) => ({
+    at,
+    overview: peerOverview(requests, queries, rows),
+  }));
+}
+
+test('collectWorkbenchClusterHistory forwards time bounds and the before cursor to peers', async () => {
+  const peerEntries = entriesOf([
+    [1000, 1, 1, 1],
+    [2000, 2, 2, 2],
+    [3000, 3, 3, 3],
+    [4000, 4, 4, 4],
+  ]);
+  const peerHistory = summarizeWorkbenchOverviewHistory({
+    samples: peerEntries,
+    total: peerEntries.length,
+    dropped: 0,
+    limit: 500,
+    since: 500,
+    until: 4000,
+    before: 3000,
+  });
+  const peer = await rawPeer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ results: peerHistory }));
+  });
+  try {
+    const localEntries = entriesOf([
+      [1000, 1, 1, 1],
+      [2000, 2, 2, 2],
+      [3000, 3, 3, 3],
+      [4000, 4, 4, 4],
+    ]);
+    const local = summarizeWorkbenchOverviewHistory({
+      samples: localEntries,
+      total: localEntries.length,
+      dropped: 0,
+      limit: 500,
+      since: 500,
+      until: 4000,
+      before: 3000,
+    });
+    const cluster = await collectWorkbenchClusterHistory({
+      nodeId: 'node-a',
+      local,
+      peers: [{ peerId: 'node-b', baseUrl: peer.baseUrl }],
+      timeoutMs: 1000,
+      query: { limit: 1, since: 500, until: 4000, before: 3000 },
+    });
+    assert.deepEqual(peer.requests, [
+      '/workbench/overview/history?limit=500&since=500&until=4000&before=3000',
+    ]);
+    assert.deepEqual(cluster.points.map((point) => point.at), [2000]);
+    assert.equal(cluster.summary.nextBefore, 2000);
+    assert.equal(cluster.query.before, 3000);
+    assert.equal(cluster.nodes[1]?.points, 2);
+  } finally {
+    await peer.close();
+  }
+});
+
+test('collectWorkbenchClusterHistory pages past the per-node fetch window without losing local history', async () => {
+  const localSamples: Array<[number, number, number, number]> = [];
+  for (let at = 1; at <= 600; at += 1) localSamples.push([at, at, 1, 1]);
+  const localEntries = entriesOf(localSamples);
+  const peerEntries = entriesOf(
+    Array.from({ length: 10 }, (_, index): [number, number, number, number] => [
+      601 + index,
+      1,
+      1,
+      index,
+    ]),
+  );
+  const peer = await rawPeer((request, response) => {
+    const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+    const before = url.searchParams.get('before');
+    const history = summarizeWorkbenchOverviewHistory({
+      samples: peerEntries,
+      total: peerEntries.length,
+      dropped: 0,
+      limit: 500,
+      ...(before === null ? {} : { before: Number(before) }),
+    });
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ results: history }));
+  });
+  try {
+    const page = (query: WorkbenchOverviewHistoryQuery): WorkbenchOverviewHistory =>
+      summarizeWorkbenchOverviewHistory({
+        samples: localEntries,
+        total: localEntries.length,
+        dropped: 0,
+        limit: 500,
+        ...query,
+      });
+    const firstQuery = { limit: 500 } as const;
+    const first = await collectWorkbenchClusterHistory({
+      nodeId: 'node-a',
+      local: page(firstQuery),
+      peers: [{ peerId: 'node-b', baseUrl: peer.baseUrl }],
+      timeoutMs: 1000,
+      query: firstQuery,
+    });
+    assert.equal(first.points.length, 500);
+    assert.equal(first.summary.nextBefore, 111);
+    assert.equal(first.points[0]?.at, 111);
+
+    const secondQuery = { limit: 500, before: 111 } as const;
+    const second = await collectWorkbenchClusterHistory({
+      nodeId: 'node-a',
+      local: page(secondQuery),
+      peers: [{ peerId: 'node-b', baseUrl: peer.baseUrl }],
+      timeoutMs: 1000,
+      query: secondQuery,
+    });
+    assert.equal(second.points.length, 110);
+    assert.equal(second.points[0]?.at, 1);
+    assert.equal(second.points[second.points.length - 1]?.at, 110);
+    assert.equal(second.summary.nextBefore, null);
+    assert.equal(peer.requests.length, 2);
+    assert.ok(peer.requests[1]?.includes('before=111'));
+  } finally {
+    await peer.close();
   }
 });

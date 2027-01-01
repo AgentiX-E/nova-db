@@ -194,6 +194,7 @@ export class WorkbenchOverviewHistoryStore {
       until: query.until ?? null,
       step,
       aggregate: query.aggregate ?? 'last',
+      quantiles: query.quantiles ?? 'exact',
       before,
     });
   }

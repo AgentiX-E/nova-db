@@ -15,11 +15,13 @@ import {
   MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
   MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
   WORKBENCH_OVERVIEW_HISTORY_AGGREGATES,
+  WORKBENCH_OVERVIEW_HISTORY_QUANTILE_MODES,
   summarizeWorkbenchOverview,
   type WorkbenchClusterHistory,
   type WorkbenchClusterOverview,
   type WorkbenchOverviewHistory,
   type WorkbenchOverviewHistoryAggregate,
+  type WorkbenchOverviewHistoryQuantileMode,
   type WorkbenchOverviewHistoryQuery,
   type WorkbenchOverviewMetrics,
 } from './overview.ts';
@@ -809,7 +811,10 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         return { status: 200, results: { removed: true, name }, applied: lsn() };
       });
       const parseHistoryQuery = (url: URL): WorkbenchOverviewHistoryQuery => {
-        checkQueryKeys(url, new Set(['limit', 'since', 'until', 'step', 'aggregate', 'before']));
+        checkQueryKeys(
+          url,
+          new Set(['limit', 'since', 'until', 'step', 'aggregate', 'quantiles', 'before']),
+        );
         const limit = parseBoundedInt(
           url,
           'limit',
@@ -842,10 +847,24 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         }
         const aggregate: WorkbenchOverviewHistoryAggregate =
           rawAggregate === null ? 'last' : (rawAggregate as WorkbenchOverviewHistoryAggregate);
+        const rawQuantiles = url.searchParams.get('quantiles');
+        if (
+          rawQuantiles !== null &&
+          !(WORKBENCH_OVERVIEW_HISTORY_QUANTILE_MODES as readonly string[]).includes(rawQuantiles)
+        ) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            `quantiles must be one of ${WORKBENCH_OVERVIEW_HISTORY_QUANTILE_MODES.join(', ')}`,
+          );
+        }
+        const quantiles: WorkbenchOverviewHistoryQuantileMode =
+          rawQuantiles === null
+            ? 'exact'
+            : (rawQuantiles as WorkbenchOverviewHistoryQuantileMode);
         if (since !== null && until !== null && since > until) {
           throw new NovaError('E_VIEW_BAD_INPUT', 'since must not be greater than until');
         }
-        return { limit, since, until, step, aggregate, before };
+        return { limit, since, until, step, aggregate, quantiles, before };
       };
       const readClusterHistory = options.clusterHistory;
       host.add('GET', '/workbench/overview/history/cluster', async (_params, ctx) => {

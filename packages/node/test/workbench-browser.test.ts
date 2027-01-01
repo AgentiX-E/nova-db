@@ -1325,6 +1325,66 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     const clusterHistoryRows = await page.locator('#overview-history-cluster-rows tr').allTextContents();
     assert.match(clusterHistoryRows[0] ?? '', /node-a.*local.*ok/);
     assert.match(clusterHistoryRows[1] ?? '', /node-b.*peer.*ok/);
+    await page.fill('#overview-history-limit', '1');
+    await page.dispatchEvent('#overview-history-limit', 'change');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-status');
+      return node !== null && /^Cluster overview history loaded: 1 of \d+ merged sample/.test(node.textContent ?? '');
+    });
+    const clusterPagedStatus = (await page.locator('#overview-history-status').textContent()) ?? '';
+    const clusterPagedMatch = /^Cluster overview history loaded: 1 of (\d+) merged sample\(s\) shown across 2\/2 node\(s\), 0 failed, 0 evicted\.$/.exec(
+      clusterPagedStatus,
+    );
+    assert.ok(clusterPagedMatch !== null, clusterPagedStatus);
+    const clusterMatched = Number(clusterPagedMatch[1]);
+    assert.equal(await page.locator('#overview-history-older').isDisabled(), false);
+    assert.ok((await page.locator('#overview-history-older').getAttribute('data-next-before')) !== '');
+    let clusterOlderLoads = 0;
+    while (!(await page.locator('#overview-history-older').isDisabled()) && clusterOlderLoads < 60) {
+      const previous = (await page.locator('#overview-history-older').getAttribute('data-next-before')) ?? '';
+      await page.click('#overview-history-older');
+      await page.waitForFunction(
+        (before: string) => {
+          const scope = globalThis as unknown as {
+            document: {
+              querySelector: (query: string) => {
+                dataset?: Record<string, string>;
+                disabled?: boolean;
+              } | null;
+            };
+          };
+          const button = scope.document.querySelector('#overview-history-older');
+          const status = scope.document.querySelector('#overview-history-status');
+          if (button === null) return false;
+          if ((button.dataset?.nextBefore ?? '') !== before) return true;
+          return status !== null && status.dataset?.state === 'error';
+        },
+        previous,
+      );
+      if (
+        (await page.locator('#overview-history-status').getAttribute('data-state')) === 'error'
+      ) {
+        const message = await page.locator('#overview-history-error').textContent();
+        throw new Error(`cluster load older failed: ${message ?? ''}`);
+      }
+      clusterOlderLoads += 1;
+    }
+    assert.equal(clusterOlderLoads, clusterMatched - 1);
+    assert.equal(await page.locator('#overview-history-older').isDisabled(), true);
+    assert.equal(
+      await page.locator('#overview-history-status').textContent(),
+      `Cluster overview history loaded: ${clusterMatched} of ${clusterMatched} merged sample(s) shown across 2/2 node(s), 0 failed, 0 evicted.`,
+    );
+    await page.fill('#overview-history-limit', '60');
+    await page.dispatchEvent('#overview-history-limit', 'change');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-history-status');
+      return node !== null && /^Cluster overview history loaded: \d+ of \d+ merged sample/.test(node.textContent ?? '');
+    });
     await page.selectOption('#overview-history-scope', 'local');
     await page.waitForFunction(() => {
       const node = (

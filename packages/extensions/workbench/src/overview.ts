@@ -7,6 +7,7 @@
  * mutates state and never fabricates a configured section that the node did
  * not provide.
  */
+import { WorkbenchOverviewDDSketch } from './overview-sketch.ts';
 
 /** Replication ledger, synchronizer and directory metrics read by the overview. */
 export interface WorkbenchOverviewReplicationInput {
@@ -477,6 +478,17 @@ export const WORKBENCH_OVERVIEW_HISTORY_PERCENTILES = Object.freeze({
   p99: 0.99,
 } as const);
 
+/** Quantile evaluation strategies accepted by the history route. */
+export const WORKBENCH_OVERVIEW_HISTORY_QUANTILE_MODES = Object.freeze(['exact', 'sketch'] as const);
+
+/**
+ * Quantile strategy: `exact` sorts every bucket sample; `sketch` folds bucket
+ * samples into bounded-memory relative-error DDSketch instances whose results
+ * stay within `WORKBENCH_OVERVIEW_SKETCH_ALPHA` relative error.
+ */
+export type WorkbenchOverviewHistoryQuantileMode =
+  (typeof WORKBENCH_OVERVIEW_HISTORY_QUANTILE_MODES)[number];
+
 /** Gauge statistic selected by `aggregate` for aggregated history buckets. */
 export type WorkbenchOverviewHistoryAggregate =
   (typeof WORKBENCH_OVERVIEW_HISTORY_AGGREGATES)[number];
@@ -521,6 +533,11 @@ export interface WorkbenchOverviewHistoryQuery {
   readonly step?: number | null;
   /** Gauge statistic inside each bucket; defaults to `last`. */
   readonly aggregate?: WorkbenchOverviewHistoryAggregate;
+  /**
+   * Quantile strategy used when `aggregate` is `p50`, `p95` or `p99`;
+   * defaults to `exact`.
+   */
+  readonly quantiles?: WorkbenchOverviewHistoryQuantileMode;
   /**
    * Optional exclusive upper cursor in epoch milliseconds. When set only
    * samples strictly older than `before` are eligible, so clients walk the
@@ -574,6 +591,7 @@ export interface WorkbenchOverviewHistory {
     readonly until: number | null;
     readonly step: number | null;
     readonly aggregate: WorkbenchOverviewHistoryAggregate;
+    readonly quantiles: WorkbenchOverviewHistoryQuantileMode;
     readonly before: number | null;
   };
   readonly points: readonly WorkbenchOverviewHistoryPoint[];
@@ -611,12 +629,14 @@ interface OverviewHistoryBucket {
   min: Record<OverviewHistoryGauge, number>;
   max: Record<OverviewHistoryGauge, number>;
   values: Record<OverviewHistoryGauge, number[]>;
+  sketches: Record<OverviewHistoryGauge, WorkbenchOverviewDDSketch> | null;
 }
 
 function bucketGauge(
   bucket: OverviewHistoryBucket,
   aggregate: WorkbenchOverviewHistoryAggregate,
   gauge: OverviewHistoryGauge,
+  quantiles: WorkbenchOverviewHistoryQuantileMode,
 ): number {
   if (aggregate === 'avg') {
     return Math.round((bucket.sum[gauge] / bucket.samples) * 100) / 100;
@@ -624,10 +644,9 @@ function bucketGauge(
   if (aggregate === 'min') return bucket.min[gauge];
   if (aggregate === 'max') return bucket.max[gauge];
   if (aggregate === 'p50' || aggregate === 'p95' || aggregate === 'p99') {
-    return workbenchOverviewHistoryPercentile(
-      bucket.values[gauge],
-      WORKBENCH_OVERVIEW_HISTORY_PERCENTILES[aggregate],
-    );
+    const quantile = WORKBENCH_OVERVIEW_HISTORY_PERCENTILES[aggregate];
+    if (bucket.sketches !== null) return bucket.sketches[gauge].quantile(quantile);
+    return workbenchOverviewHistoryPercentile(bucket.values[gauge], quantile);
   }
   return bucket.last[gauge];
 }
@@ -662,15 +681,16 @@ function withOverviewHistoryRates(
 function finishBucket(
   bucket: OverviewHistoryBucket,
   aggregate: WorkbenchOverviewHistoryAggregate,
+  quantiles: WorkbenchOverviewHistoryQuantileMode,
 ): WorkbenchOverviewHistoryPoint {
   return Object.freeze({
     at: bucket.last.at,
     samples: bucket.samples,
-    requests: bucketGauge(bucket, aggregate, 'requests'),
-    queries: bucketGauge(bucket, aggregate, 'queries'),
-    rows: bucketGauge(bucket, aggregate, 'rows'),
-    errors: bucketGauge(bucket, aggregate, 'errors'),
-    pendingApprovals: bucketGauge(bucket, aggregate, 'pendingApprovals'),
+    requests: bucketGauge(bucket, aggregate, 'requests', quantiles),
+    queries: bucketGauge(bucket, aggregate, 'queries', quantiles),
+    rows: bucketGauge(bucket, aggregate, 'rows', quantiles),
+    errors: bucketGauge(bucket, aggregate, 'errors', quantiles),
+    pendingApprovals: bucketGauge(bucket, aggregate, 'pendingApprovals', quantiles),
     deltas: Object.freeze({
       requests: bucket.deltaRequests,
       queries: bucket.deltaQueries,
@@ -680,10 +700,46 @@ function finishBucket(
   });
 }
 
+function createHistoryBucket(
+  point: WorkbenchOverviewHistoryPoint,
+  quantiles: WorkbenchOverviewHistoryQuantileMode,
+): OverviewHistoryBucket {
+  const sum = {} as Record<OverviewHistoryGauge, number>;
+  const min = {} as Record<OverviewHistoryGauge, number>;
+  const max = {} as Record<OverviewHistoryGauge, number>;
+  const values = {} as Record<OverviewHistoryGauge, number[]>;
+  const sketches =
+    quantiles === 'sketch' ? ({} as Record<OverviewHistoryGauge, WorkbenchOverviewDDSketch>) : null;
+  for (const gauge of OVERVIEW_HISTORY_GAUGES) {
+    sum[gauge] = point[gauge];
+    min[gauge] = point[gauge];
+    max[gauge] = point[gauge];
+    if (sketches !== null) {
+      sketches[gauge] = new WorkbenchOverviewDDSketch().add(point[gauge]);
+      values[gauge] = [];
+    } else {
+      values[gauge] = [point[gauge]];
+    }
+  }
+  return {
+    last: point,
+    samples: 1,
+    deltaRequests: point.deltas.requests,
+    deltaQueries: point.deltas.queries,
+    deltaRows: point.deltas.rows,
+    sum,
+    min,
+    max,
+    values,
+    sketches,
+  };
+}
+
 function aggregateOverviewHistoryPoints(
   points: readonly WorkbenchOverviewHistoryPoint[],
   step: number,
   aggregate: WorkbenchOverviewHistoryAggregate,
+  quantiles: WorkbenchOverviewHistoryQuantileMode,
 ): WorkbenchOverviewHistoryPoint[] {
   const aggregated: WorkbenchOverviewHistoryPoint[] = [];
   let bucketKey: number | null = null;
@@ -691,29 +747,9 @@ function aggregateOverviewHistoryPoints(
   for (const point of points) {
     const key = Math.floor(point.at / step);
     if (bucket === null || key !== bucketKey) {
-      if (bucket !== null) aggregated.push(finishBucket(bucket, aggregate));
+      if (bucket !== null) aggregated.push(finishBucket(bucket, aggregate, quantiles));
       bucketKey = key;
-      const sum = {} as Record<OverviewHistoryGauge, number>;
-      const min = {} as Record<OverviewHistoryGauge, number>;
-      const max = {} as Record<OverviewHistoryGauge, number>;
-      const values = {} as Record<OverviewHistoryGauge, number[]>;
-      for (const gauge of OVERVIEW_HISTORY_GAUGES) {
-        sum[gauge] = point[gauge];
-        min[gauge] = point[gauge];
-        max[gauge] = point[gauge];
-        values[gauge] = [point[gauge]];
-      }
-      bucket = {
-        last: point,
-        samples: 1,
-        deltaRequests: point.deltas.requests,
-        deltaQueries: point.deltas.queries,
-        deltaRows: point.deltas.rows,
-        sum,
-        min,
-        max,
-        values,
-      };
+      bucket = createHistoryBucket(point, quantiles);
       continue;
     }
     bucket.last = point;
@@ -725,10 +761,11 @@ function aggregateOverviewHistoryPoints(
       bucket.sum[gauge] += point[gauge];
       bucket.min[gauge] = Math.min(bucket.min[gauge], point[gauge]);
       bucket.max[gauge] = Math.max(bucket.max[gauge], point[gauge]);
-      bucket.values[gauge].push(point[gauge]);
+      if (bucket.sketches !== null) bucket.sketches[gauge].add(point[gauge]);
+      else bucket.values[gauge].push(point[gauge]);
     }
   }
-  if (bucket !== null) aggregated.push(finishBucket(bucket, aggregate));
+  if (bucket !== null) aggregated.push(finishBucket(bucket, aggregate, quantiles));
   return aggregated;
 }
 
@@ -769,6 +806,12 @@ export function summarizeWorkbenchOverviewHistory(
       `aggregate must be one of ${WORKBENCH_OVERVIEW_HISTORY_AGGREGATES.join(', ')}`,
     );
   }
+  const quantiles = input.quantiles ?? 'exact';
+  if (!(WORKBENCH_OVERVIEW_HISTORY_QUANTILE_MODES as readonly string[]).includes(quantiles)) {
+    throw new RangeError(
+      `quantiles must be one of ${WORKBENCH_OVERVIEW_HISTORY_QUANTILE_MODES.join(', ')}`,
+    );
+  }
   const filtered = input.samples.filter(
     (sample) =>
       (since === null || sample.at >= since) && (until === null || sample.at <= until),
@@ -801,14 +844,14 @@ export function summarizeWorkbenchOverviewHistory(
     previous = point;
   }
   const output =
-    step === null ? points : aggregateOverviewHistoryPoints(points, step, aggregate);
+    step === null ? points : aggregateOverviewHistoryPoints(points, step, aggregate, quantiles);
   return Object.freeze({
     total: input.total,
     dropped: input.dropped,
     matched: filtered.length,
     truncated: selected.length < input.total,
     nextBefore,
-    query: Object.freeze({ limit, since, until, step, aggregate, before }),
+    query: Object.freeze({ limit, since, until, step, aggregate, quantiles, before }),
     points: Object.freeze(withOverviewHistoryRates(output)),
   });
 }
@@ -917,6 +960,16 @@ export function parseWorkbenchOverviewHistory(value: unknown): WorkbenchOverview
       return null;
     }
     const aggregate = rawAggregate as WorkbenchOverviewHistoryAggregate;
+    const rawQuantiles = query['quantiles'];
+    if (
+      rawQuantiles !== undefined &&
+      (typeof rawQuantiles !== 'string' ||
+        !(WORKBENCH_OVERVIEW_HISTORY_QUANTILE_MODES as readonly string[]).includes(rawQuantiles))
+    ) {
+      return null;
+    }
+    const quantiles: WorkbenchOverviewHistoryQuantileMode =
+      rawQuantiles === undefined ? 'exact' : (rawQuantiles as WorkbenchOverviewHistoryQuantileMode);
     const rawPoints = root['points'];
     if (!Array.isArray(rawPoints) || rawPoints.length > limit || rawPoints.length > matched) {
       return null;
@@ -966,7 +1019,7 @@ export function parseWorkbenchOverviewHistory(value: unknown): WorkbenchOverview
       matched,
       truncated,
       nextBefore,
-      query: Object.freeze({ limit, since, until, step, aggregate, before }),
+      query: Object.freeze({ limit, since, until, step, aggregate, quantiles, before }),
       points: Object.freeze(points),
     });
   } catch {
@@ -1068,6 +1121,12 @@ export function summarizeWorkbenchClusterHistory(
       `aggregate must be one of ${WORKBENCH_OVERVIEW_HISTORY_AGGREGATES.join(', ')}`,
     );
   }
+  const quantiles = query.quantiles ?? 'exact';
+  if (!(WORKBENCH_OVERVIEW_HISTORY_QUANTILE_MODES as readonly string[]).includes(quantiles)) {
+    throw new RangeError(
+      `quantiles must be one of ${WORKBENCH_OVERVIEW_HISTORY_QUANTILE_MODES.join(', ')}`,
+    );
+  }
   const inBounds = (at: number): boolean =>
     (since === null || at >= since) && (until === null || at <= until);
   const contributors: WorkbenchOverviewHistory[] = [input.local];
@@ -1075,7 +1134,9 @@ export function summarizeWorkbenchClusterHistory(
   let reachable = 1;
   let failed = 0;
   let dropped = input.local.dropped;
-  let sourceTruncated = input.local.truncated;
+  let sourceTruncated =
+    input.local.nextBefore !== null ||
+    (input.local.query.before === null && input.local.truncated);
   nodes.push(
     Object.freeze({
       peerId: input.nodeId ?? 'local',
@@ -1093,7 +1154,10 @@ export function summarizeWorkbenchClusterHistory(
     if (history !== null) {
       reachable += 1;
       dropped += history.dropped;
-      sourceTruncated = sourceTruncated || history.truncated;
+      sourceTruncated =
+        sourceTruncated ||
+        history.nextBefore !== null ||
+        (history.query.before === null && history.truncated);
       contributors.push(history);
     } else {
       failed += 1;
@@ -1177,7 +1241,8 @@ export function summarizeWorkbenchClusterHistory(
     points.push(point);
     previous = point;
   }
-  const output = step === null ? points : aggregateOverviewHistoryPoints(points, step, aggregate);
+  const output =
+    step === null ? points : aggregateOverviewHistoryPoints(points, step, aggregate, quantiles);
   const rated = withOverviewHistoryRates(output);
   return Object.freeze({
     scope: 'cluster',
@@ -1193,7 +1258,7 @@ export function summarizeWorkbenchClusterHistory(
       truncated: limited.length < matched || sourceTruncated,
       nextBefore,
     }),
-    query: Object.freeze({ limit, since, until, step, aggregate, before }),
+    query: Object.freeze({ limit, since, until, step, aggregate, quantiles, before }),
     points: Object.freeze(rated),
   });
 }

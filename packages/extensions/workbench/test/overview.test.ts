@@ -254,6 +254,7 @@ test('Workbench cluster overview history route validates query bounds and awaits
     until: 3000,
     step: 1000,
     aggregate: 'p95',
+    quantiles: 'exact',
     before: null,
   });
   const results = (replied.reply as { results: WorkbenchClusterHistory }).results;
@@ -473,7 +474,7 @@ test('summarizeWorkbenchOverviewHistory filters, bounds and clamps deltas across
   assert.equal(full.dropped, 0);
   assert.equal(full.matched, 4);
   assert.equal(full.truncated, false);
-  assert.deepEqual(full.query, { limit: 60, since: null, until: null, step: null, aggregate: 'last', before: null });
+  assert.deepEqual(full.query, { limit: 60, since: null, until: null, step: null, aggregate: 'last', quantiles: 'exact', before: null });
   assert.deepEqual(
     full.points.map((point) => ({
       at: point.at,
@@ -508,7 +509,7 @@ test('summarizeWorkbenchOverviewHistory filters, bounds and clamps deltas across
   assert.equal(bounded.dropped, 5);
   assert.equal(bounded.matched, 2);
   assert.equal(bounded.truncated, true);
-  assert.deepEqual(bounded.query, { limit: 1, since: 2000, until: 3000, step: null, aggregate: 'last', before: null });
+  assert.deepEqual(bounded.query, { limit: 1, since: 2000, until: 3000, step: null, aggregate: 'last', quantiles: 'exact', before: null });
   assert.deepEqual(bounded.points.map((point) => point.at), [3000]);
   assert.deepEqual(bounded.points[0]?.deltas, { requests: 0, queries: 0, rows: 0 });
 
@@ -541,7 +542,7 @@ test('summarizeWorkbenchOverviewHistory aggregates points into fixed buckets whe
   assert.equal(Object.isFrozen(aggregated), true);
   assert.equal(Object.isFrozen(aggregated.points), true);
   assert.equal(Object.isFrozen(aggregated.query), true);
-  assert.deepEqual(aggregated.query, { limit: 60, since: null, until: null, step: 1000, aggregate: 'last', before: null });
+  assert.deepEqual(aggregated.query, { limit: 60, since: null, until: null, step: 1000, aggregate: 'last', quantiles: 'exact', before: null });
   assert.equal(aggregated.matched, 5);
   assert.equal(aggregated.truncated, false);
   assert.deepEqual(
@@ -622,7 +623,7 @@ test('summarizeWorkbenchOverviewHistory aggregates bucket gauges with avg, min a
   ];
   const base = { samples, total: 4, dropped: 0, step: 1000 } as const;
   const avg = summarizeWorkbenchOverviewHistory({ ...base, aggregate: 'avg' });
-  assert.deepEqual(avg.query, { limit: 60, since: null, until: null, step: 1000, aggregate: 'avg', before: null });
+  assert.deepEqual(avg.query, { limit: 60, since: null, until: null, step: 1000, aggregate: 'avg', quantiles: 'exact', before: null });
   assert.deepEqual(
     avg.points.map((point) => [point.at, point.samples, point.requests, point.queries, point.rows, point.errors, point.pendingApprovals]),
     [
@@ -773,7 +774,7 @@ test('Workbench overview history route validates bounds and delegates to the his
     '/workbench/overview/history',
   );
   assert.equal(defaulted.reply.status, 200);
-  assert.deepEqual(queries[0], { limit: 60, since: null, until: null, step: null, aggregate: 'last', before: null });
+  assert.deepEqual(queries[0], { limit: 60, since: null, until: null, step: null, aggregate: 'last', quantiles: 'exact', before: null });
   assert.equal((defaulted.reply as { results: WorkbenchOverviewHistory }).results.points.length, 3);
 
   const bounded = await routeReply(
@@ -781,7 +782,7 @@ test('Workbench overview history route validates bounds and delegates to the his
     '/workbench/overview/history',
     '/workbench/overview/history?limit=1&since=1000&until=3000',
   );
-  assert.deepEqual(queries[1], { limit: 1, since: 1000, until: 3000, step: null, aggregate: 'last', before: null });
+  assert.deepEqual(queries[1], { limit: 1, since: 1000, until: 3000, step: null, aggregate: 'last', quantiles: 'exact', before: null });
   assert.deepEqual(
     (bounded.reply as { results: WorkbenchOverviewHistory }).results.points.map((point) => point.at),
     [3000],
@@ -792,7 +793,7 @@ test('Workbench overview history route validates bounds and delegates to the his
     '/workbench/overview/history',
     '/workbench/overview/history?step=1000',
   );
-  assert.deepEqual(queries[2], { limit: 60, since: null, until: null, step: 1000, aggregate: 'last', before: null });
+  assert.deepEqual(queries[2], { limit: 60, since: null, until: null, step: 1000, aggregate: 'last', quantiles: 'exact', before: null });
   assert.equal((stepped.reply as { results: WorkbenchOverviewHistory }).results.query.step, 1000);
   assert.equal((stepped.reply as { results: WorkbenchOverviewHistory }).results.points.length, 3);
 
@@ -801,7 +802,7 @@ test('Workbench overview history route validates bounds and delegates to the his
     '/workbench/overview/history',
     '/workbench/overview/history?since=2000&until=2000',
   );
-  assert.deepEqual(queries[3], { limit: 60, since: 2000, until: 2000, step: null, aggregate: 'last', before: null });
+  assert.deepEqual(queries[3], { limit: 60, since: 2000, until: 2000, step: null, aggregate: 'last', quantiles: 'exact', before: null });
   assert.equal(
     (equalBounds.reply as { results: WorkbenchOverviewHistory }).results.points.length,
     1,
@@ -812,7 +813,7 @@ test('Workbench overview history route validates bounds and delegates to the his
     '/workbench/overview/history',
     '/workbench/overview/history?step=1000&aggregate=avg',
   );
-  assert.deepEqual(queries[4], { limit: 60, since: null, until: null, step: 1000, aggregate: 'avg', before: null });
+  assert.deepEqual(queries[4], { limit: 60, since: null, until: null, step: 1000, aggregate: 'avg', quantiles: 'exact', before: null });
   assert.equal(
     (averaged.reply as { results: WorkbenchOverviewHistory }).results.query.aggregate,
     'avg',
@@ -823,7 +824,7 @@ test('Workbench overview history route validates bounds and delegates to the his
     '/workbench/overview/history',
     '/workbench/overview/history?step=1000&aggregate=p99',
   );
-  assert.deepEqual(queries[5], { limit: 60, since: null, until: null, step: 1000, aggregate: 'p99', before: null });
+  assert.deepEqual(queries[5], { limit: 60, since: null, until: null, step: 1000, aggregate: 'p99', quantiles: 'exact', before: null });
   assert.equal(
     (percentile.reply as { results: WorkbenchOverviewHistory }).results.query.aggregate,
     'p99',
@@ -977,6 +978,7 @@ test('Workbench overview history route forwards the before cursor and rejects ma
     until: null,
     step: null,
     aggregate: 'last',
+    quantiles: 'exact',
     before: 3000,
   });
   const results = (paged.reply as { results: WorkbenchOverviewHistory }).results;
@@ -991,6 +993,125 @@ test('Workbench overview history route forwards the before cursor and rejects ma
   ]) {
     await assert.rejects(
       () => routeReply({ overviewHistory: history }, '/workbench/overview/history', url),
+      (error: unknown) => (error as { code?: string }).code === 'E_VIEW_BAD_INPUT',
+    );
+  }
+});
+
+test('summarizeWorkbenchOverviewHistory bounds bucket percentiles with a DDSketch', () => {
+  const samples = [
+    sample(1100, 10, 2, 1, 0, 0),
+    sample(1200, 20, 4, 3, 1, 1),
+    sample(1300, 30, 9, 5, 2, 2),
+    sample(1400, 40, 1, 7, 0, 3),
+    sample(2100, 50, 5, 2, 1, 0),
+  ];
+  const base = { samples, total: samples.length, dropped: 0, step: 1000, aggregate: 'p95' } as const;
+  const exact = summarizeWorkbenchOverviewHistory(base);
+  const sketch = summarizeWorkbenchOverviewHistory({ ...base, quantiles: 'sketch' });
+  assert.equal(sketch.query.quantiles, 'sketch');
+  assert.equal(exact.points.length, sketch.points.length);
+  for (let index = 0; index < exact.points.length; index += 1) {
+    const expected = exact.points[index]!;
+    const actual = sketch.points[index]!;
+    assert.equal(actual.at, expected.at);
+    assert.equal(actual.samples, expected.samples);
+    for (const gauge of [
+      'requests',
+      'queries',
+      'rows',
+      'errors',
+      'pendingApprovals',
+    ] as const) {
+      const estimate = actual[gauge];
+      const reference = expected[gauge];
+      if (reference === 0) {
+        assert.equal(estimate, 0);
+      } else {
+        assert.ok(
+          Math.abs(estimate - reference) / reference <= 0.01 + 1e-12,
+          `${gauge} bucket ${index}: estimate ${estimate} reference ${reference}`,
+        );
+      }
+      assert.ok(estimate > 0 || reference === 0);
+    }
+  }
+});
+
+test('summarizeWorkbenchOverviewHistory rejects unknown quantile strategies', () => {
+  const samples = [sample(1000, 1, 0, 0)];
+  assert.equal(
+    summarizeWorkbenchOverviewHistory({ samples, total: 1, dropped: 0, quantiles: null as never })
+      .query.quantiles,
+    'exact',
+  );
+  for (const quantiles of ['median', 't-digest', 7]) {
+    assert.throws(
+      () =>
+        summarizeWorkbenchOverviewHistory({
+          samples,
+          total: 1,
+          dropped: 0,
+          quantiles: quantiles as never,
+        }),
+      (error: unknown) => error instanceof RangeError,
+    );
+    assert.throws(
+      () =>
+        summarizeWorkbenchClusterHistory({
+          nodeId: 'node-a',
+          local: summarizeWorkbenchOverviewHistory({ samples, total: 1, dropped: 0 }),
+          peers: [],
+          query: { quantiles: quantiles as never },
+        }),
+      (error: unknown) => error instanceof RangeError,
+    );
+  }
+});
+
+test('Workbench overview history route forwards the quantile strategy and rejects unknown strategies', async () => {
+  const samples = [
+    sample(1100, 10, 2, 1, 0, 0),
+    sample(1200, 30, 6, 4, 1, 1),
+    sample(2100, 50, 5, 2, 1, 0),
+  ];
+  const queries: WorkbenchOverviewHistoryQuery[] = [];
+  const history = (query: WorkbenchOverviewHistoryQuery): WorkbenchOverviewHistory => {
+    queries.push(query);
+    return summarizeWorkbenchOverviewHistory({
+      samples,
+      total: samples.length,
+      dropped: 0,
+      ...query,
+    });
+  };
+  const replied = await routeReply(
+    { overviewHistory: history },
+    '/workbench/overview/history',
+    '/workbench/overview/history?step=1000&aggregate=p95&quantiles=sketch',
+  );
+  assert.equal(replied.reply.status, 200);
+  assert.deepEqual(queries[0], {
+    limit: 60,
+    since: null,
+    until: null,
+    step: 1000,
+    aggregate: 'p95',
+    quantiles: 'sketch',
+    before: null,
+  });
+  assert.equal(
+    (replied.reply as { results: WorkbenchOverviewHistory }).results.query.quantiles,
+    'sketch',
+  );
+  for (const quantiles of ['median', 'exact-ish', '']) {
+    await assert.rejects(
+      () =>
+        routeReply(
+          { overviewHistory: history },
+          '/workbench/overview/history',
+          `/workbench/overview/history?quantiles=${encodeURIComponent(quantiles)}`,
+        ),
       (error: unknown) => (error as { code?: string }).code === 'E_VIEW_BAD_INPUT',
     );
   }

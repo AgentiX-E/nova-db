@@ -36,11 +36,20 @@ function requestError(error: unknown): string {
   return `request failed: ${message}`;
 }
 
+function peerHistoryUrl(baseUrl: string, query: WorkbenchOverviewHistoryQuery | undefined): string {
+  const params = new URLSearchParams({ limit: String(MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT) });
+  if (query?.since !== undefined && query.since !== null) params.set('since', String(query.since));
+  if (query?.until !== undefined && query.until !== null) params.set('until', String(query.until));
+  if (query?.before !== undefined && query.before !== null) params.set('before', String(query.before));
+  return `${baseUrl}/workbench/overview/history?${params.toString()}`;
+}
+
 async function readPeerHistory(
   peer: WorkbenchClusterPeer,
   timeoutMs: number,
   fetchImpl: typeof fetch,
   now: () => number,
+  query: WorkbenchOverviewHistoryQuery | undefined,
 ): Promise<WorkbenchClusterPeerHistory> {
   const startedAt = now();
   let ok = false;
@@ -48,7 +57,7 @@ async function readPeerHistory(
   let error: string | null = null;
   try {
     const response = await fetchImpl(
-      `${peer.baseUrl}/workbench/overview/history?limit=${MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT}`,
+      peerHistoryUrl(peer.baseUrl, query),
       {
         method: 'GET',
         headers: { accept: 'application/json', ...(peer.headers ?? {}) },
@@ -87,7 +96,9 @@ export async function collectWorkbenchClusterHistory(
   const fetchImpl = options.fetch ?? fetch;
   const now = options.now ?? Date.now;
   const peers = await Promise.all(
-    options.peers.map((peer) => readPeerHistory(peer, options.timeoutMs, fetchImpl, now)),
+    options.peers.map((peer) =>
+      readPeerHistory(peer, options.timeoutMs, fetchImpl, now, options.query),
+    ),
   );
   return summarizeWorkbenchClusterHistory({
     nodeId: options.nodeId,

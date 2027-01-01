@@ -69,7 +69,7 @@ test('summarizeWorkbenchClusterHistory mirrors the local projection for a single
     nodeId: 'node-a',
     local,
     peers: [],
-    query: { limit: 60, since: null, until: null, step: null, aggregate: 'last', before: null },
+    query: { limit: 60, since: null, until: null, step: null, aggregate: 'last', quantiles: 'exact', before: null },
   });
   assert.equal(cluster.scope, 'cluster');
   assert.equal(cluster.nodeId, 'node-a');
@@ -101,6 +101,7 @@ test('summarizeWorkbenchClusterHistory mirrors the local projection for a single
     until: null,
     step: null,
     aggregate: 'last',
+    quantiles: 'exact',
     before: null,
   });
   assert.deepEqual(cluster.points, local.points);
@@ -123,6 +124,7 @@ test('summarizeWorkbenchClusterHistory mirrors the local projection for a single
     until: null,
     step: null,
     aggregate: 'last',
+    quantiles: 'exact',
     before: null,
   });
 });
@@ -244,6 +246,7 @@ test('summarizeWorkbenchClusterHistory merges peer timelines, collapses duplicat
     until: null,
     step: 1000,
     aggregate: 'avg',
+    quantiles: 'exact',
     before: null,
   });
   assert.deepEqual(
@@ -556,4 +559,107 @@ test('summarizeWorkbenchClusterHistory pages merged points with before and repor
     () => summarizeWorkbenchClusterHistory({ nodeId: null, local, peers: [], query: { before: -1 } }),
     (error: unknown) => error instanceof RangeError,
   );
+});
+
+test('summarizeWorkbenchClusterHistory evaluates bucket percentiles through a DDSketch', () => {
+  const local = historyOf([
+    sample(1100, 10, 2, 1),
+    sample(1200, 30, 6, 4),
+    sample(2100, 50, 5, 2),
+  ]);
+  const peer = historyOf([
+    sample(1300, 20, 4, 3),
+    sample(1400, 40, 8, 6),
+    sample(2200, 60, 7, 1),
+  ]);
+  const base = {
+    nodeId: 'node-a',
+    local,
+    peers: [okPeer('node-b', peer)],
+    query: { step: 1000, aggregate: 'p95' as const },
+  };
+  const exact = summarizeWorkbenchClusterHistory(base);
+  const sketch = summarizeWorkbenchClusterHistory({
+    ...base,
+    query: { ...base.query, quantiles: 'sketch' },
+  });
+  assert.equal(sketch.query.quantiles, 'sketch');
+  assert.equal(sketch.points.length, exact.points.length);
+  for (let index = 0; index < exact.points.length; index += 1) {
+    const expected = exact.points[index]!;
+    const actual = sketch.points[index]!;
+    assert.equal(actual.at, expected.at);
+    for (const gauge of ['requests', 'queries', 'rows', 'errors', 'pendingApprovals'] as const) {
+      const reference = expected[gauge];
+      const estimate = actual[gauge];
+      if (reference === 0) assert.equal(estimate, 0);
+      else {
+        assert.ok(
+          Math.abs(estimate - reference) / reference <= 0.01 + 1e-12,
+          `${gauge} bucket ${index}: estimate ${estimate} reference ${reference}`,
+        );
+      }
+    }
+  }
+});
+
+test('parseWorkbenchOverviewHistory defaults quantiles to exact and rejects unknown strategies', () => {
+  const paged = historyOf(
+    [sample(1000, 1, 1, 1), sample(2000, 2, 2, 2), sample(3000, 3, 3, 3)],
+    3,
+    0,
+    { limit: 1 },
+  );
+  const legacy = structuredClone(paged) as unknown as Record<string, unknown>;
+  delete (legacy['query'] as Record<string, unknown>)['quantiles'];
+  const parsedLegacy = parseWorkbenchOverviewHistory(legacy);
+  assert.equal(parsedLegacy?.query.quantiles, 'exact');
+  assert.equal(parseWorkbenchOverviewHistory(paged)?.query.quantiles, 'exact');
+
+  const sketched = historyOf(
+    [sample(1100, 10, 2, 1), sample(1200, 30, 6, 4)],
+    2,
+    0,
+    { step: 1000, aggregate: 'p95', quantiles: 'sketch' },
+  );
+  assert.equal(parseWorkbenchOverviewHistory(sketched)?.query.quantiles, 'sketch');
+
+  for (const quantiles of ['median', 7, null]) {
+    const malformed = structuredClone(sketched) as unknown as Record<string, unknown>;
+    (malformed['query'] as Record<string, unknown>)['quantiles'] = quantiles;
+    assert.equal(parseWorkbenchOverviewHistory(malformed), null);
+  }
+});
+
+test('summarizeWorkbenchClusterHistory does not report truncation for a bounded before query', () => {
+  const samples = [
+    sample(1000, 1, 1, 1),
+    sample(2000, 2, 2, 2),
+    sample(3000, 3, 3, 3),
+    sample(4000, 4, 4, 4),
+  ];
+  const local = historyOf(samples, 4, 0, { before: 3000, limit: 10 });
+  assert.equal(local.truncated, true);
+  assert.equal(local.nextBefore, null);
+  const cluster = summarizeWorkbenchClusterHistory({
+    nodeId: 'node-a',
+    local,
+    peers: [],
+    query: { before: 3000, limit: 10 },
+  });
+  assert.equal(cluster.summary.matched, 2);
+  assert.equal(cluster.summary.truncated, false);
+  assert.equal(cluster.summary.nextBefore, null);
+
+  const legacyPeer = {
+    ...historyOf([sample(1000, 1, 1, 1)], 3, 2),
+    truncated: true,
+    nextBefore: null,
+  } as WorkbenchOverviewHistory;
+  const legacy = summarizeWorkbenchClusterHistory({
+    nodeId: 'node-a',
+    local: historyOf([sample(1000, 1, 1, 1)], 1, 0),
+    peers: [okPeer('node-b', legacyPeer)],
+  });
+  assert.equal(legacy.summary.truncated, true);
 });

@@ -4278,6 +4278,17 @@ let historyWindow = null;
 let historyForceRaw = false;
 let historyDrilldown = false;
 
+function historyNextBefore(history) {
+  if (history === null || typeof history !== 'object') return null;
+  const source =
+    history.scope === 'cluster'
+      ? history.summary !== null && typeof history.summary === 'object'
+        ? history.summary.nextBefore
+        : undefined
+      : history.nextBefore;
+  return typeof source === 'number' && Number.isFinite(source) ? source : null;
+}
+
 function renderClusterHistoryNodes(nodes) {
   if (!Array.isArray(nodes) || nodes.length === 0) {
     overviewHistoryClusterPanelEl.hidden = true;
@@ -4317,9 +4328,9 @@ function renderHistory(history) {
     return;
   }
   const points = Array.isArray(history.points) ? history.points : [];
-  const nextBefore = typeof history.nextBefore === 'number' ? history.nextBefore : null;
+  const nextBefore = historyNextBefore(history);
   overviewHistoryOlderEl.dataset.nextBefore = nextBefore === null ? '' : String(nextBefore);
-  overviewHistoryOlderEl.disabled = nextBefore === null || history.scope === 'cluster';
+  overviewHistoryOlderEl.disabled = nextBefore === null;
   const rangeMs = historyRangeMs(overviewHistoryRangeEl.value);
   const anchor = points.length === 0 ? null : points[points.length - 1].at;
   const visible =
@@ -4413,9 +4424,9 @@ async function loadOverviewHistory() {
 
 async function loadOlderHistory() {
   if (historyCache === null || typeof historyCache !== 'object') return;
-  const nextBefore =
-    typeof historyCache.nextBefore === 'number' ? historyCache.nextBefore : null;
-  if (nextBefore === null || overviewHistoryScopeEl.value !== 'local') return;
+  const nextBefore = historyNextBefore(historyCache);
+  if (nextBefore === null) return;
+  const cluster = historyCache.scope === 'cluster';
   const requestId = ++historyRequestSeq;
   overviewHistoryOlderEl.disabled = true;
   overviewHistoryErrorEl.hidden = true;
@@ -4437,7 +4448,10 @@ async function loadOlderHistory() {
     }
     if (typeof query.since === 'number') params.set('since', String(query.since));
     if (typeof query.until === 'number') params.set('until', String(query.until));
-    const response = await fetch(`/workbench/overview/history?${params.toString()}`, {
+    const endpoint = cluster
+      ? '/workbench/overview/history/cluster'
+      : '/workbench/overview/history';
+    const response = await fetch(`${endpoint}?${params.toString()}`, {
       headers: { accept: 'application/json' },
     });
     const body = await readResponseBody(response);
@@ -4449,14 +4463,40 @@ async function loadOlderHistory() {
     }
     const olderPoints = Array.isArray(older.points) ? older.points : [];
     const currentPoints = Array.isArray(historyCache.points) ? historyCache.points : [];
-    historyCache = {
-      ...historyCache,
-      points: [...olderPoints, ...currentPoints],
-      nextBefore: typeof older.nextBefore === 'number' ? older.nextBefore : null,
-      dropped: typeof older.dropped === 'number' ? older.dropped : historyCache.dropped,
-      total: typeof older.total === 'number' ? older.total : historyCache.total,
-      matched: typeof older.matched === 'number' ? older.matched : historyCache.matched,
-    };
+    const olderNextBefore = historyNextBefore(older);
+    if (cluster) {
+      const olderSummary =
+        older.summary !== null && typeof older.summary === 'object' ? older.summary : {};
+      const currentSummary =
+        historyCache.summary !== null && typeof historyCache.summary === 'object'
+          ? historyCache.summary
+          : {};
+      historyCache = {
+        ...historyCache,
+        points: [...olderPoints, ...currentPoints],
+        summary: {
+          ...currentSummary,
+          ...olderSummary,
+          matched: Math.max(
+            typeof currentSummary.matched === 'number' ? currentSummary.matched : 0,
+            typeof olderSummary.matched === 'number' ? olderSummary.matched : 0,
+          ),
+          nextBefore: olderNextBefore,
+          truncated: olderSummary.truncated ?? currentSummary.truncated ?? false,
+        },
+        nodes: Array.isArray(older.nodes) && older.nodes.length > 0 ? older.nodes : historyCache.nodes,
+        query: older.query ?? historyCache.query,
+      };
+    } else {
+      historyCache = {
+        ...historyCache,
+        points: [...olderPoints, ...currentPoints],
+        nextBefore: olderNextBefore,
+        dropped: typeof older.dropped === 'number' ? older.dropped : historyCache.dropped,
+        total: typeof older.total === 'number' ? older.total : historyCache.total,
+        matched: typeof older.matched === 'number' ? older.matched : historyCache.matched,
+      };
+    }
     historyWindow = null;
     historyDrilldown = false;
     overviewHistoryResetZoomEl.disabled = true;
