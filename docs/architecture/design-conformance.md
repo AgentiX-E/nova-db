@@ -17752,6 +17752,72 @@ document faces over committed ontology records, with an `ontology` startup block
   remain pending, and npm publication stays paused by request. No new npm dependency, linking,
   API key or evaluation logic was introduced.
 
+## D-N14w corrections (download approval notification Slack and PagerDuty payload formats)
+
+- **Model.** `packages/extensions/workbench/src/download-approval-notifications.ts` adds
+  `WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMATS` (`generic`, `slack`, `pagerduty`),
+  `DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_FORMAT` (`generic`),
+  `isWorkbenchDownloadApprovalNotificationFormat`,
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_CHANNEL_LENGTH` (80),
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_USERNAME_LENGTH` (80),
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SLACK_ICON_EMOJI_LENGTH` (64),
+  `MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_PAGERDUTY_ROUTING_KEY_LENGTH` (16),
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_PAGERDUTY_ROUTING_KEY_LENGTH` (64),
+  `WorkbenchDownloadApprovalNotificationSlackSettings`,
+  `WorkbenchDownloadApprovalNotificationPagerDutySettings`,
+  `buildWorkbenchDownloadApprovalNotificationSlackPayload`,
+  `buildWorkbenchDownloadApprovalNotificationPagerDutyPayload`,
+  `renderWorkbenchDownloadApprovalNotificationBody` and
+  `attachWorkbenchDownloadApprovalNotificationPagerDutyRoutingKey`.
+- **Payloads.** A Slack payload carries the plain-text fallback `text`, a Block Kit `blocks`
+  array (header naming the event, one section of eight approval fields with Slack mrkdwn
+  escaping, an optional reason section and a context line) and only the configured channel,
+  username and `icon_emoji` overrides. A PagerDuty envelope carries `event_action` and `dedup_key`
+  `novadb-download-approval:<approvalId>`; `requested` (event_action `trigger`) adds a `warning`
+  payload with summary, `source` `novadb-workbench`, ISO timestamp and the full notification as
+  `custom_details`, while later events (event_action `resolve`) carry no payload. The stored
+  PagerDuty body never contains the routing key; the outbox injects it when sending and signs the
+  injected bytes.
+- **Configuration.** `workbenchDownloadApproval.notify` accepts `format`, `slack` and
+  `pagerduty` at the top level and per target. A target without an explicit `format` inherits the
+  top-level format and its Slack or PagerDuty settings; a target declaring its own `format` uses
+  only its own settings (or `null` to disable inheritance). Configuring `slack` outside the
+  `slack` format or `pagerduty` outside the `pagerduty` format is rejected with a `ConfigError`
+  at the offending field, and a `pagerduty`-effective target requires a 16..64 alphanumeric
+  routing key. The top-level `pagerduty` routing key is only required for the single implicit
+  target; named targets validate their own resolved shape.
+- **Outbox.** `enqueue` renders each target's stored body in that target's configured format, so
+  a Slack target stores its Block Kit body and a PagerDuty target stores an envelope without a
+  routing key. `#deliver` injects the PagerDuty routing key into the sent envelope when the
+  target declares one and computes outbound HMAC signatures over the injected bytes; the
+  persisted outbox document and listing API therefore never contain a routing key. Delivery
+  headers, retries, receipts, replay, cancellation, purge, target updates, schema 4 and the
+  Workbench UI are unchanged.
+- **Verification.** Model tests cover the format guard, every Slack headline, all eight fields,
+  escaping, present and absent overrides, absent reason, both PagerDuty actions, dispatch by
+  format and routing-key injection including a stale same-named key. Configuration tests cover
+  every malformed `format`, `slack` and `pagerduty` field, required routing keys, unsupported
+  combinations, single and named target resolution, inheritance and `null` disabling. Outbox
+  tests deliver Slack and PagerDuty payloads over real local HTTP, verify the HMAC signature over
+  the injected PagerDuty envelope (and that it does not match the stored body), and assert the
+  persisted document never contains the routing key. The real HTTP flow requests and approves a
+  download through a live node with Slack and PagerDuty targets, asserts the received Block Kit
+  and Events API v2 payloads, verifies the signature over the injected envelope and asserts
+  stored entries carry formatted bodies without the routing key. `npm run verify` stays green.
+- **Honest remaining.** Native Slack and PagerDuty payloads are now delivered per target while
+  the generic envelope remains the default. SMTP email transport, cross-node outbox, receipt and
+  approval-store replication, push updates, a standalone delivery-detail endpoint with read
+  auditing and an outbound audit sink remain pending; alert receivers still lack bearer token and
+  SMTP password rotation, cross-node receiver and silence synchronization, alert history
+  aggregation and scheduler leader election, per-attempt delivery audit events, HTML emails,
+  acknowledgement timeout escalation and multi-sink fan-out with receiver ACKs; cluster history
+  remains read-only and exports carry raw samples without sketch summaries; sketch summaries are
+  not persisted; saved views remain node-local without cross-node synchronization, tenant
+  isolation, export or read auditing; extension-level external call approvals, the fixed
+  DeepSeek competitor comparison, E statistical enhancements and the final release-gate rerun
+  remain pending, and npm publication stays paused by request. No new npm dependency, linking,
+  API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
