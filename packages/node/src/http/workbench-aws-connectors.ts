@@ -1,0 +1,84 @@
+/**
+ * Projects the node's AWS connector registry and push-approval ledger into the
+ * neutral Workbench observation shape.
+ *
+ * The Workbench extension package never imports the AWS extension package, so
+ * this composition-root module is the only place that sees both. The projection
+ * is read-only and bounded; approvals carry their public projection only, so
+ * stored write payloads stay inside the ledger.
+ */
+import type {
+  WorkbenchAwsConnectorObservation,
+  WorkbenchAwsConnectorPlaneObservation,
+  WorkbenchAwsPushApprovalObservation,
+} from '@agentix-e/novadb-extension-workbench';
+import type {
+  AwsConnectorListEntry,
+  AwsConnectorRegistry,
+  AwsPushApprovalLedger,
+  AwsPushApprovalView,
+} from '@agentix-e/novadb-extension-aws';
+
+/**
+ * Most push approvals projected per Workbench read. Matches the bounded ledger
+ * capacity, so the Workbench sees every approval the ledger retains.
+ */
+export const WORKBENCH_AWS_APPROVAL_PROJECTION_LIMIT = 128;
+
+/** The node AWS surfaces an observation reads from. */
+export interface AwsConnectorPlaneInputs {
+  readonly registry: AwsConnectorRegistry | null;
+  readonly approvals: AwsPushApprovalLedger | null;
+}
+
+function projectConnector(entry: AwsConnectorListEntry): WorkbenchAwsConnectorObservation {
+  return {
+    id: entry.id,
+    kind: entry.kind,
+    location: entry.location,
+    credentialsRef: entry.credentialsRef,
+    priority: entry.priority,
+    approval: entry.approval,
+    capabilities: [...entry.capabilities],
+  };
+}
+
+function projectApproval(view: AwsPushApprovalView): WorkbenchAwsPushApprovalObservation {
+  return {
+    approvalId: view.approvalId,
+    connectorId: view.connectorId,
+    connectorKind: view.connectorKind,
+    state: view.state,
+    requestedBy: view.requestedBy,
+    requestedAt: view.requestedAt,
+    reason: view.reason,
+    decisionReason: view.decisionReason,
+    itemCount: view.itemCount,
+    decidedBy: view.decidedBy,
+    decidedAt: view.decidedAt,
+    result: view.result === null ? null : { applied: view.result.applied, degraded: view.result.degraded },
+    error: view.error === null ? null : { code: view.error.code, detail: view.error.detail },
+  };
+}
+
+/**
+ * Project the configured AWS surfaces. Answers `null` when neither surface
+ * exists so the Workbench reports `available: false` instead of inventing
+ * empty live state; a connector-only or approval-only surface still reports
+ * what it has.
+ */
+export function observeAwsConnectorPlane(
+  inputs: AwsConnectorPlaneInputs,
+): WorkbenchAwsConnectorPlaneObservation | null {
+  const { registry, approvals } = inputs;
+  if (registry === null && approvals === null) return null;
+  return {
+    connectors: registry === null ? [] : registry.list().map(projectConnector),
+    approvals:
+      approvals === null
+        ? []
+        : approvals
+            .list({ limit: WORKBENCH_AWS_APPROVAL_PROJECTION_LIMIT })
+            .map(projectApproval),
+  };
+}

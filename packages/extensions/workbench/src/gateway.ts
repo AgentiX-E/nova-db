@@ -4,6 +4,14 @@ import type { TransportRequirements, WorkbenchConfig } from '@agentix-e/novadb-s
 import { NovaError } from './errors.ts';
 import { UI_ASSET_PATHS, UI_SECURITY_HEADERS, loadUiAsset } from './assets.ts';
 import {
+  filterWorkbenchAwsPushApprovals,
+  parseWorkbenchAwsConnectorListQuery,
+  parseWorkbenchAwsPushApprovalQuery,
+  summarizeWorkbenchAwsPushApprovals,
+  type WorkbenchAwsConnectorPlaneObservation,
+  type WorkbenchAwsConnectorPlaneSource,
+} from './aws-connectors.ts';
+import {
   WORKBENCH_DOWNLOAD_APPROVAL_HEADER,
   filterWorkbenchDownloadApprovals,
   isWorkbenchDownloadApprovalId,
@@ -273,6 +281,13 @@ export interface WorkbenchGatewayOptions {
    * package, so the composition root projects that state through this source.
    */
   readonly extensionObservation?: WorkbenchExtensionObservationSource;
+  /**
+   * Optional host reader for the AWS connector plane: registered connectors and
+   * their push approvals. The Workbench extension never imports the AWS
+   * extension package, so the composition root projects that state through
+   * this source. Without it both AWS routes answer `available: false`.
+   */
+  readonly awsConnectorPlane?: WorkbenchAwsConnectorPlaneSource;
   /**
    * Optional host control for the Workbench approval routes. The composition
    * root wires it to the lifecycle surface; without it the approval routes
@@ -2135,6 +2150,37 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           ...(timeWindow === undefined ? {} : { window: timeWindow }),
         };
       };
+
+      const readAwsConnectorPlane = (): WorkbenchAwsConnectorPlaneObservation | null =>
+        options.awsConnectorPlane === undefined ? null : options.awsConnectorPlane();
+
+      host.add('GET', '/workbench/aws/connectors', (_params, ctx) => {
+        parseWorkbenchAwsConnectorListQuery(ctx.url);
+        const plane = readAwsConnectorPlane();
+        return {
+          status: 200,
+          results: {
+            available: plane !== null,
+            connectors: plane === null ? [] : [...plane.connectors],
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/aws/push-approvals', (_params, ctx) => {
+        const query = parseWorkbenchAwsPushApprovalQuery(ctx.url);
+        const plane = readAwsConnectorPlane();
+        const approvals = plane === null ? [] : plane.approvals;
+        return {
+          status: 200,
+          results: {
+            available: plane !== null,
+            approvals: filterWorkbenchAwsPushApprovals(approvals, query),
+            counts: summarizeWorkbenchAwsPushApprovals(approvals, query.connectorId),
+          },
+          applied: lsn(),
+        };
+      });
 
       host.add('GET', '/workbench/extensions', (_params, ctx) => {
         checkQueryKeys(ctx.url, new Set(['limit', 'since', 'until']));

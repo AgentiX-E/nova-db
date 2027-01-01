@@ -2,6 +2,7 @@
 export * from './actions.ts';
 export * from './agui.ts';
 export * from './assets.ts';
+export * from './aws-connectors.ts';
 export * from './audit.ts';
 export * from './charts.ts';
 export * from './copy.ts';

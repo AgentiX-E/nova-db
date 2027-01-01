@@ -1,0 +1,460 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { WorkbenchConfig } from '@agentix-e/novadb-specs';
+import {
+  DEFAULT_WORKBENCH_AWS_PUSH_APPROVAL_LIMIT,
+  MAX_WORKBENCH_AWS_CONNECTOR_ID_LENGTH,
+  MAX_WORKBENCH_AWS_PUSH_APPROVAL_LIMIT,
+  NovaError,
+  WORKBENCH_AWS_CONNECTOR_APPROVAL_POLICIES,
+  WORKBENCH_AWS_PUSH_APPROVAL_STATES,
+  createWorkbenchGateway,
+  filterWorkbenchAwsPushApprovals,
+  isWorkbenchAwsPushApprovalState,
+  parseWorkbenchAwsConnectorListQuery,
+  parseWorkbenchAwsPushApprovalQuery,
+  summarizeWorkbenchAwsPushApprovals,
+  type WorkbenchAwsConnectorObservation,
+  type WorkbenchAwsConnectorPlaneObservation,
+  type WorkbenchAwsPushApprovalObservation,
+  type WorkbenchGatewayHost,
+  type WorkbenchHttpReply,
+} from '../src/index.ts';
+
+function workbenchConfig(): WorkbenchConfig {
+  return {
+    link: { maxHops: 4, channels: [] },
+    transports: { offered: [], accept: [], require: [], mode: 'strict' },
+    audit: { enabled: true },
+    persistence: { enabled: false },
+    overview: { sampleIntervalMs: 0, maxSamples: 120, persistence: false },
+    copy: { availableLocales: ['en'], defaultLocale: 'en', fallbackLocale: null, catalogs: {} },
+    supportedMajors: [1],
+    allowThirdPartyRenderers: false,
+    rendererDefaultPriority: 100,
+    actionForwarding: false,
+  };
+}
+
+function sampleConnector(
+  overrides: Partial<WorkbenchAwsConnectorObservation> = {},
+): WorkbenchAwsConnectorObservation {
+  return {
+    id: 'orders-bucket',
+    kind: 's3',
+    location: 's3://orders-bucket',
+    credentialsRef: 'aws://default',
+    priority: 100,
+    approval: 'none',
+    capabilities: ['batch-read', 'batch-write'],
+    ...overrides,
+  };
+}
+
+function sampleApproval(
+  approvalId: string,
+  state: WorkbenchAwsPushApprovalObservation['state'],
+  overrides: Partial<WorkbenchAwsPushApprovalObservation> = {},
+): WorkbenchAwsPushApprovalObservation {
+  return {
+    approvalId,
+    connectorId: 'orders-bucket',
+    connectorKind: 's3',
+    state,
+    requestedBy: 'bob@platform',
+    requestedAt: 1000,
+    reason: null,
+    decisionReason: null,
+    itemCount: 1,
+    decidedBy: null,
+    decidedAt: null,
+    result: null,
+    error: null,
+    ...overrides,
+  };
+}
+
+function samplePlane(): WorkbenchAwsConnectorPlaneObservation {
+  return {
+    connectors: [
+      sampleConnector(),
+      sampleConnector({
+        id: 'events-queue',
+        kind: 'sqs',
+        location: 'https://sqs.us-east-1.amazonaws.com/123456789012/events',
+        credentialsRef: 'aws://events',
+        priority: 250,
+        approval: 'required',
+        capabilities: ['batch-read', 'batch-write'],
+      }),
+    ],
+    approvals: [
+      sampleApproval('awspush-5', 'pending', { requestedAt: 5000, reason: 'rotate values' }),
+      sampleApproval('awspush-4', 'completed', {
+        connectorId: 'events-queue',
+        connectorKind: 'sqs',
+        requestedAt: 4000,
+        decidedBy: 'alice@platform',
+        decidedAt: 4100,
+        itemCount: 3,
+        result: { applied: 3, degraded: false },
+      }),
+      sampleApproval('awspush-3', 'failed', {
+        requestedAt: 3000,
+        decidedBy: 'alice@platform',
+        decidedAt: 3100,
+        decisionReason: 'approved for retry',
+        error: { code: 'E_AWS_CONNECTOR_FAILED', detail: 'service unavailable' },
+      }),
+      sampleApproval('awspush-2', 'rejected', {
+        connectorId: 'events-queue',
+        connectorKind: 'sqs',
+        requestedAt: 2000,
+        decidedBy: 'bob@platform',
+        decidedAt: 2100,
+        decisionReason: 'not needed',
+      }),
+      sampleApproval('awspush-1', 'approved', {
+        requestedAt: 1000,
+        decidedBy: 'alice@platform',
+        decidedAt: 1100,
+      }),
+    ],
+  };
+}
+
+function expectNovaError(fn: () => unknown, code: string, message?: RegExp): void {
+  assert.throws(fn, (error: unknown) => {
+    assert.ok(error instanceof NovaError, `expected NovaError, got ${String(error)}`);
+    assert.equal(error.code, code);
+    if (message !== undefined) assert.match(error.message, message);
+    return true;
+  });
+}
+
+test('aws connector observation query parsers enforce closed keys and bounds', () => {
+  assert.deepEqual([...WORKBENCH_AWS_CONNECTOR_APPROVAL_POLICIES], ['none', 'required']);
+  assert.deepEqual(
+    [...WORKBENCH_AWS_PUSH_APPROVAL_STATES],
+    ['pending', 'approved', 'completed', 'failed', 'rejected'],
+  );
+  for (const state of WORKBENCH_AWS_PUSH_APPROVAL_STATES) {
+    assert.equal(isWorkbenchAwsPushApprovalState(state), true);
+  }
+  assert.equal(isWorkbenchAwsPushApprovalState('withdrawn'), false);
+
+  parseWorkbenchAwsConnectorListQuery(new URL('http://localhost/workbench/aws/connectors'));
+  expectNovaError(
+    () => parseWorkbenchAwsConnectorListQuery(new URL('http://localhost/x?limit=1')),
+    'E_VALIDATION_FAILED',
+    /limit/,
+  );
+  expectNovaError(
+    () => parseWorkbenchAwsConnectorListQuery(new URL('http://localhost/x?extra=1&other=2')),
+    'E_VALIDATION_FAILED',
+    /extra, other/,
+  );
+
+  assert.deepEqual(parseWorkbenchAwsPushApprovalQuery(new URL('http://localhost/x')), {
+    limit: DEFAULT_WORKBENCH_AWS_PUSH_APPROVAL_LIMIT,
+  });
+  assert.deepEqual(
+    parseWorkbenchAwsPushApprovalQuery(
+      new URL('http://localhost/x?state=pending&connectorId=orders-bucket&limit=1'),
+    ),
+    { state: 'pending', connectorId: 'orders-bucket', limit: 1 },
+  );
+  assert.deepEqual(
+    parseWorkbenchAwsPushApprovalQuery(
+      new URL(`http://localhost/x?limit=${MAX_WORKBENCH_AWS_PUSH_APPROVAL_LIMIT}`),
+    ),
+    { limit: MAX_WORKBENCH_AWS_PUSH_APPROVAL_LIMIT },
+  );
+  expectNovaError(
+    () => parseWorkbenchAwsPushApprovalQuery(new URL('http://localhost/x?state=withdrawn')),
+    'E_VIEW_BAD_INPUT',
+    /state must be one of/,
+  );
+  expectNovaError(
+    () => parseWorkbenchAwsPushApprovalQuery(new URL('http://localhost/x?connectorId=')),
+    'E_VIEW_BAD_INPUT',
+    /connectorId/,
+  );
+  expectNovaError(
+    () =>
+      parseWorkbenchAwsPushApprovalQuery(
+        new URL(`http://localhost/x?connectorId=${'a'.repeat(MAX_WORKBENCH_AWS_CONNECTOR_ID_LENGTH + 1)}`),
+      ),
+    'E_VIEW_BAD_INPUT',
+    /connectorId/,
+  );
+  for (const limit of ['0', '129', 'abc', '-1', '1.5']) {
+    expectNovaError(
+      () => parseWorkbenchAwsPushApprovalQuery(new URL(`http://localhost/x?limit=${limit}`)),
+      'E_VIEW_BAD_INPUT',
+      /limit must be an integer/,
+    );
+  }
+  expectNovaError(
+    () => parseWorkbenchAwsPushApprovalQuery(new URL('http://localhost/x?extra=1')),
+    'E_VALIDATION_FAILED',
+    /query parameter extra is not supported here/,
+  );
+});
+
+test('aws push approval filters and summaries narrow one snapshot deterministically', () => {
+  const plane = samplePlane();
+  assert.deepEqual(
+    filterWorkbenchAwsPushApprovals(plane.approvals, { limit: 50 }).map((entry) => entry.approvalId),
+    ['awspush-5', 'awspush-4', 'awspush-3', 'awspush-2', 'awspush-1'],
+  );
+  assert.deepEqual(
+    filterWorkbenchAwsPushApprovals(plane.approvals, { state: 'rejected', limit: 50 }).map(
+      (entry) => entry.approvalId,
+    ),
+    ['awspush-2'],
+  );
+  assert.deepEqual(
+    filterWorkbenchAwsPushApprovals(plane.approvals, { connectorId: 'events-queue', limit: 50 }).map(
+      (entry) => entry.approvalId,
+    ),
+    ['awspush-4', 'awspush-2'],
+  );
+  assert.deepEqual(
+    filterWorkbenchAwsPushApprovals(plane.approvals, {
+      connectorId: 'events-queue',
+      state: 'completed',
+      limit: 50,
+    }).map((entry) => entry.approvalId),
+    ['awspush-4'],
+  );
+  assert.deepEqual(
+    filterWorkbenchAwsPushApprovals(plane.approvals, { limit: 2 }).map((entry) => entry.approvalId),
+    ['awspush-5', 'awspush-4'],
+  );
+  assert.deepEqual(
+    filterWorkbenchAwsPushApprovals([], { state: 'pending', limit: 10 }),
+    [],
+  );
+
+  assert.deepEqual(summarizeWorkbenchAwsPushApprovals(plane.approvals), {
+    pending: 1,
+    approved: 1,
+    completed: 1,
+    failed: 1,
+    rejected: 1,
+    total: 5,
+  });
+  assert.deepEqual(summarizeWorkbenchAwsPushApprovals(plane.approvals, 'events-queue'), {
+    pending: 0,
+    approved: 0,
+    completed: 1,
+    failed: 0,
+    rejected: 1,
+    total: 2,
+  });
+  assert.deepEqual(summarizeWorkbenchAwsPushApprovals([], 'orders-bucket'), {
+    pending: 0,
+    approved: 0,
+    completed: 0,
+    failed: 0,
+    rejected: 0,
+    total: 0,
+  });
+});
+
+interface CapturedRoute {
+  readonly method: string;
+  readonly pattern: string;
+  readonly handler: (
+    params: Record<string, string>,
+    ctx: never,
+  ) => WorkbenchHttpReply | Promise<WorkbenchHttpReply>;
+}
+
+function captureRoutes(awsConnectorPlane?: () => WorkbenchAwsConnectorPlaneObservation | null): {
+  routes: CapturedRoute[];
+  cleanup(): void;
+} {
+  const dataDir = mkdtempSync(join(tmpdir(), 'novadb-wb-aws-'));
+  const gateway = createWorkbenchGateway({
+    workbench: workbenchConfig(),
+    dataDir,
+    ...(awsConnectorPlane === undefined ? {} : { awsConnectorPlane }),
+  });
+  const routes: CapturedRoute[] = [];
+  const host: WorkbenchGatewayHost = {
+    add(method, pattern, handler) {
+      routes.push({ method, pattern, handler: handler as never });
+    },
+    addStaticAsset() {},
+    engine: { query: () => ({ results: { rows: [] } }) },
+    lsn: () => 11,
+  };
+  gateway.register(host);
+  return {
+    routes,
+    cleanup(): void {
+      rmSync(dataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+function findRoute(routes: readonly CapturedRoute[], method: string, pattern: string): CapturedRoute {
+  const route = routes.find((entry) => entry.method === method && entry.pattern === pattern);
+  assert.ok(route !== undefined, `missing route ${method} ${pattern}`);
+  return route;
+}
+
+function context(url: string): never {
+  const parsed = new URL(url, 'http://localhost');
+  return {
+    method: 'GET',
+    pathname: parsed.pathname,
+    url: parsed,
+    headers: {},
+    tenant: 'tenant-a',
+    principal: 'tester',
+    body: undefined,
+    idempotencyKey: undefined,
+  } as never;
+}
+
+function resultsOf(reply: WorkbenchHttpReply | Promise<WorkbenchHttpReply>): Record<string, unknown> {
+  assert.ok(!(reply instanceof Promise), 'route handler must answer synchronously');
+  const results = reply.results;
+  assert.ok(typeof results === 'object' && results !== null);
+  return results as Record<string, unknown>;
+}
+
+test('aws connector routes report unavailable without a host source', () => {
+  const captured = captureRoutes();
+  try {
+    const connectors = findRoute(captured.routes, 'GET', '/workbench/aws/connectors');
+    const approvals = findRoute(captured.routes, 'GET', '/workbench/aws/push-approvals');
+    assert.deepEqual(resultsOf(connectors.handler({}, context('/workbench/aws/connectors'))), {
+      available: false,
+      connectors: [],
+    });
+    const approvalReply = approvals.handler({}, context('/workbench/aws/push-approvals'));
+    assert.ok(!(approvalReply instanceof Promise));
+    assert.equal(approvalReply.applied, 11);
+    assert.deepEqual(resultsOf(approvalReply), {
+      available: false,
+      approvals: [],
+      counts: { pending: 0, approved: 0, completed: 0, failed: 0, rejected: 0, total: 0 },
+    });
+    expectNovaError(
+      () => approvals.handler({}, context('/workbench/aws/push-approvals?state=withdrawn')),
+      'E_VIEW_BAD_INPUT',
+    );
+    expectNovaError(
+      () => connectors.handler({}, context('/workbench/aws/connectors?limit=1')),
+      'E_VALIDATION_FAILED',
+    );
+  } finally {
+    captured.cleanup();
+  }
+
+  const nullSource = captureRoutes(() => null);
+  try {
+    const connectors = findRoute(nullSource.routes, 'GET', '/workbench/aws/connectors');
+    const approvals = findRoute(nullSource.routes, 'GET', '/workbench/aws/push-approvals');
+    assert.equal(resultsOf(connectors.handler({}, context('/workbench/aws/connectors'))).available, false);
+    assert.equal(
+      resultsOf(approvals.handler({}, context('/workbench/aws/push-approvals'))).available,
+      false,
+    );
+  } finally {
+    nullSource.cleanup();
+  }
+});
+
+test('aws connector routes project connectors, filter approvals and scope counts', () => {
+  const captured = captureRoutes(samplePlane);
+  try {
+    const connectorsRoute = findRoute(captured.routes, 'GET', '/workbench/aws/connectors');
+    const approvalsRoute = findRoute(captured.routes, 'GET', '/workbench/aws/push-approvals');
+
+    const connectorsReply = connectorsRoute.handler({}, context('/workbench/aws/connectors'));
+    assert.ok(!(connectorsReply instanceof Promise));
+    assert.equal(connectorsReply.applied, 11);
+    assert.deepEqual(resultsOf(connectorsReply), {
+      available: true,
+      connectors: samplePlane().connectors,
+    });
+
+    const allReply = approvalsRoute.handler({}, context('/workbench/aws/push-approvals'));
+    assert.ok(!(allReply instanceof Promise));
+    assert.equal(allReply.applied, 11);
+    const all = resultsOf(allReply);
+    assert.equal(all.available, true);
+    assert.deepEqual(
+      (all.approvals as readonly WorkbenchAwsPushApprovalObservation[]).map(
+        (entry) => entry.approvalId,
+      ),
+      ['awspush-5', 'awspush-4', 'awspush-3', 'awspush-2', 'awspush-1'],
+    );
+    assert.deepEqual(all.counts, {
+      pending: 1,
+      approved: 1,
+      completed: 1,
+      failed: 1,
+      rejected: 1,
+      total: 5,
+    });
+
+    const scoped = resultsOf(
+      approvalsRoute.handler(
+        {},
+        context('/workbench/aws/push-approvals?connectorId=events-queue&state=rejected&limit=1'),
+      ),
+    );
+    assert.deepEqual(
+      (scoped.approvals as readonly WorkbenchAwsPushApprovalObservation[]).map(
+        (entry) => entry.approvalId,
+      ),
+      ['awspush-2'],
+    );
+    assert.deepEqual(scoped.counts, {
+      pending: 0,
+      approved: 0,
+      completed: 1,
+      failed: 0,
+      rejected: 1,
+      total: 2,
+    });
+
+    const limited = resultsOf(
+      approvalsRoute.handler({}, context('/workbench/aws/push-approvals?limit=2')),
+    );
+    assert.equal((limited.approvals as readonly unknown[]).length, 2);
+
+    const unknown = resultsOf(
+      approvalsRoute.handler({}, context('/workbench/aws/push-approvals?connectorId=missing')),
+    );
+    assert.deepEqual(unknown.approvals, []);
+    assert.deepEqual(unknown.counts, {
+      pending: 0,
+      approved: 0,
+      completed: 0,
+      failed: 0,
+      rejected: 0,
+      total: 0,
+    });
+
+    expectNovaError(
+      () => approvalsRoute.handler({}, context('/workbench/aws/push-approvals?limit=0')),
+      'E_VIEW_BAD_INPUT',
+    );
+    expectNovaError(
+      () => approvalsRoute.handler({}, context('/workbench/aws/push-approvals?tenant=other')),
+      'E_VALIDATION_FAILED',
+    );
+  } finally {
+    captured.cleanup();
+  }
+});

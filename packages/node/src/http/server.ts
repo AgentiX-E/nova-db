@@ -605,6 +605,7 @@ import {
   type ExtensionLifecycleSnapshot,
 } from './extension-lifecycle.ts';
 import { observeExtensionAuditPage, observeExtensionLifecycle } from './extension-observation.ts';
+import { observeAwsConnectorPlane } from './workbench-aws-connectors.ts';
 import { EXTENSION_ROLLOUT_FILE } from './extension-rollout-ledger.ts';
 import { EXTENSION_RELEASE_FREEZE_WINDOWS_FILE } from './release-freeze-windows.ts';
 import { EXTENSION_RELEASE_SIGNING_REVOCATIONS_FILE } from './release-signing-keys.ts';
@@ -4236,6 +4237,19 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     });
     overviewSampler.start();
   }
+  const awsApprovals = config.extensions.aws
+    ? new AwsConnectorPushApprovalStore({
+        filePath: join(config.dataDir, AWS_CONNECTOR_APPROVAL_FILE),
+      })
+    : null;
+  const awsGateway = config.extensions.aws
+    ? createAwsGateway({
+        region: config.aws.region,
+        endpoint: config.aws.endpoint,
+        requestTimeoutMs: config.aws.requestTimeoutMs,
+        ...(awsApprovals === null ? {} : { approvals: awsApprovals }),
+      })
+    : null;
   const workbenchGateway =
     config.extensions.workbench
       ? createWorkbenchGateway({
@@ -4522,6 +4536,15 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             }),
           extensionObservation: () =>
             observeExtensionLifecycle({ lifecycle: extensionLifecycle, upgrades: extensionUpgrades }),
+          ...(awsGateway === null
+            ? {}
+            : {
+                awsConnectorPlane: () =>
+                  observeAwsConnectorPlane({
+                    registry: awsGateway.registry,
+                    approvals: awsApprovals,
+                  }),
+              }),
           extensionAuditPage: (query) =>
             observeExtensionAuditPage(
               { lifecycle: extensionLifecycle, upgrades: extensionUpgrades },
@@ -4569,16 +4592,6 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           columnar: options.monitorIndexSnapshots?.columnar,
           columnarDir: join(config.dataDir, MONITOR_COLUMNAR_DIR),
         });
-  const awsGateway = config.extensions.aws
-    ? createAwsGateway({
-        region: config.aws.region,
-        endpoint: config.aws.endpoint,
-        requestTimeoutMs: config.aws.requestTimeoutMs,
-        approvals: new AwsConnectorPushApprovalStore({
-          filePath: join(config.dataDir, AWS_CONNECTOR_APPROVAL_FILE),
-        }),
-      })
-    : null;
   const gcpGateway = config.extensions.gcp ? createGcpGateway() : null;
   const mqsGateway = config.extensions.mqs
     ? createMqsGateway(undefined, undefined, {

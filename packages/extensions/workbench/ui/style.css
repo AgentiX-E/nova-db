@@ -845,3 +845,69 @@ th[data-column] {
 .field-group[hidden] {
   display: none;
 }
+
+.aws-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.aws-summary {
+  font-weight: 600;
+}
+
+.aws-distribution {
+  list-style: none;
+  margin: 0 0 16px;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  max-width: 460px;
+}
+
+.aws-distribution-row {
+  display: grid;
+  grid-template-columns: 90px 1fr 40px;
+  gap: 8px;
+  align-items: center;
+}
+
+.aws-distribution-row progress {
+  width: 100%;
+}
+
+.aws-distribution-row[data-state="pending"] .aws-distribution-state {
+  color: #9a6700;
+  font-weight: 600;
+}
+
+.aws-distribution-row[data-state="approved"] .aws-distribution-state,
+.aws-distribution-row[data-state="completed"] .aws-distribution-state {
+  color: #1a7f37;
+  font-weight: 600;
+}
+
+.aws-distribution-row[data-state="failed"] .aws-distribution-state,
+.aws-distribution-row[data-state="rejected"] .aws-distribution-state {
+  color: #b42318;
+  font-weight: 600;
+}
+
+#aws-approvals tr[data-approval-state="pending"] td:nth-child(4) {
+  color: #9a6700;
+  font-weight: 600;
+}
+
+#aws-approvals tr[data-approval-state="approved"] td:nth-child(4),
+#aws-approvals tr[data-approval-state="completed"] td:nth-child(4) {
+  color: #1a7f37;
+  font-weight: 600;
+}
+
+#aws-approvals tr[data-approval-state="failed"] td:nth-child(4),
+#aws-approvals tr[data-approval-state="rejected"] td:nth-child(4) {
+  color: #b42318;
+  font-weight: 600;
+}

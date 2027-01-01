@@ -19,6 +19,7 @@
         <a href="#runs-section">Runs</a>
         <a href="#replication-section">Replication</a>
         <a href="#extensions-section">Extensions</a>
+        <a href="#aws-section">AWS connectors</a>
         <a href="#layout-section">Layout</a>
         <a href="#view-section">View</a>
         <a href="#stream-section">Event stream</a>
@@ -1568,6 +1569,62 @@
         </div>
         <h4 id="extensions-alarm-events-heading">Live alarm events</h4>
         <ol id="extensions-alarm-events" class="extensions-timeline" aria-labelledby="extensions-alarm-events-heading"></ol>
+      </section>
+      <section aria-labelledby="aws-heading" id="aws-section">
+        <h2 id="aws-heading">AWS connectors</h2>
+        <p class="lede">Observe registered AWS connectors, their capabilities and the human approvals that gate connector writes on this node.</p>
+        <div class="aws-controls">
+          <button id="aws-refresh" type="button">Refresh AWS connectors</button>
+          <label for="aws-approval-state">Approval state</label>
+          <select id="aws-approval-state">
+            <option value="">All states</option>
+            <option value="pending">pending</option>
+            <option value="approved">approved</option>
+            <option value="completed">completed</option>
+            <option value="failed">failed</option>
+            <option value="rejected">rejected</option>
+          </select>
+        </div>
+        <p id="aws-status" role="status" aria-live="polite" data-state="idle">AWS connectors not loaded.</p>
+        <div id="aws-error" role="alert" hidden></div>
+        <p id="aws-summary" class="aws-summary"></p>
+        <ul id="aws-approval-distribution" class="aws-distribution" aria-label="Push approval state distribution"></ul>
+        <h3 id="aws-connectors-heading">Registered connectors</h3>
+        <div class="table-wrap" role="region" aria-label="AWS connectors table" tabindex="0">
+          <table id="aws-connectors" aria-labelledby="aws-connectors-heading">
+            <thead>
+              <tr>
+                <th scope="col">Connector</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Location</th>
+                <th scope="col">Credentials</th>
+                <th scope="col">Priority</th>
+                <th scope="col">Approval</th>
+                <th scope="col">Capabilities</th>
+              </tr>
+            </thead>
+            <tbody id="aws-connectors-body"></tbody>
+          </table>
+        </div>
+        <h3 id="aws-approvals-heading">Push approvals</h3>
+        <div class="table-wrap" role="region" aria-label="AWS push approvals table" tabindex="0">
+          <table id="aws-approvals" aria-labelledby="aws-approvals-heading">
+            <thead>
+              <tr>
+                <th scope="col">Approval</th>
+                <th scope="col">Connector</th>
+                <th scope="col">Kind</th>
+                <th scope="col">State</th>
+                <th scope="col">Items</th>
+                <th scope="col">Requested by</th>
+                <th scope="col">Requested at</th>
+                <th scope="col">Decided by</th>
+                <th scope="col">Outcome</th>
+              </tr>
+            </thead>
+            <tbody id="aws-approvals-body"></tbody>
+          </table>
+        </div>
       </section>
       <section aria-labelledby="layout-heading" id="layout-section">
         <h2 id="layout-heading">Layout</h2>
