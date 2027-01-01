@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { createServer } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,6 +9,8 @@ import {
   WORKBENCH_DOWNLOAD_APPROVAL_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER,
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalNotificationEntry,
@@ -2849,9 +2852,17 @@ test('real HTTP flow: approval notifications fan out to subscribed targets', asy
   await new Promise<void>((resolve) => securityServer.listen(0, '127.0.0.1', resolve));
   const approverPort = (approverServer.address() as { port: number }).port;
   const securityPort = (securityServer.address() as { port: number }).port;
+  const approverSecret = 'approver-signing-secret';
+  const approverPreviousSecret = 'approver-previous-secret';
+  const securitySecret = 'security-signing-secret';
+  const signature = (secret: string, body: string): string =>
+    `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
   const notify: WorkbenchDownloadApprovalNotifyOptions = {
     url: `http://127.0.0.1:${approverPort}/approvers`,
     token: 'approver-token',
+    secret: approverSecret,
+    previousSecret: approverPreviousSecret,
+    previousSecretExpiresAt: Date.now() + 3_600_000,
     maxAttempts: 2,
     baseDelayMs: 10,
     timeoutMs: 2_000,
@@ -2861,6 +2872,8 @@ test('real HTTP flow: approval notifications fan out to subscribed targets', asy
         id: 'security-team',
         url: `http://127.0.0.1:${securityPort}/security`,
         token: null,
+        secret: securitySecret,
+        previousSecret: null,
         maxAttempts: 3,
         baseDelayMs: 15,
         events: ['requested', 'withdrawn'],
@@ -2922,10 +2935,30 @@ test('real HTTP flow: approval notifications fan out to subscribed targets', asy
     );
     assert.equal(approverReceived[0]?.headers['authorization'], 'Bearer approver-token');
     assert.equal(
+      approverReceived[0]?.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER],
+      signature(approverSecret, approverReceived[0]!.body),
+    );
+    assert.equal(
+      approverReceived[0]?.headers[
+        WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER
+      ],
+      signature(approverPreviousSecret, approverReceived[0]!.body),
+    );
+    assert.equal(
       securityReceived[0]?.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER],
       'security-team',
     );
     assert.equal(securityReceived[0]?.headers['authorization'], undefined);
+    assert.equal(
+      securityReceived[0]?.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER],
+      signature(securitySecret, securityReceived[0]!.body),
+    );
+    assert.equal(
+      securityReceived[0]?.headers[
+        WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER
+      ],
+      undefined,
+    );
 
     const securityOnly = await http(
       base,
@@ -2956,6 +2989,10 @@ test('real HTTP flow: approval notifications fan out to subscribed targets', asy
     assert.equal(afterApprove[0]?.targetId, 'approvers');
     assert.equal(approverReceived.length, 2);
     assert.equal(securityReceived.length, 1);
+    assert.equal(
+      approverReceived[1]?.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER],
+      signature(approverSecret, approverReceived[1]!.body),
+    );
 
     const secondRequest = await http(base, 'GET', '/workbench/overview/history/export?since=1', {
       headers: { 'x-novadb-principal': 'carol@ops' },
@@ -3051,6 +3088,54 @@ test('download approval notify configuration rejects every malformed target fiel
     [
       { notify: { url: 'http://host', targets: [{ id: 'ops', kinds: 'transcript-export' }] } },
       'workbenchDownloadApproval.notify.targets[0].kinds',
+    ],
+    [{ notify: { url: 'http://host', secret: 'has space' } }, 'workbenchDownloadApproval.notify.secret'],
+    [{ notify: { url: 'http://host', secret: 5 } }, 'workbenchDownloadApproval.notify.secret'],
+    [
+      { notify: { url: 'http://host', secret: 'x'.repeat(513) } },
+      'workbenchDownloadApproval.notify.secret',
+    ],
+    [
+      { notify: { url: 'http://host', targets: [{ id: 'ops', secret: '' }] } },
+      'workbenchDownloadApproval.notify.targets[0].secret',
+    ],
+    [
+      { notify: { url: 'http://host', targets: [{ id: 'ops', secret: 'x'.repeat(513) }] } },
+      'workbenchDownloadApproval.notify.targets[0].secret',
+    ],
+    [
+      { notify: { url: 'http://host', previousSecret: 'old' } },
+      'workbenchDownloadApproval.notify.previousSecretExpiresAt',
+    ],
+    [
+      { notify: { url: 'http://host', secret: 'now', previousSecret: 'old', previousSecretExpiresAt: 0 } },
+      'workbenchDownloadApproval.notify.previousSecretExpiresAt',
+    ],
+    [
+      { notify: { url: 'http://host', secret: 'now', previousSecret: 'old', previousSecretExpiresAt: 1.5 } },
+      'workbenchDownloadApproval.notify.previousSecretExpiresAt',
+    ],
+    [
+      { notify: { url: 'http://host', secret: 'now', previousSecretExpiresAt: 5 } },
+      'workbenchDownloadApproval.notify.previousSecret',
+    ],
+    [
+      { notify: { url: 'http://host', previousSecret: 'old', previousSecretExpiresAt: 5 } },
+      'workbenchDownloadApproval.notify.previousSecret',
+    ],
+    [
+      { notify: { url: 'http://host', secret: null } },
+      'workbenchDownloadApproval.notify.secret',
+    ],
+    [
+      {
+        notify: {
+          previousSecret: 'old',
+          previousSecretExpiresAt: 5,
+          targets: [{ id: 'ops', url: 'http://host/ops' }],
+        },
+      },
+      'workbenchDownloadApproval.notify.targets[0].previousSecret',
     ],
   ];
   for (const [value, path] of cases) {

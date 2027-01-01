@@ -10,13 +10,15 @@
  * growing next-attempt timestamp until the target attempt budget is spent and
  * the entry becomes a dead letter; dead entries can be replayed explicitly. A
  * delivery whose target is no longer configured becomes a dead letter
- * immediately. Successful deliveries become delivered. A malformed document
+ * immediately. Targets with an HMAC signing secret sign the exact body with
+ * HMAC-SHA256; a previous secret retained by a rotation still at the outbox
+ * clock is co-signed until its expiry. Successful deliveries become delivered. A malformed document
  * loads as an empty outbox instead of failing startup; schema 1 documents
  * written by the single-target outbox load as deliveries for the `default`
  * target, and persistence is best effort: a failed write leaves the in-memory
  * table intact.
  */
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
@@ -28,6 +30,8 @@ import {
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_RETRY_DELAY_MS,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER,
   buildWorkbenchDownloadApprovalNotification,
   filterWorkbenchDownloadApprovalNotifications,
@@ -452,6 +456,18 @@ export class WorkbenchDownloadApprovalOutbox {
     };
     if (target.token !== null) {
       headers['authorization'] = `Bearer ${target.token}`;
+    }
+    if (target.secret !== null) {
+      headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER] =
+        `sha256=${createHmac('sha256', target.secret).update(entry.body).digest('hex')}`;
+      if (
+        target.previousSecret !== null &&
+        target.previousSecretExpiresAt !== null &&
+        target.previousSecretExpiresAt > this.#now()
+      ) {
+        headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER] =
+          `sha256=${createHmac('sha256', target.previousSecret).update(entry.body).digest('hex')}`;
+      }
     }
     try {
       const response = await this.#fetch(target.url, {

@@ -59,6 +59,9 @@ export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_URL_LENGTH = 2_048;
 /** Largest accepted webhook bearer token length. */
 export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TOKEN_LENGTH = 512;
 
+/** Largest accepted webhook HMAC signing secret length. */
+export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SECRET_LENGTH = 512;
+
 /** Largest number of outbound notification targets configurable on one node. */
 export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGETS = 8;
 
@@ -124,6 +127,14 @@ export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER =
 /** Header carrying the delivery target identifier. */
 export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER =
   'x-nova-download-approval-target';
+
+/** Header carrying the optional HMAC-SHA256 body signature. */
+export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER =
+  'x-nova-download-approval-signature';
+
+/** Header carrying the previous HMAC-SHA256 body signature during secret rotation. */
+export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER =
+  'x-nova-download-approval-signature-previous';
 
 const DELIVERY_ID_PATTERN = /^dln-[0-9a-f]{16}$/;
 const TARGET_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;

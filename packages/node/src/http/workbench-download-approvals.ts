@@ -32,6 +32,7 @@ import {
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_DELIVERY_INTERVAL_MS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_BASE_DELAY_MS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_MAX_ATTEMPTS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SECRET_LENGTH,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGETS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID_LENGTH,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS,
@@ -87,6 +88,9 @@ const OPTION_KEYS: ReadonlySet<string> = new Set([
 const NOTIFY_OPTION_KEYS: ReadonlySet<string> = new Set([
   'url',
   'token',
+  'secret',
+  'previousSecret',
+  'previousSecretExpiresAt',
   'maxAttempts',
   'baseDelayMs',
   'timeoutMs',
@@ -96,6 +100,9 @@ const NOTIFY_TARGET_OPTION_KEYS: ReadonlySet<string> = new Set([
   'id',
   'url',
   'token',
+  'secret',
+  'previousSecret',
+  'previousSecretExpiresAt',
   'maxAttempts',
   'baseDelayMs',
   'timeoutMs',
@@ -150,6 +157,12 @@ export interface WorkbenchDownloadApprovalNotifyOptions {
   readonly url?: string;
   /** Default bearer token; targets without one inherit it. */
   readonly token?: string;
+  /** Default HMAC-SHA256 signing secret; targets without one inherit it. */
+  readonly secret?: string;
+  /** Default previous signing secret co-signed while its rotation window lasts. */
+  readonly previousSecret?: string;
+  /** Epoch millisecond instant at which `previousSecret` stops being sent. */
+  readonly previousSecretExpiresAt?: number;
   /** Attempts before a notification becomes dead (1..10, default 5). */
   readonly maxAttempts?: number;
   /** First retry delay in milliseconds (10..60000, default 1000). */
@@ -171,6 +184,12 @@ export interface WorkbenchDownloadApprovalNotifyTargetOptions {
   readonly url?: string;
   /** Optional bearer token; `null` disables an inherited token. */
   readonly token?: string | null;
+  /** Optional HMAC-SHA256 signing secret; `null` disables an inherited secret. */
+  readonly secret?: string | null;
+  /** Optional previous signing secret; `null` disables an inherited rotation. */
+  readonly previousSecret?: string | null;
+  /** Optional rotation expiry overriding `notify.previousSecretExpiresAt`. */
+  readonly previousSecretExpiresAt?: number | null;
   /** Optional attempt budget overriding `notify.maxAttempts`. */
   readonly maxAttempts?: number;
   /** Optional retry base delay overriding `notify.baseDelayMs`. */
@@ -188,6 +207,12 @@ export interface WorkbenchDownloadApprovalNotifyTargetSettings {
   readonly id: string;
   readonly url: string;
   readonly token: string | null;
+  /** HMAC-SHA256 body signing secret, absent when the target signs nothing. */
+  readonly secret: string | null;
+  /** Previous signing secret sent alongside the current one during rotation. */
+  readonly previousSecret: string | null;
+  /** Epoch ms at which the previous signing secret stops being sent. */
+  readonly previousSecretExpiresAt: number | null;
   readonly maxAttempts: number;
   readonly baseDelayMs: number;
   readonly timeoutMs: number;
@@ -423,6 +448,68 @@ function parseNotifyToken(value: unknown, path: string): string {
   return value;
 }
 
+function parseNotifySecret(value: unknown, path: string): string {
+  if (
+    typeof value !== 'string' ||
+    value.length < 1 ||
+    value.length > MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SECRET_LENGTH ||
+    !/^[\x21-\x7e]+$/.test(value)
+  ) {
+    throw new ConfigError(
+      path,
+      `must be 1..${MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SECRET_LENGTH} visible ASCII characters`,
+    );
+  }
+  return value;
+}
+
+interface NotifyRotationDefaults {
+  readonly previousSecret: string | null;
+  readonly expiresAt: number | null;
+}
+
+const NO_NOTIFY_ROTATION: NotifyRotationDefaults = Object.freeze({
+  previousSecret: null,
+  expiresAt: null,
+});
+
+function parseNotifyRotation(
+  previousValue: unknown,
+  expiresValue: unknown,
+  path: string,
+  fallback: NotifyRotationDefaults,
+  nullable: boolean,
+): NotifyRotationDefaults {
+  if (previousValue === undefined && expiresValue === undefined) return fallback;
+  if (previousValue === null && nullable) {
+    if (expiresValue !== undefined && expiresValue !== null) {
+      throw new ConfigError(
+        `${path}.previousSecretExpiresAt`,
+        'must be absent or null when previousSecret is null',
+      );
+    }
+    return NO_NOTIFY_ROTATION;
+  }
+  if (previousValue === undefined) {
+    throw new ConfigError(
+      `${path}.previousSecret`,
+      'is required when previousSecretExpiresAt is configured',
+    );
+  }
+  const previousSecret = parseNotifySecret(previousValue, `${path}.previousSecret`);
+  if (
+    typeof expiresValue !== 'number' ||
+    !Number.isSafeInteger(expiresValue) ||
+    expiresValue <= 0
+  ) {
+    throw new ConfigError(
+      `${path}.previousSecretExpiresAt`,
+      'must be a positive integer epoch millisecond timestamp',
+    );
+  }
+  return Object.freeze({ previousSecret, expiresAt: expiresValue });
+}
+
 function parseNotifyTargetSubset<T extends string>(
   value: unknown,
   path: string,
@@ -466,6 +553,15 @@ function parseDownloadApprovalNotify(
   const topUrl = rawUrl === undefined ? null : parseNotifyUrl(rawUrl, `${path}.url`);
   const rawToken = value['token'];
   const topToken = rawToken === undefined ? null : parseNotifyToken(rawToken, `${path}.token`);
+  const rawSecret = value['secret'];
+  const topSecret = rawSecret === undefined ? null : parseNotifySecret(rawSecret, `${path}.secret`);
+  const topRotation = parseNotifyRotation(
+    value['previousSecret'],
+    value['previousSecretExpiresAt'],
+    path,
+    NO_NOTIFY_ROTATION,
+    false,
+  );
   const topMaxAttempts = parseNotifyInteger(
     value['maxAttempts'],
     `${path}.maxAttempts`,
@@ -490,12 +586,21 @@ function parseDownloadApprovalNotify(
   const rawTargets = value['targets'];
   if (rawTargets === undefined) {
     if (topUrl === null) throw notifyUrlError(`${path}.url`);
+    if (topSecret === null && topRotation.previousSecret !== null) {
+      throw new ConfigError(
+        `${path}.previousSecret`,
+        'requires workbenchDownloadApproval.notify.secret to be configured',
+      );
+    }
     return Object.freeze({
       targets: Object.freeze([
         Object.freeze({
           id: DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID,
           url: topUrl,
           token: topToken,
+          secret: topSecret,
+          previousSecret: topRotation.previousSecret,
+          previousSecretExpiresAt: topRotation.expiresAt,
           maxAttempts: topMaxAttempts,
           baseDelayMs: topBaseDelayMs,
           timeoutMs: topTimeoutMs,
@@ -549,11 +654,34 @@ function parseDownloadApprovalNotify(
         : entryRawToken === null
           ? null
           : parseNotifyToken(entryRawToken, `${entryPath}.token`);
+    const entryRawSecret = entry['secret'];
+    const entrySecret =
+      entryRawSecret === undefined
+        ? topSecret
+        : entryRawSecret === null
+          ? null
+          : parseNotifySecret(entryRawSecret, `${entryPath}.secret`);
+    const entryRotation = parseNotifyRotation(
+      entry['previousSecret'],
+      entry['previousSecretExpiresAt'],
+      entryPath,
+      topRotation,
+      true,
+    );
+    if (entrySecret === null && entryRotation.previousSecret !== null) {
+      throw new ConfigError(
+        `${entryPath}.previousSecret`,
+        'requires this target to have a signing secret',
+      );
+    }
     targets.push(
       Object.freeze({
         id,
         url: entryUrl,
         token: entryToken,
+        secret: entrySecret,
+        previousSecret: entryRotation.previousSecret,
+        previousSecretExpiresAt: entryRotation.expiresAt,
         maxAttempts: parseNotifyInteger(
           entry['maxAttempts'],
           `${entryPath}.maxAttempts`,

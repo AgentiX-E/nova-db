@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { createServer, type IncomingHttpHeaders, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
@@ -15,6 +16,8 @@ import { join } from 'node:path';
 import {
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER,
   buildWorkbenchDownloadApprovalNotification,
   filterWorkbenchDownloadApprovalNotifications,
@@ -79,6 +82,9 @@ function targetSettings(
     id: 'default',
     url: 'http://127.0.0.1:1/approvals',
     token: null,
+    secret: null,
+    previousSecret: null,
+    previousSecretExpiresAt: null,
     maxAttempts: 5,
     baseDelayMs: 100,
     timeoutMs: 5_000,
@@ -181,6 +187,9 @@ test('notification options parse closed webhook settings and reject invalid valu
         id: 'default',
         url: 'https://hooks.example.com/approvals?source=workbench',
         token: null,
+        secret: null,
+        previousSecret: null,
+        previousSecretExpiresAt: null,
         maxAttempts: 5,
         baseDelayMs: 1_000,
         timeoutMs: 5_000,
@@ -207,6 +216,9 @@ test('notification options parse closed webhook settings and reject invalid valu
         id: 'default',
         url: 'http://127.0.0.1:9000/hook',
         token: 'secret-token_123',
+        secret: null,
+        previousSecret: null,
+        previousSecretExpiresAt: null,
         maxAttempts: 10,
         baseDelayMs: 10,
         timeoutMs: 30_000,
@@ -219,6 +231,87 @@ test('notification options parse closed webhook settings and reject invalid valu
     parseWorkbenchDownloadApprovalOptions({ notify: { url: 'HTTP://host/x' } })?.notify?.targets[0]?.url,
     'HTTP://host/x',
   );
+  const signed = parseWorkbenchDownloadApprovalOptions({
+    notify: {
+      url: 'http://host/default',
+      secret: 'shared-secret',
+      previousSecret: 'shared-old',
+      previousSecretExpiresAt: 5_000,
+      targets: [
+        { id: 'inherits' },
+        {
+          id: 'unsigned',
+          url: 'http://host/unsigned',
+          secret: null,
+          previousSecret: null,
+        },
+        {
+          id: 'rotated',
+          secret: 'target-secret',
+          previousSecret: 'target-old',
+          previousSecretExpiresAt: 9_000,
+        },
+        { id: 'no-rotation', previousSecret: null },
+      ],
+    },
+  });
+  assert.deepEqual(signed?.notify, {
+    targets: [
+      {
+        id: 'inherits',
+        url: 'http://host/default',
+        token: null,
+        secret: 'shared-secret',
+        previousSecret: 'shared-old',
+        previousSecretExpiresAt: 5_000,
+        maxAttempts: 5,
+        baseDelayMs: 1_000,
+        timeoutMs: 5_000,
+        events: null,
+        kinds: null,
+      },
+      {
+        id: 'unsigned',
+        url: 'http://host/unsigned',
+        token: null,
+        secret: null,
+        previousSecret: null,
+        previousSecretExpiresAt: null,
+        maxAttempts: 5,
+        baseDelayMs: 1_000,
+        timeoutMs: 5_000,
+        events: null,
+        kinds: null,
+      },
+      {
+        id: 'rotated',
+        url: 'http://host/default',
+        token: null,
+        secret: 'target-secret',
+        previousSecret: 'target-old',
+        previousSecretExpiresAt: 9_000,
+        maxAttempts: 5,
+        baseDelayMs: 1_000,
+        timeoutMs: 5_000,
+        events: null,
+        kinds: null,
+      },
+      {
+        id: 'no-rotation',
+        url: 'http://host/default',
+        token: null,
+        secret: 'shared-secret',
+        previousSecret: null,
+        previousSecretExpiresAt: null,
+        maxAttempts: 5,
+        baseDelayMs: 1_000,
+        timeoutMs: 5_000,
+        events: null,
+        kinds: null,
+      },
+    ],
+  });
+  assert.equal(Object.isFrozen(signed?.notify?.targets[0]), true);
 
   const cases: Array<[unknown, string]> = [
   ];
@@ -233,6 +326,62 @@ test('notification options parse closed webhook settings and reject invalid valu
   const targetValueCases: Array<[unknown, string]> = [
     [{ notify: { url: 'http://host', targets: [{ id: 'ops', token: '' }] } }, 'workbenchDownloadApproval.notify.targets[0].token'],
     [{ notify: { url: 'http://host', targets: [{ id: 'ops', token: 5 }] } }, 'workbenchDownloadApproval.notify.targets[0].token'],
+    [{ notify: { url: 'http://host', secret: '' } }, 'workbenchDownloadApproval.notify.secret'],
+    [{ notify: { url: 'http://host', secret: 'has space' } }, 'workbenchDownloadApproval.notify.secret'],
+    [{ notify: { url: 'http://host', secret: 'x'.repeat(513) } }, 'workbenchDownloadApproval.notify.secret'],
+    [{ notify: { url: 'http://host', secret: 5 } }, 'workbenchDownloadApproval.notify.secret'],
+    [{ notify: { url: 'http://host', targets: [{ id: 'ops', secret: '' }] } }, 'workbenchDownloadApproval.notify.targets[0].secret'],
+    [{ notify: { url: 'http://host', targets: [{ id: 'ops', secret: 5 }] } }, 'workbenchDownloadApproval.notify.targets[0].secret'],
+    [
+      { notify: { url: 'http://host', previousSecret: 'old' } },
+      'workbenchDownloadApproval.notify.previousSecretExpiresAt',
+    ],
+    [
+      { notify: { url: 'http://host', previousSecretExpiresAt: 1_000 } },
+      'workbenchDownloadApproval.notify.previousSecret',
+    ],
+    [
+      { notify: { url: 'http://host', previousSecret: 'old', previousSecretExpiresAt: 0 } },
+      'workbenchDownloadApproval.notify.previousSecretExpiresAt',
+    ],
+    [
+      { notify: { url: 'http://host', previousSecret: 'old', previousSecretExpiresAt: 1.5 } },
+      'workbenchDownloadApproval.notify.previousSecretExpiresAt',
+    ],
+    [
+      { notify: { url: 'http://host', previousSecret: 'old', previousSecretExpiresAt: 'soon' } },
+      'workbenchDownloadApproval.notify.previousSecretExpiresAt',
+    ],
+    [
+      { notify: { url: 'http://host', previousSecret: 'old', previousSecretExpiresAt: null } },
+      'workbenchDownloadApproval.notify.previousSecretExpiresAt',
+    ],
+    [
+      { notify: { url: 'http://host', previousSecret: null } },
+      'workbenchDownloadApproval.notify.previousSecret',
+    ],
+    [
+      { notify: { url: 'http://host', previousSecret: 'old', previousSecretExpiresAt: 5 } },
+      'workbenchDownloadApproval.notify.previousSecret',
+    ],
+    [
+      {
+        notify: {
+          previousSecret: 'old',
+          previousSecretExpiresAt: 5,
+          targets: [{ id: 'ops', url: 'http://host/ops' }],
+        },
+      },
+      'workbenchDownloadApproval.notify.targets[0].previousSecret',
+    ],
+    [
+      { notify: { url: 'http://host', targets: [{ id: 'ops', previousSecret: 'old' }] } },
+      'workbenchDownloadApproval.notify.targets[0].previousSecretExpiresAt',
+    ],
+    [
+      { notify: { url: 'http://host', targets: [{ id: 'ops', previousSecret: null, previousSecretExpiresAt: 5 }] } },
+      'workbenchDownloadApproval.notify.targets[0].previousSecretExpiresAt',
+    ],
     [{ notify: { url: 'http://host', targets: [{ id: 'ops', maxAttempts: 0 }] } }, 'workbenchDownloadApproval.notify.targets[0].maxAttempts'],
     [{ notify: { url: 'http://host', targets: [{ id: 'ops', maxAttempts: 11 }] } }, 'workbenchDownloadApproval.notify.targets[0].maxAttempts'],
     [{ notify: { url: 'http://host', targets: [{ id: 'ops', baseDelayMs: 9 }] } }, 'workbenchDownloadApproval.notify.targets[0].baseDelayMs'],
@@ -1070,6 +1219,101 @@ test('outbox rejects identifier exhaustion across a single multi-target fan-out'
     );
     assert.equal(outbox.list(ALL_QUERY).total, 0);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('outbox signs notification deliveries with HMAC-SHA256 and co-signs rotated secrets until expiry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-approval-outbox-sign-'));
+  let now = 1_000;
+  let signedCalls = 0;
+  const signedReceiver = await startReceiver((_request, respond) => {
+    signedCalls += 1;
+    respond(signedCalls === 1 ? 500 : 204, '');
+  });
+  const unsignedReceiver = await startReceiver((_request, respond) => respond(204, ''));
+  const settings: WorkbenchDownloadApprovalNotifySettings = Object.freeze({
+    targets: Object.freeze([
+      targetSettings({
+        id: 'signed',
+        url: signedReceiver.url,
+        token: 'signed-token',
+        secret: 'current-secret',
+        previousSecret: 'previous-secret',
+        previousSecretExpiresAt: 2_000,
+        maxAttempts: 2,
+        baseDelayMs: 10,
+      }),
+      targetSettings({ id: 'unsigned', url: unsignedReceiver.url }),
+    ]),
+  });
+  const signature = (secret: string, body: string): string =>
+    `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
+  try {
+    const outbox = new WorkbenchDownloadApprovalOutbox({
+      settings,
+      now: () => now,
+      newId: idGenerator(),
+    });
+    const created = outbox.enqueue(approval(), 'requested', 'alice@ops', null, 1_000);
+    assert.equal(created.length, 2);
+    await outbox.flush();
+    assert.equal(signedReceiver.requests.length, 1);
+    assert.equal(unsignedReceiver.requests.length, 1);
+    const first = signedReceiver.requests[0]!;
+    assert.equal(
+      first.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER],
+      signature('current-secret', first.body),
+    );
+    assert.equal(
+      first.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER],
+      signature('previous-secret', first.body),
+    );
+    assert.equal(first.headers['authorization'], 'Bearer signed-token');
+    const unsigned = unsignedReceiver.requests[0]!;
+    assert.equal(
+      unsigned.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER],
+      undefined,
+    );
+    assert.equal(
+      unsigned.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER],
+      undefined,
+    );
+    assert.equal(outbox.list({ ...ALL_QUERY, state: 'pending' }).total, 1);
+
+    now = 1_010;
+    await outbox.flush();
+    assert.equal(signedReceiver.requests.length, 2);
+    const retried = signedReceiver.requests[1]!;
+    assert.equal(retried.body, first.body);
+    assert.equal(
+      retried.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER],
+      signature('current-secret', retried.body),
+    );
+    assert.equal(
+      retried.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER],
+      signature('previous-secret', retried.body),
+    );
+    assert.equal(outbox.list({ ...ALL_QUERY, state: 'delivered' }).total, 2);
+
+    now = 2_000;
+    const second = outbox.enqueue(approval({ state: 'approved' }), 'approved', 'bob@ops', 'ok', 2_000);
+    assert.equal(second.length, 2);
+    await outbox.flush();
+    assert.equal(signedReceiver.requests.length, 3);
+    const expired = signedReceiver.requests[2]!;
+    assert.equal(
+      expired.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER],
+      signature('current-secret', expired.body),
+    );
+    assert.equal(
+      expired.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER],
+      undefined,
+    );
+    assert.equal(unsignedReceiver.requests.length, 2);
+  } finally {
+    await signedReceiver.close();
+    await unsignedReceiver.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
