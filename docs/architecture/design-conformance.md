@@ -17572,6 +17572,55 @@ document faces over committed ontology records, with an `ontology` startup block
   release-gate rerun remain pending, and npm publication stays paused by request. No new npm
   dependency, linking, API key or evaluation logic was introduced.
 
+## D-N14t corrections (download approval notification timestamped outbound signatures)
+
+- **Model.** `packages/extensions/workbench/src/download-approval-notifications.ts` exports
+  `WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER`
+  (`x-nova-download-approval-signature-timestamp`),
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_SKEW_MS` (300000),
+  `WorkbenchDownloadApprovalNotificationSignatureInput`,
+  `workbenchDownloadApprovalNotificationSignatureInput`,
+  `workbenchDownloadApprovalNotificationSignature`,
+  `verifyWorkbenchDownloadApprovalNotificationSignature` and
+  `parseWorkbenchDownloadApprovalNotificationSignatureTimestamp`. The canonical string is
+  `notification.v1`, the signed epoch millisecond instant, the delivery identifier, the event
+  and the exact body joined with newlines, so a receiver can reject a replay of an old
+  delivery, of another delivery's body or of a body re-labelled under another event. The
+  signature header still carries `sha256=<hex>`; verification is constant time and a malformed
+  signature header is a non-throwing mismatch. Timestamp parsing raises 401 `E_UNAUTHORIZED` for
+  a missing or malformed header, an out-of-range instant or a difference larger than the skew
+  bound. The shared HMAC signature and signed-timestamp patterns were renamed to reflect their
+  reuse by receipts and deliveries.
+- **Outbox.** `packages/node/src/http/workbench-download-approval-outbox.ts` stamps each signed
+  attempt with the outbox clock at the moment the request headers are built, sends that instant
+  in the timestamp header and signs the canonical string with the current secret and, while a
+  rotated previous secret is still inside its expiry window, with that previous secret using the
+  same instant. Retries therefore carry a fresh timestamp and identical body; unsigned targets
+  receive no timestamp, signature or previous-signature headers. The persisted schema stays 4
+  and the delivered body is unchanged.
+- **Verification.** Model tests assert the timestamp header name and skew bound, the exact
+  canonical string, an independent HMAC computation, rejection of a wrong secret, timestamp,
+  delivery identifier, event, body and malformed signature headers, and every timestamp error
+  branch; outbox tests use a real HTTP receiver and virtual clock to recompute both signatures
+  independently over the canonical string on first delivery, retry and post-rotation delivery,
+  verify the exported helpers accept the received headers and reject a re-labelled event, and
+  assert unsigned targets omit the timestamp header; the real HTTP server flow verifies
+  received deliveries through the exported helpers. `npm run verify` stays green.
+- **Honest remaining.** Notifications still have no SMTP email transport, no Slack or PagerDuty
+  payload formats, no cross-node outbox replication and no push updates; signing secret
+  rotation is still declared in configuration and applied on restart rather than through a
+  runtime endpoint, and receipts are stored on the node that owns the outbox so there is no
+  cross-node receipt replication; the approval store stays node-local. Alerts still lack bearer
+  token and SMTP password rotation, cross-node receiver and silence synchronization, alert
+  history aggregation and scheduler leader election, per-attempt delivery audit events, HTML
+  emails, acknowledgement timeout escalation and multi-sink fan-out with receiver ACKs; cluster
+  history remains read-only and exports carry raw samples without sketch summaries; sketch
+  summaries are not persisted; saved views remain node-local without cross-node synchronization,
+  tenant isolation, export or read auditing; extension-level external call approvals, the fixed
+  DeepSeek competitor comparison, E statistical enhancements and the final release-gate rerun
+  remain pending, and npm publication stays paused by request. No new npm dependency, linking,
+  API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
