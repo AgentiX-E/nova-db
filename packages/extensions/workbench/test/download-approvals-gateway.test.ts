@@ -1005,6 +1005,7 @@ function notificationEntry(
     lastStatusCode: null,
     lastError: null,
     body: '{}',
+    receipt: null,
     ...overrides,
   };
 }
@@ -1715,4 +1716,200 @@ test('ledger export opens a download approval and answers a filtered JSON attach
   assert.equal(bypassed.raw?.status, 200);
   assert.equal(bypassCalls.requests.length, 0);
   assert.equal(bypassCalls.authorizes.length, 0);
+});
+
+
+test('download approval notification receipt route forwards headers and body and requires a receipt hook', async () => {
+  const receipt = {
+    deliveryId: 'dln-0123456789abcdef',
+    status: 'acknowledged' as const,
+    actor: 'ops-bot',
+    note: 'handled',
+    receivedAt: '2026-01-02T03:04:05.000Z',
+  };
+  const body = {
+    deliveryId: 'dln-0123456789abcdef',
+    status: 'acknowledged',
+    actor: 'ops-bot',
+    note: 'handled',
+  };
+  await expectRouteError(
+    callRoute(
+      {},
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/receipt',
+      body,
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /download approvals are not configured on this node/,
+  );
+  const withoutNotifications = hooks({});
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: withoutNotifications.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/receipt',
+      body,
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /download approval notification receipts are not accepted on this node/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: withoutNotifications.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/receipt',
+      body,
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /download approval notification receipts are not accepted on this node/,
+  );
+  const withNotificationsNoReceipt = hooks({
+    notifications: {
+      list: () => ({ notifications: [], total: 0, limit: 50, offset: 0 }),
+      replay: () => null,
+      cancel: () => null,
+      purge: () => 0,
+      replayDead: () => 0,
+    },
+  });
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: withNotificationsNoReceipt.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/receipt',
+      body,
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /download approval notification receipts are not accepted on this node/,
+  );
+
+  const forwarded: Array<{
+    deliveryId: string;
+    timestamp: string | undefined;
+    signature: string | undefined;
+    body: unknown;
+  }> = [];
+  let duplicate = false;
+  const configured = hooks({
+    notifications: {
+      list: () => ({ notifications: [], total: 0, limit: 50, offset: 0 }),
+      replay: () => null,
+      cancel: () => null,
+      purge: () => 0,
+      replayDead: () => 0,
+      receipt: (deliveryId, headers, receivedBody) => {
+        forwarded.push({
+          deliveryId,
+          timestamp: headers.timestamp,
+          signature: headers.signature,
+          body: receivedBody,
+        });
+        return { receipt, duplicate };
+      },
+    },
+  });
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/dlv-0123456789abcdef/receipt',
+      body,
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /deliveryId must be a valid download approval notification delivery identifier/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/receipt?force=1',
+      body,
+    ),
+    'E_VALIDATION_FAILED',
+    400,
+    /query parameter force is not supported here/,
+  );
+  const headers = {
+    'x-nova-download-approval-receipt-timestamp': '1767323045000',
+    'x-nova-download-approval-receipt-signature': `sha256=${'a'.repeat(64)}`,
+  };
+  const accepted = await callRoute(
+    { downloadApproval: configured.hooks },
+    'POST',
+    '/workbench/download-approvals/notifications/dln-0123456789abcdef/receipt',
+    body,
+    { headers },
+  );
+  assert.deepEqual(accepted, {
+    status: 201,
+    results: { receipt, duplicate: false },
+    applied: 9,
+  });
+  duplicate = true;
+  const repeated = await callRoute(
+    { downloadApproval: configured.hooks },
+    'POST',
+    '/workbench/download-approvals/notifications/dln-0123456789abcdef/receipt',
+    body,
+    { headers },
+  );
+  assert.deepEqual(repeated, {
+    status: 200,
+    results: { receipt, duplicate: true },
+    applied: 9,
+  });
+  assert.deepEqual(forwarded, [
+    {
+      deliveryId: 'dln-0123456789abcdef',
+      timestamp: '1767323045000',
+      signature: `sha256=${'a'.repeat(64)}`,
+      body,
+    },
+    {
+      deliveryId: 'dln-0123456789abcdef',
+      timestamp: '1767323045000',
+      signature: `sha256=${'a'.repeat(64)}`,
+      body,
+    },
+  ]);
+
+  const rejecting = hooks({
+    notifications: {
+      list: () => ({ notifications: [], total: 0, limit: 50, offset: 0 }),
+      replay: () => null,
+      cancel: () => null,
+      purge: () => 0,
+      replayDead: () => 0,
+      receipt: () => {
+        throw new NovaError('E_UNAUTHORIZED', 'receipt signature does not match the target secret');
+      },
+    },
+  });
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: rejecting.hooks },
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/receipt',
+      body,
+    ),
+    'E_UNAUTHORIZED',
+    401,
+    /receipt signature does not match the target secret/,
+  );
+
+  // Receipts are authenticated by the target signature rather than by approver
+  // roles, so they stay on the read operation like the alert receipt route.
+  assert.equal(
+    session({ downloadApproval: configured.hooks }).gateway.dataPlaneOperation(
+      'POST',
+      '/workbench/download-approvals/notifications/dln-0123456789abcdef/receipt',
+    ),
+    'novadb.view:read',
+  );
 });

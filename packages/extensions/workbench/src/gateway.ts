@@ -20,12 +20,15 @@ import {
 } from './download-approvals.ts';
 import {
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID_LENGTH,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SIGNATURE_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER,
   isWorkbenchDownloadApprovalNotificationDeliveryId,
   isWorkbenchDownloadApprovalNotificationTargetId,
   parseWorkbenchDownloadApprovalNotificationListQuery,
   type WorkbenchDownloadApprovalNotificationEntry,
   type WorkbenchDownloadApprovalNotificationListPage,
   type WorkbenchDownloadApprovalNotificationListQuery,
+  type WorkbenchDownloadApprovalNotificationReceipt,
 } from './download-approval-notifications.ts';
 import {
   WORKBENCH_DOWNLOAD_APPROVAL_LEDGER_EXPORT_CONTENT_TYPE,
@@ -625,6 +628,31 @@ export interface WorkbenchDownloadApprovalNotificationsGatewayOptions {
   readonly replayDead: (target: string | null) => number;
   /** Flush due deliveries before the listing is served. */
   readonly flush?: () => void | Promise<void>;
+  /**
+   * Record one signed inbound receipt for a delivered notification. The route
+   * forwards the receipt timestamp and signature headers, the request body and
+   * the delivery identifier from the path; the host authenticates the target
+   * with its signing secret and answers the stored receipt. Without it
+   * `POST /workbench/download-approvals/notifications/:deliveryId/receipt`
+   * answers 422 `E_VIEW_BAD_INPUT`.
+   */
+  readonly receipt?: (
+    deliveryId: string,
+    headers: WorkbenchDownloadApprovalReceiptHeaders,
+    body: unknown,
+  ) => WorkbenchDownloadApprovalReceiptOutcome;
+}
+
+/** Receipt authentication headers forwarded from an inbound notification receipt. */
+export interface WorkbenchDownloadApprovalReceiptHeaders {
+  readonly timestamp: string | undefined;
+  readonly signature: string | undefined;
+}
+
+/** Recorded receipt returned by the notification receipt route. */
+export interface WorkbenchDownloadApprovalReceiptOutcome {
+  readonly receipt: WorkbenchDownloadApprovalNotificationReceipt;
+  readonly duplicate: boolean;
 }
 
 /** Host hooks and role gates backing the download approval interceptor. */
@@ -1102,6 +1130,51 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           const target = notificationTargetQuery(ctx);
           const replayed = notifications.replayDead(target);
           return { status: 200, results: { replayed }, applied: lsn() };
+        },
+      );
+      host.add(
+        'POST',
+        '/workbench/download-approvals/notifications/:deliveryId/receipt',
+        (params, ctx) => {
+          checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+          if (downloadApproval === undefined) {
+            throw new NovaError(
+              'E_VIEW_BAD_INPUT',
+              'download approvals are not configured on this node',
+            );
+          }
+          const recordReceipt = downloadApproval.notifications?.receipt;
+          if (recordReceipt === undefined) {
+            throw new NovaError(
+              'E_VIEW_BAD_INPUT',
+              'download approval notification receipts are not accepted on this node',
+            );
+          }
+          const deliveryId = params.deliveryId!;
+          if (!isWorkbenchDownloadApprovalNotificationDeliveryId(deliveryId)) {
+            throw new NovaError(
+              'E_VIEW_BAD_INPUT',
+              'deliveryId must be a valid download approval notification delivery identifier',
+            );
+          }
+          const headers = ctx.headers;
+          const outcome = recordReceipt(
+            deliveryId,
+            {
+              timestamp: headerValue(
+                headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER],
+              ),
+              signature: headerValue(
+                headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SIGNATURE_HEADER],
+              ),
+            },
+            ctx.body,
+          );
+          return {
+            status: outcome.duplicate ? 200 : 201,
+            results: { receipt: outcome.receipt, duplicate: outcome.duplicate },
+            applied: lsn(),
+          };
         },
       );
       host.add('POST', '/workbench/download-approvals/notifications/purge', (_params, ctx) => {

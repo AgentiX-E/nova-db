@@ -2,10 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { NovaError } from '../src/errors.ts';
 import type { WorkbenchDownloadApproval } from '../src/download-approvals.ts';
+import { createHmac } from 'node:crypto';
 import {
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_LIST_LIMIT,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_LIST_LIMIT,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_ACTOR_LENGTH,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_NOTE_LENGTH,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SKEW_MS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SEARCH_LENGTH,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SECRET_LENGTH,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATIONS,
@@ -13,6 +17,9 @@ import {
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID_LENGTH,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_STATES,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENTS,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SIGNATURE_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_STATUSES,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER,
   buildWorkbenchDownloadApprovalNotification,
@@ -20,10 +27,19 @@ import {
   isWorkbenchDownloadApprovalNotificationDeliveryId,
   isWorkbenchDownloadApprovalNotificationDeliveryState,
   isWorkbenchDownloadApprovalNotificationEvent,
+  isWorkbenchDownloadApprovalNotificationReceiptStatus,
   isWorkbenchDownloadApprovalNotificationTargetId,
   parseWorkbenchDownloadApprovalNotificationListQuery,
+  parseWorkbenchDownloadApprovalNotificationReceipt,
+  parseWorkbenchDownloadApprovalNotificationReceiptInput,
+  parseWorkbenchDownloadApprovalNotificationReceiptTimestamp,
+  resolveWorkbenchDownloadApprovalNotificationReceipt,
   summarizeWorkbenchDownloadApprovalNotifications,
+  verifyWorkbenchDownloadApprovalNotificationReceiptSignature,
+  workbenchDownloadApprovalNotificationReceiptSignature,
+  workbenchDownloadApprovalNotificationReceiptSignatureInput,
   type WorkbenchDownloadApprovalNotificationEntry,
+  type WorkbenchDownloadApprovalNotificationReceipt,
 } from '../src/download-approval-notifications.ts';
 
 function badInput(fn: () => unknown, pattern: RegExp): void {
@@ -76,6 +92,7 @@ function entry(
     lastStatusCode: null,
     lastError: null,
     body: '{}',
+    receipt: null,
     ...overrides,
   };
 }
@@ -654,4 +671,329 @@ test('target summaries count every delivery state across retained entries and co
   });
   assert.equal(cancelled.total, 1);
   assert.equal(cancelled.notifications[0]?.deliveryId, 'dln-0000000000000004');
+});
+
+
+test('notification receipt constants and status validator accept only closed values', () => {
+  assert.deepEqual([...WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_STATUSES], [
+    'acknowledged',
+    'rejected',
+  ]);
+  assert.equal(
+    WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER,
+    'x-nova-download-approval-receipt-timestamp',
+  );
+  assert.equal(
+    WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SIGNATURE_HEADER,
+    'x-nova-download-approval-receipt-signature',
+  );
+  assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_ACTOR_LENGTH, 128);
+  assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_NOTE_LENGTH, 200);
+  assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SKEW_MS, 300_000);
+  assert.equal(isWorkbenchDownloadApprovalNotificationReceiptStatus('acknowledged'), true);
+  assert.equal(isWorkbenchDownloadApprovalNotificationReceiptStatus('rejected'), true);
+  assert.equal(isWorkbenchDownloadApprovalNotificationReceiptStatus('pending'), false);
+  assert.equal(isWorkbenchDownloadApprovalNotificationReceiptStatus(''), false);
+  assert.equal(isWorkbenchDownloadApprovalNotificationReceiptStatus(1), false);
+});
+
+test('receipt input parsing validates every field and defaults actor and note', () => {
+  assert.deepEqual(
+    parseWorkbenchDownloadApprovalNotificationReceiptInput({
+      deliveryId: 'dln-0123456789abcdef',
+      status: 'acknowledged',
+    }),
+    {
+      deliveryId: 'dln-0123456789abcdef',
+      status: 'acknowledged',
+      actor: '',
+      note: '',
+    },
+  );
+  const parsed = parseWorkbenchDownloadApprovalNotificationReceiptInput({
+    deliveryId: 'dln-0123456789abcdef',
+    status: 'rejected',
+    actor: 'ops-bot',
+    note: 'no such ticket',
+  });
+  assert.deepEqual(parsed, {
+    deliveryId: 'dln-0123456789abcdef',
+    status: 'rejected',
+    actor: 'ops-bot',
+    note: 'no such ticket',
+  });
+  assert.equal(Object.isFrozen(parsed), true);
+  badInput(() => parseWorkbenchDownloadApprovalNotificationReceiptInput(null), /must be a JSON object/);
+  badInput(() => parseWorkbenchDownloadApprovalNotificationReceiptInput([]), /must be a JSON object/);
+  badInput(
+    () =>
+      parseWorkbenchDownloadApprovalNotificationReceiptInput({
+        deliveryId: 'dln-0123456789abcdef',
+        status: 'acknowledged',
+        extra: true,
+      }),
+    /receipt\.extra is not a supported field/,
+  );
+  badInput(
+    () =>
+      parseWorkbenchDownloadApprovalNotificationReceiptInput({
+        deliveryId: 'dlv-0123456789abcdef',
+        status: 'acknowledged',
+      }),
+    /receipt\.deliveryId must be a valid/,
+  );
+  badInput(
+    () =>
+      parseWorkbenchDownloadApprovalNotificationReceiptInput({
+        deliveryId: 'dln-0123456789abcdef',
+        status: 'delivered',
+      }),
+    /receipt\.status must be one of acknowledged, rejected/,
+  );
+  badInput(
+    () =>
+      parseWorkbenchDownloadApprovalNotificationReceiptInput({
+        deliveryId: 'dln-0123456789abcdef',
+        status: 'acknowledged',
+        actor: 7,
+      }),
+    /receipt\.actor must be a string/,
+  );
+  badInput(
+    () =>
+      parseWorkbenchDownloadApprovalNotificationReceiptInput({
+        deliveryId: 'dln-0123456789abcdef',
+        status: 'acknowledged',
+        actor: 'a'.repeat(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_ACTOR_LENGTH + 1),
+      }),
+    /receipt\.actor must be a string/,
+  );
+  badInput(
+    () =>
+      parseWorkbenchDownloadApprovalNotificationReceiptInput({
+        deliveryId: 'dln-0123456789abcdef',
+        status: 'acknowledged',
+        actor: 'bad\nactor',
+      }),
+    /receipt\.actor must be a string/,
+  );
+  badInput(
+    () =>
+      parseWorkbenchDownloadApprovalNotificationReceiptInput({
+        deliveryId: 'dln-0123456789abcdef',
+        status: 'acknowledged',
+        note: 'n'.repeat(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_NOTE_LENGTH + 1),
+      }),
+    /receipt\.note must be a string/,
+  );
+  badInput(
+    () =>
+      parseWorkbenchDownloadApprovalNotificationReceiptInput({
+        deliveryId: 'dln-0123456789abcdef',
+        status: 'acknowledged',
+        note: 'line\u0000break',
+      }),
+    /receipt\.note must be a string/,
+  );
+});
+
+test('persisted notification receipts reject unknown fields and non-ISO instants', () => {
+  const valid: WorkbenchDownloadApprovalNotificationReceipt = {
+    deliveryId: 'dln-0123456789abcdef',
+    status: 'acknowledged',
+    actor: 'ops-bot',
+    note: 'seen',
+    receivedAt: '2026-01-02T03:04:05.678Z',
+  };
+  assert.deepEqual(parseWorkbenchDownloadApprovalNotificationReceipt(valid), valid);
+  assert.equal(Object.isFrozen(parseWorkbenchDownloadApprovalNotificationReceipt(valid)), true);
+  badInput(() => parseWorkbenchDownloadApprovalNotificationReceipt('nope'), /receipt must be a JSON object/);
+  badInput(
+    () => parseWorkbenchDownloadApprovalNotificationReceipt({ ...valid, extra: 1 }),
+    /receipt\.extra is not a supported field/,
+  );
+  badInput(
+    () => parseWorkbenchDownloadApprovalNotificationReceipt({ ...valid, receivedAt: 7 }),
+    /receipt\.receivedAt must be an ISO 8601 UTC timestamp/,
+  );
+  badInput(
+    () =>
+      parseWorkbenchDownloadApprovalNotificationReceipt({
+        ...valid,
+        receivedAt: '2026-13-02T03:04:05Z',
+      }),
+    /receipt\.receivedAt must be an ISO 8601 UTC timestamp/,
+  );
+  badInput(
+    () =>
+      parseWorkbenchDownloadApprovalNotificationReceipt({
+        ...valid,
+        receivedAt: '2026-01-02T03:04:05.123456Z',
+      }),
+    /receipt\.receivedAt must be an ISO 8601 UTC timestamp/,
+  );
+});
+
+test('receipt signatures cover the canonical fields and verify in constant time', () => {
+  const input = {
+    deliveryId: 'dln-0123456789abcdef',
+    status: 'acknowledged' as const,
+    actor: 'ops-bot',
+    note: 'seen',
+  };
+  const canonical = workbenchDownloadApprovalNotificationReceiptSignatureInput(input, 1_700_000_000_000);
+  assert.equal(
+    canonical,
+    'receipt.v1\n1700000000000\ndln-0123456789abcdef\nacknowledged\nops-bot\nseen',
+  );
+  const signature = workbenchDownloadApprovalNotificationReceiptSignature(
+    'top-secret',
+    input,
+    1_700_000_000_000,
+  );
+  const expected = `sha256=${createHmac('sha256', 'top-secret').update(canonical).digest('hex')}`;
+  assert.equal(signature, expected);
+  assert.equal(
+    verifyWorkbenchDownloadApprovalNotificationReceiptSignature(
+      'top-secret',
+      input,
+      1_700_000_000_000,
+      signature,
+    ),
+    true,
+  );
+  assert.equal(
+    verifyWorkbenchDownloadApprovalNotificationReceiptSignature(
+      'other-secret',
+      input,
+      1_700_000_000_000,
+      signature,
+    ),
+    false,
+  );
+  assert.equal(
+    verifyWorkbenchDownloadApprovalNotificationReceiptSignature(
+      'top-secret',
+      input,
+      1_700_000_000_001,
+      signature,
+    ),
+    false,
+  );
+  assert.equal(
+    verifyWorkbenchDownloadApprovalNotificationReceiptSignature(
+      'top-secret',
+      input,
+      1_700_000_000_000,
+      'sha256=abc',
+    ),
+    false,
+  );
+  assert.equal(
+    verifyWorkbenchDownloadApprovalNotificationReceiptSignature(
+      'top-secret',
+      input,
+      1_700_000_000_000,
+      `md5=${'0'.repeat(64)}`,
+    ),
+    false,
+  );
+});
+
+test('receipt timestamps enforce the accepted clock skew window', () => {
+  const now = 1_700_000_000_000;
+  assert.equal(parseWorkbenchDownloadApprovalNotificationReceiptTimestamp(String(now), now), now);
+  assert.equal(
+    parseWorkbenchDownloadApprovalNotificationReceiptTimestamp(
+      String(now - MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SKEW_MS),
+      now,
+    ),
+    now - MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SKEW_MS,
+  );
+  assert.equal(
+    parseWorkbenchDownloadApprovalNotificationReceiptTimestamp(
+      String(now + MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SKEW_MS),
+      now,
+    ),
+    now + MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SKEW_MS,
+  );
+  const unauthorized = (value: unknown, pattern: RegExp): void => {
+    assert.throws(
+      () => parseWorkbenchDownloadApprovalNotificationReceiptTimestamp(value, now),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_UNAUTHORIZED' &&
+        error.status === 401 &&
+        pattern.test(error.detail ?? ''),
+    );
+  };
+  unauthorized(undefined, /must carry a positive integer millisecond instant/);
+  unauthorized(now, /must carry a positive integer millisecond instant/);
+  unauthorized('0', /must carry a positive integer millisecond instant/);
+  unauthorized('-5', /must carry a positive integer millisecond instant/);
+  unauthorized('9999999999999999', /is outside the supported range/);
+  unauthorized(
+    String(now - MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SKEW_MS - 1),
+    /is outside the accepted clock skew window/,
+  );
+  unauthorized(
+    String(now + MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SKEW_MS + 1),
+    /is outside the accepted clock skew window/,
+  );
+});
+
+test('receipt resolution accepts the first receipt, duplicates repeats and conflicts on changes', () => {
+  const input = {
+    deliveryId: 'dln-0123456789abcdef',
+    status: 'acknowledged' as const,
+    actor: 'ops-bot',
+    note: '',
+  };
+  const accepted = resolveWorkbenchDownloadApprovalNotificationReceipt(null, input, 5_000);
+  assert.equal(accepted.kind, 'accepted');
+  assert.deepEqual(accepted.kind === 'accepted' ? accepted.receipt : null, {
+    ...input,
+    receivedAt: '1970-01-01T00:00:05.000Z',
+  });
+  if (accepted.kind !== 'accepted') throw new Error('expected acceptance');
+  assert.equal(Object.isFrozen(accepted.receipt), true);
+  const duplicate = resolveWorkbenchDownloadApprovalNotificationReceipt(
+    accepted.receipt,
+    { ...input, actor: 'another-bot', note: 'retry' },
+    9_000,
+  );
+  assert.deepEqual(duplicate, { kind: 'duplicate', receipt: accepted.receipt });
+  const conflict = resolveWorkbenchDownloadApprovalNotificationReceipt(
+    accepted.receipt,
+    { ...input, status: 'rejected' },
+    9_000,
+  );
+  assert.deepEqual(conflict, { kind: 'conflict', existing: accepted.receipt });
+});
+
+test('notification listing search matches receipt status, actor, note and receive time', () => {
+  const receipt: WorkbenchDownloadApprovalNotificationReceipt = {
+    deliveryId: 'dln-0123456789abcdef',
+    status: 'acknowledged',
+    actor: 'pager-bot',
+    note: 'ticket-42 handled',
+    receivedAt: '2026-01-02T03:04:05.000Z',
+  };
+  const listing = [entry({ state: 'delivered', deliveredAt: 1_100, receipt })];
+  const search = (q: string) =>
+    filterWorkbenchDownloadApprovalNotifications(listing, {
+      state: null,
+      approvalId: null,
+      event: null,
+      kind: null,
+      target: null,
+      q,
+      limit: 50,
+      offset: 0,
+    });
+  assert.equal(search('pager-bot').total, 1);
+  assert.equal(search('TICKET-42').total, 1);
+  assert.equal(search('acknowledged').total, 1);
+  assert.equal(search('2026-01-02').total, 1);
+  assert.equal(search('missing').total, 0);
 });

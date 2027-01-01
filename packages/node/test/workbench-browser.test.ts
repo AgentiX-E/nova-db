@@ -8,8 +8,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, type Page } from 'playwright-core';
 import {
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SIGNATURE_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER,
   parseSseFrames,
   parseWorkbenchOverviewAlertReceiptInput,
+  workbenchDownloadApprovalNotificationReceiptSignature,
   workbenchOverviewAlertReceiptSignature,
 } from '@agentix-e/novadb-extension-workbench';
 import { parseUserConfig } from '../src/config.ts';
@@ -4534,6 +4537,135 @@ test('workbench notification panel cancels pending deliveries, replays dead deli
       ],
     );
 
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    receiver.closeAllConnections();
+    await new Promise<void>((resolve) => receiver.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('workbench notification panel shows signed inbound receipts in rows and delivery details', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-notifications-receipt-'));
+  const receiver = createServer((request, response) => {
+    request.resume();
+    request.on('end', () => {
+      response.writeHead(204);
+      response.end();
+    });
+  });
+  await new Promise<void>((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+  const receiverPort = (receiver.address() as { port: number }).port;
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+    workbench: { overview: { sampleIntervalMs: 0 } },
+  });
+  const server = createNovaServer(config, {
+    workbenchDownloadApproval: {
+      ttlMs: 60_000,
+      notify: {
+        url: `http://127.0.0.1:${receiverPort}/receipt-hook`,
+        secret: 'browser-secret',
+        maxAttempts: 1,
+        baseDelayMs: 10,
+        timeoutMs: 2_000,
+      },
+    },
+    workbenchDownloadApprovalDeliveryIntervalMs: 15,
+  });
+  const { host, port } = await server.listen();
+  const base = `http://${host}:${port}`;
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  const listNotifications = async (): Promise<NotificationPageView> => {
+    const response = await fetch(`${base}/workbench/download-approvals/notifications`, {
+      headers: { accept: 'application/json' },
+    });
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as { results: NotificationPageView | null };
+    assert.ok(body.results !== null);
+    return body.results;
+  };
+  try {
+    const requested = await fetch(`${base}/workbench/overview/history/export`, {
+      headers: { 'x-novadb-principal': 'alice@ops' },
+    });
+    assert.equal(requested.status, 202);
+    await requested.text();
+    let deliveredId: string | null = null;
+    for (let attempt = 0; attempt < 200 && deliveredId === null; attempt += 1) {
+      const page = await listNotifications();
+      const delivered = page.notifications.find((entry) => entry.state === 'delivered');
+      if (delivered !== undefined) deliveredId = delivered.deliveryId;
+      else await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(deliveredId !== null);
+    const receiptInput = {
+      deliveryId: deliveredId,
+      status: 'acknowledged' as const,
+      actor: 'ops-bot',
+      note: 'ticket-99 handled',
+    };
+    const timestamp = Date.now();
+    const receiptResponse = await fetch(
+      `${base}/workbench/download-approvals/notifications/${deliveredId}/receipt`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          [WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER]: String(timestamp),
+          [WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SIGNATURE_HEADER]:
+            workbenchDownloadApprovalNotificationReceiptSignature(
+              'browser-secret',
+              receiptInput,
+              timestamp,
+            ),
+        },
+        body: JSON.stringify(receiptInput),
+      },
+    );
+    assert.equal(receiptResponse.status, 201);
+    await receiptResponse.text();
+
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+    await page.goto(`${base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    await page.waitForSelector('#download-approval-notifications-status[data-state="ready"]');
+    const runAxe = await attachAxe(page);
+    const row =
+      (await page
+        .locator(
+          `#download-approval-notifications-rows tr[data-download-approval-notification="${deliveredId}"]`,
+        )
+        .textContent()) ?? '';
+    assert.match(row, /acknowledged/);
+    await page.click(
+      `#download-approval-notifications-rows button[data-download-approval-notification-view="${deliveredId}"]`,
+    );
+    assert.equal(await page.locator('#download-approval-notification-detail').isVisible(), true);
+    assert.equal(
+      await page.locator('#download-approval-notification-detail-status').textContent(),
+      `Notification delivery ${deliveredId} details.`,
+    );
+    const fields =
+      (await page.locator('#download-approval-notification-detail-fields').textContent()) ?? '';
+    assert.match(fields, /acknowledged/);
+    assert.match(fields, /ops-bot/);
+    assert.match(fields, /ticket-99 handled/);
+    assert.match(fields, /Receipt received/);
+    assert.match(fields, /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/);
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {

@@ -21,7 +21,9 @@ import {
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER,
   buildWorkbenchDownloadApprovalNotification,
   filterWorkbenchDownloadApprovalNotifications,
+  workbenchDownloadApprovalNotificationReceiptSignature,
   type WorkbenchDownloadApproval,
+  type WorkbenchDownloadApprovalNotificationReceiptInput,
 } from '@agentix-e/novadb-extension-workbench';
 import { ConfigError, NovaError } from '../src/errors.ts';
 import {
@@ -854,46 +856,72 @@ test('outbox validates generators, bounds, corrupt documents and failed writes',
       JSON.parse(readFileSync(validFile, 'utf8')) as { entries: Array<Record<string, unknown>> }
     ).entries[0]!;
 
+    const receiptFixture = {
+      deliveryId: 'dln-0123456789abcdef',
+      status: 'acknowledged',
+      actor: 'ops-bot',
+      note: 'seen',
+      receivedAt: '2026-01-01T00:00:00.000Z',
+    };
+    const {
+      targetId: _legacyTarget,
+      receipt: _legacyReceipt,
+      ...v1Entry
+    } = pendingEntry as Record<string, unknown>;
+    const { receipt: _missingReceipt, ...v4EntryWithoutReceipt } = pendingEntry as Record<
+      string,
+      unknown
+    >;
+    const deliveredEntry = {
+      ...pendingEntry,
+      state: 'delivered',
+      attempts: 1,
+      nextAttemptAt: null,
+      deliveredAt: 1_000,
+      lastAttemptAt: 1_000,
+      lastStatusCode: 200,
+      receipt: receiptFixture,
+    };
     const invalidDocuments: unknown[] = [
       null,
       [],
       { schema: 2, entries: undefined },
       { schema: 2, entries: [], extra: true },
-      { schema: 4, entries: [] },
+      { schema: 5, entries: [] },
       { schema: 2, entries: 'nope' },
-      { schema: 2, entries: Array.from({ length: 129 }, () => pendingEntry) },
-      { schema: 2, entries: [pendingEntry, pendingEntry] },
+      { schema: 2, entries: Array.from({ length: 129 }, () => v4EntryWithoutReceipt) },
+      { schema: 2, entries: [v4EntryWithoutReceipt, v4EntryWithoutReceipt] },
       { schema: 2, entries: [null] },
-      { schema: 2, entries: [{ ...pendingEntry, extra: true }] },
-      { schema: 2, entries: [{ ...pendingEntry, deliveryId: 'bad' }] },
-      { schema: 2, entries: [{ ...pendingEntry, approvalId: 'bad' }] },
-      { schema: 2, entries: [{ ...pendingEntry, kind: 'bad-kind' }] },
-      { schema: 2, entries: [{ ...pendingEntry, event: 'expired' }] },
-      { schema: 2, entries: [{ ...pendingEntry, state: 'suppressed' }] },
-      { schema: 2, entries: [{ ...pendingEntry, maxAttempts: 0 }] },
-      { schema: 2, entries: [{ ...pendingEntry, maxAttempts: 11 }] },
-      { schema: 2, entries: [{ ...pendingEntry, attempts: 3 }] },
-      { schema: 2, entries: [{ ...pendingEntry, attempts: -1 }] },
-      { schema: 2, entries: [{ ...pendingEntry, createdAt: -1 }] },
-      { schema: 2, entries: [{ ...pendingEntry, nextAttemptAt: -1 }] },
-      { schema: 2, entries: [{ ...pendingEntry, lastAttemptAt: 1.5 }] },
-      { schema: 2, entries: [{ ...pendingEntry, deliveredAt: 'soon' }] },
-      { schema: 2, entries: [{ ...pendingEntry, lastStatusCode: 99 }] },
-      { schema: 2, entries: [{ ...pendingEntry, lastStatusCode: 600 }] },
-      { schema: 2, entries: [{ ...pendingEntry, lastError: 5 }] },
-      { schema: 2, entries: [{ ...pendingEntry, lastError: '' }] },
-      { schema: 2, entries: [{ ...pendingEntry, lastError: 'x'.repeat(513) }] },
-      { schema: 2, entries: [{ ...pendingEntry, body: 5 }] },
-      { schema: 2, entries: [{ ...pendingEntry, body: '' }] },
-      { schema: 2, entries: [{ ...pendingEntry, body: 'x'.repeat(16_385) }] },
-      { schema: 2, entries: [{ ...pendingEntry, nextAttemptAt: null }] },
-      { schema: 2, entries: [{ ...pendingEntry, deliveredAt: 1_000 }] },
-      { schema: 2, entries: [{ ...pendingEntry, attempts: 2 }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, extra: true }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, deliveryId: 'bad' }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, approvalId: 'bad' }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, kind: 'bad-kind' }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, event: 'expired' }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, state: 'suppressed' }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, maxAttempts: 0 }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, maxAttempts: 11 }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, attempts: 3 }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, attempts: -1 }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, createdAt: -1 }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, nextAttemptAt: -1 }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, lastAttemptAt: 1.5 }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, deliveredAt: 'soon' }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, lastStatusCode: 99 }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, lastStatusCode: 600 }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, lastError: 5 }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, lastError: '' }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, lastError: 'x'.repeat(513) }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, body: 5 }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, body: '' }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, body: 'x'.repeat(16_385) }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, nextAttemptAt: null }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, deliveredAt: 1_000 }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, attempts: 2 }] },
       {
         schema: 2,
         entries: [
           {
-            ...pendingEntry,
+            ...v4EntryWithoutReceipt,
             state: 'delivered',
             attempts: 1,
             nextAttemptAt: 1_000,
@@ -905,7 +933,7 @@ test('outbox validates generators, bounds, corrupt documents and failed writes',
         schema: 2,
         entries: [
           {
-            ...pendingEntry,
+            ...v4EntryWithoutReceipt,
             state: 'delivered',
             attempts: 1,
             nextAttemptAt: null,
@@ -917,7 +945,7 @@ test('outbox validates generators, bounds, corrupt documents and failed writes',
         schema: 2,
         entries: [
           {
-            ...pendingEntry,
+            ...v4EntryWithoutReceipt,
             state: 'delivered',
             attempts: 0,
             nextAttemptAt: null,
@@ -929,7 +957,7 @@ test('outbox validates generators, bounds, corrupt documents and failed writes',
         schema: 2,
         entries: [
           {
-            ...pendingEntry,
+            ...v4EntryWithoutReceipt,
             state: 'dead',
             attempts: 2,
             nextAttemptAt: 1_000,
@@ -941,7 +969,7 @@ test('outbox validates generators, bounds, corrupt documents and failed writes',
         schema: 2,
         entries: [
           {
-            ...pendingEntry,
+            ...v4EntryWithoutReceipt,
             state: 'dead',
             attempts: 2,
             nextAttemptAt: null,
@@ -952,14 +980,14 @@ test('outbox validates generators, bounds, corrupt documents and failed writes',
       {
         schema: 2,
         entries: [
-          { ...pendingEntry, state: 'dead', attempts: 1, nextAttemptAt: null, deliveredAt: null },
+          { ...v4EntryWithoutReceipt, state: 'dead', attempts: 1, nextAttemptAt: null, deliveredAt: null },
         ],
       },
       {
         schema: 3,
         entries: [
           {
-            ...pendingEntry,
+            ...v4EntryWithoutReceipt,
             state: 'cancelled',
             attempts: 1,
             nextAttemptAt: 1_000,
@@ -971,7 +999,7 @@ test('outbox validates generators, bounds, corrupt documents and failed writes',
         schema: 3,
         entries: [
           {
-            ...pendingEntry,
+            ...v4EntryWithoutReceipt,
             state: 'cancelled',
             attempts: 1,
             nextAttemptAt: null,
@@ -984,7 +1012,7 @@ test('outbox validates generators, bounds, corrupt documents and failed writes',
         schema: 3,
         entries: [
           {
-            ...pendingEntry,
+            ...v4EntryWithoutReceipt,
             state: 'cancelled',
             attempts: 2,
             nextAttemptAt: null,
@@ -992,10 +1020,32 @@ test('outbox validates generators, bounds, corrupt documents and failed writes',
           },
         ],
       },
-      { schema: 2, entries: [{ ...pendingEntry, targetId: 'Ops' }] },
-      { schema: 2, entries: [{ ...pendingEntry, targetId: '' }] },
-      { schema: 2, entries: [{ ...pendingEntry, targetId: 5 }] },
-      { schema: 2, entries: [{ ...pendingEntry, targetId: undefined }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, targetId: 'Ops' }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, targetId: '' }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, targetId: 5 }] },
+      { schema: 2, entries: [{ ...v4EntryWithoutReceipt, targetId: undefined }] },
+      { schema: 4, entries: [v4EntryWithoutReceipt] },
+      {
+        schema: 4,
+        entries: [
+          {
+            ...v4EntryWithoutReceipt,
+            receipt: { ...receiptFixture, deliveryId: String(v4EntryWithoutReceipt['deliveryId']) },
+          },
+        ],
+      },
+      { schema: 4, entries: [{ ...deliveredEntry, receipt: 'nope' }] },
+      { schema: 4, entries: [{ ...deliveredEntry, receipt: { ...receiptFixture, extra: 1 } }] },
+      { schema: 4, entries: [{ ...deliveredEntry, receipt: { ...receiptFixture, receivedAt: 5 } }] },
+      {
+        schema: 4,
+        entries: [
+          {
+            ...deliveredEntry,
+            receipt: { ...receiptFixture, deliveryId: 'dln-00000000000000ff' },
+          },
+        ],
+      },
     ];
     for (const document of invalidDocuments) {
       writeFileSync(validFile, `${JSON.stringify(document)}\n`, 'utf8');
@@ -1012,7 +1062,7 @@ test('outbox validates generators, bounds, corrupt documents and failed writes',
         schema: 2,
         entries: [
           {
-            ...pendingEntry,
+            ...v4EntryWithoutReceipt,
             state: 'delivered',
             attempts: 1,
             nextAttemptAt: null,
@@ -1036,7 +1086,7 @@ test('outbox validates generators, bounds, corrupt documents and failed writes',
         schema: 3,
         entries: [
           {
-            ...pendingEntry,
+            ...v4EntryWithoutReceipt,
             state: 'cancelled',
             attempts: 1,
             nextAttemptAt: null,
@@ -1057,7 +1107,7 @@ test('outbox validates generators, bounds, corrupt documents and failed writes',
     assert.equal(restoredCancelled.list(ALL_QUERY).notifications[0]?.nextAttemptAt, null);
     assert.equal(restoredCancelled.list(ALL_QUERY).notifications[0]?.lastError, 'previous attempt failed');
 
-    const { targetId: _ignoredTarget, ...legacyEntry } = pendingEntry as Record<string, unknown>;
+    const legacyEntry = v1Entry;
     writeFileSync(
       validFile,
       `${JSON.stringify({
@@ -1442,7 +1492,7 @@ test('outbox cancels pending deliveries, replays dead deliveries in bulk per tar
       schema: number;
       entries: Array<{ deliveryId: string; state: string }>;
     };
-    assert.equal(stored.schema, 3);
+    assert.equal(stored.schema, 4);
     assert.equal(stored.entries[0]?.state, 'cancelled');
     const restored = new WorkbenchDownloadApprovalOutbox({
       filePath,
@@ -1564,4 +1614,396 @@ test('outbox discards the outcome of an attempt cancelled while in flight', asyn
   assert.equal(entry?.nextAttemptAt, null);
   await outboxInstance.flush();
   assert.equal(outboxInstance.list(ALL_QUERY).notifications[0]?.state, 'cancelled');
+});
+
+
+function receiptHeaders(
+  secret: string,
+  input: WorkbenchDownloadApprovalNotificationReceiptInput,
+  timestamp: number,
+): { timestamp: string; signature: string } {
+  return {
+    timestamp: String(timestamp),
+    signature: workbenchDownloadApprovalNotificationReceiptSignature(secret, input, timestamp),
+  };
+}
+
+test('outbox authenticates and records inbound receipts, keeps duplicates idempotent and rejects conflicts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-approval-receipt-'));
+  const receiver = await startReceiver((_request, respond) => respond(204, ''));
+  const settings: WorkbenchDownloadApprovalNotifySettings = Object.freeze({
+    targets: Object.freeze([
+      targetSettings({
+        id: 'ops',
+        url: receiver.url,
+        secret: 'current-secret',
+        previousSecret: 'old-secret',
+        previousSecretExpiresAt: 10_000,
+        maxAttempts: 2,
+        baseDelayMs: 10,
+      }),
+    ]),
+  });
+  let now = 1_000;
+  try {
+    const filePath = join(dir, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE);
+    const outbox = new WorkbenchDownloadApprovalOutbox({
+      filePath,
+      settings,
+      now: () => now,
+      newId: idGenerator(),
+    });
+    const first = outbox.enqueue(approval(), 'requested', 'alice@ops', null, 1_000)[0]!;
+    await outbox.flush();
+    assert.equal(outbox.list(ALL_QUERY).notifications[0]?.state, 'delivered');
+    const pendingReceipt: WorkbenchDownloadApprovalNotificationReceiptInput = {
+      deliveryId: first.deliveryId,
+      status: 'acknowledged',
+      actor: 'ops-bot',
+      note: 'ticket-42 handled',
+    };
+    const accepted = outbox.recordReceipt(
+      first.deliveryId,
+      receiptHeaders('current-secret', pendingReceipt, 1_000),
+      pendingReceipt,
+    );
+    assert.equal(accepted.duplicate, false);
+    assert.deepEqual(accepted.receipt, {
+      ...pendingReceipt,
+      receivedAt: '1970-01-01T00:00:01.000Z',
+    });
+    assert.equal(Object.isFrozen(accepted.receipt), true);
+    const stored = outbox.list(ALL_QUERY).notifications[0]!;
+    assert.deepEqual(stored.receipt, accepted.receipt);
+    assert.equal(outbox.list({ ...ALL_QUERY, q: 'ticket-42' }).total, 1);
+    assert.equal(outbox.list({ ...ALL_QUERY, q: 'OPS-BOT' }).total, 1);
+    const document = JSON.parse(readFileSync(filePath, 'utf8')) as {
+      schema: number;
+      entries: Array<{ receipt: unknown }>;
+    };
+    assert.equal(document.schema, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA);
+    assert.deepEqual(document.entries[0]?.receipt, accepted.receipt);
+
+    const duplicate = outbox.recordReceipt(
+      first.deliveryId,
+      receiptHeaders(
+        'current-secret',
+        { ...pendingReceipt, actor: 'another-bot', note: 'retry' },
+        1_500,
+      ),
+      { ...pendingReceipt, actor: 'another-bot', note: 'retry' },
+    );
+    assert.equal(duplicate.duplicate, true);
+    assert.deepEqual(duplicate.receipt, accepted.receipt);
+    assert.deepEqual(outbox.list(ALL_QUERY).notifications[0]?.receipt, accepted.receipt);
+
+    const conflicting: WorkbenchDownloadApprovalNotificationReceiptInput = {
+      deliveryId: first.deliveryId,
+      status: 'rejected',
+      actor: 'ops-bot',
+      note: '',
+    };
+    expectNovaError(
+      () =>
+        outbox.recordReceipt(
+          first.deliveryId,
+          receiptHeaders('current-secret', conflicting, 1_500),
+          conflicting,
+        ),
+      'E_VIEW_CONFLICT',
+      409,
+      /conflicts with its acknowledged state/,
+    );
+    assert.deepEqual(outbox.list(ALL_QUERY).notifications[0]?.receipt, accepted.receipt);
+
+    // A receipt signed with the previous secret verifies inside the rotation window.
+    now = 2_000;
+    const second = outbox.enqueue(approval({ approvalId: 'dlv-fedcba9876543210' }), 'approved', 'bob@ops', null, 2_000)[0]!;
+    await outbox.flush();
+    const rotatedInput: WorkbenchDownloadApprovalNotificationReceiptInput = {
+      deliveryId: second.deliveryId,
+      status: 'rejected',
+      actor: '',
+      note: '',
+    };
+    now = 5_000;
+    const rotated = outbox.recordReceipt(
+      second.deliveryId,
+      receiptHeaders('old-secret', rotatedInput, 5_000),
+      rotatedInput,
+    );
+    assert.equal(rotated.duplicate, false);
+    assert.equal(rotated.receipt.status, 'rejected');
+    assert.equal(rotated.receipt.actor, '');
+
+    // At the exact expiry instant the previous secret is no longer usable.
+    now = 10_000;
+    const third = outbox.enqueue(approval({ approvalId: 'dlv-1111222233334444' }), 'rejected', 'bob@ops', 'no', 10_000)[0]!;
+    await outbox.flush();
+    const thirdInput: WorkbenchDownloadApprovalNotificationReceiptInput = {
+      deliveryId: third.deliveryId,
+      status: 'acknowledged',
+      actor: 'carol@ops',
+      note: '',
+    };
+    expectNovaError(
+      () =>
+        outbox.recordReceipt(
+          third.deliveryId,
+          receiptHeaders('old-secret', thirdInput, 10_000),
+          thirdInput,
+        ),
+      'E_UNAUTHORIZED',
+      401,
+      /does not match the target secret/,
+    );
+    const thirdRecorded = outbox.recordReceipt(
+      third.deliveryId,
+      receiptHeaders('current-secret', thirdInput, 10_000),
+      thirdInput,
+    );
+    assert.equal(thirdRecorded.duplicate, false);
+
+    // Authentication and validation errors on live entries.
+    const fourth = outbox.enqueue(approval({ approvalId: 'dlv-5555666677778888' }), 'withdrawn', 'bob@ops', null, 20_000)[0]!;
+    const fourthInput: WorkbenchDownloadApprovalNotificationReceiptInput = {
+      deliveryId: fourth.deliveryId,
+      status: 'acknowledged',
+      actor: 'ops-bot',
+      note: '',
+    };
+    expectNovaError(
+      () =>
+        outbox.recordReceipt(
+          fourth.deliveryId,
+          receiptHeaders('current-secret', fourthInput, 20_000),
+          fourthInput,
+        ),
+      'E_VIEW_CONFLICT',
+      409,
+      /is pending; only delivered notifications can be receipted/,
+    );
+    now = 20_000;
+    await outbox.flush();
+    const validHeaders = receiptHeaders('current-secret', fourthInput, 20_000);
+    expectNovaError(
+      () =>
+        outbox.recordReceipt(
+          fourth.deliveryId,
+          { timestamp: validHeaders.timestamp, signature: undefined },
+          fourthInput,
+        ),
+      'E_UNAUTHORIZED',
+      401,
+      /is required/,
+    );
+    expectNovaError(
+      () =>
+        outbox.recordReceipt(
+          fourth.deliveryId,
+          { timestamp: 'soon', signature: validHeaders.signature },
+          fourthInput,
+        ),
+      'E_UNAUTHORIZED',
+      401,
+      /must carry a positive integer millisecond instant/,
+    );
+    expectNovaError(
+      () =>
+        outbox.recordReceipt(
+          fourth.deliveryId,
+          receiptHeaders('current-secret', fourthInput, 20_000 + 300_001),
+          fourthInput,
+        ),
+      'E_UNAUTHORIZED',
+      401,
+      /is outside the accepted clock skew window/,
+    );
+    expectNovaError(
+      () =>
+        outbox.recordReceipt(
+          fourth.deliveryId,
+          receiptHeaders('wrong-secret', fourthInput, 20_000),
+          fourthInput,
+        ),
+      'E_UNAUTHORIZED',
+      401,
+      /does not match the target secret/,
+    );
+    expectNovaError(
+      () =>
+        outbox.recordReceipt(
+          fourth.deliveryId,
+          validHeaders,
+          { ...fourthInput, deliveryId: 'dln-ffffffffffffffff' },
+        ),
+      'E_VIEW_BAD_INPUT',
+      422,
+      /must match the request path/,
+    );
+    expectNovaError(
+      () => outbox.recordReceipt(fourth.deliveryId, validHeaders, { deliveryId: fourth.deliveryId }),
+      'E_VIEW_BAD_INPUT',
+      422,
+      /receipt\.status must be one of/,
+    );
+    const unknownInput: WorkbenchDownloadApprovalNotificationReceiptInput = {
+      deliveryId: 'dln-ffffffffffffffff',
+      status: 'acknowledged',
+      actor: '',
+      note: '',
+    };
+    expectNovaError(
+      () =>
+        outbox.recordReceipt(
+          'dln-ffffffffffffffff',
+          receiptHeaders('current-secret', unknownInput, 20_000),
+          unknownInput,
+        ),
+      'E_VIEW_NOT_FOUND',
+      404,
+      /does not exist/,
+    );
+    const recordedFourth = outbox.recordReceipt(fourth.deliveryId, validHeaders, fourthInput);
+    assert.equal(recordedFourth.duplicate, false);
+
+    // Receipts survive a restart through the persisted schema 4 document.
+    const restored = new WorkbenchDownloadApprovalOutbox({
+      filePath,
+      settings,
+      now: () => now,
+    });
+    const restoredEntries = restored.list(ALL_QUERY).notifications;
+    assert.equal(restoredEntries.length, 4);
+    assert.equal(
+      restoredEntries.find((entry) => entry.deliveryId === first.deliveryId)?.receipt?.status,
+      'acknowledged',
+    );
+    assert.equal(
+      restoredEntries.find((entry) => entry.deliveryId === second.deliveryId)?.receipt?.status,
+      'rejected',
+    );
+
+    // A target removed from configuration can no longer authenticate receipts,
+    // and an unsigned target can never authenticate one.
+    const removedTarget = new WorkbenchDownloadApprovalOutbox({
+      filePath,
+      settings: notifySettings(),
+      now: () => now,
+    });
+    expectNovaError(
+      () =>
+        removedTarget.recordReceipt(
+          first.deliveryId,
+          receiptHeaders('current-secret', pendingReceipt, 20_000),
+          pendingReceipt,
+        ),
+      'E_UNAUTHORIZED',
+      401,
+      /cannot be verified/,
+    );
+    const unsignedReceiver = await startReceiver((_request, respond) => respond(204, ''));
+    try {
+      const unsignedOutbox = new WorkbenchDownloadApprovalOutbox({
+        settings: notifySettings({ url: unsignedReceiver.url }),
+        now: () => 20_000,
+        newId: idGenerator(),
+      });
+      const unsignedEntry = unsignedOutbox.enqueue(approval(), 'requested', 'alice@ops', null, 20_000)[0]!;
+      await unsignedOutbox.flush();
+      const unsignedInput: WorkbenchDownloadApprovalNotificationReceiptInput = {
+        deliveryId: unsignedEntry.deliveryId,
+        status: 'acknowledged',
+        actor: '',
+        note: '',
+      };
+      expectNovaError(
+        () =>
+          unsignedOutbox.recordReceipt(
+            unsignedEntry.deliveryId,
+            receiptHeaders('any-secret', unsignedInput, 20_000),
+            unsignedInput,
+          ),
+        'E_UNAUTHORIZED',
+        401,
+        /cannot be verified/,
+      );
+    } finally {
+      await unsignedReceiver.close();
+    }
+  } finally {
+    await receiver.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('outbox loads schema 4 entries with null and recorded receipts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-approval-receipt-restore-'));
+  try {
+    const filePath = join(dir, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE);
+    const receipt = {
+      deliveryId: 'dln-0000000000000002',
+      status: 'rejected',
+      actor: 'ops-bot',
+      note: 'bad ticket',
+      receivedAt: '2026-01-02T03:04:05.000Z',
+    };
+    const base = {
+      targetId: 'default',
+      approvalId: 'dlv-0123456789abcdef',
+      kind: 'overview-history-export',
+      event: 'requested',
+      maxAttempts: 5,
+      createdAt: 1_000,
+      lastError: null,
+      body: '{}',
+    };
+    writeFileSync(
+      filePath,
+      `${JSON.stringify({
+        schema: 4,
+        entries: [
+          {
+            ...base,
+            deliveryId: 'dln-0000000000000001',
+            state: 'pending',
+            attempts: 0,
+            nextAttemptAt: 1_000,
+            lastAttemptAt: null,
+            deliveredAt: null,
+            lastStatusCode: null,
+            receipt: null,
+          },
+          {
+            ...base,
+            deliveryId: 'dln-0000000000000002',
+            state: 'delivered',
+            attempts: 1,
+            nextAttemptAt: null,
+            lastAttemptAt: 1_000,
+            deliveredAt: 1_000,
+            lastStatusCode: 204,
+            receipt,
+          },
+        ],
+      })}\n`,
+      'utf8',
+    );
+    const restored = new WorkbenchDownloadApprovalOutbox({
+      filePath,
+      settings: notifySettings(),
+    });
+    const entries = restored.list(ALL_QUERY).notifications;
+    assert.equal(entries.length, 2);
+    assert.equal(
+      entries.find((entry) => entry.deliveryId === 'dln-0000000000000001')?.receipt,
+      null,
+    );
+    assert.deepEqual(
+      entries.find((entry) => entry.deliveryId === 'dln-0000000000000002')?.receipt,
+      receipt,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

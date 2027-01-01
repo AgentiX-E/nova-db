@@ -15,11 +15,16 @@
  * no longer configured becomes a dead letter immediately. Targets with an HMAC
  * signing secret sign the exact body with HMAC-SHA256; a previous secret
  * retained by a rotation still at the outbox clock is co-signed until its
- * expiry. Successful deliveries become delivered. A malformed document loads
- * as an empty outbox instead of failing startup; schema 1 documents written by
- * the single-target outbox and schema 2 documents written before cancellation
- * existed load with their entries, and persistence is best effort: a failed
- * write leaves the in-memory table intact.
+ * expiry. Successful deliveries become delivered and can afterwards carry one
+ * signed inbound receipt (`acknowledged` or `rejected`) posted back by the
+ * target: the receipt signature covers its canonical fields and a signed
+ * timestamp bounded by an accepted clock skew window, is verified against the
+ * target's current or rotation-window previous secret, and the first receipt
+ * is kept as-is while a repeated state is an idempotent duplicate and a
+ * conflicting state is rejected. A malformed document loads as an empty outbox
+ * instead of failing startup; schema 1, 2 and 3 documents written before later
+ * fields existed load with their entries and a `null` receipt, and persistence
+ * is best effort: a failed write leaves the in-memory table intact.
  */
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -33,6 +38,7 @@ import {
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_RETRY_DELAY_MS,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SIGNATURE_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER,
@@ -44,13 +50,19 @@ import {
   isWorkbenchDownloadApprovalNotificationDeliveryState,
   isWorkbenchDownloadApprovalNotificationEvent,
   isWorkbenchDownloadApprovalNotificationTargetId,
+  parseWorkbenchDownloadApprovalNotificationReceipt,
+  parseWorkbenchDownloadApprovalNotificationReceiptInput,
+  parseWorkbenchDownloadApprovalNotificationReceiptTimestamp,
+  resolveWorkbenchDownloadApprovalNotificationReceipt,
   summarizeWorkbenchDownloadApprovalNotifications,
+  verifyWorkbenchDownloadApprovalNotificationReceiptSignature,
   workbenchOverviewAlertRetryDelayMs,
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalNotificationEntry,
   type WorkbenchDownloadApprovalNotificationEvent,
   type WorkbenchDownloadApprovalNotificationListPage,
   type WorkbenchDownloadApprovalNotificationListQuery,
+  type WorkbenchDownloadApprovalNotificationReceipt,
 } from '@agentix-e/novadb-extension-workbench';
 import { isPlainObject } from '../envelope.ts';
 import { NovaError } from '../errors.ts';
@@ -64,10 +76,10 @@ export const WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE =
   'workbench-download-approval-outbox.json';
 
 /** Schema version written to the notification outbox document. */
-export const WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA = 3;
+export const WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA = 4;
 
 const DOCUMENT_KEYS: ReadonlySet<string> = new Set(['schema', 'entries']);
-const ACCEPTED_SCHEMAS: ReadonlySet<unknown> = new Set([1, 2, 3]);
+const ACCEPTED_SCHEMAS: ReadonlySet<unknown> = new Set([1, 2, 3, 4]);
 const ENTRY_KEYS_V1: ReadonlySet<string> = new Set([
   'deliveryId',
   'approvalId',
@@ -85,6 +97,19 @@ const ENTRY_KEYS_V1: ReadonlySet<string> = new Set([
   'body',
 ]);
 const ENTRY_KEYS_V2: ReadonlySet<string> = new Set(['targetId', ...ENTRY_KEYS_V1]);
+const ENTRY_KEYS_V4: ReadonlySet<string> = new Set(['receipt', ...ENTRY_KEYS_V2]);
+
+/** Receipt authentication headers forwarded from an inbound request. */
+export interface WorkbenchDownloadApprovalNotificationReceiptHeaders {
+  readonly timestamp: string | undefined;
+  readonly signature: string | undefined;
+}
+
+/** Recorded receipt returned by {@link WorkbenchDownloadApprovalOutbox.recordReceipt}. */
+export interface WorkbenchDownloadApprovalNotificationReceiptOutcome {
+  readonly receipt: WorkbenchDownloadApprovalNotificationReceipt;
+  readonly duplicate: boolean;
+}
 
 /** Options accepted by {@link WorkbenchDownloadApprovalOutbox}. */
 export interface WorkbenchDownloadApprovalOutboxOptions {
@@ -121,7 +146,8 @@ function decodeEntry(
   schema: unknown,
 ): WorkbenchDownloadApprovalNotificationEntry | null {
   if (!isPlainObject(value)) return null;
-  const entryKeys = schema === 1 ? ENTRY_KEYS_V1 : ENTRY_KEYS_V2;
+  const entryKeys =
+    schema === 1 ? ENTRY_KEYS_V1 : schema === 4 ? ENTRY_KEYS_V4 : ENTRY_KEYS_V2;
   for (const key of Object.keys(value)) {
     if (!entryKeys.has(key)) return null;
   }
@@ -194,6 +220,22 @@ function decodeEntry(
   } else if (nextAttemptAt !== null || deliveredAt !== null || attempts >= maxAttempts) {
     return null;
   }
+  let receipt: WorkbenchDownloadApprovalNotificationReceipt | null = null;
+  if (schema === 4) {
+    const rawReceipt = value['receipt'];
+    if (rawReceipt !== null) {
+      try {
+        receipt = parseWorkbenchDownloadApprovalNotificationReceipt(rawReceipt, 'entry.receipt');
+      } catch {
+        return null;
+      }
+      if (receipt.deliveryId !== deliveryId) return null;
+    }
+  }
+  const receiptAllowed = receipt === null || state === 'delivered';
+  if (!receiptAllowed) {
+    return null;
+  }
   return Object.freeze({
     deliveryId,
     targetId,
@@ -210,6 +252,7 @@ function decodeEntry(
     lastStatusCode,
     lastError,
     body,
+    receipt,
   });
 }
 
@@ -389,6 +432,7 @@ export class WorkbenchDownloadApprovalOutbox {
         lastStatusCode: null,
         lastError: null,
         body,
+        receipt: null,
       }),
     );
     const next = [...this.#entries, ...created];
@@ -668,6 +712,116 @@ export class WorkbenchDownloadApprovalOutbox {
     this.#entries = Object.freeze(next);
     this.#save();
     return replayed;
+  }
+
+  /**
+   * Authenticate and record one inbound receipt for a delivered notification.
+   *
+   * The request body carries the delivery identifier, the receipt status and
+   * optional actor and note; the identifier must match the request path. The
+   * target owning the delivery authenticates the request: its current signing
+   * secret or a previous secret still inside its rotation window must have
+   * signed the canonical receipt string, and the signed timestamp must fall
+   * within the accepted clock skew window around the outbox clock. Malformed
+   * bodies raise 422 `E_VIEW_BAD_INPUT`; unknown deliveries raise 404
+   * `E_VIEW_NOT_FOUND`; receivers without a signing secret, missing or stale
+   * timestamps and signatures that match no usable secret raise 401
+   * `E_UNAUTHORIZED`; undelivered entries and conflicting receipt states raise
+   * 409 `E_VIEW_CONFLICT`. Repeating the recorded state is an idempotent
+   * duplicate that leaves the table and document untouched.
+   */
+  recordReceipt(
+    deliveryId: string,
+    headers: WorkbenchDownloadApprovalNotificationReceiptHeaders,
+    body: unknown,
+  ): WorkbenchDownloadApprovalNotificationReceiptOutcome {
+    const input = parseWorkbenchDownloadApprovalNotificationReceiptInput(body);
+    if (input.deliveryId !== deliveryId) {
+      throw new NovaError(
+        'E_VIEW_BAD_INPUT',
+        'receipt.deliveryId must match the request path',
+      );
+    }
+    const index = this.#entries.findIndex((entry) => entry.deliveryId === deliveryId);
+    if (index < 0) {
+      throw new NovaError(
+        'E_VIEW_NOT_FOUND',
+        `download approval notification ${deliveryId} does not exist`,
+        { deliveryId },
+      );
+    }
+    const entry = this.#entries[index]!;
+    const target = this.#targetFor(entry.targetId);
+    if (target === undefined || target.secret === null) {
+      throw new NovaError(
+        'E_UNAUTHORIZED',
+        `receipt signature cannot be verified for delivery ${deliveryId}`,
+      );
+    }
+    const now = this.#now();
+    const timestamp = parseWorkbenchDownloadApprovalNotificationReceiptTimestamp(
+      headers.timestamp,
+      now,
+    );
+    const signature = headers.signature;
+    if (typeof signature !== 'string') {
+      throw new NovaError(
+        'E_UNAUTHORIZED',
+        `${WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SIGNATURE_HEADER} is required`,
+      );
+    }
+    const secrets = [target.secret];
+    if (
+      target.previousSecret !== null &&
+      target.previousSecretExpiresAt !== null &&
+      target.previousSecretExpiresAt > now
+    ) {
+      secrets.push(target.previousSecret);
+    }
+    if (
+      !secrets.some((secret) =>
+        verifyWorkbenchDownloadApprovalNotificationReceiptSignature(
+          secret,
+          input,
+          timestamp,
+          signature,
+        ),
+      )
+    ) {
+      throw new NovaError(
+        'E_UNAUTHORIZED',
+        'receipt signature does not match the target secret',
+      );
+    }
+    if (entry.state !== 'delivered') {
+      throw new NovaError(
+        'E_VIEW_CONFLICT',
+        `download approval notification ${deliveryId} is ${entry.state}; only delivered notifications can be receipted`,
+      );
+    }
+    const resolution = resolveWorkbenchDownloadApprovalNotificationReceipt(
+      entry.receipt,
+      input,
+      now,
+    );
+    if (resolution.kind === 'conflict') {
+      throw new NovaError(
+        'E_VIEW_CONFLICT',
+        `receipt for delivery ${deliveryId} conflicts with its ${resolution.existing.status} state`,
+      );
+    }
+    if (resolution.kind === 'duplicate') {
+      return Object.freeze({ receipt: resolution.receipt, duplicate: true });
+    }
+    const updated: WorkbenchDownloadApprovalNotificationEntry = Object.freeze({
+      ...entry,
+      receipt: resolution.receipt,
+    });
+    this.#entries = Object.freeze(
+      this.#entries.map((current, position) => (position === index ? updated : current)),
+    );
+    this.#save();
+    return Object.freeze({ receipt: resolution.receipt, duplicate: false });
   }
 
   /** Return the requested newest-first page of retained notification deliveries. */

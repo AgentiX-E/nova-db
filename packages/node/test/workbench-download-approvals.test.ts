@@ -9,11 +9,15 @@ import {
   WORKBENCH_DOWNLOAD_APPROVAL_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SIGNATURE_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER,
+  workbenchDownloadApprovalNotificationReceiptSignature,
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalNotificationEntry,
+  type WorkbenchDownloadApprovalNotificationReceiptInput,
 } from '@agentix-e/novadb-extension-workbench';
 import { parseUserConfig } from '../src/config.ts';
 import { ConfigError, NovaError } from '../src/errors.ts';
@@ -3370,4 +3374,278 @@ test('download approval notify configuration rejects every malformed target fiel
       error.path === 'workbenchDownloadApprovalDeliveryIntervalMs' &&
       /requires workbenchDownloadApproval\.notify to be configured/.test(error.message),
   );
+});
+
+
+test('real HTTP flow: receivers acknowledge delivered approval notifications with signed receipts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-receipt-http-'));
+  const received: string[] = [];
+  const receiver = createServer((req, res) => {
+    let data = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk: string) => {
+      data += chunk;
+    });
+    req.on('end', () => {
+      received.push(data);
+      res.writeHead(204);
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+  const receiverPort = (receiver.address() as { port: number }).port;
+  const server = createNovaServer(configFor(dir), {
+    workbenchDownloadApproval: {
+      ttlMs: 60_000,
+      bypassRoles: ['workbench-operator'],
+      approverRoles: ['workbench-approver'],
+      readRoles: ['workbench-reader'],
+      notify: {
+        url: `http://127.0.0.1:${receiverPort}/approval-hook`,
+        secret: 'receiver-secret',
+        previousSecret: 'rotated-secret',
+        previousSecretExpiresAt: Date.now() + 600_000,
+        maxAttempts: 1,
+        baseDelayMs: 10,
+        timeoutMs: 2_000,
+      },
+    },
+    workbenchDownloadApprovalDeliveryIntervalMs: 15,
+  });
+  try {
+    const { host, port } = await server.listen();
+    const base = `http://${host}:${port}`;
+    const readHeaders = { 'x-novadb-roles': 'workbench-reader' };
+    const approveHeaders = {
+      'x-novadb-roles': 'workbench-approver',
+      'x-novadb-principal': 'bob@ops',
+    };
+    const listNotifications = async (query = ''): Promise<WorkbenchDownloadApprovalNotificationEntry[]> => {
+      const response = await http(
+        base,
+        'GET',
+        `/workbench/download-approvals/notifications${query}`,
+        { headers: readHeaders },
+      );
+      assert.equal(response.status, 200);
+      return notificationsOf(response);
+    };
+    const waitForDelivered = async (count: number): Promise<WorkbenchDownloadApprovalNotificationEntry[]> => {
+      let latest: WorkbenchDownloadApprovalNotificationEntry[] = [];
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        latest = await listNotifications();
+        if (
+          latest.length === count &&
+          latest.every((entry) => entry.state === 'delivered')
+        ) {
+          return latest;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error(`deliveries not reached: ${JSON.stringify(latest)}`);
+    };
+    const receiptRequest = async (
+      deliveryId: string,
+      body: unknown,
+      secret: string,
+      timestamp: number,
+      options: { omitSignature?: boolean; signatureOverride?: string } = {},
+    ): Promise<HttpResult> => {
+      const input = body as WorkbenchDownloadApprovalNotificationReceiptInput;
+      const signature =
+        options.signatureOverride ??
+        workbenchDownloadApprovalNotificationReceiptSignature(secret, input, timestamp);
+      const headers: Record<string, string> = {
+        [WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER]: String(timestamp),
+      };
+      if (options.omitSignature !== true) {
+        headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SIGNATURE_HEADER] = signature;
+      }
+      return http(
+        base,
+        'POST',
+        `/workbench/download-approvals/notifications/${deliveryId}/receipt`,
+        { headers, body },
+      );
+    };
+
+    const requested = await http(base, 'GET', '/workbench/overview/history/export', {
+      headers: { 'x-novadb-principal': 'alice@ops' },
+    });
+    assert.equal(requested.status, 202);
+    const approval = approvalOf(requested.json);
+    const delivered = await waitForDelivered(1);
+    const first = delivered[0]!;
+    assert.equal(first.event, 'requested');
+    assert.equal(received.length, 1);
+
+    const receiptBody: WorkbenchDownloadApprovalNotificationReceiptInput = {
+      deliveryId: first.deliveryId,
+      status: 'acknowledged',
+      actor: 'ops-bot',
+      note: 'ticket-99 handled',
+    };
+    const now = Date.now();
+    const accepted = await receiptRequest(first.deliveryId, receiptBody, 'receiver-secret', now);
+    assert.equal(accepted.status, 201);
+    const acceptedResults = accepted.json?.['results'] as {
+      receipt: { status: string; actor: string; note: string; receivedAt: string };
+      duplicate: boolean;
+    };
+    assert.equal(acceptedResults.duplicate, false);
+    assert.equal(acceptedResults.receipt.status, 'acknowledged');
+    assert.equal(acceptedResults.receipt.actor, 'ops-bot');
+    assert.equal(acceptedResults.receipt.note, 'ticket-99 handled');
+    assert.equal(Number.isFinite(Date.parse(acceptedResults.receipt.receivedAt)), true);
+
+    const duplicate = await receiptRequest(
+      first.deliveryId,
+      { ...receiptBody, actor: 'another-bot', note: 'retry' },
+      'receiver-secret',
+      now + 1_000,
+    );
+    assert.equal(duplicate.status, 200);
+    assert.equal((duplicate.json?.['results'] as { duplicate: boolean }).duplicate, true);
+    assert.equal(
+      (duplicate.json?.['results'] as { receipt: { actor: string } }).receipt.actor,
+      'ops-bot',
+    );
+
+    const conflictBody: WorkbenchDownloadApprovalNotificationReceiptInput = {
+      ...receiptBody,
+      status: 'rejected',
+    };
+    const conflict = await receiptRequest(
+      first.deliveryId,
+      conflictBody,
+      'receiver-secret',
+      now + 1_000,
+    );
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.json?.['code'], 'E_VIEW_CONFLICT');
+    assert.match(String(conflict.json?.['detail']), /conflicts with its acknowledged state/);
+
+    const wrongSecret = await receiptRequest(
+      first.deliveryId,
+      { ...receiptBody, status: 'rejected' },
+      'wrong-secret',
+      now + 1_000,
+    );
+    assert.equal(wrongSecret.status, 401);
+    assert.equal(wrongSecret.json?.['code'], 'E_UNAUTHORIZED');
+    const missingSignature = await receiptRequest(
+      first.deliveryId,
+      { ...receiptBody, status: 'rejected' },
+      'receiver-secret',
+      now + 1_000,
+      { omitSignature: true },
+    );
+    assert.equal(missingSignature.status, 401);
+    assert.match(String(missingSignature.json?.['detail']), /is required/);
+    const malformedSignature = await receiptRequest(
+      first.deliveryId,
+      { ...receiptBody, status: 'rejected' },
+      'receiver-secret',
+      now + 1_000,
+      { signatureOverride: 'sha256=abc' },
+    );
+    assert.equal(malformedSignature.status, 401);
+    const stale = await receiptRequest(
+      first.deliveryId,
+      { ...receiptBody, status: 'rejected' },
+      'receiver-secret',
+      now - 600_000,
+    );
+    assert.equal(stale.status, 401);
+    assert.match(String(stale.json?.['detail']), /outside the accepted clock skew window/);
+
+    const malformedPath = await receiptRequest(
+      'dlv-0123456789abcdef',
+      { ...receiptBody, deliveryId: 'dlv-0123456789abcdef' },
+      'receiver-secret',
+      now,
+    );
+    assert.equal(malformedPath.status, 422);
+    const unknownBody: WorkbenchDownloadApprovalNotificationReceiptInput = {
+      deliveryId: 'dln-ffffffffffffffff',
+      status: 'acknowledged',
+      actor: '',
+      note: '',
+    };
+    const unknown = await receiptRequest(
+      'dln-ffffffffffffffff',
+      unknownBody,
+      'receiver-secret',
+      now,
+    );
+    assert.equal(unknown.status, 404);
+    assert.equal(unknown.json?.['code'], 'E_VIEW_NOT_FOUND');
+    const mismatched = await receiptRequest(
+      'dln-ffffffffffffffff',
+      receiptBody,
+      'receiver-secret',
+      now,
+    );
+    assert.equal(mismatched.status, 422);
+    assert.match(String(mismatched.json?.['detail']), /must match the request path/);
+    const missingStatus = await receiptRequest(
+      first.deliveryId,
+      { deliveryId: first.deliveryId, actor: 'ops-bot' },
+      'receiver-secret',
+      now,
+    );
+    assert.equal(missingStatus.status, 422);
+
+    const approved = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approval.approvalId}/approve`,
+      { headers: approveHeaders, body: { decision: 'approve' } },
+    );
+    assert.equal(approved.status, 200);
+    const both = await waitForDelivered(2);
+    const second = both.find((entry) => entry.event === 'approved');
+    assert.ok(second !== undefined);
+    // A receipt signed with the previous secret still authenticates inside the
+    // rotation window declared by the target configuration.
+    const rotatedBody: WorkbenchDownloadApprovalNotificationReceiptInput = {
+      deliveryId: second.deliveryId,
+      status: 'acknowledged',
+      actor: 'rotator-bot',
+      note: '',
+    };
+    const rotated = await receiptRequest(
+      second.deliveryId,
+      rotatedBody,
+      'rotated-secret',
+      Date.now(),
+    );
+    assert.equal(rotated.status, 201);
+    assert.equal(
+      (rotated.json?.['results'] as { receipt: { actor: string } }).receipt.actor,
+      'rotator-bot',
+    );
+
+    const listed = await listNotifications();
+    assert.equal(listed.length, 2);
+    assert.equal(listed.find((entry) => entry.deliveryId === first.deliveryId)?.receipt?.status, 'acknowledged');
+    assert.equal(listed.find((entry) => entry.deliveryId === second.deliveryId)?.receipt?.note, '');
+    const searched = await listNotifications('?q=ticket-99');
+    assert.equal(searched.length, 1);
+    assert.equal(searched[0]?.deliveryId, first.deliveryId);
+    assert.equal((await listNotifications('?q=rotator-bot')).length, 1);
+
+    const document = JSON.parse(
+      readFileSync(join(dir, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_FILE), 'utf8'),
+    ) as { schema: number; entries: Array<{ deliveryId: string; receipt: unknown }> };
+    assert.equal(document.schema, WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA);
+    assert.equal(document.schema, 4);
+    assert.equal(document.entries.length, 2);
+    assert.ok(document.entries.every((entry) => entry.receipt !== null));
+  } finally {
+    await server.close();
+    receiver.closeAllConnections();
+    await new Promise<void>((resolve) => receiver.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

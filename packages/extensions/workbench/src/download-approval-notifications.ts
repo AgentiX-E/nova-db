@@ -5,11 +5,14 @@
  * Everything in this module is pure. Requesting, deciding or withdrawing a
  * download approval turns into one notification payload carrying the approval
  * snapshot and the acting principal. Delivery entries record the outbox state
- * of one payload (pending, delivered or dead), and callers can filter the
- * newest-first delivery listing by delivery state, approval identifier and
- * event and download kind. Persistence, HTTP delivery and retries live in the
- * node package.
+ * of one payload (pending, delivered, dead or cancelled) and an optional
+ * signed inbound receipt (`acknowledged` or `rejected`) posted back by the
+ * target, and callers can filter the newest-first delivery listing by delivery
+ * state, approval identifier and event and download kind. Persistence, HTTP
+ * delivery and retries live in the node package; receipt signatures reuse the
+ * same canonical-string and skew-window discipline as the alert receipts.
  */
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { NovaError } from './errors.ts';
 import {
   WORKBENCH_DOWNLOAD_APPROVAL_KINDS,
@@ -137,9 +140,53 @@ export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER =
 export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER =
   'x-nova-download-approval-signature-previous';
 
+/** States a receiver can report for one delivered notification. */
+export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_STATUSES = Object.freeze([
+  'acknowledged',
+  'rejected',
+] as const);
+
+/** One receipt state accepted from an authenticated receiver. */
+export type WorkbenchDownloadApprovalNotificationReceiptStatus =
+  (typeof WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_STATUSES)[number];
+
+/** Largest accepted actor identifier length on a notification receipt. */
+export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_ACTOR_LENGTH = 128;
+
+/** Largest accepted free-form note length on a notification receipt. */
+export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_NOTE_LENGTH = 200;
+
+/** Largest accepted difference between the receipt timestamp and node time. */
+export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SKEW_MS = 300_000;
+
+/** Header carrying the signed millisecond instant of a receipt request. */
+export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER =
+  'x-nova-download-approval-receipt-timestamp';
+
+/** Header carrying the `sha256=<hex>` receipt signature. */
+export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SIGNATURE_HEADER =
+  'x-nova-download-approval-receipt-signature';
+
 const DELIVERY_ID_PATTERN = /^dln-[0-9a-f]{16}$/;
 const TARGET_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const POSITIVE_INTEGER_PATTERN = /^[0-9]+$/;
+const RECEIPT_SIGNATURE_PATTERN = /^sha256=[0-9a-f]{64}$/;
+const RECEIPT_TIMESTAMP_PATTERN = /^[1-9][0-9]{0,15}$/;
+const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
+const RECEIPT_INPUT_KEYS: ReadonlySet<string> = new Set([
+  'deliveryId',
+  'status',
+  'actor',
+  'note',
+]);
+const RECEIPT_KEYS: ReadonlySet<string> = new Set([
+  'deliveryId',
+  'status',
+  'actor',
+  'note',
+  'receivedAt',
+]);
 const LIST_QUERY_KEYS: ReadonlySet<string> = new Set([
   'state',
   'approvalId',
@@ -190,7 +237,39 @@ export interface WorkbenchDownloadApprovalNotificationEntry {
   readonly lastError: string | null;
   /** Serialized {@link WorkbenchDownloadApprovalNotification} body. */
   readonly body: string;
+  /** Signed inbound receipt reported by the target, or `null` until one arrives. */
+  readonly receipt: WorkbenchDownloadApprovalNotificationReceipt | null;
 }
+
+/** Validated receipt request fields before authentication and persistence. */
+export interface WorkbenchDownloadApprovalNotificationReceiptInput {
+  readonly deliveryId: string;
+  readonly status: WorkbenchDownloadApprovalNotificationReceiptStatus;
+  readonly actor: string;
+  readonly note: string;
+}
+
+/** One receipt recorded on a delivered notification entry. */
+export interface WorkbenchDownloadApprovalNotificationReceipt
+  extends WorkbenchDownloadApprovalNotificationReceiptInput {
+  /** ISO 8601 UTC instant at which the node accepted the receipt. */
+  readonly receivedAt: string;
+}
+
+/** Outcome of applying one receipt against the delivery's existing receipt. */
+export type WorkbenchDownloadApprovalNotificationReceiptResolution =
+  | {
+      readonly kind: 'accepted';
+      readonly receipt: WorkbenchDownloadApprovalNotificationReceipt;
+    }
+  | {
+      readonly kind: 'duplicate';
+      readonly receipt: WorkbenchDownloadApprovalNotificationReceipt;
+    }
+  | {
+      readonly kind: 'conflict';
+      readonly existing: WorkbenchDownloadApprovalNotificationReceipt;
+    };
 
 /** Validated filters and window of the notification delivery listing. */
 export interface WorkbenchDownloadApprovalNotificationListQuery {
@@ -283,6 +362,226 @@ export function isWorkbenchDownloadApprovalNotificationTargetId(
   value: unknown,
 ): value is string {
   return typeof value === 'string' && TARGET_ID_PATTERN.test(value);
+}
+
+/** Whether `value` names one recognised notification receipt state. */
+export function isWorkbenchDownloadApprovalNotificationReceiptStatus(
+  value: unknown,
+): value is WorkbenchDownloadApprovalNotificationReceiptStatus {
+  return (
+    typeof value === 'string' &&
+    (WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_STATUSES as readonly string[]).includes(
+      value,
+    )
+  );
+}
+
+function isPrintableReceiptString(value: unknown, maxLength: number): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= maxLength &&
+    !CONTROL_CHARACTER_PATTERN.test(value)
+  );
+}
+
+/**
+ * Validate the untrusted receipt request body. Unknown keys, malformed
+ * delivery identifiers, unknown states, over-long actors or notes and control
+ * characters are rejected with 422 `E_VIEW_BAD_INPUT`. `actor` and `note`
+ * default to the empty string when omitted.
+ */
+export function parseWorkbenchDownloadApprovalNotificationReceiptInput(
+  value: unknown,
+): WorkbenchDownloadApprovalNotificationReceiptInput {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    reject('receipt body must be a JSON object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!RECEIPT_INPUT_KEYS.has(key)) reject(`receipt.${key} is not a supported field`);
+  }
+  const record = value as Record<string, unknown>;
+  const deliveryId = record['deliveryId'];
+  if (!isWorkbenchDownloadApprovalNotificationDeliveryId(deliveryId)) {
+    reject('receipt.deliveryId must be a valid download approval notification delivery identifier');
+  }
+  const status = record['status'];
+  if (!isWorkbenchDownloadApprovalNotificationReceiptStatus(status)) {
+    reject(
+      `receipt.status must be one of ${WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_STATUSES.join(', ')}`,
+    );
+  }
+  const rawActor = record['actor'];
+  const actor = rawActor === undefined ? '' : rawActor;
+  if (
+    !isPrintableReceiptString(
+      actor,
+      MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_ACTOR_LENGTH,
+    )
+  ) {
+    reject(
+      `receipt.actor must be a string of at most ${MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_ACTOR_LENGTH} printable characters`,
+    );
+  }
+  const rawNote = record['note'];
+  const note = rawNote === undefined ? '' : rawNote;
+  if (
+    !isPrintableReceiptString(note, MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_NOTE_LENGTH)
+  ) {
+    reject(
+      `receipt.note must be a string of at most ${MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_NOTE_LENGTH} printable characters`,
+    );
+  }
+  return Object.freeze({ deliveryId, status, actor, note });
+}
+
+/**
+ * Validate one untrusted persisted receipt and return a frozen copy. Unknown
+ * keys, malformed fields and non-ISO receive timestamps are rejected with 422
+ * `E_VIEW_BAD_INPUT`.
+ */
+export function parseWorkbenchDownloadApprovalNotificationReceipt(
+  value: unknown,
+  path: string = 'receipt',
+): WorkbenchDownloadApprovalNotificationReceipt {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    reject(`${path} must be a JSON object`);
+  }
+  for (const key of Object.keys(value)) {
+    if (!RECEIPT_KEYS.has(key)) reject(`${path}.${key} is not a supported field`);
+  }
+  const record = value as Record<string, unknown>;
+  const input = parseWorkbenchDownloadApprovalNotificationReceiptInput({
+    deliveryId: record['deliveryId'],
+    status: record['status'],
+    actor: record['actor'],
+    note: record['note'],
+  });
+  const receivedAt = record['receivedAt'];
+  if (
+    typeof receivedAt !== 'string' ||
+    receivedAt.length > 32 ||
+    !ISO_TIMESTAMP_PATTERN.test(receivedAt) ||
+    !Number.isFinite(Date.parse(receivedAt))
+  ) {
+    reject(`${path}.receivedAt must be an ISO 8601 UTC timestamp`);
+  }
+  return Object.freeze({
+    deliveryId: input.deliveryId,
+    status: input.status,
+    actor: input.actor,
+    note: input.note,
+    receivedAt,
+  });
+}
+
+/**
+ * Canonical string covered by a receipt signature. Fields are joined with
+ * newlines; printable-field validation guarantees no field can contain a
+ * newline, so the encoding is unambiguous.
+ */
+export function workbenchDownloadApprovalNotificationReceiptSignatureInput(
+  input: WorkbenchDownloadApprovalNotificationReceiptInput,
+  timestampMs: number,
+): string {
+  return [
+    'receipt.v1',
+    String(timestampMs),
+    input.deliveryId,
+    input.status,
+    input.actor,
+    input.note,
+  ].join('\n');
+}
+
+/** Compute the `sha256=<hex>` HMAC-SHA256 signature of one receipt. */
+export function workbenchDownloadApprovalNotificationReceiptSignature(
+  secret: string,
+  input: WorkbenchDownloadApprovalNotificationReceiptInput,
+  timestampMs: number,
+): string {
+  const digest = createHmac('sha256', secret)
+    .update(workbenchDownloadApprovalNotificationReceiptSignatureInput(input, timestampMs))
+    .digest('hex');
+  return `sha256=${digest}`;
+}
+
+/**
+ * Constant-time verification of a receipt signature against one candidate
+ * secret. A malformed signature header returns `false` without throwing.
+ */
+export function verifyWorkbenchDownloadApprovalNotificationReceiptSignature(
+  secret: string,
+  input: WorkbenchDownloadApprovalNotificationReceiptInput,
+  timestampMs: number,
+  signature: string,
+): boolean {
+  if (!RECEIPT_SIGNATURE_PATTERN.test(signature)) return false;
+  const expected = Buffer.from(
+    workbenchDownloadApprovalNotificationReceiptSignature(secret, input, timestampMs),
+    'utf8',
+  );
+  const provided = Buffer.from(signature, 'utf8');
+  return timingSafeEqual(expected, provided);
+}
+
+/**
+ * Validate the signed receipt timestamp header against the node clock. A
+ * missing or malformed header and an instant outside the accepted clock skew
+ * window raise 401 `E_UNAUTHORIZED`.
+ */
+export function parseWorkbenchDownloadApprovalNotificationReceiptTimestamp(
+  raw: unknown,
+  now: number,
+): number {
+  if (typeof raw !== 'string' || !RECEIPT_TIMESTAMP_PATTERN.test(raw)) {
+    throw new NovaError(
+      'E_UNAUTHORIZED',
+      `${WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER} must carry a positive integer millisecond instant`,
+    );
+  }
+  const timestamp = Number(raw);
+  if (!Number.isSafeInteger(timestamp)) {
+    throw new NovaError(
+      'E_UNAUTHORIZED',
+      `${WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER} is outside the supported range`,
+    );
+  }
+  if (Math.abs(now - timestamp) > MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SKEW_MS) {
+    throw new NovaError(
+      'E_UNAUTHORIZED',
+      `${WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER} is outside the accepted clock skew window`,
+    );
+  }
+  return timestamp;
+}
+
+/**
+ * Resolve one validated receipt against the delivery's existing receipt. A
+ * missing receipt accepts the receipt stamped at `now`. Repeating the recorded
+ * state is an idempotent duplicate that keeps the recorded receipt. A
+ * different state conflicts so a recorded receipt can never be rewritten.
+ */
+export function resolveWorkbenchDownloadApprovalNotificationReceipt(
+  existing: WorkbenchDownloadApprovalNotificationReceipt | null,
+  input: WorkbenchDownloadApprovalNotificationReceiptInput,
+  now: number,
+): WorkbenchDownloadApprovalNotificationReceiptResolution {
+  if (existing !== null) {
+    if (existing.status === input.status) {
+      return Object.freeze({ kind: 'duplicate', receipt: existing });
+    }
+    return Object.freeze({ kind: 'conflict', existing });
+  }
+  return Object.freeze({
+    kind: 'accepted',
+    receipt: Object.freeze({
+      deliveryId: input.deliveryId,
+      status: input.status,
+      actor: input.actor,
+      note: input.note,
+      receivedAt: new Date(now).toISOString(),
+    }),
+  });
 }
 
 /**
@@ -457,6 +756,11 @@ export function filterWorkbenchDownloadApprovalNotifications(
       entry.event.toLowerCase().includes(needle) ||
       entry.state.toLowerCase().includes(needle) ||
       (entry.lastError !== null && entry.lastError.toLowerCase().includes(needle)) ||
+      (entry.receipt !== null &&
+        (entry.receipt.status.toLowerCase().includes(needle) ||
+          entry.receipt.actor.toLowerCase().includes(needle) ||
+          entry.receipt.note.toLowerCase().includes(needle) ||
+          entry.receipt.receivedAt.toLowerCase().includes(needle))) ||
       entry.body.toLowerCase().includes(needle)
     );
   });

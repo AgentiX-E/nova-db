@@ -4888,7 +4888,7 @@ function renderDownloadApprovalNotificationRows() {
   if (downloadApprovalNotificationsCache.length === 0) {
     const row = document.createElement('tr');
     const cell = document.createElement('td');
-    cell.colSpan = 11;
+    cell.colSpan = 12;
     cell.textContent = 'No download approval notifications recorded.';
     row.append(cell);
     downloadApprovalNotificationsRowsEl.replaceChildren(row);
@@ -4908,6 +4908,9 @@ function renderDownloadApprovalNotificationRows() {
       entry.lastStatusCode === null ? '\u2014' : String(entry.lastStatusCode),
       entry.lastError === null ? '\u2014' : String(entry.lastError),
       downloadApprovalTimestamp(entry.deliveredAt),
+      entry.receipt === null || entry.receipt === undefined
+        ? '\u2014'
+        : String(entry.receipt.status),
     ];
     for (const text of cells) {
       const cell = document.createElement('td');
@@ -4985,6 +4988,18 @@ function renderDownloadApprovalNotificationDetail() {
     ['Last status', entry.lastStatusCode === null ? '\u2014' : String(entry.lastStatusCode)],
     ['Error', entry.lastError === null ? '\u2014' : String(entry.lastError)],
   ];
+  const receipt =
+    entry.receipt === null || entry.receipt === undefined ? null : entry.receipt;
+  if (receipt === null) {
+    fields.push(['Receipt', 'None']);
+  } else {
+    fields.push(
+      ['Receipt', String(receipt.status)],
+      ['Receipt actor', receipt.actor === '' ? '\u2014' : String(receipt.actor)],
+      ['Receipt note', receipt.note === '' ? '\u2014' : String(receipt.note)],
+      ['Receipt received', String(receipt.receivedAt)],
+    );
+  }
   const nodes = [];
   for (const [label, value] of fields) {
     const term = document.createElement('dt');
