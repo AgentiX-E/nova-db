@@ -31,6 +31,7 @@ const overviewHistoryRetentionStatusEl = document.querySelector(
   '#overview-history-retention-status',
 );
 const downloadApprovalRefreshEl = document.querySelector('#download-approval-refresh');
+const downloadApprovalFilterEl = document.querySelector('#download-approval-filter');
 const downloadApprovalRetryEl = document.querySelector('#download-approval-retry');
 const downloadApprovalClearEl = document.querySelector('#download-approval-clear');
 const downloadApprovalPendingEl = document.querySelector('#download-approval-pending');
@@ -4576,11 +4577,26 @@ function downloadApprovalTimestamp(value) {
     : '\u2014';
 }
 
+function downloadApprovalApprovedCount(approval) {
+  if (!Array.isArray(approval.decisions)) return 0;
+  return approval.decisions.filter(
+    (entry) => entry !== null && typeof entry === 'object' && entry.decision === 'approve',
+  ).length;
+}
+
+function downloadApprovalRequiredCount(approval) {
+  return typeof approval.requiredApprovals === 'number' ? approval.requiredApprovals : 1;
+}
+
+function downloadApprovalProgress(approval) {
+  return `${downloadApprovalApprovedCount(approval)} of ${downloadApprovalRequiredCount(approval)} approved`;
+}
+
 function renderDownloadApprovalRows() {
   if (downloadApprovalsCache.length === 0) {
     const row = document.createElement('tr');
     const cell = document.createElement('td');
-    cell.colSpan = 8;
+    cell.colSpan = 9;
     cell.textContent = 'No download approvals recorded.';
     row.append(cell);
     downloadApprovalRowsEl.replaceChildren(row);
@@ -4592,6 +4608,7 @@ function renderDownloadApprovalRows() {
     const cells = [
       String(approval.approvalId),
       String(approval.state),
+      downloadApprovalProgress(approval),
       String(approval.subject ?? approval.kind ?? ''),
       String(approval.requestedBy ?? ''),
       downloadApprovalTimestamp(approval.expiresAt),
@@ -4631,7 +4648,10 @@ async function loadDownloadApprovals() {
   downloadApprovalStatusEl.dataset.state = 'loading';
   downloadApprovalStatusEl.textContent = 'Loading download approvals...';
   try {
-    const response = await fetch('/workbench/download-approvals', {
+    const stateFilter =
+      downloadApprovalFilterEl instanceof HTMLSelectElement ? downloadApprovalFilterEl.value : '';
+    const query = stateFilter === '' ? '' : `?state=${encodeURIComponent(stateFilter)}`;
+    const response = await fetch(`/workbench/download-approvals${query}`, {
       headers: { accept: 'application/json' },
     });
     const body = await readResponseBody(response);
@@ -4679,10 +4699,22 @@ async function decideDownloadApproval(approvalId, decision) {
     );
     const body = await readResponseBody(response);
     if (!response.ok) throw responseError(response, body, 'download approval decision failed');
+    const results =
+      body !== null && typeof body === 'object' && body.results !== undefined ? body.results : null;
+    const decided =
+      results !== null && typeof results === 'object' && results.approval !== undefined
+        ? results.approval
+        : null;
+    const partial =
+      decision === 'approve' &&
+      decided !== null &&
+      typeof decided === 'object' &&
+      decided.state === 'pending';
     await loadDownloadApprovals();
     downloadApprovalStatusEl.dataset.state = 'ready';
-    downloadApprovalStatusEl.textContent =
-      `Download approval ${approvalId} ${decision === 'approve' ? 'approved' : 'rejected'}.`;
+    downloadApprovalStatusEl.textContent = partial
+      ? `Download approval ${approvalId} recorded: ${downloadApprovalProgress(decided)}.`
+      : `Download approval ${approvalId} ${decision === 'approve' ? 'approved' : 'rejected'}.`;
   } catch (error) {
     downloadApprovalStatusEl.dataset.state = 'error';
     downloadApprovalStatusEl.textContent = 'The download approval could not be decided.';
@@ -6345,6 +6377,9 @@ overviewHistoryAuditRefreshEl.addEventListener('click', () => {
   void loadHistoryAudit();
 });
 downloadApprovalRefreshEl.addEventListener('click', () => {
+  void loadDownloadApprovals();
+});
+downloadApprovalFilterEl.addEventListener('change', () => {
   void loadDownloadApprovals();
 });
 downloadApprovalRetryEl.addEventListener('click', () => {

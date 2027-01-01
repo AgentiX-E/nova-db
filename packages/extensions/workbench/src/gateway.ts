@@ -5,8 +5,10 @@ import { NovaError } from './errors.ts';
 import { UI_ASSET_PATHS, UI_SECURITY_HEADERS, loadUiAsset } from './assets.ts';
 import {
   WORKBENCH_DOWNLOAD_APPROVAL_HEADER,
+  filterWorkbenchDownloadApprovals,
   isWorkbenchDownloadApprovalId,
   parseWorkbenchDownloadApprovalDecision,
+  parseWorkbenchDownloadApprovalListQuery,
   workbenchDownloadApprovalFingerprint,
   workbenchDownloadApprovalSubject,
   type WorkbenchDownloadApproval,
@@ -671,6 +673,13 @@ export interface WorkbenchGateway {
 }
 
 const NO_QUERY_KEYS: ReadonlySet<string> = new Set();
+const DOWNLOAD_APPROVAL_LIST_QUERY_KEYS: ReadonlySet<string> = new Set([
+  'state',
+  'kind',
+  'requestedBy',
+  'limit',
+  'offset',
+]);
 
 const OVERVIEW_ALERT_OUTBOX_FILTERS: ReadonlySet<string> = new Set([
   'all',
@@ -860,12 +869,29 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         return null;
       };
       host.add('GET', '/workbench/download-approvals', (_params, ctx) => {
-        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        checkQueryKeys(ctx.url, DOWNLOAD_APPROVAL_LIST_QUERY_KEYS);
         if (downloadApproval === undefined) {
           return { status: 200, results: null, applied: lsn() };
         }
         requireRoles(ctx.headers, downloadApproval.readRoles, 'reading download approvals');
-        return { status: 200, results: { approvals: downloadApproval.list() }, applied: lsn() };
+        const query = parseWorkbenchDownloadApprovalListQuery({
+          state: ctx.url.searchParams.get('state'),
+          kind: ctx.url.searchParams.get('kind'),
+          requestedBy: ctx.url.searchParams.get('requestedBy'),
+          limit: ctx.url.searchParams.get('limit'),
+          offset: ctx.url.searchParams.get('offset'),
+        });
+        const page = filterWorkbenchDownloadApprovals(downloadApproval.list(), query);
+        return {
+          status: 200,
+          results: {
+            approvals: page.approvals,
+            total: page.total,
+            limit: page.limit,
+            offset: page.offset,
+          },
+          applied: lsn(),
+        };
       });
       const decideDownloadApproval = (
         approvalId: string,

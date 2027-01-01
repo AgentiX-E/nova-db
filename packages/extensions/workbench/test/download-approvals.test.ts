@@ -3,20 +3,26 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { NovaError } from '../src/errors.ts';
 import {
+  DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_LIST_LIMIT,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_LIST_LIMIT,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_RECORDS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_SUBJECT_LENGTH,
   canonicalWorkbenchDownloadQuery,
+  filterWorkbenchDownloadApprovals,
   formatWorkbenchDownloadApproval,
   isWorkbenchDownloadApprovalId,
   isWorkbenchDownloadApprovalKind,
   isWorkbenchDownloadApprovalPersistedState,
   isWorkbenchDownloadApprovalState,
   parseWorkbenchDownloadApprovalDecision,
+  parseWorkbenchDownloadApprovalListQuery,
   parseWorkbenchDownloadApprovalRecord,
   parseWorkbenchDownloadApprovalRecords,
   resolveWorkbenchDownloadApprovalState,
   workbenchDownloadApprovalFingerprint,
   workbenchDownloadApprovalSubject,
+  type WorkbenchDownloadApproval,
+  type WorkbenchDownloadApprovalDecisionEntry,
   type WorkbenchDownloadApprovalKind,
   type WorkbenchDownloadApprovalRecord,
 } from '../src/download-approvals.ts';
@@ -32,6 +38,18 @@ function badInput(fn: () => unknown, pattern: RegExp): void {
   );
 }
 
+function decision(
+  overrides: Partial<WorkbenchDownloadApprovalDecisionEntry> = {},
+): WorkbenchDownloadApprovalDecisionEntry {
+  return {
+    actor: 'bob@ops',
+    decision: 'approve',
+    reason: null,
+    at: 1_500,
+    ...overrides,
+  };
+}
+
 function pendingRecord(
   overrides: Partial<WorkbenchDownloadApprovalRecord> = {},
 ): WorkbenchDownloadApprovalRecord {
@@ -43,13 +61,22 @@ function pendingRecord(
     requestedBy: 'alice@ops',
     requestedAt: 1_000,
     expiresAt: 2_000,
+    requiredApprovals: 1,
     state: 'pending',
     decidedBy: null,
     decidedAt: null,
     reason: null,
+    decisions: [],
     consumedAt: null,
     ...overrides,
   };
+}
+
+function legacyRecord(fields: Record<string, unknown>): Record<string, unknown> {
+  const base: Record<string, unknown> = { ...pendingRecord() };
+  delete base['requiredApprovals'];
+  delete base['decisions'];
+  return { ...base, ...fields };
 }
 
 test('kind, state and identifier guards accept the closed sets and reject everything else', () => {
@@ -214,6 +241,7 @@ test('record parsing accepts every consistent state', () => {
     decidedBy: 'bob@ops',
     decidedAt: 1_500,
     reason: 'audited',
+    decisions: [decision({ reason: 'audited' })],
   });
   assert.deepEqual(parseWorkbenchDownloadApprovalRecord(approved), approved);
   const rejected = pendingRecord({
@@ -221,6 +249,7 @@ test('record parsing accepts every consistent state', () => {
     decidedBy: 'bob@ops',
     decidedAt: 1_500,
     reason: 'too broad',
+    decisions: [decision({ decision: 'reject', reason: 'too broad' })],
   });
   assert.deepEqual(parseWorkbenchDownloadApprovalRecord(rejected), rejected);
   const consumed = pendingRecord({
@@ -228,9 +257,13 @@ test('record parsing accepts every consistent state', () => {
     decidedBy: 'bob@ops',
     decidedAt: 1_500,
     consumedAt: 1_900,
+    decisions: [decision()],
   });
-  assert.deepEqual(parseWorkbenchDownloadApprovalRecord(consumed), consumed);
-  assert.equal(Object.isFrozen(parseWorkbenchDownloadApprovalRecord(consumed)), true);
+  const parsedConsumed = parseWorkbenchDownloadApprovalRecord(consumed);
+  assert.deepEqual(parsedConsumed, consumed);
+  assert.equal(Object.isFrozen(parsedConsumed), true);
+  assert.equal(Object.isFrozen(parsedConsumed.decisions), true);
+  assert.equal(Object.isFrozen(parsedConsumed.decisions[0]), true);
 
   const cases: Array<[unknown, RegExp]> = [
     [[], /approval must be a JSON object/],
@@ -280,6 +313,7 @@ test('record parsing accepts every consistent state', () => {
         decidedBy: 'bob@ops',
         decidedAt: 1_500,
         consumedAt: 1_400,
+        decisions: [decision()],
       },
       /consumedAt must not precede decidedAt/,
     ],
@@ -290,19 +324,40 @@ test('record parsing accepts every consistent state', () => {
         decidedBy: 'bob@ops',
         decidedAt: 1_500,
         consumedAt: 2_000,
+        decisions: [decision()],
       },
       /consumedAt must precede expiresAt/,
     ],
     [
-      { ...pendingRecord(), state: 'consumed', decidedBy: 'bob@ops', decidedAt: 1_500 },
+      {
+        ...pendingRecord(),
+        state: 'consumed',
+        decidedBy: 'bob@ops',
+        decidedAt: 1_500,
+        decisions: [decision()],
+      },
       /consumedAt is required when consumed/,
     ],
     [
-      { ...pendingRecord(), state: 'approved', decidedBy: 'bob@ops', decidedAt: 1_500, consumedAt: 1_600 },
+      {
+        ...pendingRecord(),
+        state: 'approved',
+        decidedBy: 'bob@ops',
+        decidedAt: 1_500,
+        consumedAt: 1_600,
+        decisions: [decision()],
+      },
       /consumedAt must be null when approved/,
     ],
     [
-      { ...pendingRecord(), state: 'rejected', decidedBy: 'bob@ops', decidedAt: 1_500, consumedAt: 1_600 },
+      {
+        ...pendingRecord(),
+        state: 'rejected',
+        decidedBy: 'bob@ops',
+        decidedAt: 1_500,
+        consumedAt: 1_600,
+        decisions: [decision({ decision: 'reject' })],
+      },
       /consumedAt must be null when rejected/,
     ],
   ];
@@ -314,6 +369,396 @@ test('record parsing accepts every consistent state', () => {
     (error: unknown) =>
       error instanceof NovaError && /approvals\[2\] must be a JSON object/.test(error.detail ?? ''),
   );
+});
+
+test('record parsing enforces quorum decisions, ordering and the final decision', () => {
+  const partial = pendingRecord({
+    requiredApprovals: 2,
+    decisions: [decision({ reason: 'first look' })],
+  });
+  assert.deepEqual(parseWorkbenchDownloadApprovalRecord(partial), partial);
+  const approved = pendingRecord({
+    requiredApprovals: 2,
+    state: 'approved',
+    decidedBy: 'carol@ops',
+    decidedAt: 1_600,
+    reason: 'second approval',
+    decisions: [
+      decision({ reason: 'first look' }),
+      decision({ actor: 'carol@ops', at: 1_600, reason: 'second approval' }),
+    ],
+  });
+  assert.deepEqual(parseWorkbenchDownloadApprovalRecord(approved), approved);
+  const rejectedAfterApproval = pendingRecord({
+    requiredApprovals: 2,
+    state: 'rejected',
+    decidedBy: 'carol@ops',
+    decidedAt: 1_600,
+    reason: null,
+    decisions: [decision({ reason: 'first look' }), decision({ actor: 'carol@ops', decision: 'reject', at: 1_600 })],
+  });
+  assert.deepEqual(
+    parseWorkbenchDownloadApprovalRecord(rejectedAfterApproval),
+    rejectedAfterApproval,
+  );
+
+  const missingDecisions = { ...pendingRecord() };
+  delete (missingDecisions as Record<string, unknown>)['decisions'];
+  const missingQuorum = { ...pendingRecord() };
+  delete (missingQuorum as Record<string, unknown>)['requiredApprovals'];
+  const cases: Array<[unknown, RegExp]> = [
+    [missingDecisions, /must carry both requiredApprovals and decisions or neither/],
+    [missingQuorum, /must carry both requiredApprovals and decisions or neither/],
+    [{ ...pendingRecord(), requiredApprovals: 0 }, /approval\.requiredApprovals/],
+    [{ ...pendingRecord(), requiredApprovals: 6 }, /approval\.requiredApprovals/],
+    [{ ...pendingRecord(), requiredApprovals: 1.5 }, /approval\.requiredApprovals/],
+    [{ ...pendingRecord(), requiredApprovals: '2' }, /approval\.requiredApprovals/],
+    [{ ...pendingRecord(), decisions: 'none' }, /approval\.decisions must be an array/],
+    [
+      { ...pendingRecord(), requiredApprovals: 1, state: 'approved', decidedBy: 'bob@ops', decidedAt: 1_500, decisions: [decision(), decision({ actor: 'carol@ops', at: 1_600 })] },
+      /approval\.decisions must hold at most 1 entries/,
+    ],
+    [{ ...pendingRecord(), requiredApprovals: 2, decisions: [null] }, /approval\.decisions\[0\] must be a JSON object/],
+    [
+      { ...pendingRecord(), requiredApprovals: 2, decisions: [{ ...decision(), note: 'x' }] },
+      /approval\.decisions\[0\]\.note is not a supported field/,
+    ],
+    [
+      { ...pendingRecord(), requiredApprovals: 2, decisions: [decision({ actor: '' })] },
+      /approval\.decisions\[0\]\.actor/,
+    ],
+    [
+      { ...pendingRecord(), requiredApprovals: 2, decisions: [decision({ actor: 'bad\nactor' })] },
+      /approval\.decisions\[0\]\.actor/,
+    ],
+    [
+      { ...pendingRecord(), requiredApprovals: 2, decisions: [decision({ decision: 'maybe' as 'approve' })] },
+      /approval\.decisions\[0\]\.decision must be approve or reject/,
+    ],
+    [
+      { ...pendingRecord(), requiredApprovals: 2, decisions: [decision({ reason: '' })] },
+      /approval\.decisions\[0\]\.reason/,
+    ],
+    [
+      { ...pendingRecord(), requiredApprovals: 2, decisions: [decision({ reason: 'r'.repeat(201) })] },
+      /approval\.decisions\[0\]\.reason/,
+    ],
+    [
+      { ...pendingRecord(), requiredApprovals: 2, decisions: [{ actor: 'bob@ops', decision: 'approve', at: 1_500 }] },
+      /approval\.decisions\[0\]\.reason/,
+    ],
+    [
+      { ...pendingRecord(), requiredApprovals: 2, decisions: [decision({ at: -1 })] },
+      /approval\.decisions\[0\]\.at must be a non-negative safe integer/,
+    ],
+    [
+      { ...pendingRecord(), requiredApprovals: 2, decisions: [decision({ at: 'soon' as unknown as number })] },
+      /approval\.decisions\[0\]\.at must be a non-negative safe integer/,
+    ],
+    [
+      { ...pendingRecord(), requiredApprovals: 2, decisions: [decision({ at: 999 })] },
+      /approval\.decisions\[0\]\.at must fall inside the approval lifetime/,
+    ],
+    [
+      { ...pendingRecord(), requiredApprovals: 2, decisions: [decision({ at: 2_000 })] },
+      /approval\.decisions\[0\]\.at must fall inside the approval lifetime/,
+    ],
+    [
+      {
+        ...pendingRecord(),
+        requiredApprovals: 3,
+        decisions: [decision({ at: 1_600 }), decision({ actor: 'carol@ops', at: 1_500 })],
+      },
+      /approval\.decisions\[1\]\.at must not precede the previous decision/,
+    ],
+    [
+      {
+        ...pendingRecord(),
+        requiredApprovals: 3,
+        decisions: [decision({ at: 1_500 }), decision({ at: 1_600 })],
+      },
+      /approval\.decisions\[1\]\.actor duplicates an earlier approver/,
+    ],
+    [
+      { ...pendingRecord(), requiredApprovals: 2, decisions: [decision({ decision: 'reject' })] },
+      /approval\.decisions must not contain a rejection while pending/,
+    ],
+    [{ ...pendingRecord(), decisions: [decision()] }, /approval\.decisions reached 1 approvals while pending/],
+    [
+      { ...pendingRecord(), state: 'approved', decidedBy: 'bob@ops', decidedAt: 1_500 },
+      /approval\.decisions must record at least one decision when approved/,
+    ],
+    [
+      { ...pendingRecord(), state: 'rejected', decidedBy: 'bob@ops', decidedAt: 1_500, decisions: [decision()] },
+      /approval\.decisions must end with a rejection when rejected/,
+    ],
+    [
+      {
+        ...pendingRecord(),
+        requiredApprovals: 2,
+        state: 'rejected',
+        decidedBy: 'carol@ops',
+        decidedAt: 1_600,
+        decisions: [
+          decision({ decision: 'reject', at: 1_500 }),
+          decision({ actor: 'carol@ops', decision: 'reject', at: 1_600 }),
+        ],
+      },
+      /approval\.decisions must not record decisions after a rejection/,
+    ],
+    [
+      {
+        ...pendingRecord(),
+        requiredApprovals: 2,
+        state: 'approved',
+        decidedBy: 'carol@ops',
+        decidedAt: 1_600,
+        decisions: [decision(), decision({ actor: 'carol@ops', decision: 'reject', at: 1_600 })],
+      },
+      /approval\.decisions must record only approvals when approved/,
+    ],
+    [
+      {
+        ...pendingRecord(),
+        requiredApprovals: 2,
+        state: 'approved',
+        decidedBy: 'bob@ops',
+        decidedAt: 1_500,
+        decisions: [decision()],
+      },
+      /approval\.decisions must record 2 approvals when approved/,
+    ],
+    [
+      {
+        ...pendingRecord(),
+        requiredApprovals: 2,
+        state: 'consumed',
+        decidedBy: 'bob@ops',
+        decidedAt: 1_500,
+        consumedAt: 1_600,
+        decisions: [decision()],
+      },
+      /approval\.decisions must record 2 approvals when consumed/,
+    ],
+    [
+      {
+        ...pendingRecord(),
+        state: 'approved',
+        decidedBy: 'carol@ops',
+        decidedAt: 1_500,
+        decisions: [decision()],
+      },
+      /approval\.decidedBy must match the last decision/,
+    ],
+    [
+      {
+        ...pendingRecord(),
+        state: 'approved',
+        decidedBy: 'bob@ops',
+        decidedAt: 1_600,
+        decisions: [decision()],
+      },
+      /approval\.decidedAt must match the last decision/,
+    ],
+    [
+      {
+        ...pendingRecord(),
+        state: 'approved',
+        decidedBy: 'bob@ops',
+        decidedAt: 1_500,
+        reason: 'other',
+        decisions: [decision()],
+      },
+      /approval\.reason must match the last decision/,
+    ],
+  ];
+  for (const [value, pattern] of cases) {
+    badInput(() => parseWorkbenchDownloadApprovalRecord(value), pattern);
+  }
+});
+
+test('schema 1 records without quorum fields normalize to one approver', () => {
+  const legacyPending = legacyRecord({});
+  assert.deepEqual(parseWorkbenchDownloadApprovalRecord(legacyPending), pendingRecord());
+  const legacyApproved = legacyRecord({
+    state: 'approved',
+    decidedBy: 'bob@ops',
+    decidedAt: 1_500,
+    reason: 'audited',
+  });
+  assert.deepEqual(
+    parseWorkbenchDownloadApprovalRecord(legacyApproved),
+    pendingRecord({
+      state: 'approved',
+      decidedBy: 'bob@ops',
+      decidedAt: 1_500,
+      reason: 'audited',
+      decisions: [decision({ reason: 'audited' })],
+    }),
+  );
+  const legacyRejected = legacyRecord({
+    state: 'rejected',
+    decidedBy: 'bob@ops',
+    decidedAt: 1_500,
+    reason: 'too broad',
+  });
+  assert.deepEqual(
+    parseWorkbenchDownloadApprovalRecord(legacyRejected),
+    pendingRecord({
+      state: 'rejected',
+      decidedBy: 'bob@ops',
+      decidedAt: 1_500,
+      reason: 'too broad',
+      decisions: [decision({ decision: 'reject', reason: 'too broad' })],
+    }),
+  );
+  const legacyConsumed = legacyRecord({
+    state: 'consumed',
+    decidedBy: 'bob@ops',
+    decidedAt: 1_500,
+    consumedAt: 1_900,
+  });
+  assert.deepEqual(
+    parseWorkbenchDownloadApprovalRecord(legacyConsumed),
+    pendingRecord({
+      state: 'consumed',
+      decidedBy: 'bob@ops',
+      decidedAt: 1_500,
+      consumedAt: 1_900,
+      decisions: [decision()],
+    }),
+  );
+  badInput(
+    () => parseWorkbenchDownloadApprovalRecord(legacyRecord({ state: 'approved' })),
+    /approval must record the decider and decision time when approved/,
+  );
+  badInput(
+    () => parseWorkbenchDownloadApprovalRecord(legacyRecord({ decidedBy: 'bob@ops' })),
+    /approval must not record a decision while pending/,
+  );
+});
+
+test('approval list queries validate closed filters and page matching approvals', () => {
+  assert.deepEqual(parseWorkbenchDownloadApprovalListQuery({}), {
+    state: null,
+    kind: null,
+    requestedBy: null,
+    limit: DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_LIST_LIMIT,
+    offset: 0,
+  });
+  assert.deepEqual(parseWorkbenchDownloadApprovalListQuery({ state: null, kind: null, requestedBy: null }), {
+    state: null,
+    kind: null,
+    requestedBy: null,
+    limit: 50,
+    offset: 0,
+  });
+  assert.deepEqual(
+    parseWorkbenchDownloadApprovalListQuery({
+      state: 'expired',
+      kind: 'transcript-export',
+      requestedBy: 'alice@ops',
+      limit: '10',
+      offset: 5,
+    }),
+  {
+    state: 'expired',
+    kind: 'transcript-export',
+    requestedBy: 'alice@ops',
+    limit: 10,
+    offset: 5,
+  });
+  assert.equal(
+    parseWorkbenchDownloadApprovalListQuery({
+      limit: MAX_WORKBENCH_DOWNLOAD_APPROVAL_LIST_LIMIT,
+      offset: 0,
+    }).limit,
+    MAX_WORKBENCH_DOWNLOAD_APPROVAL_LIST_LIMIT,
+  );
+  assert.equal(Object.isFrozen(parseWorkbenchDownloadApprovalListQuery({})), true);
+
+  const badQueries: Array<[unknown, RegExp]> = [
+    [null, /query must be a JSON object/],
+    [[], /query must be a JSON object/],
+    [{ page: '1' }, /query\.page is not a supported filter/],
+    [{ state: 'open' }, /query\.state must be one of/],
+    [{ state: '' }, /query\.state must be one of/],
+    [{ kind: 'download' }, /query\.kind must be one of/],
+    [{ requestedBy: '' }, /query\.requestedBy/],
+    [{ requestedBy: 'a'.repeat(129) }, /query\.requestedBy/],
+    [{ requestedBy: 'bad\nactor' }, /query\.requestedBy/],
+    [{ limit: 0 }, /query\.limit must be an integer between 1 and 200/],
+    [{ limit: 201 }, /query\.limit must be an integer between 1 and 200/],
+    [{ limit: 1.5 }, /query\.limit must be an integer between 1 and 200/],
+    [{ limit: 'many' }, /query\.limit must be an integer between 1 and 200/],
+    [{ offset: -1 }, /query\.offset must be an integer between 0/],
+    [{ offset: 'one' }, /query\.offset must be an integer between 0/],
+    [{ offset: Number.MAX_SAFE_INTEGER + 1 }, /query\.offset must be an integer between 0/],
+  ];
+  for (const [value, pattern] of badQueries) {
+    badInput(() => parseWorkbenchDownloadApprovalListQuery(value as never), pattern);
+  }
+
+  const approvals: WorkbenchDownloadApproval[] = [
+    { ...pendingRecord({ approvalId: 'dlv-0000000000000003', state: 'approved', decidedBy: 'bob@ops', decidedAt: 1_500, decisions: [decision()] }), state: 'approved' },
+    { ...pendingRecord({ approvalId: 'dlv-0000000000000002', kind: 'transcript-export', requestedBy: 'bob@ops' }), state: 'pending' },
+    { ...pendingRecord({ approvalId: 'dlv-0000000000000001' }), state: 'pending' },
+  ];
+  const defaults = parseWorkbenchDownloadApprovalListQuery({});
+  const all = filterWorkbenchDownloadApprovals(approvals, defaults);
+  assert.equal(all.total, 3);
+  assert.equal(all.approvals.length, 3);
+  assert.equal(all.limit, 50);
+  assert.equal(all.offset, 0);
+  assert.equal(Object.isFrozen(all), true);
+  assert.equal(Object.isFrozen(all.approvals), true);
+
+  const pending = filterWorkbenchDownloadApprovals(
+    approvals,
+    parseWorkbenchDownloadApprovalListQuery({ state: 'pending' }),
+  );
+  assert.equal(pending.total, 2);
+  assert.deepEqual(pending.approvals.map((entry) => entry.approvalId), [
+    'dlv-0000000000000002',
+    'dlv-0000000000000001',
+  ]);
+
+  const transcript = filterWorkbenchDownloadApprovals(
+    approvals,
+    parseWorkbenchDownloadApprovalListQuery({ kind: 'transcript-export' }),
+  );
+  assert.equal(transcript.total, 1);
+  assert.equal(transcript.approvals[0]?.approvalId, 'dlv-0000000000000002');
+
+  const requestedByBob = filterWorkbenchDownloadApprovals(
+    approvals,
+    parseWorkbenchDownloadApprovalListQuery({ requestedBy: 'bob@ops' }),
+  );
+  assert.equal(requestedByBob.total, 1);
+  assert.equal(requestedByBob.approvals[0]?.approvalId, 'dlv-0000000000000002');
+
+  const combined = filterWorkbenchDownloadApprovals(
+    approvals,
+    parseWorkbenchDownloadApprovalListQuery({ state: 'pending', kind: 'overview-history-export' }),
+  );
+  assert.equal(combined.total, 1);
+  assert.equal(combined.approvals[0]?.approvalId, 'dlv-0000000000000001');
+
+  const windowed = filterWorkbenchDownloadApprovals(
+    approvals,
+    parseWorkbenchDownloadApprovalListQuery({ limit: 1, offset: 1 }),
+  );
+  assert.equal(windowed.total, 3);
+  assert.deepEqual(windowed.approvals.map((entry) => entry.approvalId), [
+    'dlv-0000000000000002',
+  ]);
+
+  const beyond = filterWorkbenchDownloadApprovals(
+    approvals,
+    parseWorkbenchDownloadApprovalListQuery({ limit: 1, offset: 9 }),
+  );
+  assert.equal(beyond.total, 3);
+  assert.deepEqual(beyond.approvals, []);
 });
 
 test('record list parsing bounds the table and rejects duplicate identifiers', () => {

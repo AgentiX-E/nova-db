@@ -23,6 +23,7 @@ function settings(
 ): WorkbenchDownloadApprovalSettings {
   return Object.freeze({
     ttlMs: 60_000,
+    requiredApprovals: 1,
     allowSelfApproval: false,
     bypassRoles: [],
     approverRoles: [],
@@ -61,6 +62,7 @@ test('option parsing validates the closed option shape', () => {
   const defaults = parseWorkbenchDownloadApprovalOptions({});
   assert.deepEqual(defaults, {
     ttlMs: 600_000,
+    requiredApprovals: 1,
     allowSelfApproval: false,
     bypassRoles: [],
     approverRoles: [],
@@ -70,6 +72,7 @@ test('option parsing validates the closed option shape', () => {
   const full = parseWorkbenchDownloadApprovalOptions({
     enabled: true,
     ttlMs: 1_000,
+    requiredApprovals: 3,
     allowSelfApproval: true,
     bypassRoles: ['workbench-operator'],
     approverRoles: ['workbench-approver', 'workbench-admin'],
@@ -77,12 +80,14 @@ test('option parsing validates the closed option shape', () => {
   });
   assert.deepEqual(full, {
     ttlMs: 1_000,
+    requiredApprovals: 3,
     allowSelfApproval: true,
     bypassRoles: ['workbench-operator'],
     approverRoles: ['workbench-approver', 'workbench-admin'],
     readRoles: ['workbench-reader'],
   });
   assert.equal(parseWorkbenchDownloadApprovalOptions({ ttlMs: 86_400_000 })?.ttlMs, 86_400_000);
+  assert.equal(parseWorkbenchDownloadApprovalOptions({ requiredApprovals: 5 })?.requiredApprovals, 5);
 
   const cases: Array<[unknown, string]> = [
     [null, 'workbenchDownloadApproval'],
@@ -93,6 +98,10 @@ test('option parsing validates the closed option shape', () => {
     [{ ttlMs: 86_400_001 }, 'workbenchDownloadApproval.ttlMs'],
     [{ ttlMs: 1.5 }, 'workbenchDownloadApproval.ttlMs'],
     [{ ttlMs: '1000' }, 'workbenchDownloadApproval.ttlMs'],
+    [{ requiredApprovals: 0 }, 'workbenchDownloadApproval.requiredApprovals'],
+    [{ requiredApprovals: 6 }, 'workbenchDownloadApproval.requiredApprovals'],
+    [{ requiredApprovals: 1.5 }, 'workbenchDownloadApproval.requiredApprovals'],
+    [{ requiredApprovals: '2' }, 'workbenchDownloadApproval.requiredApprovals'],
     [{ allowSelfApproval: 1 }, 'workbenchDownloadApproval.allowSelfApproval'],
     [{ bypassRoles: [] }, 'workbenchDownloadApproval.bypassRoles'],
     [{ bypassRoles: 'operator' }, 'workbenchDownloadApproval.bypassRoles'],
@@ -587,10 +596,10 @@ test('store reloads persisted approvals, survives malformed documents and failed
     const malformedDocuments = [
       'not json',
       JSON.stringify(null),
-      JSON.stringify({ schema: 2, approvals: [] }),
-      JSON.stringify({ schema: 1, approvals: [], extra: true }),
-      JSON.stringify({ schema: 1, approvals: 'nope' }),
-      JSON.stringify({ schema: 1, approvals: [{ approvalId: 'dlv-0123456789abcdef' }] }),
+      JSON.stringify({ schema: 3, approvals: [] }),
+      JSON.stringify({ schema: 2, approvals: [], extra: true }),
+      JSON.stringify({ schema: 2, approvals: 'nope' }),
+      JSON.stringify({ schema: 2, approvals: [{ approvalId: 'dlv-0123456789abcdef' }] }),
     ];
     for (const text of malformedDocuments) {
       writeFileSync(filePath, text, 'utf8');
@@ -786,7 +795,7 @@ test('real HTTP flow: request, approve and redeem a download once across a resta
     const persisted = JSON.parse(
       readFileSync(join(dir, WORKBENCH_DOWNLOAD_APPROVAL_FILE), 'utf8'),
     ) as { schema: number; approvals: Array<{ approvalId: string; state: string }> };
-    assert.equal(persisted.schema, 1);
+    assert.equal(persisted.schema, WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA);
     assert.equal(
       persisted.approvals.find((entry) => entry.approvalId === activityApproval.approvalId)?.state,
       'approved',
@@ -962,3 +971,447 @@ test('server gates the transcript route through the same approval store', async 
   }
 });
 
+test('store collects one decision per approver and requires the configured quorum', () => {
+  let now = 10_000;
+  const store = new WorkbenchDownloadApprovalStore({
+    settings: settings({ requiredApprovals: 2 }),
+    now: () => now,
+    newId: idGenerator(),
+  });
+  const pending = store.request({
+    kind: 'overview-history-export',
+    fingerprint: 'a'.repeat(24),
+    subject: 'overview-history-export',
+    actor: 'alice@ops',
+  });
+  assert.equal(pending.requiredApprovals, 2);
+  assert.deepEqual(pending.decisions, []);
+
+  now = 10_100;
+  const first = store.decide(pending.approvalId, 'approve', 'first look', 'bob@ops');
+  assert.equal(first.state, 'pending');
+  assert.equal(first.decidedBy, null);
+  assert.equal(first.decidedAt, null);
+  assert.equal(first.reason, null);
+  assert.deepEqual(first.decisions, [
+    { actor: 'bob@ops', decision: 'approve', reason: 'first look', at: 10_100 },
+  ]);
+
+  now = 10_200;
+  const repeated = store.decide(pending.approvalId, 'approve', 'again', 'bob@ops');
+  assert.equal(repeated.state, 'pending');
+  assert.deepEqual(repeated.decisions, [
+    { actor: 'bob@ops', decision: 'approve', reason: 'first look', at: 10_100 },
+  ]);
+  expectNovaError(
+    () => store.decide(pending.approvalId, 'reject', null, 'bob@ops'),
+    'E_VIEW_CONFLICT',
+    409,
+    /was already approved by bob@ops/,
+  );
+  expectNovaError(
+    () => store.authorize(pending.approvalId, 'overview-history-export', 'a'.repeat(24)),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /is still pending/,
+  );
+
+  now = 10_300;
+  const approved = store.decide(pending.approvalId, 'approve', 'second look', 'carol@ops');
+  assert.equal(approved.state, 'approved');
+  assert.equal(approved.decidedBy, 'carol@ops');
+  assert.equal(approved.decidedAt, 10_300);
+  assert.equal(approved.reason, 'second look');
+  assert.deepEqual(approved.decisions, [
+    { actor: 'bob@ops', decision: 'approve', reason: 'first look', at: 10_100 },
+    { actor: 'carol@ops', decision: 'approve', reason: 'second look', at: 10_300 },
+  ]);
+  const repeatedQuorum = store.decide(pending.approvalId, 'approve', 'third', 'carol@ops');
+  assert.equal(repeatedQuorum.decidedBy, 'carol@ops');
+  assert.equal(repeatedQuorum.decisions.length, 2);
+  const redeemed = store.authorize(pending.approvalId, 'overview-history-export', 'a'.repeat(24));
+  assert.equal(redeemed.state, 'consumed');
+  assert.equal(redeemed.decisions.length, 2);
+
+  const rejected = store.request({
+    kind: 'overview-history-export',
+    fingerprint: 'b'.repeat(24),
+    subject: 'overview-history-export since=1',
+    actor: 'alice@ops',
+  });
+  store.decide(rejected.approvalId, 'approve', null, 'bob@ops');
+  const rejectedAfterApproval = store.decide(rejected.approvalId, 'reject', 'too broad', 'carol@ops');
+  assert.equal(rejectedAfterApproval.state, 'rejected');
+  assert.equal(rejectedAfterApproval.decidedBy, 'carol@ops');
+  assert.equal(rejectedAfterApproval.reason, 'too broad');
+  assert.equal(rejectedAfterApproval.decisions.length, 2);
+  expectNovaError(
+    () => store.decide(rejected.approvalId, 'approve', null, 'bob@ops'),
+    'E_VIEW_CONFLICT',
+    409,
+    /is already rejected/,
+  );
+
+  const selfStore = new WorkbenchDownloadApprovalStore({
+    settings: settings({ requiredApprovals: 2, allowSelfApproval: true }),
+    now: () => now,
+    newId: idGenerator(),
+  });
+  const own = selfStore.request({
+    kind: 'transcript-export',
+    fingerprint: 'c'.repeat(24),
+    subject: 'transcript-export viewId=v1',
+    actor: 'alice@ops',
+  });
+  const ownApproval = selfStore.decide(own.approvalId, 'approve', null, 'alice@ops');
+  assert.equal(ownApproval.state, 'pending');
+  assert.equal(ownApproval.decisions.length, 1);
+  const ownRepeated = selfStore.decide(own.approvalId, 'approve', 'again', 'alice@ops');
+  assert.equal(ownRepeated.decisions.length, 1);
+  expectNovaError(
+    () => selfStore.decide(own.approvalId, 'reject', null, 'alice@ops'),
+    'E_VIEW_CONFLICT',
+    409,
+    /was already approved by alice@ops/,
+  );
+});
+
+test('store reloads schema 1 documents and quorum decisions across restarts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-legacy-'));
+  const filePath = join(dir, WORKBENCH_DOWNLOAD_APPROVAL_FILE);
+  try {
+    const legacy = {
+      schema: 1,
+      approvals: [
+        {
+          approvalId: 'dlv-0000000000000001',
+          kind: 'overview-history-export',
+          fingerprint: 'a'.repeat(24),
+          subject: 'overview-history-export',
+          requestedBy: 'alice@ops',
+          requestedAt: 10_000,
+          expiresAt: 70_000,
+          state: 'pending',
+          decidedBy: null,
+          decidedAt: null,
+          reason: null,
+          consumedAt: null,
+        },
+        {
+          approvalId: 'dlv-0000000000000002',
+          kind: 'transcript-export',
+          fingerprint: 'b'.repeat(24),
+          subject: 'transcript-export viewId=v1',
+          requestedBy: 'alice@ops',
+          requestedAt: 10_000,
+          expiresAt: 70_000,
+          state: 'approved',
+          decidedBy: 'bob@ops',
+          decidedAt: 15_000,
+          reason: 'audited',
+          consumedAt: null,
+        },
+      ],
+    };
+    writeFileSync(filePath, JSON.stringify(legacy), 'utf8');
+    let now = 20_000;
+    const restored = new WorkbenchDownloadApprovalStore({
+      filePath,
+      settings: settings(),
+      now: () => now,
+      newId: idGenerator(),
+    });
+    assert.equal(restored.size, 2);
+    const list = restored.list();
+    assert.equal(list[1]?.requiredApprovals, 1);
+    assert.deepEqual(list[1]?.decisions, []);
+    assert.equal(list[0]?.requiredApprovals, 1);
+    assert.deepEqual(list[0]?.decisions, [
+      { actor: 'bob@ops', decision: 'approve', reason: 'audited', at: 15_000 },
+    ]);
+    const consumed = restored.authorize('dlv-0000000000000002', 'transcript-export', 'b'.repeat(24));
+    assert.equal(consumed.state, 'consumed');
+    assert.equal(consumed.decisions.length, 1);
+
+    const inconsistent = {
+      schema: 1,
+      approvals: [{ ...legacy.approvals[1], decidedBy: null }],
+    };
+    writeFileSync(filePath, JSON.stringify(inconsistent), 'utf8');
+    assert.equal(
+      new WorkbenchDownloadApprovalStore({ filePath, settings: settings() }).size,
+      0,
+    );
+
+    const quorumFile = join(dir, 'quorum.json');
+    now = 10_000;
+    const quorum = new WorkbenchDownloadApprovalStore({
+      filePath: quorumFile,
+      settings: settings({ requiredApprovals: 2 }),
+      now: () => now,
+      newId: idGenerator(),
+    });
+    const pending = quorum.request({
+      kind: 'overview-history-export',
+      fingerprint: 'c'.repeat(24),
+      subject: 'overview-history-export',
+      actor: 'alice@ops',
+    });
+    quorum.decide(pending.approvalId, 'approve', 'first look', 'bob@ops');
+    now = 12_000;
+    const reloaded = new WorkbenchDownloadApprovalStore({
+      filePath: quorumFile,
+      settings: settings({ requiredApprovals: 2 }),
+      now: () => now,
+      newId: idGenerator(),
+    });
+    assert.equal(reloaded.size, 1);
+    assert.equal(reloaded.list()[0]?.state, 'pending');
+    assert.equal(reloaded.list()[0]?.decisions.length, 1);
+    const approved = reloaded.decide(pending.approvalId, 'approve', 'second look', 'carol@ops');
+    assert.equal(approved.state, 'approved');
+    assert.equal(approved.decidedBy, 'carol@ops');
+    assert.equal(approved.decidedAt, 12_000);
+    const document = JSON.parse(readFileSync(quorumFile, 'utf8')) as {
+      schema: number;
+      approvals: Array<{ requiredApprovals: number; decisions: unknown[] }>;
+    };
+    assert.equal(document.schema, WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA);
+    assert.equal(document.approvals[0]?.requiredApprovals, 2);
+    assert.equal(document.approvals[0]?.decisions.length, 2);
+
+    const halfQuorum = {
+      schema: 2,
+      approvals: [
+        {
+          approvalId: 'dlv-0000000000000003',
+          kind: 'overview-history-export',
+          fingerprint: 'd'.repeat(24),
+          subject: 'overview-history-export',
+          requestedBy: 'alice@ops',
+          requestedAt: 10_000,
+          expiresAt: 70_000,
+          requiredApprovals: 2,
+          state: 'pending',
+          decidedBy: null,
+          decidedAt: null,
+          reason: null,
+          decisions: [{ actor: 'bob@ops', decision: 'approve', reason: null, at: 11_000 }],
+          consumedAt: null,
+        },
+      ],
+    };
+    writeFileSync(quorumFile, JSON.stringify(halfQuorum), 'utf8');
+    const fromHalf = new WorkbenchDownloadApprovalStore({
+      filePath: quorumFile,
+      settings: settings({ requiredApprovals: 2 }),
+      now: () => now,
+    });
+    assert.equal(fromHalf.size, 1);
+    assert.deepEqual(fromHalf.get('dlv-0000000000000003')?.decisions, [
+      { actor: 'bob@ops', decision: 'approve', reason: null, at: 11_000 },
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real HTTP flow: quorum approvals, listing filters and pagination across a restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-quorum-http-'));
+  const approvalOptions = {
+    ttlMs: 60_000,
+    requiredApprovals: 2,
+    approverRoles: ['workbench-approver'],
+    readRoles: ['workbench-reader'],
+  };
+  const approver = (actor: string) => ({
+    'x-novadb-roles': 'workbench-approver',
+    'x-novadb-principal': actor,
+  });
+  let server = createNovaServer(configFor(dir), { workbenchDownloadApproval: approvalOptions });
+  let { host, port } = await server.listen();
+  let base = `http://${host}:${port}`;
+  try {
+    const pending = await http(base, 'GET', '/workbench/overview/history/export', {
+      headers: { 'x-novadb-principal': 'alice@ops' },
+    });
+    assert.equal(pending.status, 202);
+    const approval = approvalOf(pending.json);
+    assert.equal(approval.requiredApprovals, 2);
+    assert.deepEqual(approval.decisions, []);
+    const approvalId = approval.approvalId;
+
+    const first = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approvalId}/approve`,
+      { body: { decision: 'approve', reason: 'first look' }, headers: approver('bob@ops') },
+    );
+    assert.equal(first.status, 200);
+    const firstApproval = approvalOf(first.json);
+    assert.equal(firstApproval.state, 'pending');
+    assert.equal(firstApproval.decidedBy, null);
+    assert.deepEqual(firstApproval.decisions, [
+      { actor: 'bob@ops', decision: 'approve', reason: 'first look', at: firstApproval.decisions[0]?.at },
+    ]);
+
+    const stillPending = await http(base, 'GET', '/workbench/overview/history/export', {
+      headers: { [WORKBENCH_DOWNLOAD_APPROVAL_HEADER]: approvalId },
+    });
+    assert.equal(stillPending.status, 403);
+    assert.match(String(stillPending.json?.['detail']), /is still pending/);
+
+    const repeated = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approvalId}/approve`,
+      { body: { decision: 'approve' }, headers: approver('bob@ops') },
+    );
+    assert.equal(repeated.status, 200);
+    assert.equal(approvalOf(repeated.json).decisions.length, 1);
+    const reversed = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approvalId}/reject`,
+      { body: { decision: 'reject' }, headers: approver('bob@ops') },
+    );
+    assert.equal(reversed.status, 409);
+    assert.match(String(reversed.json?.['detail']), /was already approved by bob@ops/);
+
+    const secondRequest = await http(base, 'GET', '/workbench/overview/history/export?since=0', {
+      headers: { 'x-novadb-principal': 'alice@ops' },
+    });
+    assert.equal(secondRequest.status, 202);
+    const secondApproval = approvalOf(secondRequest.json);
+    const partialSecond = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${secondApproval.approvalId}/approve`,
+      { body: { decision: 'approve' }, headers: approver('dave@ops') },
+    );
+    assert.equal(partialSecond.status, 200);
+    assert.equal(approvalOf(partialSecond.json).state, 'pending');
+
+    const listed = await http(base, 'GET', '/workbench/download-approvals', {
+      headers: { 'x-novadb-roles': 'workbench-reader' },
+    });
+    assert.equal(listed.status, 200);
+    assert.deepEqual(listed.json?.['results'], {
+      approvals: (listed.json?.['results'] as { approvals: WorkbenchDownloadApproval[] }).approvals,
+      total: 2,
+      limit: 50,
+      offset: 0,
+    });
+    assert.equal(
+      (listed.json?.['results'] as { approvals: WorkbenchDownloadApproval[] }).approvals.length,
+      2,
+    );
+
+    const pendingOnly = await http(base, 'GET', '/workbench/download-approvals?state=pending', {
+      headers: { 'x-novadb-roles': 'workbench-reader' },
+    });
+    assert.equal(
+      (pendingOnly.json?.['results'] as { approvals: WorkbenchDownloadApproval[] }).approvals.length,
+      2,
+    );
+    const page = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals?limit=1&offset=1',
+      { headers: { 'x-novadb-roles': 'workbench-reader' } },
+    );
+    const pageResults = page.json?.['results'] as {
+      approvals: WorkbenchDownloadApproval[];
+      total: number;
+      limit: number;
+      offset: number;
+    };
+    assert.equal(pageResults.total, 2);
+    assert.equal(pageResults.limit, 1);
+    assert.equal(pageResults.offset, 1);
+    assert.equal(pageResults.approvals.length, 1);
+    assert.equal(pageResults.approvals[0]?.approvalId, approvalId);
+    const kindOnly = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals?kind=transcript-export',
+      { headers: { 'x-novadb-roles': 'workbench-reader' } },
+    );
+    assert.equal(
+      (kindOnly.json?.['results'] as { approvals: WorkbenchDownloadApproval[] }).approvals.length,
+      0,
+    );
+    const requesterOnly = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals?requestedBy=bob%40ops',
+      { headers: { 'x-novadb-roles': 'workbench-reader' } },
+    );
+    assert.equal(
+      (requesterOnly.json?.['results'] as { approvals: WorkbenchDownloadApproval[] }).approvals.length,
+      0,
+    );
+    for (const [query, code, status] of [
+      ['state=open', 'E_VIEW_BAD_INPUT', 422],
+      ['kind=download', 'E_VIEW_BAD_INPUT', 422],
+      ['limit=0', 'E_VIEW_BAD_INPUT', 422],
+      ['offset=-1', 'E_VIEW_BAD_INPUT', 422],
+      ['page=1', 'E_VALIDATION_FAILED', 400],
+    ] as Array<[string, string, number]>) {
+      const invalid = await http(base, 'GET', `/workbench/download-approvals?${query}`, {
+        headers: { 'x-novadb-roles': 'workbench-reader' },
+      });
+      assert.equal(invalid.status, status, query);
+      assert.equal(invalid.json?.['code'], code, query);
+    }
+
+    await server.close();
+    server = createNovaServer(configFor(dir), { workbenchDownloadApproval: approvalOptions });
+    ({ host, port } = await server.listen());
+    base = `http://${host}:${port}`;
+
+    const completed = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approvalId}/approve`,
+      { body: { decision: 'approve', reason: 'second look' }, headers: approver('carol@ops') },
+    );
+    assert.equal(completed.status, 200);
+    const approved = approvalOf(completed.json);
+    assert.equal(approved.state, 'approved');
+    assert.equal(approved.decidedBy, 'carol@ops');
+    assert.equal(approved.reason, 'second look');
+    assert.equal(approved.decisions.length, 2);
+
+    const redeemed = await http(base, 'GET', '/workbench/overview/history/export', {
+      headers: { [WORKBENCH_DOWNLOAD_APPROVAL_HEADER]: approvalId },
+    });
+    assert.equal(redeemed.status, 200);
+    assert.equal(JSON.parse(redeemed.text).schema, 1);
+
+    const consumedOnly = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals?state=consumed',
+      { headers: { 'x-novadb-roles': 'workbench-reader' } },
+    );
+    const consumedApprovals = (consumedOnly.json?.['results'] as {
+      approvals: WorkbenchDownloadApproval[];
+    }).approvals;
+    assert.equal(consumedApprovals.length, 1);
+    assert.equal(consumedApprovals[0]?.approvalId, approvalId);
+    assert.equal(consumedApprovals[0]?.decisions.length, 2);
+
+    const persisted = JSON.parse(
+      readFileSync(join(dir, WORKBENCH_DOWNLOAD_APPROVAL_FILE), 'utf8'),
+    ) as { schema: number; approvals: Array<{ approvalId: string; state: string }> };
+    assert.equal(persisted.schema, WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA);
+    assert.equal(
+      persisted.approvals.find((entry) => entry.approvalId === approvalId)?.state,
+      'consumed',
+    );
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

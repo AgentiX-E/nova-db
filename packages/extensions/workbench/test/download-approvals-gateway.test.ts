@@ -44,10 +44,12 @@ function approvalRecord(overrides: Partial<WorkbenchDownloadApproval> = {}): Wor
     requestedBy: 'alice@ops',
     requestedAt: 1_000,
     expiresAt: 2_000,
+    requiredApprovals: 1,
     state: 'pending',
     decidedBy: null,
     decidedAt: null,
     reason: null,
+    decisions: [],
     consumedAt: null,
     ...overrides,
   };
@@ -422,7 +424,7 @@ test('approval listing is role gated and reads the host list', async () => {
   );
   assert.deepEqual(open, {
     status: 200,
-    results: { approvals: [approvalRecord()] },
+    results: { approvals: [approvalRecord()], total: 1, limit: 50, offset: 0 },
     applied: 9,
   });
 
@@ -446,12 +448,106 @@ test('approval listing is role gated and reads the host list', async () => {
     callRoute(
       { downloadApproval: approvalHooks },
       'GET',
-      '/workbench/download-approvals?state=pending',
+      '/workbench/download-approvals?scope=all',
     ),
     'E_VALIDATION_FAILED',
     400,
-    /query parameter state is not supported here/,
+    /query parameter scope is not supported here/,
   );
+});
+
+test('approval listing filters by state, kind and requester and pages the result', async () => {
+  const records = [
+    approvalRecord({
+      approvalId: 'dlv-0000000000000003',
+      state: 'approved',
+      decidedBy: 'bob@ops',
+      decidedAt: 1_500,
+      decisions: [{ actor: 'bob@ops', decision: 'approve', reason: null, at: 1_500 }],
+    }),
+    approvalRecord({
+      approvalId: 'dlv-0000000000000002',
+      kind: 'transcript-export',
+      subject: 'transcript-export viewId=v1',
+      requestedBy: 'bob@ops',
+    }),
+    approvalRecord({ approvalId: 'dlv-0000000000000001' }),
+  ];
+  const { hooks: approvalHooks } = hooks({ list: () => Object.freeze(records) });
+  const options = { downloadApproval: approvalHooks };
+
+  const pending = await callRoute(
+    options,
+    'GET',
+    '/workbench/download-approvals?state=pending',
+  );
+  assert.equal(pending.status, 200);
+  assert.deepEqual(pending.results, {
+    approvals: [
+      records[1],
+      records[2],
+    ],
+    total: 2,
+    limit: 50,
+    offset: 0,
+  });
+
+  const transcript = await callRoute(
+    options,
+    'GET',
+    '/workbench/download-approvals?kind=transcript-export',
+  );
+  assert.deepEqual(
+    (transcript.results as { approvals: WorkbenchDownloadApproval[] }).approvals,
+    [records[1]],
+  );
+
+  const requester = await callRoute(
+    options,
+    'GET',
+    '/workbench/download-approvals?requestedBy=bob%40ops',
+  );
+  assert.deepEqual(
+    (requester.results as { approvals: WorkbenchDownloadApproval[] }).approvals,
+    [records[1]],
+  );
+
+  const windowed = await callRoute(
+    options,
+    'GET',
+    '/workbench/download-approvals?limit=1&offset=1',
+  );
+  assert.deepEqual(windowed.results, {
+    approvals: [records[1]],
+    total: 3,
+    limit: 1,
+    offset: 1,
+  });
+
+  for (const [url, pattern] of [
+    ['/workbench/download-approvals?state=open', /query\.state must be one of/],
+    ['/workbench/download-approvals?kind=download', /query\.kind must be one of/],
+    ['/workbench/download-approvals?requestedBy=', /query\.requestedBy/],
+    ['/workbench/download-approvals?limit=0', /query\.limit must be an integer between 1 and 200/],
+    ['/workbench/download-approvals?offset=-1', /query\.offset must be an integer between 0/],
+  ] as Array<[string, RegExp]>) {
+    await expectRouteError(callRoute(options, 'GET', url), 'E_VIEW_BAD_INPUT', 422, pattern);
+  }
+
+  const { hooks: gated } = hooks({ readRoles: ['workbench-approver'], list: () => Object.freeze(records) });
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: gated },
+      'GET',
+      '/workbench/download-approvals?state=open',
+    ),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /reading download approvals requires one of the roles: workbench-approver/,
+  );
+
+  const unconfigured = await callRoute({}, 'GET', '/workbench/download-approvals?state=pending');
+  assert.deepEqual(unconfigured, { status: 200, results: null, applied: 9 });
 });
 
 test('decisions enforce the route role, the body decision and forward the reason', async () => {

@@ -144,8 +144,17 @@
           </div>
           <div class="overview-download-approvals" aria-labelledby="download-approval-heading">
             <h4 id="download-approval-heading">Download approvals</h4>
-            <p class="lede">When download approvals are enabled on this node, exporting a file opens a pending approval instead of downloading it. A second person approves or rejects the pending approval below, and the approved approval is redeemed exactly once by the same download.</p>
+            <p class="lede">When download approvals are enabled on this node, exporting a file opens a pending approval instead of downloading it. Each distinct approver approves or rejects the pending approval below; when the node requires several approvals, every one of them must approve before the download is released, and the approved approval is redeemed exactly once by the same download.</p>
             <div class="overview-controls">
+              <label for="download-approval-filter">State filter</label>
+              <select id="download-approval-filter" name="downloadApprovalState">
+                <option value="">All states</option>
+                <option value="pending">Pending</option>
+                <option value="approved">Approved</option>
+                <option value="rejected">Rejected</option>
+                <option value="consumed">Consumed</option>
+                <option value="expired">Expired</option>
+              </select>
               <button id="download-approval-refresh" type="button">Refresh download approvals</button>
               <button id="download-approval-retry" type="button" disabled>Retry pending download</button>
               <button id="download-approval-clear" type="button" disabled>Clear pending download</button>
@@ -160,6 +169,7 @@
                   <tr>
                     <th scope="col">Approval</th>
                     <th scope="col">State</th>
+                    <th scope="col">Approvals</th>
                     <th scope="col">Download</th>
                     <th scope="col">Requested by</th>
                     <th scope="col">Expires</th>

@@ -5,9 +5,10 @@
  * caller downloads: overview history exports, extension alarm activity exports
  * and transcript exports. Instead of the file the gateway answers `202` with
  * one pending approval whose fingerprint binds it to the exact download (its
- * kind and canonical query). An approval is decided once, expires after a
- * bounded lifetime and is redeemed exactly once by the download it was
- * requested for.
+ * kind and canonical query). An approval is decided once per distinct
+ * approver, expires after a bounded lifetime and is redeemed exactly once by
+ * the download it was requested for. A node can require up to five distinct
+ * approvals before a download is released.
  *
  * Everything in this module is pure and shared by the persisted store, the
  * gateway and the reference page.
@@ -53,6 +54,15 @@ export type WorkbenchDownloadApprovalPersistedState =
 /** Human decision recorded on a pending approval. */
 export type WorkbenchDownloadApprovalDecision = 'approve' | 'reject';
 
+/** One recorded approve or reject decision of a distinct approver. */
+export interface WorkbenchDownloadApprovalDecisionEntry {
+  readonly actor: string;
+  readonly decision: WorkbenchDownloadApprovalDecision;
+  readonly reason: string | null;
+  /** Epoch milliseconds at which the approver recorded the decision. */
+  readonly at: number;
+}
+
 /** Header carrying the approval identifier redeeming one download. */
 export const WORKBENCH_DOWNLOAD_APPROVAL_HEADER = 'x-novadb-download-approval';
 
@@ -64,6 +74,12 @@ export const MIN_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS = 1_000;
 
 /** Largest accepted approval lifetime in milliseconds. */
 export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS = 86_400_000;
+
+/** Default number of distinct approvals required before a download is released. */
+export const DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM = 1;
+
+/** Largest accepted number of distinct approvals required. */
+export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM = 5;
 
 /** Largest number of approvals retained on one node. */
 export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_RECORDS = 500;
@@ -80,11 +96,19 @@ export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_REASON_LENGTH = 200;
 /** Number of hexadecimal characters kept from the download fingerprint digest. */
 export const WORKBENCH_DOWNLOAD_APPROVAL_FINGERPRINT_LENGTH = 24;
 
+/** Default page size of the approval listing. */
+export const DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_LIST_LIMIT = 50;
+
+/** Largest accepted page size of the approval listing. */
+export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_LIST_LIMIT = 200;
+
 const APPROVAL_ID_PATTERN = /^dlv-[0-9a-f]{16}$/;
 const FINGERPRINT_PATTERN = /^[0-9a-f]{24}$/;
+const POSITIVE_INTEGER_PATTERN = /^[0-9]+$/;
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
 const NON_PRINTABLE_PATTERN = /[^\u0020-\u007e]/g;
 const DECISION_INPUT_KEYS: ReadonlySet<string> = new Set(['decision', 'reason']);
+const DECISION_ENTRY_KEYS: ReadonlySet<string> = new Set(['actor', 'decision', 'reason', 'at']);
 const RECORD_KEYS: ReadonlySet<string> = new Set([
   'approvalId',
   'kind',
@@ -93,12 +117,22 @@ const RECORD_KEYS: ReadonlySet<string> = new Set([
   'requestedBy',
   'requestedAt',
   'expiresAt',
+  'requiredApprovals',
   'state',
   'decidedBy',
   'decidedAt',
   'reason',
+  'decisions',
   'consumedAt',
 ]);
+const LIST_QUERY_KEYS: ReadonlySet<string> = new Set([
+  'state',
+  'kind',
+  'requestedBy',
+  'limit',
+  'offset',
+]);
+const NO_DECISIONS: readonly WorkbenchDownloadApprovalDecisionEntry[] = Object.freeze([]);
 
 /** Stored approval before the `expired` state is derived from the clock. */
 export interface WorkbenchDownloadApprovalRecord {
@@ -111,10 +145,14 @@ export interface WorkbenchDownloadApprovalRecord {
   readonly requestedBy: string;
   readonly requestedAt: number;
   readonly expiresAt: number;
+  /** Number of distinct approvals the approval needs before it is approved. */
+  readonly requiredApprovals: number;
   readonly state: WorkbenchDownloadApprovalPersistedState;
   readonly decidedBy: string | null;
   readonly decidedAt: number | null;
   readonly reason: string | null;
+  /** Distinct decisions in recording order, one per approver. */
+  readonly decisions: readonly WorkbenchDownloadApprovalDecisionEntry[];
   readonly consumedAt: number | null;
 }
 
@@ -127,6 +165,33 @@ export interface WorkbenchDownloadApproval extends Omit<WorkbenchDownloadApprova
 export interface WorkbenchDownloadApprovalDecisionInput {
   readonly decision: WorkbenchDownloadApprovalDecision;
   readonly reason: string | null;
+}
+
+/** Validated filters and window of the approval listing. */
+export interface WorkbenchDownloadApprovalListQuery {
+  readonly state: WorkbenchDownloadApprovalState | null;
+  readonly kind: WorkbenchDownloadApprovalKind | null;
+  readonly requestedBy: string | null;
+  readonly limit: number;
+  readonly offset: number;
+}
+
+/** Raw untrusted listing query values. */
+export interface WorkbenchDownloadApprovalListQueryInput {
+  readonly state?: string | null;
+  readonly kind?: string | null;
+  readonly requestedBy?: string | null;
+  readonly limit?: string | number | null;
+  readonly offset?: string | number | null;
+}
+
+/** One newest-first page of matching approvals. */
+export interface WorkbenchDownloadApprovalListPage {
+  readonly approvals: readonly WorkbenchDownloadApproval[];
+  /** Number of retained approvals matching the filters before paging. */
+  readonly total: number;
+  readonly limit: number;
+  readonly offset: number;
 }
 
 function reject(detail: string): never {
@@ -148,6 +213,15 @@ function isPrintable(value: unknown, minLength: number, maxLength: number): valu
 
 function isTimestamp(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isQuorum(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 1 &&
+    value <= MAX_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM
+  );
 }
 
 /** Whether `value` names one guarded download endpoint. */
@@ -280,10 +354,94 @@ export function parseWorkbenchDownloadApprovalDecision(
 }
 
 /**
+ * Validate one untrusted persisted decision entry. Every entry names a
+ * distinct approver, carries an `approve` or `reject` decision and an optional
+ * reason, and is stamped inside the approval lifetime.
+ */
+function parseWorkbenchDownloadApprovalDecisionEntry(
+  value: unknown,
+  previousAt: number,
+  requestedAt: number,
+  expiresAt: number,
+  path: string,
+  seen: Set<string>,
+): WorkbenchDownloadApprovalDecisionEntry {
+  if (!isRecord(value)) reject(`${path} must be a JSON object`);
+  for (const key of Object.keys(value)) {
+    if (!DECISION_ENTRY_KEYS.has(key)) reject(`${path}.${key} is not a supported field`);
+  }
+  const actor = value['actor'];
+  if (!isPrintable(actor, 1, MAX_WORKBENCH_DOWNLOAD_APPROVAL_ACTOR_LENGTH)) {
+    reject(
+      `${path}.actor must be 1..${MAX_WORKBENCH_DOWNLOAD_APPROVAL_ACTOR_LENGTH} printable characters`,
+    );
+  }
+  const decision = value['decision'];
+  if (decision !== 'approve' && decision !== 'reject') {
+    reject(`${path}.decision must be approve or reject`);
+  }
+  const rawReason = value['reason'];
+  if (
+    rawReason !== null &&
+    !isPrintable(rawReason, 1, MAX_WORKBENCH_DOWNLOAD_APPROVAL_REASON_LENGTH)
+  ) {
+    reject(
+      `${path}.reason must be null or 1..${MAX_WORKBENCH_DOWNLOAD_APPROVAL_REASON_LENGTH} printable characters`,
+    );
+  }
+  const at = value['at'];
+  if (!isTimestamp(at)) reject(`${path}.at must be a non-negative safe integer`);
+  if (at < requestedAt || at >= expiresAt) {
+    reject(`${path}.at must fall inside the approval lifetime`);
+  }
+  if (at < previousAt) {
+    reject(`${path}.at must not precede the previous decision`);
+  }
+  if (seen.has(actor)) reject(`${path}.actor duplicates an earlier approver`);
+  seen.add(actor);
+  return Object.freeze({ actor, decision, reason: rawReason, at });
+}
+
+function parseWorkbenchDownloadApprovalDecisions(
+  value: unknown,
+  requiredApprovals: number,
+  requestedAt: number,
+  expiresAt: number,
+  path: string,
+): readonly WorkbenchDownloadApprovalDecisionEntry[] {
+  if (!Array.isArray(value)) reject(`${path}.decisions must be an array`);
+  if (value.length > requiredApprovals) {
+    reject(`${path}.decisions must hold at most ${requiredApprovals} entries`);
+  }
+  const seen = new Set<string>();
+  const decisions: WorkbenchDownloadApprovalDecisionEntry[] = [];
+  let previousAt = requestedAt;
+  for (let index = 0; index < value.length; index += 1) {
+    const entry = parseWorkbenchDownloadApprovalDecisionEntry(
+      value[index],
+      previousAt,
+      requestedAt,
+      expiresAt,
+      `${path}.decisions[${index}]`,
+      seen,
+    );
+    previousAt = entry.at;
+    decisions.push(entry);
+  }
+  return Object.freeze(decisions);
+}
+
+/**
  * Validate one untrusted persisted approval. Beyond field shapes the record
- * must agree with its own state: a pending approval has no decision, an
- * approved or rejected approval has a decision inside its lifetime, and a
- * consumed approval was redeemed after it was approved and before it expired.
+ * must agree with its request and its own state: a pending approval collects
+ * fewer than `requiredApprovals` approvals and no rejection, an approved
+ * approval collected exactly the required number of approvals, a rejected
+ * approval ends with one rejection, and the final decision (`decidedBy`,
+ * `decidedAt`, `reason`) mirrors the last recorded decision. A consumed
+ * approval was redeemed after it was approved and before it expired. Schema 1
+ * records that predate quorums omit `requiredApprovals` and `decisions`; they
+ * load as one-approver records whose single decision is derived from the final
+ * decision fields.
  */
 export function parseWorkbenchDownloadApprovalRecord(
   value: unknown,
@@ -351,9 +509,53 @@ export function parseWorkbenchDownloadApprovalRecord(
   if (consumedAt !== null && !isTimestamp(consumedAt)) {
     reject(`${path}.consumedAt must be null or a non-negative safe integer`);
   }
+  const rawRequired = value['requiredApprovals'];
+  const rawDecisions = value['decisions'];
+  if ((rawRequired === undefined) !== (rawDecisions === undefined)) {
+    reject(`${path} must carry both requiredApprovals and decisions or neither`);
+  }
+  let requiredApprovals: number;
+  let decisions: readonly WorkbenchDownloadApprovalDecisionEntry[];
+  if (rawRequired === undefined) {
+    requiredApprovals = 1;
+    if (state === 'pending') {
+      decisions = NO_DECISIONS;
+    } else if (decidedBy === null || decidedAt === null) {
+      reject(`${path} must record the decider and decision time when ${state}`);
+    } else {
+      decisions = Object.freeze([
+        Object.freeze({
+          actor: decidedBy,
+          decision: state === 'rejected' ? 'reject' : 'approve',
+          reason,
+          at: decidedAt,
+        }),
+      ]);
+    }
+  } else {
+    if (!isQuorum(rawRequired)) {
+      reject(
+        `${path}.requiredApprovals must be an integer between 1 and ${MAX_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM}`,
+      );
+    }
+    requiredApprovals = rawRequired;
+    decisions = parseWorkbenchDownloadApprovalDecisions(
+      rawDecisions,
+      requiredApprovals,
+      requestedAt,
+      expiresAt,
+      path,
+    );
+  }
   if (state === 'pending') {
     if (decidedBy !== null || decidedAt !== null || reason !== null || consumedAt !== null) {
       reject(`${path} must not record a decision while pending`);
+    }
+    if (decisions.some((entry) => entry.decision === 'reject')) {
+      reject(`${path}.decisions must not contain a rejection while pending`);
+    }
+    if (decisions.length >= requiredApprovals) {
+      reject(`${path}.decisions reached ${requiredApprovals} approvals while pending`);
     }
   } else {
     if (decidedBy === null || decidedAt === null) {
@@ -362,6 +564,28 @@ export function parseWorkbenchDownloadApprovalRecord(
     if (decidedAt < requestedAt || decidedAt >= expiresAt) {
       reject(`${path}.decidedAt must fall inside the approval lifetime`);
     }
+    if (decisions.length === 0) {
+      reject(`${path}.decisions must record at least one decision when ${state}`);
+    }
+    const last = decisions[decisions.length - 1]!;
+    if (state === 'rejected') {
+      if (last.decision !== 'reject') {
+        reject(`${path}.decisions must end with a rejection when rejected`);
+      }
+      if (decisions.slice(0, -1).some((entry) => entry.decision === 'reject')) {
+        reject(`${path}.decisions must not record decisions after a rejection`);
+      }
+    } else {
+      if (last.decision !== 'approve' || decisions.some((entry) => entry.decision === 'reject')) {
+        reject(`${path}.decisions must record only approvals when ${state}`);
+      }
+      if (decisions.length !== requiredApprovals) {
+        reject(`${path}.decisions must record ${requiredApprovals} approvals when ${state}`);
+      }
+    }
+    if (decidedBy !== last.actor) reject(`${path}.decidedBy must match the last decision`);
+    if (decidedAt !== last.at) reject(`${path}.decidedAt must match the last decision`);
+    if (reason !== last.reason) reject(`${path}.reason must match the last decision`);
     if (consumedAt !== null && consumedAt < decidedAt) {
       reject(`${path}.consumedAt must not precede decidedAt`);
     }
@@ -383,10 +607,12 @@ export function parseWorkbenchDownloadApprovalRecord(
     requestedBy,
     requestedAt,
     expiresAt,
+    requiredApprovals,
     state,
     decidedBy,
     decidedAt,
     reason,
+    decisions,
     consumedAt,
   });
 }
@@ -414,6 +640,110 @@ export function parseWorkbenchDownloadApprovalRecords(
     records.push(record);
   }
   return Object.freeze(records);
+}
+
+function parseListInteger(
+  raw: string | number | null | undefined,
+  name: string,
+  minimum: number,
+  maximum: number,
+  fallback: number,
+): number {
+  if (raw === undefined || raw === null) return fallback;
+  let value: number;
+  if (typeof raw === 'number') {
+    value = raw;
+  } else if (typeof raw === 'string' && POSITIVE_INTEGER_PATTERN.test(raw)) {
+    value = Number(raw);
+  } else {
+    reject(`${name} must be an integer between ${minimum} and ${maximum}`);
+  }
+  if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
+    reject(`${name} must be an integer between ${minimum} and ${maximum}`);
+  }
+  return value;
+}
+
+/**
+ * Validate raw approval listing query values. Absent values resolve to the
+ * defaults documented on {@link WorkbenchDownloadApprovalListQuery};
+ * malformed filters, non-integer or out-of-range window values and unknown
+ * query keys are rejected with 422 `E_VIEW_BAD_INPUT`.
+ */
+export function parseWorkbenchDownloadApprovalListQuery(
+  input: WorkbenchDownloadApprovalListQueryInput,
+): WorkbenchDownloadApprovalListQuery {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    reject('query must be a JSON object');
+  }
+  for (const key of Object.keys(input)) {
+    if (!LIST_QUERY_KEYS.has(key)) reject(`query.${key} is not a supported filter`);
+  }
+  const rawState = input.state;
+  let state: WorkbenchDownloadApprovalState | null = null;
+  if (rawState !== undefined && rawState !== null) {
+    if (!isWorkbenchDownloadApprovalState(rawState)) {
+      reject(`query.state must be one of ${WORKBENCH_DOWNLOAD_APPROVAL_STATES.join(', ')}`);
+    }
+    state = rawState;
+  }
+  const rawKind = input.kind;
+  let kind: WorkbenchDownloadApprovalKind | null = null;
+  if (rawKind !== undefined && rawKind !== null) {
+    if (!isWorkbenchDownloadApprovalKind(rawKind)) {
+      reject(`query.kind must be one of ${WORKBENCH_DOWNLOAD_APPROVAL_KINDS.join(', ')}`);
+    }
+    kind = rawKind;
+  }
+  const rawRequestedBy = input.requestedBy;
+  let requestedBy: string | null = null;
+  if (rawRequestedBy !== undefined && rawRequestedBy !== null) {
+    if (!isPrintable(rawRequestedBy, 1, MAX_WORKBENCH_DOWNLOAD_APPROVAL_ACTOR_LENGTH)) {
+      reject(
+        `query.requestedBy must be 1..${MAX_WORKBENCH_DOWNLOAD_APPROVAL_ACTOR_LENGTH} printable characters`,
+      );
+    }
+    requestedBy = rawRequestedBy;
+  }
+  const limit = parseListInteger(
+    input.limit,
+    'query.limit',
+    1,
+    MAX_WORKBENCH_DOWNLOAD_APPROVAL_LIST_LIMIT,
+    DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_LIST_LIMIT,
+  );
+  const offset = parseListInteger(
+    input.offset,
+    'query.offset',
+    0,
+    Number.MAX_SAFE_INTEGER,
+    0,
+  );
+  return Object.freeze({ state, kind, requestedBy, limit, offset });
+}
+
+/**
+ * Filter a newest-first listing by exact projected state, kind and requester
+ * and return the requested window. `total` counts every retained approval
+ * matching the filters before the window is applied.
+ */
+export function filterWorkbenchDownloadApprovals(
+  approvals: readonly WorkbenchDownloadApproval[],
+  query: WorkbenchDownloadApprovalListQuery,
+): WorkbenchDownloadApprovalListPage {
+  const matching = approvals.filter(
+    (entry) =>
+      (query.state === null || entry.state === query.state) &&
+      (query.kind === null || entry.kind === query.kind) &&
+      (query.requestedBy === null || entry.requestedBy === query.requestedBy),
+  );
+  const page = matching.slice(query.offset, query.offset + query.limit);
+  return Object.freeze({
+    approvals: Object.freeze(page),
+    total: matching.length,
+    limit: query.limit,
+    offset: query.offset,
+  });
 }
 
 /**

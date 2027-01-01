@@ -1,21 +1,25 @@
 /**
  * Persisted download approvals for the Workbench extension.
  *
- * One atomically replaced schema 1 document (`0600`) under `dataDir` holds
+ * One atomically replaced schema 2 document (`0600`) under `dataDir` holds
  * the bounded approval table in creation order. A download without a usable
  * approval opens (or reuses) one pending record bound to the download kind
- * and canonical query fingerprint; a second person approves or rejects it
- * inside its lifetime, and the approved record is redeemed exactly once by
- * the download it was requested for. Expiry is derived from the clock, so a
- * restart neither revives nor loses an approval. Malformed, unreadable or
- * inconsistent documents load as an empty table. Persistence is best effort:
- * a failed write leaves the in-memory table intact.
+ * and canonical query fingerprint, its required approver count and its
+ * collected decisions. Distinct approvers approve or reject it inside its
+ * lifetime, and an approval that reached its required count is redeemed
+ * exactly once by the download it was requested for. Expiry is derived from
+ * the clock, so a restart neither revives nor loses an approval. Schema 1
+ * documents that predate quorums load as one-approver records. Malformed,
+ * unreadable or inconsistent documents load as an empty table. Persistence is
+ * best effort: a failed write leaves the in-memory table intact.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
+  DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_RECORDS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
   MIN_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
@@ -25,6 +29,7 @@ import {
   resolveWorkbenchDownloadApprovalState,
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalDecision,
+  type WorkbenchDownloadApprovalDecisionEntry,
   type WorkbenchDownloadApprovalKind,
   type WorkbenchDownloadApprovalRecord,
 } from '@agentix-e/novadb-extension-workbench';
@@ -36,17 +41,19 @@ import { parseWorkbenchOverviewAlertRoles } from './workbench-overview-alert-sil
 export const WORKBENCH_DOWNLOAD_APPROVAL_FILE = 'workbench-download-approvals.json';
 
 /** Schema version written to the approval document. */
-export const WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA = 1;
+export const WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA = 2;
 
 const OPTION_KEYS: ReadonlySet<string> = new Set([
   'enabled',
   'ttlMs',
+  'requiredApprovals',
   'allowSelfApproval',
   'bypassRoles',
   'approverRoles',
   'readRoles',
 ]);
 const DOCUMENT_KEYS: ReadonlySet<string> = new Set(['schema', 'approvals']);
+const ACCEPTED_SCHEMAS: ReadonlySet<unknown> = new Set([1, 2]);
 
 /** Server option enabling the download approval interceptor. */
 export interface WorkbenchDownloadApprovalOptions {
@@ -54,6 +61,8 @@ export interface WorkbenchDownloadApprovalOptions {
   readonly enabled?: boolean;
   /** Approval lifetime in milliseconds (1000..86400000, default 600000). */
   readonly ttlMs?: number;
+  /** Distinct approvals required before a download is released (1..5, default 1). */
+  readonly requiredApprovals?: number;
   /** Whether the requester may decide their own approval (default `false`). */
   readonly allowSelfApproval?: boolean;
   /** Roles that download without approval; empty bypasses nobody. */
@@ -67,6 +76,7 @@ export interface WorkbenchDownloadApprovalOptions {
 /** Validated, frozen download approval settings. */
 export interface WorkbenchDownloadApprovalSettings {
   readonly ttlMs: number;
+  readonly requiredApprovals: number;
   readonly allowSelfApproval: boolean;
   readonly bypassRoles: readonly string[];
   readonly approverRoles: readonly string[];
@@ -140,12 +150,29 @@ export function parseWorkbenchDownloadApprovalOptions(
     }
     ttlMs = rawTtl;
   }
+  const rawQuorum = value['requiredApprovals'];
+  let requiredApprovals = DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM;
+  if (rawQuorum !== undefined) {
+    if (
+      typeof rawQuorum !== 'number' ||
+      !Number.isSafeInteger(rawQuorum) ||
+      rawQuorum < 1 ||
+      rawQuorum > MAX_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM
+    ) {
+      throw new ConfigError(
+        'workbenchDownloadApproval.requiredApprovals',
+        `must be an integer between 1 and ${MAX_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM}`,
+      );
+    }
+    requiredApprovals = rawQuorum;
+  }
   const rawSelf = value['allowSelfApproval'];
   if (rawSelf !== undefined && typeof rawSelf !== 'boolean') {
     throw new ConfigError('workbenchDownloadApproval.allowSelfApproval', 'must be a boolean');
   }
   return Object.freeze({
     ttlMs,
+    requiredApprovals,
     allowSelfApproval: rawSelf ?? false,
     bypassRoles: parseRoleList(value['bypassRoles'], 'workbenchDownloadApproval.bypassRoles'),
     approverRoles: parseRoleList(value['approverRoles'], 'workbenchDownloadApproval.approverRoles'),
@@ -158,7 +185,7 @@ function decodeDocument(value: unknown): readonly WorkbenchDownloadApprovalRecor
   for (const key of Object.keys(value)) {
     if (!DOCUMENT_KEYS.has(key)) return null;
   }
-  if (value['schema'] !== WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA) return null;
+  if (!ACCEPTED_SCHEMAS.has(value['schema'])) return null;
   try {
     return parseWorkbenchDownloadApprovalRecords(value['approvals']);
   } catch {
@@ -289,10 +316,12 @@ export class WorkbenchDownloadApprovalStore {
       requestedBy: input.actor,
       requestedAt: now,
       expiresAt: now + this.#settings.ttlMs,
+      requiredApprovals: this.#settings.requiredApprovals,
       state: 'pending',
       decidedBy: null,
       decidedAt: null,
       reason: null,
+      decisions: Object.freeze([]),
       consumedAt: null,
     });
     this.#append(record, now);
@@ -300,9 +329,12 @@ export class WorkbenchDownloadApprovalStore {
   }
 
   /**
-   * Approve or reject one approval on behalf of `actor`. Repeating the
-   * recorded decision is an idempotent duplicate; a conflicting decision,
-   * deciding a consumed or expired approval and self-approval raise
+   * Approve or reject one approval on behalf of `actor`. Each distinct
+   * approver records at most one decision: repeating the same decision is an
+   * idempotent duplicate while the approval is still pending, and reversing it
+   * is a conflict. An approval stays pending until the configured number of
+   * distinct approvals is reached; the first rejection rejects it at once.
+   * Deciding a consumed or expired approval and self-approval raise
    * `E_VIEW_CONFLICT` or `E_VIEW_FORBIDDEN`. An unknown identifier raises
    * `E_VIEW_NOT_FOUND`.
    */
@@ -339,13 +371,44 @@ export class WorkbenchDownloadApprovalStore {
         `download approval ${approvalId} cannot be decided by its requester`,
       );
     }
-    const updated: WorkbenchDownloadApprovalRecord = Object.freeze({
-      ...record,
-      state: target,
-      decidedBy: actor,
-      decidedAt: now,
+    const previous = record.decisions.find((entry) => entry.actor === actor);
+    if (previous !== undefined) {
+      if (previous.decision === decision) return formatWorkbenchDownloadApproval(record, now);
+      throw new NovaError(
+        'E_VIEW_CONFLICT',
+        `download approval ${approvalId} was already approved by ${actor}`,
+      );
+    }
+    const recorded: WorkbenchDownloadApprovalDecisionEntry = Object.freeze({
+      actor,
+      decision,
       reason,
+      at: now,
     });
+    const decisions = Object.freeze([...record.decisions, recorded]);
+    const approvals = decisions.filter((entry) => entry.decision === 'approve').length;
+    let updated: WorkbenchDownloadApprovalRecord;
+    if (decision === 'reject') {
+      updated = Object.freeze({
+        ...record,
+        state: 'rejected',
+        decidedBy: actor,
+        decidedAt: now,
+        reason,
+        decisions,
+      });
+    } else if (approvals >= record.requiredApprovals) {
+      updated = Object.freeze({
+        ...record,
+        state: 'approved',
+        decidedBy: actor,
+        decidedAt: now,
+        reason,
+        decisions,
+      });
+    } else {
+      updated = Object.freeze({ ...record, decisions });
+    }
     this.#records = Object.freeze(
       this.#records.map((entry, position) => (position === index ? updated : entry)),
     );

@@ -3291,3 +3291,149 @@ test('workbench download approvals gate exports until a second person approves t
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('workbench download approvals enforce quorum, show progress and filter by state', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-download-quorum-'));
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+    workbench: { overview: { sampleIntervalMs: 0 } },
+  });
+  const server = createNovaServer(config, {
+    workbenchDownloadApproval: { ttlMs: 60_000, requiredApprovals: 2, allowSelfApproval: true },
+  });
+  const { host, port } = await server.listen();
+  const base = `http://${host}:${port}`;
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+    await page.goto(`${base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    await page.waitForSelector('#download-approval-status[data-state="ready"]');
+    const runAxe = await attachAxe(page);
+
+    await page.click('#overview-history-export');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const pending = scope.document.querySelector('#download-approval-pending')?.textContent ?? '';
+      const rows = scope.document.querySelector('#download-approval-rows')?.textContent ?? '';
+      return (
+        /^Pending download approval dlv-[0-9a-f]{16} for overview-history-export\.$/.test(pending) &&
+        rows.includes('0 of 2 approved')
+      );
+    });
+    const approvalId = /^Pending download approval (dlv-[0-9a-f]{16}) for /.exec(
+      (await page.locator('#download-approval-pending').textContent()) ?? '',
+    )?.[1];
+    assert.ok(approvalId !== undefined);
+
+    // The first approval from the page stays pending and reports its progress.
+    await page.click(
+      `#download-approval-rows button[data-download-approval-decision="approve:${approvalId}"]`,
+    );
+    await page.waitForFunction((id: string) => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const status = scope.document.querySelector('#download-approval-status')?.textContent ?? '';
+      const rows = scope.document.querySelector('#download-approval-rows')?.textContent ?? '';
+      return (
+        status === `Download approval ${id} recorded: 1 of 2 approved.` &&
+        rows.includes('pending') &&
+        rows.includes('1 of 2 approved')
+      );
+    }, approvalId);
+
+    // A second distinct approver completes the quorum.
+    const completed = await fetch(`${base}/workbench/download-approvals/${approvalId}/approve`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-novadb-principal': 'reviewer2@ops' },
+      body: JSON.stringify({ decision: 'approve', reason: 'second look' }),
+    });
+    assert.equal(completed.status, 200);
+    await completed.text();
+    await page.click('#download-approval-refresh');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const rows = scope.document.querySelector('#download-approval-rows')?.textContent ?? '';
+      return (
+        rows.includes('approved') &&
+        rows.includes('2 of 2 approved') &&
+        rows.includes('reviewer2@ops') &&
+        rows.includes('second look')
+      );
+    });
+
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.click('#download-approval-retry'),
+    ]);
+    assert.match(
+      download.suggestedFilename(),
+      /^overview-history-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.json$/,
+    );
+    await page.waitForFunction((id: string) => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const status = scope.document.querySelector('#download-approval-status')?.textContent ?? '';
+      const rows = scope.document.querySelector('#download-approval-rows')?.textContent ?? '';
+      return (
+        status === `Approved download completed: ${id}.` &&
+        rows.includes('consumed') &&
+        rows.includes('2 of 2 approved')
+      );
+    }, approvalId);
+
+    const waitForStatus = (text: string) =>
+      page.waitForFunction((expected: string) => {
+        const scope = globalThis as unknown as {
+          document: { querySelector(selector: string): { textContent: string | null } | null };
+        };
+        return (
+          scope.document.querySelector('#download-approval-status')?.textContent === expected
+        );
+      }, text);
+
+    await page.selectOption('#download-approval-filter', 'approved');
+    await waitForStatus('Download approvals loaded: 0 record(s), 0 pending.');
+    assert.match(
+      (await page.locator('#download-approval-rows').textContent()) ?? '',
+      /No download approvals recorded/,
+    );
+
+    await page.selectOption('#download-approval-filter', 'consumed');
+    await waitForStatus('Download approvals loaded: 1 record(s), 0 pending.');
+    const consumedRow = (await page.locator('#download-approval-rows').textContent()) ?? '';
+    assert.match(consumedRow, new RegExp(approvalId));
+    assert.match(consumedRow, /2 of 2 approved/);
+
+    await page.selectOption('#download-approval-filter', 'rejected');
+    await waitForStatus('Download approvals loaded: 0 record(s), 0 pending.');
+
+    await page.selectOption('#download-approval-filter', '');
+    await waitForStatus('Download approvals loaded: 1 record(s), 0 pending.');
+    assert.match(
+      (await page.locator('#download-approval-rows').textContent()) ?? '',
+      new RegExp(approvalId),
+    );
+
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
