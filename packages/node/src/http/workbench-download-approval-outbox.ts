@@ -23,7 +23,9 @@
  * timestamp bounded by an accepted clock skew window, is verified against the
  * target's current or rotation-window previous secret, and the first receipt
  * is kept as-is while a repeated state is an idempotent duplicate and a
- * conflicting state is rejected. A malformed document loads as an empty outbox
+ * conflicting state is rejected. The target table can be replaced at runtime
+ * (`updateTargets`) so a rotated signing secret applies to later attempts and
+ * receipts. A malformed document loads as an empty outbox
  * instead of failing startup; schema 1, 2 and 3 documents written before later
  * fields existed load with their entries and a `null` receipt, and persistence
  * is best effort: a failed write leaves the in-memory table intact.
@@ -296,17 +298,17 @@ function deliveryFailureMessage(cause: unknown): string {
 /** Bounded, persisted webhook outbox for download approval notifications. */
 export class WorkbenchDownloadApprovalOutbox {
   readonly #filePath: string | null;
-  readonly #settings: WorkbenchDownloadApprovalNotifySettings;
   readonly #now: () => number;
   readonly #newId: () => string;
   readonly #fetch: typeof fetch;
   readonly #maxEntries: number;
+  #targets: readonly WorkbenchDownloadApprovalNotifyTargetSettings[];
   #entries: readonly WorkbenchDownloadApprovalNotificationEntry[] = Object.freeze([]);
   #chain: Promise<void> = Promise.resolve();
 
   constructor(options: WorkbenchDownloadApprovalOutboxOptions) {
     this.#filePath = options.filePath ?? null;
-    this.#settings = options.settings;
+    this.#targets = options.settings.targets;
     this.#now = options.now ?? (() => Date.now());
     this.#newId = options.newId ?? randomDeliveryId;
     this.#fetch = options.fetch ?? globalThis.fetch;
@@ -388,7 +390,17 @@ export class WorkbenchDownloadApprovalOutbox {
   }
 
   #targetFor(targetId: string): WorkbenchDownloadApprovalNotifyTargetSettings | undefined {
-    return this.#settings.targets.find((target) => target.id === targetId);
+    return this.#targets.find((target) => target.id === targetId);
+  }
+
+  /**
+   * Replace the target table at runtime, e.g. after a signing-secret rotation.
+   * Pending entries keep their payload and are delivered with the current
+   * target settings; entries of a target removed from the table become dead
+   * letters on their next attempt.
+   */
+  updateTargets(targets: readonly WorkbenchDownloadApprovalNotifyTargetSettings[]): void {
+    this.#targets = Object.freeze([...targets]);
   }
 
   /**
@@ -404,7 +416,7 @@ export class WorkbenchDownloadApprovalOutbox {
     reason: string | null,
     occurredAt: number,
   ): readonly WorkbenchDownloadApprovalNotificationEntry[] {
-    const matchingTargets = this.#settings.targets.filter(
+    const matchingTargets = this.#targets.filter(
       (target) =>
         (target.events === null || target.events.includes(event)) &&
         (target.kinds === null || target.kinds.includes(approval.kind)),
@@ -843,10 +855,10 @@ export class WorkbenchDownloadApprovalOutbox {
     const page = filterWorkbenchDownloadApprovalNotifications([...this.#entries].reverse(), query);
     return Object.freeze({
       ...page,
-      targets: Object.freeze(this.#settings.targets.map((target) => target.id).sort()),
+      targets: Object.freeze(this.#targets.map((target) => target.id).sort()),
       summaries: summarizeWorkbenchDownloadApprovalNotifications(
         this.#entries,
-        this.#settings.targets.map((target) => target.id),
+        this.#targets.map((target) => target.id),
       ),
     });
   }

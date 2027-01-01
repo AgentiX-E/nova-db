@@ -641,6 +641,22 @@ export interface WorkbenchDownloadApprovalNotificationsGatewayOptions {
     headers: WorkbenchDownloadApprovalReceiptHeaders,
     body: unknown,
   ) => WorkbenchDownloadApprovalReceiptOutcome;
+  /**
+   * Rotate the HMAC signing secret of the notification target named in the
+   * `target` query, returning the new secret exactly once with the ISO end of
+   * the window in which the replaced secret is still co-signed and accepted,
+   * or `null` when the target is not configured. Without it
+   * `POST /workbench/download-approvals/notifications/rotate-secret` answers
+   * 422 `E_VIEW_BAD_INPUT`.
+   */
+  readonly rotateSecret?: (
+    target: string,
+    body: unknown,
+  ) => {
+    readonly target: string;
+    readonly secret: string;
+    readonly expiresAt: string;
+  } | null;
 }
 
 /** Receipt authentication headers forwarded from an inbound notification receipt. */
@@ -1177,6 +1193,36 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           };
         },
       );
+      host.add('POST', '/workbench/download-approvals/notifications/rotate-secret', (_params, ctx) => {
+        checkQueryKeys(ctx.url, DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_QUERY_KEYS);
+        const notifications = downloadApprovalNotifications(
+          ctx,
+          'rotating download approval notification secrets',
+        );
+        const target = notificationTargetQuery(ctx);
+        if (target === null) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'query.target is required to rotate a notification secret',
+          );
+        }
+        const rotateSecret = notifications.rotateSecret;
+        if (rotateSecret === undefined) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'download approval notification secrets are not rotatable on this node',
+          );
+        }
+        const rotated = rotateSecret(target, ctx.body);
+        if (rotated === null) {
+          throw new NovaError(
+            'E_VIEW_NOT_FOUND',
+            `download approval notification target ${target} is not configured`,
+            { target },
+          );
+        }
+        return { status: 200, results: rotated, applied: lsn() };
+      });
       host.add('POST', '/workbench/download-approvals/notifications/purge', (_params, ctx) => {
         checkQueryKeys(ctx.url, DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_QUERY_KEYS);
         const notifications = downloadApprovalNotifications(
@@ -2994,7 +3040,9 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           /^\/workbench\/download-approvals\/notifications\/[^/]+\/(replay|cancel)$/.test(
             pathname,
           ) ||
-          /^\/workbench\/download-approvals\/notifications\/(replay-dead|purge)$/.test(pathname) ||
+          /^\/workbench\/download-approvals\/notifications\/(replay-dead|purge|rotate-secret)$/.test(
+            pathname,
+          ) ||
           EXTENSION_LIFECYCLE_ACTION_PATH.test(pathname))
       ) {
         return 'novadb.table:write';

@@ -984,6 +984,13 @@ test('download approval decision routes are data plane writes', () => {
     gateway.dataPlaneOperation('GET', '/workbench/download-approvals/notifications'),
     'novadb.view:read',
   );
+  assert.equal(
+    gateway.dataPlaneOperation(
+      'POST',
+      '/workbench/download-approvals/notifications/rotate-secret',
+    ),
+    'novadb.table:write',
+  );
 });
 
 function notificationEntry(
@@ -1911,5 +1918,113 @@ test('download approval notification receipt route forwards headers and body and
       '/workbench/download-approvals/notifications/dln-0123456789abcdef/receipt',
     ),
     'novadb.view:read',
+  );
+});
+
+test('notification rotate-secret route validates target, hooks and host results', async () => {
+  const basePath = '/workbench/download-approvals/notifications/rotate-secret';
+  const approveHeaders = { 'x-novadb-roles': 'workbench-approver' };
+  await expectRouteError(
+    callRoute({}, 'POST', `${basePath}?target=ops`),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /download approvals are not configured on this node/,
+  );
+  const { hooks: withoutOutbox } = hooks();
+  await expectRouteError(
+    callRoute({ downloadApproval: withoutOutbox }, 'POST', `${basePath}?target=ops`),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /download approval notifications are not configured on this node/,
+  );
+  const withoutHook = hooks({
+    approverRoles: ['workbench-approver'],
+    notifications: {
+      list: () => ({ notifications: [], total: 0, limit: 50, offset: 0 }),
+      replay: () => null,
+      cancel: () => null,
+      purge: () => 0,
+      replayDead: () => 0,
+    },
+  });
+  await expectRouteError(
+    callRoute({ downloadApproval: withoutHook.hooks }, 'POST', `${basePath}?target=ops`),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /rotating download approval notification secrets requires one of the roles: workbench-approver/,
+  );
+  await expectRouteError(
+    callRoute({ downloadApproval: withoutHook.hooks }, 'POST', basePath, undefined, {
+      headers: approveHeaders,
+    }),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /query\.target is required to rotate a notification secret/,
+  );
+  await expectRouteError(
+    callRoute({ downloadApproval: withoutHook.hooks }, 'POST', `${basePath}?target=Ops`, undefined, {
+      headers: approveHeaders,
+    }),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /query\.target must be a lower-case notification target identifier of 1\.\.32 characters/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: withoutHook.hooks },
+      'POST',
+      `${basePath}?target=ops&windowMs=60000`,
+      undefined,
+      { headers: approveHeaders },
+    ),
+    'E_VALIDATION_FAILED',
+    400,
+    /query parameter windowMs is not supported here/,
+  );
+  await expectRouteError(
+    callRoute({ downloadApproval: withoutHook.hooks }, 'POST', `${basePath}?target=ops`, undefined, {
+      headers: approveHeaders,
+    }),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /download approval notification secrets are not rotatable on this node/,
+  );
+
+  const calls: Array<{ target: string; body: unknown }> = [];
+  const rotation = {
+    target: 'ops',
+    secret: 'dlsec_next',
+    expiresAt: '2027-01-02T00:00:00.000Z',
+  };
+  const rotatable = hooks({
+    approverRoles: ['workbench-approver'],
+    notifications: {
+      list: () => ({ notifications: [], total: 0, limit: 50, offset: 0 }),
+      replay: () => null,
+      cancel: () => null,
+      purge: () => 0,
+      replayDead: () => 0,
+      rotateSecret: (target, body) => {
+        calls.push({ target, body });
+        return target === 'ops' ? rotation : null;
+      },
+    },
+  });
+  const rotated = await callRoute(
+    { downloadApproval: rotatable.hooks },
+    'POST',
+    `${basePath}?target=ops`,
+    { windowMs: 120_000 },
+    { headers: approveHeaders },
+  );
+  assert.deepEqual(rotated, { status: 200, results: rotation, applied: 9 });
+  assert.deepEqual(calls, [{ target: 'ops', body: { windowMs: 120_000 } }]);
+  await expectRouteError(
+    callRoute({ downloadApproval: rotatable.hooks }, 'POST', `${basePath}?target=missing`, undefined, {
+      headers: approveHeaders,
+    }),
+    'E_VIEW_NOT_FOUND',
+    404,
+    /download approval notification target missing is not configured/,
   );
 });

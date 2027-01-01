@@ -26,6 +26,7 @@ import {
   verifyWorkbenchDownloadApprovalNotificationSignature,
   workbenchDownloadApprovalNotificationReceiptSignature,
   type WorkbenchDownloadApproval,
+  type WorkbenchDownloadApprovalNotificationEvent,
   type WorkbenchDownloadApprovalNotificationReceiptInput,
 } from '@agentix-e/novadb-extension-workbench';
 import { ConfigError, NovaError } from '../src/errors.ts';
@@ -2055,6 +2056,178 @@ test('outbox loads schema 4 entries with null and recorded receipts', () => {
       receipt,
     );
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('outbox applies runtime target updates to signing, receipts and target retirement', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-approval-rotate-'));
+  let failing = false;
+  const receiver = await startReceiver((_request, respond) => {
+    respond(failing ? 503 : 204, '');
+  });
+  const settings: WorkbenchDownloadApprovalNotifySettings = Object.freeze({
+    targets: Object.freeze([
+      targetSettings({
+        id: 'ops',
+        url: receiver.url,
+        secret: 'configured-secret',
+        maxAttempts: 2,
+        baseDelayMs: 10,
+      }),
+    ]),
+  });
+  let now = 1_000;
+  try {
+    const outbox = new WorkbenchDownloadApprovalOutbox({
+      settings,
+      now: () => now,
+      newId: idGenerator(),
+    });
+    const verify = (
+      request: ReceivedRequest,
+      secret: string,
+      header: string = WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER,
+    ): boolean => {
+      const timestamp = parseWorkbenchDownloadApprovalNotificationSignatureTimestamp(
+        request.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER],
+        now,
+      );
+      return verifyWorkbenchDownloadApprovalNotificationSignature(
+        secret,
+        {
+          deliveryId: String(
+            request.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER],
+          ),
+          event: request.headers[
+            WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER
+          ] as WorkbenchDownloadApprovalNotificationEvent,
+          body: request.body,
+        },
+        timestamp,
+        String(request.headers[header]),
+      );
+    };
+    const first = outbox.enqueue(approval(), 'requested', 'alice@ops', null, 1_000)[0]!;
+    await outbox.flush();
+    assert.equal(receiver.requests.length, 1);
+    assert.equal(verify(receiver.requests[0]!, 'configured-secret'), true);
+
+    // A rotated target signs later attempts with the new secret and co-signs the replaced one.
+    now = 2_000;
+    outbox.updateTargets(
+      Object.freeze([
+        targetSettings({
+          id: 'ops',
+          url: receiver.url,
+          secret: 'rotated-secret',
+          previousSecret: 'configured-secret',
+          previousSecretExpiresAt: 10_000,
+          maxAttempts: 2,
+          baseDelayMs: 10,
+        }),
+      ]),
+    );
+    const second = outbox.enqueue(
+      approval({ approvalId: 'dlv-fedcba9876543210' }),
+      'approved',
+      'bob@ops',
+      null,
+      2_000,
+    )[0]!;
+    await outbox.flush();
+    assert.equal(receiver.requests.length, 2);
+    assert.equal(verify(receiver.requests[1]!, 'rotated-secret'), true);
+    assert.equal(verify(receiver.requests[1]!, 'configured-secret'), false);
+    assert.equal(
+      verify(
+        receiver.requests[1]!,
+        'configured-secret',
+        WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER,
+      ),
+      true,
+    );
+
+    // Receipts signed with the rotated secret or the still-accepted replaced secret verify.
+    now = 5_000;
+    const rotatedReceipt: WorkbenchDownloadApprovalNotificationReceiptInput = {
+      deliveryId: second.deliveryId,
+      status: 'acknowledged',
+      actor: 'ops-bot',
+      note: 'rotated',
+    };
+    assert.equal(
+      outbox.recordReceipt(
+        second.deliveryId,
+        receiptHeaders('configured-secret', rotatedReceipt, 5_000),
+        rotatedReceipt,
+      ).receipt.status,
+      'acknowledged',
+    );
+    const currentReceipt: WorkbenchDownloadApprovalNotificationReceiptInput = {
+      deliveryId: first.deliveryId,
+      status: 'acknowledged',
+      actor: 'ops-bot',
+      note: 'current',
+    };
+    assert.equal(
+      outbox.recordReceipt(
+        first.deliveryId,
+        receiptHeaders('rotated-secret', currentReceipt, 5_000),
+        currentReceipt,
+      ).receipt.status,
+      'acknowledged',
+    );
+
+    // The listing inventory follows the runtime table while summaries keep retained entries.
+    outbox.updateTargets(
+      Object.freeze([targetSettings({ id: 'security', url: receiver.url })]),
+    );
+    const listing = outbox.list(ALL_QUERY);
+    assert.deepEqual(listing.targets, ['security']);
+    assert.deepEqual(listing.summaries, [
+      { targetId: 'ops', total: 2, pending: 0, delivered: 2, dead: 0, cancelled: 0 },
+      { targetId: 'security', total: 0, pending: 0, delivered: 0, dead: 0, cancelled: 0 },
+    ]);
+
+    // Enqueue fans out to the current table; removing a target retires pending entries as dead letters.
+    failing = true;
+    now = 6_000;
+    const pending = outbox.enqueue(
+      approval({ approvalId: 'dlv-0123456789abcdee' }),
+      'requested',
+      'carol@ops',
+      null,
+      6_000,
+    );
+    assert.deepEqual(
+      pending.map((entry) => entry.targetId),
+      ['security'],
+    );
+    await outbox.flush();
+    assert.equal(receiver.requests.length, 3);
+    assert.equal(outbox.list(ALL_QUERY).notifications[0]?.state, 'pending');
+    outbox.updateTargets(Object.freeze([]));
+    assert.deepEqual(
+      outbox.enqueue(
+        approval({ approvalId: 'dlv-0123456789abcdef' }),
+        'requested',
+        'dave@ops',
+        null,
+        6_000,
+      ),
+      [],
+    );
+    now = 6_100;
+    await outbox.flush();
+    const retired = outbox
+      .list(ALL_QUERY)
+      .notifications.find((entry) => entry.deliveryId === pending[0]!.deliveryId)!;
+    assert.equal(retired.state, 'dead');
+    assert.equal(retired.lastError, 'notification target "security" is not configured');
+    assert.equal(receiver.requests.length, 3);
+  } finally {
+    await receiver.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -24,6 +24,10 @@ import {
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_SKEW_MS,
+  DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS,
+  MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_PREFIX,
   buildWorkbenchDownloadApprovalNotification,
   filterWorkbenchDownloadApprovalNotifications,
   isWorkbenchDownloadApprovalNotificationDeliveryId,
@@ -35,6 +39,7 @@ import {
   parseWorkbenchDownloadApprovalNotificationReceipt,
   parseWorkbenchDownloadApprovalNotificationReceiptInput,
   parseWorkbenchDownloadApprovalNotificationReceiptTimestamp,
+  parseWorkbenchDownloadApprovalNotificationSecretRotationWindowMs,
   parseWorkbenchDownloadApprovalNotificationSignatureTimestamp,
   resolveWorkbenchDownloadApprovalNotificationReceipt,
   summarizeWorkbenchDownloadApprovalNotifications,
@@ -1141,4 +1146,42 @@ test('notification listing search matches receipt status, actor, note and receiv
   assert.equal(search('acknowledged').total, 1);
   assert.equal(search('2026-01-02').total, 1);
   assert.equal(search('missing').total, 0);
+});
+
+test('secret rotation window validates bounds and defaults', () => {
+  assert.equal(MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS, 60_000);
+  assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS, 604_800_000);
+  assert.equal(DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS, 86_400_000);
+  assert.equal(WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_PREFIX, 'dlsec_');
+  assert.equal(
+    parseWorkbenchDownloadApprovalNotificationSecretRotationWindowMs(undefined),
+    DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS,
+  );
+  assert.equal(
+    parseWorkbenchDownloadApprovalNotificationSecretRotationWindowMs(
+      MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS,
+    ),
+    MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS,
+  );
+  assert.equal(
+    parseWorkbenchDownloadApprovalNotificationSecretRotationWindowMs(
+      MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS,
+    ),
+    MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS,
+  );
+  const invalid = [
+    null,
+    '60000',
+    60_000.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS - 1,
+    MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_ROTATION_WINDOW_MS + 1,
+  ];
+  for (const value of invalid) {
+    badInput(
+      () => parseWorkbenchDownloadApprovalNotificationSecretRotationWindowMs(value),
+      /^windowMs must be an integer between 60000 and 604800000$/,
+    );
+  }
 });

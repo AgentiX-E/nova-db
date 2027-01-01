@@ -30,6 +30,10 @@ import {
   WORKBENCH_DOWNLOAD_APPROVAL_OUTBOX_SCHEMA,
 } from '../src/http/workbench-download-approval-outbox.ts';
 import {
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_ROTATIONS_FILE,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_ROTATIONS_SCHEMA,
+} from '../src/http/workbench-download-approval-notify-rotations.ts';
+import {
   WORKBENCH_DOWNLOAD_APPROVAL_FILE,
   WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA,
   WorkbenchDownloadApprovalStore,
@@ -3672,6 +3676,347 @@ test('real HTTP flow: receivers acknowledge delivered approval notifications wit
     assert.equal(document.schema, 4);
     assert.equal(document.entries.length, 2);
     assert.ok(document.entries.every((entry) => entry.receipt !== null));
+  } finally {
+    await server.close();
+    receiver.closeAllConnections();
+    await new Promise<void>((resolve) => receiver.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real HTTP flow: rotates download approval notification signing secrets at runtime', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-rotate-'));
+  const received: Array<{
+    readonly headers: Record<string, string | string[] | undefined>;
+    readonly body: string;
+  }> = [];
+  const receiver = createServer((req, res) => {
+    let data = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk: string) => {
+      data += chunk;
+    });
+    req.on('end', () => {
+      received.push({ headers: req.headers, body: data });
+      res.writeHead(204);
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+  const port = (receiver.address() as { port: number }).port;
+  const notify: WorkbenchDownloadApprovalNotifyOptions = {
+    url: `http://127.0.0.1:${port}/approvers`,
+    secret: 'configured-secret',
+    maxAttempts: 2,
+    baseDelayMs: 10,
+    timeoutMs: 2_000,
+    targets: [
+      { id: 'approvers' },
+      { id: 'unsigned', secret: null, kinds: ['transcript-export'] },
+    ],
+  };
+  const approvalOptions = {
+    ttlMs: 60_000,
+    bypassRoles: ['workbench-operator'],
+    approverRoles: ['workbench-approver'],
+    readRoles: ['workbench-reader'],
+    notify,
+  };
+  let server = createNovaServer(configFor(dir), {
+    workbenchDownloadApproval: approvalOptions,
+    workbenchDownloadApprovalDeliveryIntervalMs: 15,
+  });
+  const verify = (request: (typeof received)[number], secret: string, header?: string): boolean => {
+    const timestamp = parseWorkbenchDownloadApprovalNotificationSignatureTimestamp(
+      request.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER],
+      Date.now(),
+    );
+    const signature = request.headers[header ?? WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER];
+    if (typeof signature !== 'string') return false;
+    return verifyWorkbenchDownloadApprovalNotificationSignature(
+      secret,
+      {
+        deliveryId: String(
+          request.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER],
+        ),
+        event: request.headers[
+          WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER
+        ] as WorkbenchDownloadApprovalNotificationEvent,
+        body: request.body,
+      },
+      timestamp,
+      signature,
+    );
+  };
+  try {
+    let { host, port: serverPort } = await server.listen();
+    let base = `http://${host}:${serverPort}`;
+    const readHeaders = { 'x-novadb-roles': 'workbench-reader' };
+    const approveHeaders = { 'x-novadb-roles': 'workbench-approver' };
+    const rotatePath = '/workbench/download-approvals/notifications/rotate-secret';
+
+    const requested = await http(base, 'GET', '/workbench/overview/history/export', {
+      headers: { 'x-novadb-principal': 'alice@ops' },
+    });
+    assert.equal(requested.status, 202);
+    const firstApproval = approvalOf(requested.json);
+    const listed = await http(base, 'GET', '/workbench/download-approvals/notifications', {
+      headers: readHeaders,
+    });
+    assert.equal(listed.status, 200);
+    assert.equal(received.length, 1);
+    assert.equal(verify(received[0]!, 'configured-secret'), true);
+
+    // Rotation validates roles, query, target configuration, body shape and window bounds.
+    const denied = await http(base, 'POST', `${rotatePath}?target=approvers`, {
+      headers: readHeaders,
+      body: {},
+    });
+    assert.equal(denied.status, 403);
+    const noTarget = await http(base, 'POST', rotatePath, {
+      headers: approveHeaders,
+      body: {},
+    });
+    assert.equal(noTarget.status, 422);
+    assert.equal(noTarget.json?.['code'], 'E_VIEW_BAD_INPUT');
+    const badTarget = await http(base, 'POST', `${rotatePath}?target=Ops`, {
+      headers: approveHeaders,
+      body: {},
+    });
+    assert.equal(badTarget.status, 422);
+    const extraQuery = await http(base, 'POST', `${rotatePath}?target=approvers&extra=1`, {
+      headers: approveHeaders,
+      body: {},
+    });
+    assert.equal(extraQuery.status, 400);
+    const unknownTarget = await http(base, 'POST', `${rotatePath}?target=missing`, {
+      headers: approveHeaders,
+      body: {},
+    });
+    assert.equal(unknownTarget.status, 404);
+    assert.equal(unknownTarget.json?.['code'], 'E_VIEW_NOT_FOUND');
+    const unsigned = await http(base, 'POST', `${rotatePath}?target=unsigned`, {
+      headers: approveHeaders,
+      body: {},
+    });
+    assert.equal(unsigned.status, 422);
+    assert.match(
+      String(unsigned.json?.['detail']),
+      /does not sign deliveries with a secret/,
+    );
+    const badBody = await http(base, 'POST', `${rotatePath}?target=approvers`, {
+      headers: approveHeaders,
+      body: [],
+    });
+    assert.equal(badBody.status, 422);
+    const extraField = await http(base, 'POST', `${rotatePath}?target=approvers`, {
+      headers: approveHeaders,
+      body: { windowMs: 60_000, extra: 1 },
+    });
+    assert.equal(extraField.status, 422);
+    assert.match(
+      String(extraField.json?.['detail']),
+      /body\.extra is not a supported field/,
+    );
+    const badWindow = await http(base, 'POST', `${rotatePath}?target=approvers`, {
+      headers: approveHeaders,
+      body: { windowMs: 1_000 },
+    });
+    assert.equal(badWindow.status, 422);
+    assert.match(
+      String(badWindow.json?.['detail']),
+      /windowMs must be an integer between 60000 and 604800000/,
+    );
+    assert.equal(received.length, 1);
+
+    // Rotate with an explicit window and sign the next delivery with the new secret.
+    const rotateAt = Date.now();
+    const rotated = await http(base, 'POST', `${rotatePath}?target=approvers`, {
+      headers: approveHeaders,
+      body: { windowMs: 120_000 },
+    });
+    assert.equal(rotated.status, 200);
+    const firstRotation = rotated.json?.['results'] as {
+      target: string;
+      secret: string;
+      expiresAt: string;
+    };
+    assert.equal(firstRotation.target, 'approvers');
+    assert.match(firstRotation.secret, /^dlsec_[0-9a-f]{48}$/);
+    const firstExpiry = Date.parse(firstRotation.expiresAt);
+    assert.ok(firstExpiry >= rotateAt + 120_000);
+    assert.ok(firstExpiry <= Date.now() + 120_000);
+
+    const approved = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${firstApproval.approvalId}/approve`,
+      {
+        headers: { ...approveHeaders, 'x-novadb-principal': 'bob@ops' },
+        body: { decision: 'approve', reason: 'audited' },
+      },
+    );
+    assert.equal(approved.status, 200);
+    const afterApprove = await http(base, 'GET', '/workbench/download-approvals/notifications', {
+      headers: readHeaders,
+    });
+    assert.equal(afterApprove.status, 200);
+    assert.equal(received.length, 2);
+    assert.equal(verify(received[1]!, firstRotation.secret), true);
+    assert.equal(verify(received[1]!, 'configured-secret'), false);
+    assert.equal(
+      verify(received[1]!, 'configured-secret', WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER),
+      true,
+    );
+    const approvedDeliveryId = String(
+      received[1]!.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER],
+    );
+
+    // A receipt signed with the replaced secret is still accepted inside the rotation window.
+    const receiptInput: WorkbenchDownloadApprovalNotificationReceiptInput = {
+      deliveryId: approvedDeliveryId,
+      status: 'acknowledged',
+      actor: 'approvers-bot',
+      note: 'handled',
+    };
+    const receiptTimestamp = Date.now();
+    const receipt = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/notifications/${approvedDeliveryId}/receipt`,
+      {
+        headers: {
+          [WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER]: String(receiptTimestamp),
+          [WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SIGNATURE_HEADER]:
+            workbenchDownloadApprovalNotificationReceiptSignature(
+              'configured-secret',
+              receiptInput,
+              receiptTimestamp,
+            ),
+        },
+        body: receiptInput,
+      },
+    );
+    assert.equal(receipt.status, 201);
+
+    // A second rotation with the default window replaces the current secret again.
+    const secondRotated = await http(base, 'POST', `${rotatePath}?target=approvers`, {
+      headers: approveHeaders,
+    });
+    assert.equal(secondRotated.status, 200);
+    const secondRotation = secondRotated.json?.['results'] as {
+      target: string;
+      secret: string;
+      expiresAt: string;
+    };
+    assert.match(secondRotation.secret, /^dlsec_[0-9a-f]{48}$/);
+    assert.notEqual(secondRotation.secret, firstRotation.secret);
+    const secondExpiry = Date.parse(secondRotation.expiresAt);
+    assert.ok(secondExpiry > Date.now() + 86_000_000);
+    assert.ok(secondExpiry <= Date.now() + 86_400_000);
+
+    const secondRequested = await http(base, 'GET', '/workbench/overview/history/export?since=1', {
+      headers: { 'x-novadb-principal': 'carol@ops' },
+    });
+    assert.equal(secondRequested.status, 202);
+    const secondApproval = approvalOf(secondRequested.json);
+    await http(base, 'GET', '/workbench/download-approvals/notifications', {
+      headers: readHeaders,
+    });
+    assert.equal(received.length, 3);
+    assert.equal(verify(received[2]!, secondRotation.secret), true);
+    assert.equal(
+      verify(received[2]!, firstRotation.secret, WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER),
+      true,
+    );
+    assert.equal(
+      verify(received[2]!, 'configured-secret', WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER),
+      false,
+    );
+    const secondApproved = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${secondApproval.approvalId}/approve`,
+      {
+        headers: { ...approveHeaders, 'x-novadb-principal': 'dave@ops' },
+        body: { decision: 'approve', reason: 'audited' },
+      },
+    );
+    assert.equal(secondApproved.status, 200);
+    await http(base, 'GET', '/workbench/download-approvals/notifications', {
+      headers: readHeaders,
+    });
+    assert.equal(received.length, 4);
+    assert.equal(verify(received[3]!, secondRotation.secret), true);
+    assert.equal(
+      verify(received[3]!, firstRotation.secret, WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER),
+      true,
+    );
+
+    const rotationDocument = JSON.parse(
+      readFileSync(join(dir, WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_ROTATIONS_FILE), 'utf8'),
+    ) as {
+      schema: number;
+      rotations: Array<{
+        target: string;
+        configuredSecret: string;
+        secret: string;
+        previousSecret: string;
+        previousSecretExpiresAt: number;
+      }>;
+    };
+    assert.equal(rotationDocument.schema, WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_ROTATIONS_SCHEMA);
+    assert.deepEqual(rotationDocument.rotations, [
+      {
+        target: 'approvers',
+        configuredSecret: 'configured-secret',
+        secret: secondRotation.secret,
+        previousSecret: firstRotation.secret,
+        previousSecretExpiresAt: secondExpiry,
+      },
+    ]);
+
+    // The rotation survives a restart: restored deliveries still use the rotated secret.
+    await server.close();
+    server = createNovaServer(configFor(dir), {
+      workbenchDownloadApproval: approvalOptions,
+      workbenchDownloadApprovalDeliveryIntervalMs: 15,
+    });
+    ({ host, port: serverPort } = await server.listen());
+    base = `http://${host}:${serverPort}`;
+    const thirdRequested = await http(base, 'GET', '/workbench/overview/history/export?since=2', {
+      headers: { 'x-novadb-principal': 'erin@ops' },
+    });
+    assert.equal(thirdRequested.status, 202);
+    const thirdApproval = approvalOf(thirdRequested.json);
+    await http(base, 'GET', '/workbench/download-approvals/notifications', {
+      headers: readHeaders,
+    });
+    assert.equal(received.length, 5);
+    assert.equal(verify(received[4]!, secondRotation.secret), true);
+    assert.equal(
+      verify(received[4]!, firstRotation.secret, WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER),
+      true,
+    );
+    const thirdApproved = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${thirdApproval.approvalId}/approve`,
+      {
+        headers: { ...approveHeaders, 'x-novadb-principal': 'frank@ops' },
+        body: { decision: 'approve', reason: 'audited' },
+      },
+    );
+    assert.equal(thirdApproved.status, 200);
+    await http(base, 'GET', '/workbench/download-approvals/notifications', {
+      headers: readHeaders,
+    });
+    assert.equal(received.length, 6);
+    assert.equal(verify(received[5]!, secondRotation.secret), true);
+    assert.equal(
+      verify(received[5]!, firstRotation.secret, WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER),
+      true,
+    );
   } finally {
     await server.close();
     receiver.closeAllConnections();
