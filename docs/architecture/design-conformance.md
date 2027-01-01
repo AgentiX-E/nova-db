@@ -17370,6 +17370,13 @@ document faces over committed ontology records, with an `ontology` startup block
 - **Workbench UI.** The Notification deliveries panel adds a Target column and a target select placed after
   the download-kind select; options are rebuilt from the `targets` of each listing response, preserving a
   still-configured selection and falling back to All targets otherwise.
+- **Test hardening.** `packages/federation/test/federation-mtls.test.ts` previously asserted
+  `converged === true` on the first `POST /federation/sync` after a standby replica received the latest
+  write. `converged` reports whether the Merkle digests matched before that round's repairs run, so when the
+  standby had not yet received the write the round repaired it and reported `converged: false` with
+  `lastError: null`, making the assertion depend on scheduling. The test now requires `lastError: null` on
+  every peer of the first round and re-syncs inside `waitFor` until every peer reports `converged: true`,
+  matching the convergence loops other federation tests use.
 - **Honest remaining.** Notifications still have no SMTP email transport, no Slack or PagerDuty payload
   formats, no HMAC signature header or secret rotation, no inbound acknowledgement receipts, no cross-node
   outbox replication and no per-target dead-letter administration beyond single-delivery replay; the
