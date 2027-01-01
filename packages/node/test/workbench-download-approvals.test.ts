@@ -596,7 +596,7 @@ test('store reloads persisted approvals, survives malformed documents and failed
     const malformedDocuments = [
       'not json',
       JSON.stringify(null),
-      JSON.stringify({ schema: 3, approvals: [] }),
+      JSON.stringify({ schema: 4, approvals: [] }),
       JSON.stringify({ schema: 2, approvals: [], extra: true }),
       JSON.stringify({ schema: 2, approvals: 'nope' }),
       JSON.stringify({ schema: 2, approvals: [{ approvalId: 'dlv-0123456789abcdef' }] }),
@@ -1717,6 +1717,330 @@ test('real HTTP flow: decision ledger pages derived events and exports under app
       headers: reader,
     });
     assert.equal((total.json?.['results'] as LedgerPage).total, 6);
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('store withdraws a pending approval only for its requester and keeps the trail', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-withdraw-store-'));
+  const filePath = join(dir, WORKBENCH_DOWNLOAD_APPROVAL_FILE);
+  let now = 10_000;
+  try {
+    const store = new WorkbenchDownloadApprovalStore({
+      filePath,
+      settings: settings({ requiredApprovals: 2 }),
+      now: () => now,
+      newId: idGenerator(),
+    });
+    const pending = store.request({
+      kind: 'overview-history-export',
+      fingerprint: 'a'.repeat(24),
+      subject: 'overview-history-export',
+      actor: 'alice@ops',
+    });
+    expectNovaError(
+      () => store.withdraw(pending.approvalId, 'not mine', 'bob@ops'),
+      'E_VIEW_FORBIDDEN',
+      403,
+      /can only be withdrawn by its requester/,
+    );
+    expectNovaError(
+      () => store.withdraw('dlv-ffffffffffffffff', null, 'alice@ops'),
+      'E_VIEW_NOT_FOUND',
+      404,
+      /was not found/,
+    );
+
+    now = 10_100;
+    const withdrawn = store.withdraw(pending.approvalId, 'no longer needed', 'alice@ops');
+    assert.equal(withdrawn.state, 'withdrawn');
+    assert.equal(withdrawn.decidedBy, 'alice@ops');
+    assert.equal(withdrawn.decidedAt, 10_100);
+    assert.equal(withdrawn.reason, 'no longer needed');
+    assert.deepEqual(withdrawn.decisions, []);
+
+    now = 10_200;
+    const repeated = store.withdraw(pending.approvalId, 'different reason', 'alice@ops');
+    assert.equal(repeated.decidedAt, 10_100);
+    assert.equal(repeated.reason, 'no longer needed');
+    expectNovaError(
+      () => store.decide(pending.approvalId, 'approve', null, 'bob@ops'),
+      'E_VIEW_CONFLICT',
+      409,
+      /is already withdrawn/,
+    );
+    expectNovaError(
+      () => store.authorize(pending.approvalId, 'overview-history-export', 'a'.repeat(24)),
+      'E_VIEW_FORBIDDEN',
+      403,
+      /was withdrawn/,
+    );
+
+    const persisted = JSON.parse(readFileSync(filePath, 'utf8')) as {
+      schema: number;
+      approvals: Array<{
+        approvalId: string;
+        state: string;
+        decidedBy: string | null;
+        reason: string | null;
+      }>;
+    };
+    assert.equal(persisted.schema, WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA);
+    assert.equal(persisted.schema, 3);
+    assert.equal(persisted.approvals[0]?.state, 'withdrawn');
+    assert.equal(persisted.approvals[0]?.decidedBy, 'alice@ops');
+    assert.equal(persisted.approvals[0]?.reason, 'no longer needed');
+
+    const partial = store.request({
+      kind: 'transcript-export',
+      fingerprint: 'b'.repeat(24),
+      subject: 'transcript-export viewId=v1',
+      actor: 'alice@ops',
+    });
+    now = 10_300;
+    store.decide(partial.approvalId, 'approve', 'first look', 'bob@ops');
+    now = 10_400;
+    const partialWithdrawn = store.withdraw(partial.approvalId, null, 'alice@ops');
+    assert.equal(partialWithdrawn.state, 'withdrawn');
+    assert.equal(partialWithdrawn.reason, null);
+    assert.deepEqual(partialWithdrawn.decisions, [
+      { actor: 'bob@ops', decision: 'approve', reason: 'first look', at: 10_300 },
+    ]);
+
+    const approved = store.request({
+      kind: 'alarm-activity-export',
+      fingerprint: 'c'.repeat(24),
+      subject: 'alarm-activity-export',
+      actor: 'alice@ops',
+    });
+    now = 10_500;
+    store.decide(approved.approvalId, 'approve', null, 'bob@ops');
+    store.decide(approved.approvalId, 'approve', null, 'carol@ops');
+    expectNovaError(
+      () => store.withdraw(approved.approvalId, null, 'alice@ops'),
+      'E_VIEW_CONFLICT',
+      409,
+      /is already approved/,
+    );
+    store.authorize(approved.approvalId, 'alarm-activity-export', 'c'.repeat(24));
+    expectNovaError(
+      () => store.withdraw(approved.approvalId, null, 'alice@ops'),
+      'E_VIEW_CONFLICT',
+      409,
+      /was already used/,
+    );
+
+    const rejected = store.request({
+      kind: 'alarm-activity-export',
+      fingerprint: 'd'.repeat(24),
+      subject: 'alarm-activity-export',
+      actor: 'alice@ops',
+    });
+    now = 10_600;
+    store.decide(rejected.approvalId, 'reject', 'no', 'bob@ops');
+    expectNovaError(
+      () => store.withdraw(rejected.approvalId, null, 'alice@ops'),
+      'E_VIEW_CONFLICT',
+      409,
+      /is already rejected/,
+    );
+    expectNovaError(
+      () => store.withdraw(rejected.approvalId, null, 'bob@ops'),
+      'E_VIEW_FORBIDDEN',
+      403,
+      /can only be withdrawn by its requester/,
+    );
+
+    const expiring = store.request({
+      kind: 'alarm-activity-export',
+      fingerprint: 'e'.repeat(24),
+      subject: 'alarm-activity-export',
+      actor: 'alice@ops',
+    });
+    now = 70_600;
+    expectNovaError(
+      () => store.withdraw(expiring.approvalId, null, 'alice@ops'),
+      'E_VIEW_CONFLICT',
+      409,
+      /has expired/,
+    );
+    expectNovaError(
+      () => store.withdraw(expiring.approvalId, null, 'bob@ops'),
+      'E_VIEW_FORBIDDEN',
+      403,
+      /can only be withdrawn by its requester/,
+    );
+
+    const reloaded = new WorkbenchDownloadApprovalStore({
+      filePath,
+      settings: settings({ requiredApprovals: 2 }),
+      now: () => now,
+    });
+    const reloadedWithdrawn = reloaded.get(pending.approvalId);
+    assert.equal(reloadedWithdrawn?.state, 'withdrawn');
+    assert.equal(reloadedWithdrawn?.reason, 'no longer needed');
+    assert.equal(reloaded.get(expiring.approvalId)?.state, 'pending');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real HTTP flow: requester withdraws a pending download and the ledger records it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-withdraw-http-'));
+  const approvalOptions = {
+    ttlMs: 60_000,
+    requiredApprovals: 2,
+    allowSelfApproval: true,
+    approverRoles: ['workbench-approver'],
+    readRoles: ['workbench-reader'],
+    bypassRoles: ['workbench-operator'],
+  };
+  const approver = (actor: string) => ({
+    'x-novadb-roles': 'workbench-approver',
+    'x-novadb-principal': actor,
+  });
+  const reader = { 'x-novadb-roles': 'workbench-reader' };
+  let server = createNovaServer(configFor(dir), { workbenchDownloadApproval: approvalOptions });
+  let { host, port } = await server.listen();
+  let base = `http://${host}:${port}`;
+  try {
+    const requested = await http(base, 'GET', '/workbench/overview/history/export?since=5', {
+      headers: { 'x-novadb-principal': 'alice@ops' },
+    });
+    assert.equal(requested.status, 202);
+    const approval = approvalOf(requested.json);
+    assert.equal(approval.state, 'pending');
+
+    const firstApproval = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approval.approvalId}/approve`,
+      { body: { decision: 'approve', reason: 'first look' }, headers: approver('bob@ops') },
+    );
+    assert.equal(firstApproval.status, 200);
+    assert.equal(approvalOf(firstApproval.json).state, 'pending');
+
+    const foreign = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approval.approvalId}/withdraw`,
+      { headers: approver('bob@ops') },
+    );
+    assert.equal(foreign.status, 403);
+    assert.equal(foreign.json?.['code'], 'E_VIEW_FORBIDDEN');
+    assert.match(
+      String(foreign.json?.['detail']),
+      /can only be withdrawn by its requester/,
+    );
+
+    const malformed = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approval.approvalId}/withdraw`,
+      { body: { note: 'x' }, headers: { 'x-novadb-principal': 'alice@ops' } },
+    );
+    assert.equal(malformed.status, 422);
+    assert.equal(malformed.json?.['code'], 'E_VIEW_BAD_INPUT');
+
+    const withdrawn = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approval.approvalId}/withdraw`,
+      { headers: { 'x-novadb-principal': 'alice@ops' } },
+    );
+    assert.equal(withdrawn.status, 200);
+    const withdrawnApproval = approvalOf(withdrawn.json);
+    assert.equal(withdrawnApproval.state, 'withdrawn');
+    assert.equal(withdrawnApproval.decidedBy, 'alice@ops');
+    assert.equal(withdrawnApproval.reason, null);
+    assert.equal(withdrawnApproval.decisions.length, 1);
+
+    const decidedAfter = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approval.approvalId}/approve`,
+      { body: { decision: 'approve' }, headers: approver('carol@ops') },
+    );
+    assert.equal(decidedAfter.status, 409);
+    assert.match(String(decidedAfter.json?.['detail']), /is already withdrawn/);
+
+    const redeem = await http(base, 'GET', '/workbench/overview/history/export?since=5', {
+      headers: {
+        'x-novadb-principal': 'alice@ops',
+        [WORKBENCH_DOWNLOAD_APPROVAL_HEADER]: approval.approvalId,
+      },
+    });
+    assert.equal(redeem.status, 403);
+    assert.match(String(redeem.json?.['detail']), /was withdrawn/);
+
+    const filtered = await http(base, 'GET', '/workbench/download-approvals?state=withdrawn', {
+      headers: reader,
+    });
+    assert.equal(filtered.status, 200);
+    const listed = filtered.json?.['results'] as {
+      approvals: WorkbenchDownloadApproval[];
+      total: number;
+    };
+    assert.equal(listed.total, 1);
+    assert.equal(listed.approvals[0]?.approvalId, approval.approvalId);
+    assert.equal(listed.approvals[0]?.state, 'withdrawn');
+
+    const ledger = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/decisions?action=withdrawn',
+      { headers: reader },
+    );
+    const ledgerPage = ledger.json?.['results'] as LedgerPage;
+    assert.equal(ledgerPage.total, 1);
+    assert.equal(ledgerPage.entries[0]?.action, 'withdrawn');
+    assert.equal(ledgerPage.entries[0]?.actor, 'alice@ops');
+    assert.equal(ledgerPage.entries[0]?.reason, null);
+    assert.equal(ledgerPage.entries[0]?.requiredApprovals, 2);
+
+    const exported = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/decisions/export?action=withdrawn',
+      { headers: { 'x-novadb-roles': 'workbench-operator,workbench-reader' } },
+    );
+    assert.equal(exported.status, 200);
+    const document = JSON.parse(exported.text) as {
+      count: number;
+      entries: Array<{ action: string; actor: string }>;
+    };
+    assert.equal(document.count, 1);
+    assert.equal(document.entries[0]?.action, 'withdrawn');
+    assert.equal(document.entries[0]?.actor, 'alice@ops');
+
+    await server.close();
+    server = createNovaServer(configFor(dir), { workbenchDownloadApproval: approvalOptions });
+    ({ host, port } = await server.listen());
+    base = `http://${host}:${port}`;
+
+    const afterRestart = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals?state=withdrawn',
+      { headers: reader },
+    );
+    const restarted = afterRestart.json?.['results'] as {
+      approvals: WorkbenchDownloadApproval[];
+      total: number;
+    };
+    assert.equal(restarted.total, 1);
+    assert.equal(restarted.approvals[0]?.approvalId, approval.approvalId);
+    assert.equal(restarted.approvals[0]?.state, 'withdrawn');
+    assert.equal(restarted.approvals[0]?.decisions.length, 1);
+    const ledgerAfterRestart = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/decisions?action=withdrawn',
+      { headers: reader },
+    );
+    assert.equal((ledgerAfterRestart.json?.['results'] as LedgerPage).total, 1);
   } finally {
     await server.close();
     rmSync(dir, { recursive: true, force: true });

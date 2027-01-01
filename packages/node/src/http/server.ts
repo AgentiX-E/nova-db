@@ -4156,6 +4156,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                       kind,
                       fingerprint,
                     ),
+                  withdraw: (approvalId: string, reason: string | null, actor: string) =>
+                    workbenchDownloadApprovals.store.withdraw(approvalId, reason, actor),
                 },
               }),
           evaluateOverviewAlerts,

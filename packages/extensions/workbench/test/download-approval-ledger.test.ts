@@ -80,10 +80,12 @@ test('ledger derivation orders requests and decisions chronologically', () => {
     'requested',
     'approved',
     'rejected',
+    'withdrawn',
   ]);
   assert.equal(isWorkbenchDownloadApprovalLedgerAction('requested'), true);
   assert.equal(isWorkbenchDownloadApprovalLedgerAction('approved'), true);
   assert.equal(isWorkbenchDownloadApprovalLedgerAction('rejected'), true);
+  assert.equal(isWorkbenchDownloadApprovalLedgerAction('withdrawn'), true);
   for (const value of ['consumed', '', null, 7, {}]) {
     assert.equal(isWorkbenchDownloadApprovalLedgerAction(value), false);
   }
@@ -249,6 +251,78 @@ test('ledger derivation breaks timestamp ties deterministically', () => {
   );
 });
 
+test('ledger derivation records a withdrawal after the approvals it collected', () => {
+  const withdrawn = approval('dlv-0000000000000004', {
+    kind: 'download-approval-export',
+    subject: 'download-approval-export action=approved',
+    requestedAt: 1_000,
+    requiredApprovals: 2,
+    state: 'withdrawn',
+    decidedBy: 'alice@ops',
+    decidedAt: 1_700,
+    reason: 'no longer needed',
+    decisions: [{ actor: 'bob@ops', decision: 'approve', reason: 'first look', at: 1_500 }],
+  });
+  const bare = approval('dlv-0000000000000005', {
+    requestedAt: 1_200,
+    state: 'withdrawn',
+    decidedBy: 'alice@ops',
+    decidedAt: 1_300,
+  });
+  assert.deepEqual(
+    buildWorkbenchDownloadApprovalLedger([withdrawn, bare]).map((item) => [
+      item.sequence,
+      item.approvalId,
+      item.action,
+      item.actor,
+      item.at,
+      item.reason,
+      item.requiredApprovals,
+    ]),
+    [
+      [1, 'dlv-0000000000000004', 'requested', 'alice@ops', 1_000, null, 2],
+      [2, 'dlv-0000000000000005', 'requested', 'alice@ops', 1_200, null, 1],
+      [3, 'dlv-0000000000000005', 'withdrawn', 'alice@ops', 1_300, null, 1],
+      [4, 'dlv-0000000000000004', 'approved', 'bob@ops', 1_500, 'first look', 2],
+      [5, 'dlv-0000000000000004', 'withdrawn', 'alice@ops', 1_700, 'no longer needed', 2],
+    ],
+  );
+
+  // A withdrawal recorded at the same millisecond as the last approval still follows it.
+  const sameMillisecond = buildWorkbenchDownloadApprovalLedger([
+    approval('dlv-0000000000000006', {
+      requestedAt: 1_000,
+      requiredApprovals: 2,
+      state: 'withdrawn',
+      decidedBy: 'alice@ops',
+      decidedAt: 1_000,
+      reason: 'instant regret',
+      decisions: [{ actor: 'bob@ops', decision: 'approve', reason: null, at: 1_000 }],
+    }),
+  ]);
+  assert.deepEqual(
+    sameMillisecond.map((item) => [item.action, item.actor, item.reason]),
+    [
+      ['requested', 'alice@ops', null],
+      ['approved', 'bob@ops', null],
+      ['withdrawn', 'alice@ops', 'instant regret'],
+    ],
+  );
+
+  const selected = selectWorkbenchDownloadApprovalLedger(sameMillisecond, {
+    action: 'withdrawn',
+    actor: null,
+    kind: null,
+    approvalId: null,
+  });
+  assert.deepEqual(
+    selected.map((item) => [item.sequence, item.action, item.reason]),
+    [[3, 'withdrawn', 'instant regret']],
+  );
+  const exported = buildWorkbenchDownloadApprovalLedgerExport(selected, 5_000);
+  assert.equal(JSON.parse(exported).entries[0].action, 'withdrawn');
+});
+
 test('ledger query parsing validates closed filters and paging bounds', () => {
   assert.deepEqual(parseWorkbenchDownloadApprovalLedgerQuery({}), {
     action: null,
@@ -302,8 +376,8 @@ test('ledger query parsing validates closed filters and paging bounds', () => {
     [null, /query must be a JSON object/],
     [[], /query must be a JSON object/],
     [{ page: '1' }, /query\.page is not a supported filter/],
-    [{ action: 'consumed' }, /query\.action must be one of requested, approved, rejected/],
-    [{ action: '' }, /query\.action must be one of requested, approved, rejected/],
+    [{ action: 'consumed' }, /query\.action must be one of requested, approved, rejected, withdrawn/],
+    [{ action: '' }, /query\.action must be one of requested, approved, rejected, withdrawn/],
     [{ actor: '' }, /query\.actor must be 1\.\.128 printable characters/],
     [{ actor: 'a'.repeat(129) }, /query\.actor must be 1\.\.128 printable characters/],
     [{ actor: 'bad\nactor' }, /query\.actor must be 1\.\.128 printable characters/],

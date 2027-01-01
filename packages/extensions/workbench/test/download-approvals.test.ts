@@ -18,6 +18,7 @@ import {
   parseWorkbenchDownloadApprovalListQuery,
   parseWorkbenchDownloadApprovalRecord,
   parseWorkbenchDownloadApprovalRecords,
+  parseWorkbenchDownloadApprovalWithdrawal,
   resolveWorkbenchDownloadApprovalState,
   workbenchDownloadApprovalFingerprint,
   workbenchDownloadApprovalSubject,
@@ -91,12 +92,12 @@ test('kind, state and identifier guards accept the closed sets and reject everyt
   for (const value of ['download', '', null, 7, {}, ['transcript-export']]) {
     assert.equal(isWorkbenchDownloadApprovalKind(value), false);
   }
-  for (const state of ['pending', 'approved', 'rejected', 'consumed', 'expired']) {
+  for (const state of ['pending', 'approved', 'rejected', 'withdrawn', 'consumed', 'expired']) {
     assert.equal(isWorkbenchDownloadApprovalState(state), true);
   }
   assert.equal(isWorkbenchDownloadApprovalState('unknown'), false);
   assert.equal(isWorkbenchDownloadApprovalState(null), false);
-  for (const state of ['pending', 'approved', 'rejected', 'consumed']) {
+  for (const state of ['pending', 'approved', 'rejected', 'withdrawn', 'consumed']) {
     assert.equal(isWorkbenchDownloadApprovalPersistedState(state), true);
   }
   assert.equal(isWorkbenchDownloadApprovalPersistedState('expired'), false);
@@ -239,6 +240,35 @@ test('decision parsing enforces the closed body and the route decision', () => {
   );
 });
 
+test('withdrawal parsing accepts an absent or empty body and a closed optional reason', () => {
+  assert.deepEqual(parseWorkbenchDownloadApprovalWithdrawal(undefined), { reason: null });
+  assert.deepEqual(parseWorkbenchDownloadApprovalWithdrawal({}), { reason: null });
+  assert.deepEqual(parseWorkbenchDownloadApprovalWithdrawal({ reason: null }), { reason: null });
+  assert.deepEqual(parseWorkbenchDownloadApprovalWithdrawal({ reason: 'no longer needed' }), {
+    reason: 'no longer needed',
+  });
+  assert.equal(Object.isFrozen(parseWorkbenchDownloadApprovalWithdrawal(undefined)), true);
+  assert.equal(
+    Object.isFrozen(parseWorkbenchDownloadApprovalWithdrawal({ reason: 'changed my mind' })),
+    true,
+  );
+
+  const cases: Array<[unknown, RegExp]> = [
+    [null, /withdrawal body must be a JSON object/],
+    [[], /withdrawal body must be a JSON object/],
+    ['withdraw', /withdrawal body must be a JSON object/],
+    [42, /withdrawal body must be a JSON object/],
+    [{ note: 'x' }, /withdrawal\.note is not a supported field/],
+    [{ reason: '' }, /withdrawal\.reason/],
+    [{ reason: 'x'.repeat(201) }, /withdrawal\.reason/],
+    [{ reason: 'line\nbreak' }, /withdrawal\.reason/],
+    [{ reason: 5 }, /withdrawal\.reason/],
+  ];
+  for (const [value, pattern] of cases) {
+    badInput(() => parseWorkbenchDownloadApprovalWithdrawal(value), pattern);
+  }
+});
+
 test('record parsing accepts every consistent state', () => {
   assert.deepEqual(parseWorkbenchDownloadApprovalRecord(pendingRecord()), pendingRecord());
   const approved = pendingRecord({
@@ -269,6 +299,24 @@ test('record parsing accepts every consistent state', () => {
   assert.equal(Object.isFrozen(parsedConsumed), true);
   assert.equal(Object.isFrozen(parsedConsumed.decisions), true);
   assert.equal(Object.isFrozen(parsedConsumed.decisions[0]), true);
+  const withdrawnBare = pendingRecord({
+    state: 'withdrawn',
+    decidedBy: 'alice@ops',
+    decidedAt: 1_200,
+  });
+  assert.deepEqual(parseWorkbenchDownloadApprovalRecord(withdrawnBare), withdrawnBare);
+  const withdrawnPartial = pendingRecord({
+    requiredApprovals: 2,
+    state: 'withdrawn',
+    decidedBy: 'alice@ops',
+    decidedAt: 1_700,
+    reason: 'no longer needed',
+    decisions: [decision({ reason: 'first look' })],
+  });
+  const parsedWithdrawn = parseWorkbenchDownloadApprovalRecord(withdrawnPartial);
+  assert.deepEqual(parsedWithdrawn, withdrawnPartial);
+  assert.equal(Object.isFrozen(parsedWithdrawn), true);
+  assert.equal(Object.isFrozen(parsedWithdrawn.decisions), true);
 
   const cases: Array<[unknown, RegExp]> = [
     [[], /approval must be a JSON object/],
@@ -576,6 +624,68 @@ test('record parsing enforces quorum decisions, ordering and the final decision'
       },
       /approval\.reason must match the last decision/,
     ],
+    [
+      { ...pendingRecord(), state: 'withdrawn' },
+      /approval must record the withdrawer and withdrawal time when withdrawn/,
+    ],
+    [
+      { ...pendingRecord(), state: 'withdrawn', decidedBy: 'alice@ops' },
+      /approval must record the withdrawer and withdrawal time when withdrawn/,
+    ],
+    [
+      { ...pendingRecord(), state: 'withdrawn', decidedBy: 'bob@ops', decidedAt: 1_700, reason: 'gone' },
+      /approval\.decidedBy must name the requester when withdrawn/,
+    ],
+    [
+      { ...pendingRecord(), state: 'withdrawn', decidedBy: 'alice@ops', decidedAt: 999 },
+      /approval\.decidedAt must fall inside the approval lifetime/,
+    ],
+    [
+      { ...pendingRecord(), state: 'withdrawn', decidedBy: 'alice@ops', decidedAt: 2_000 },
+      /approval\.decidedAt must fall inside the approval lifetime/,
+    ],
+    [
+      {
+        ...pendingRecord(),
+        requiredApprovals: 2,
+        state: 'withdrawn',
+        decidedBy: 'alice@ops',
+        decidedAt: 1_400,
+        decisions: [decision({ at: 1_500 })],
+      },
+      /approval\.decidedAt must not precede the last decision/,
+    ],
+    [
+      {
+        ...pendingRecord(),
+        requiredApprovals: 2,
+        state: 'withdrawn',
+        decidedBy: 'alice@ops',
+        decidedAt: 1_600,
+        decisions: [decision({ decision: 'reject', at: 1_500 })],
+      },
+      /approval\.decisions must not contain a rejection when withdrawn/,
+    ],
+    [
+      {
+        ...pendingRecord(),
+        state: 'withdrawn',
+        decidedBy: 'alice@ops',
+        decidedAt: 1_600,
+        decisions: [decision({ at: 1_500 })],
+      },
+      /approval\.decisions reached 1 approvals while withdrawn/,
+    ],
+    [
+      {
+        ...pendingRecord(),
+        state: 'withdrawn',
+        decidedBy: 'alice@ops',
+        decidedAt: 1_700,
+        consumedAt: 1_800,
+      },
+      /approval\.consumedAt must be null when withdrawn/,
+    ],
   ];
   for (const [value, pattern] of cases) {
     badInput(() => parseWorkbenchDownloadApprovalRecord(value), pattern);
@@ -640,6 +750,13 @@ test('schema 1 records without quorum fields normalize to one approver', () => {
   badInput(
     () => parseWorkbenchDownloadApprovalRecord(legacyRecord({ decidedBy: 'bob@ops' })),
     /approval must not record a decision while pending/,
+  );
+  badInput(
+    () =>
+      parseWorkbenchDownloadApprovalRecord(
+        legacyRecord({ state: 'withdrawn', decidedBy: 'alice@ops', decidedAt: 1_700 }),
+      ),
+    /approval must carry requiredApprovals and decisions when withdrawn/,
   );
 });
 
@@ -788,6 +905,7 @@ test('state projection expires pending and approved approvals only', () => {
   assert.equal(resolveWorkbenchDownloadApprovalState({ state: 'approved', expiresAt: 2_000 }, 1_999), 'approved');
   assert.equal(resolveWorkbenchDownloadApprovalState({ state: 'approved', expiresAt: 2_000 }, 2_001), 'expired');
   assert.equal(resolveWorkbenchDownloadApprovalState({ state: 'rejected', expiresAt: 2_000 }, 9_999), 'rejected');
+  assert.equal(resolveWorkbenchDownloadApprovalState({ state: 'withdrawn', expiresAt: 2_000 }, 9_999), 'withdrawn');
   assert.equal(resolveWorkbenchDownloadApprovalState({ state: 'consumed', expiresAt: 2_000 }, 9_999), 'consumed');
 
   const record = pendingRecord();

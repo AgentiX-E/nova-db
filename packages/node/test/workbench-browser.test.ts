@@ -3675,3 +3675,126 @@ test('workbench decision ledger export awaits approval and downloads after redem
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('workbench download approval withdrawal clears the pending request and records a ledger event', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-download-withdraw-'));
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+    workbench: { overview: { sampleIntervalMs: 0 } },
+  });
+  const server = createNovaServer(config, {
+    workbenchDownloadApproval: { ttlMs: 60_000 },
+  });
+  const { host, port } = await server.listen();
+  const base = `http://${host}:${port}`;
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+    await page.goto(`${base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    await page.waitForSelector('#download-approval-status[data-state="ready"]');
+    const runAxe = await attachAxe(page);
+
+    await page.click('#overview-history-export');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const pending = scope.document.querySelector('#download-approval-pending')?.textContent ?? '';
+      const rows = scope.document.querySelector('#download-approval-rows')?.textContent ?? '';
+      return (
+        /^Pending download approval dlv-[0-9a-f]{16} for overview-history-export\.$/.test(pending) &&
+        rows.includes('pending')
+      );
+    });
+    const approvalId = /^Pending download approval (dlv-[0-9a-f]{16}) for /.exec(
+      (await page.locator('#download-approval-pending').textContent()) ?? '',
+    )?.[1];
+    assert.ok(approvalId !== undefined);
+    assert.equal(
+      await page
+        .locator(`#download-approval-rows button[data-download-approval-withdraw="${approvalId}"]`)
+        .count(),
+      1,
+    );
+
+    await page.click(
+      `#download-approval-rows button[data-download-approval-withdraw="${approvalId}"]`,
+    );
+    await page.waitForFunction((id: string) => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const status = scope.document.querySelector('#download-approval-status')?.textContent ?? '';
+      const pending = scope.document.querySelector('#download-approval-pending')?.textContent ?? '';
+      const rows = scope.document.querySelector('#download-approval-rows')?.textContent ?? '';
+      const ledger = scope.document.querySelector('#download-approval-ledger-rows')?.textContent ?? '';
+      return (
+        status === `Download approval ${id} withdrawn.` &&
+        pending === 'No download approval pending.' &&
+        rows.includes('withdrawn') &&
+        ledger.includes('withdrawn')
+      );
+    }, approvalId);
+    assert.equal(await page.locator('#download-approval-retry').isDisabled(), true);
+    assert.equal(await page.locator('#download-approval-clear').isDisabled(), true);
+    assert.equal(
+      await page
+        .locator(`#download-approval-rows button[data-download-approval-withdraw="${approvalId}"]`)
+        .count(),
+      0,
+    );
+
+    await page.selectOption('#download-approval-filter', 'withdrawn');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#download-approval-status')?.textContent ===
+        'Download approvals loaded: 1 record(s), 0 pending.'
+      );
+    });
+    assert.match(
+      (await page.locator('#download-approval-rows').textContent()) ?? '',
+      new RegExp(approvalId),
+    );
+
+    await page.selectOption('#download-approval-ledger-action', 'withdrawn');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#download-approval-ledger-status')?.textContent ===
+        'Decision ledger loaded: 1 event(s).'
+      );
+    });
+    const ledgerRow = (await page.locator('#download-approval-ledger-rows').textContent()) ?? '';
+    assert.match(ledgerRow, /withdrawn/);
+    assert.match(ledgerRow, new RegExp(approvalId));
+
+    const decision = await fetch(`${base}/workbench/download-approvals/${approvalId}/approve`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-novadb-principal': 'reviewer@ops' },
+      body: JSON.stringify({ decision: 'approve' }),
+    });
+    assert.equal(decision.status, 409);
+    await decision.text();
+
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

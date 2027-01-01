@@ -9,6 +9,7 @@ import {
   isWorkbenchDownloadApprovalId,
   parseWorkbenchDownloadApprovalDecision,
   parseWorkbenchDownloadApprovalListQuery,
+  parseWorkbenchDownloadApprovalWithdrawal,
   workbenchDownloadApprovalFingerprint,
   workbenchDownloadApprovalSubject,
   type WorkbenchDownloadApproval,
@@ -581,12 +582,14 @@ export interface WorkbenchGatewayOptions {
   readonly overviewAlertReceipts?: () => readonly WorkbenchOverviewAlertReceipt[] | null;
   /**
    * Optional download approval interceptor. When present, the overview
-   * history export, the extension alarm activity export and the transcript
-   * export answer `202` with a pending approval instead of the file unless the
-   * caller holds one of `bypassRoles`; a caller retries with the approved
-   * identifier in the `x-novadb-download-approval` header and redeems that
-   * approval exactly once for the download it was requested for. Without this
-   * option the download routes behave as if approvals were disabled.
+   * history export, the extension alarm activity export, the decision ledger
+   * export and the transcript export answer `202` with a pending approval
+   * instead of the file unless the caller holds one of `bypassRoles`; a caller
+   * retries with the approved identifier in the `x-novadb-download-approval`
+   * header and redeems that approval exactly once for the download it was
+   * requested for. The requester may withdraw a pending approval before any
+   * download redeems it. Without this option the download routes behave as if
+   * approvals were disabled.
    */
   readonly downloadApproval?: WorkbenchDownloadApprovalGatewayOptions;
 }
@@ -620,6 +623,12 @@ export interface WorkbenchDownloadApprovalGatewayOptions {
     approvalId: string,
     kind: WorkbenchDownloadApprovalKind,
     fingerprint: string,
+  ) => WorkbenchDownloadApproval;
+  /** Withdraw one pending approval on behalf of its requester. */
+  readonly withdraw: (
+    approvalId: string,
+    reason: string | null,
+    actor: string,
   ) => WorkbenchDownloadApproval;
 }
 
@@ -997,6 +1006,18 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       host.add('POST', '/workbench/download-approvals/:approvalId/reject', (params, ctx) =>
         decideDownloadApproval(params.approvalId!, 'reject', ctx),
       );
+      host.add('POST', '/workbench/download-approvals/:approvalId/withdraw', (params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        if (downloadApproval === undefined) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'download approvals are not configured on this node',
+          );
+        }
+        const input = parseWorkbenchDownloadApprovalWithdrawal(ctx.body);
+        const approval = downloadApproval.withdraw(params.approvalId!, input.reason, ctx.principal);
+        return { status: 200, results: { approval }, applied: lsn() };
+      });
       for (const pathname of UI_ASSET_PATHS) {
         host.addStaticAsset(pathname, () => {
           const asset = loadUiAsset(pathname)!;
@@ -2698,7 +2719,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       if (
         method === 'POST' &&
         (/^\/workbench\/extensions\/approvals\/[^/]+\/(approve|reject)$/.test(pathname) ||
-          /^\/workbench\/download-approvals\/[^/]+\/(approve|reject)$/.test(pathname) ||
+          /^\/workbench\/download-approvals\/[^/]+\/(approve|reject|withdraw)$/.test(pathname) ||
           EXTENSION_LIFECYCLE_ACTION_PATH.test(pathname))
       ) {
         return 'novadb.table:write';

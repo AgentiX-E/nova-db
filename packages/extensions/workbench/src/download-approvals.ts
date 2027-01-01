@@ -6,9 +6,10 @@
  * and transcript exports. Instead of the file the gateway answers `202` with
  * one pending approval whose fingerprint binds it to the exact download (its
  * kind and canonical query). An approval is decided once per distinct
- * approver, expires after a bounded lifetime and is redeemed exactly once by
- * the download it was requested for. A node can require up to five distinct
- * approvals before a download is released.
+ * approver, expires after a bounded lifetime, may be withdrawn by its
+ * requester while still pending and is redeemed exactly once by the download
+ * it was requested for. A node can require up to five distinct approvals
+ * before a download is released.
  *
  * Everything in this module is pure and shared by the persisted store, the
  * gateway and the reference page.
@@ -32,6 +33,7 @@ export const WORKBENCH_DOWNLOAD_APPROVAL_STATES = Object.freeze([
   'pending',
   'approved',
   'rejected',
+  'withdrawn',
   'consumed',
   'expired',
 ] as const);
@@ -45,6 +47,7 @@ export const WORKBENCH_DOWNLOAD_APPROVAL_PERSISTED_STATES = Object.freeze([
   'pending',
   'approved',
   'rejected',
+  'withdrawn',
   'consumed',
 ] as const);
 
@@ -109,6 +112,7 @@ const POSITIVE_INTEGER_PATTERN = /^[0-9]+$/;
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
 const NON_PRINTABLE_PATTERN = /[^\u0020-\u007e]/g;
 const DECISION_INPUT_KEYS: ReadonlySet<string> = new Set(['decision', 'reason']);
+const WITHDRAWAL_INPUT_KEYS: ReadonlySet<string> = new Set(['reason']);
 const DECISION_ENTRY_KEYS: ReadonlySet<string> = new Set(['actor', 'decision', 'reason', 'at']);
 const RECORD_KEYS: ReadonlySet<string> = new Set([
   'approvalId',
@@ -165,6 +169,11 @@ export interface WorkbenchDownloadApproval extends Omit<WorkbenchDownloadApprova
 /** Validated decision body of an approve or reject route. */
 export interface WorkbenchDownloadApprovalDecisionInput {
   readonly decision: WorkbenchDownloadApprovalDecision;
+  readonly reason: string | null;
+}
+
+/** Validated body of a withdraw route; the reason is optional. */
+export interface WorkbenchDownloadApprovalWithdrawalInput {
   readonly reason: string | null;
 }
 
@@ -355,6 +364,37 @@ export function parseWorkbenchDownloadApprovalDecision(
 }
 
 /**
+ * Validate the untrusted body of a withdraw request. An absent body
+ * (`undefined`) and an empty object both represent a reasonless withdrawal;
+ * any other value must be a JSON object whose only supported field is an
+ * optional printable `reason` of 1..{@link MAX_WORKBENCH_DOWNLOAD_APPROVAL_REASON_LENGTH}
+ * characters. Unknown fields and malformed reasons are rejected with 422
+ * `E_VIEW_BAD_INPUT`.
+ */
+export function parseWorkbenchDownloadApprovalWithdrawal(
+  value: unknown,
+): WorkbenchDownloadApprovalWithdrawalInput {
+  if (value === undefined) return Object.freeze({ reason: null });
+  if (!isRecord(value)) reject('download approval withdrawal body must be a JSON object');
+  for (const key of Object.keys(value)) {
+    if (!WITHDRAWAL_INPUT_KEYS.has(key)) {
+      reject(`download approval withdrawal.${key} is not a supported field`);
+    }
+  }
+  const rawReason = value['reason'];
+  let reason: string | null = null;
+  if (rawReason !== undefined && rawReason !== null) {
+    if (!isPrintable(rawReason, 1, MAX_WORKBENCH_DOWNLOAD_APPROVAL_REASON_LENGTH)) {
+      reject(
+        `download approval withdrawal.reason must be 1..${MAX_WORKBENCH_DOWNLOAD_APPROVAL_REASON_LENGTH} printable characters`,
+      );
+    }
+    reason = rawReason;
+  }
+  return Object.freeze({ reason });
+}
+
+/**
  * Validate one untrusted persisted decision entry. Every entry names a
  * distinct approver, carries an `approve` or `reject` decision and an optional
  * reason, and is stamped inside the approval lifetime.
@@ -518,6 +558,9 @@ export function parseWorkbenchDownloadApprovalRecord(
   let requiredApprovals: number;
   let decisions: readonly WorkbenchDownloadApprovalDecisionEntry[];
   if (rawRequired === undefined) {
+    if (state === 'withdrawn') {
+      reject(`${path} must carry requiredApprovals and decisions when withdrawn`);
+    }
     requiredApprovals = 1;
     if (state === 'pending') {
       decisions = NO_DECISIONS;
@@ -557,6 +600,29 @@ export function parseWorkbenchDownloadApprovalRecord(
     }
     if (decisions.length >= requiredApprovals) {
       reject(`${path}.decisions reached ${requiredApprovals} approvals while pending`);
+    }
+  } else if (state === 'withdrawn') {
+    if (decidedBy === null || decidedAt === null) {
+      reject(`${path} must record the withdrawer and withdrawal time when withdrawn`);
+    }
+    if (decidedBy !== requestedBy) {
+      reject(`${path}.decidedBy must name the requester when withdrawn`);
+    }
+    if (decidedAt < requestedAt || decidedAt >= expiresAt) {
+      reject(`${path}.decidedAt must fall inside the approval lifetime`);
+    }
+    const lastDecision = decisions[decisions.length - 1];
+    if (lastDecision !== undefined && decidedAt < lastDecision.at) {
+      reject(`${path}.decidedAt must not precede the last decision`);
+    }
+    if (decisions.some((entry) => entry.decision === 'reject')) {
+      reject(`${path}.decisions must not contain a rejection when withdrawn`);
+    }
+    if (decisions.length >= requiredApprovals) {
+      reject(`${path}.decisions reached ${requiredApprovals} approvals while withdrawn`);
+    }
+    if (consumedAt !== null) {
+      reject(`${path}.consumedAt must be null when withdrawn`);
     }
   } else {
     if (decidedBy === null || decidedAt === null) {

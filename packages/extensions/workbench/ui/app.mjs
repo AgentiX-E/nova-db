@@ -4646,7 +4646,12 @@ function renderDownloadApprovalRows() {
       rejectButton.dataset.downloadApprovalDecision = `reject:${approval.approvalId}`;
       rejectButton.textContent = 'Reject';
       rejectButton.setAttribute('aria-label', `Reject download approval ${approval.approvalId}`);
-      actions.append(approveButton, ' ', rejectButton);
+      const withdrawButton = document.createElement('button');
+      withdrawButton.type = 'button';
+      withdrawButton.dataset.downloadApprovalWithdraw = String(approval.approvalId);
+      withdrawButton.textContent = 'Withdraw';
+      withdrawButton.setAttribute('aria-label', `Withdraw download approval ${approval.approvalId}`);
+      actions.append(approveButton, ' ', rejectButton, ' ', withdrawButton);
     } else {
       actions.textContent = '\u2014';
     }
@@ -4920,10 +4925,14 @@ async function retryPendingDownload() {
 }
 
 function handleDownloadApprovalAction(event) {
-  const button =
-    event.target instanceof Element
-      ? event.target.closest('button[data-download-approval-decision]')
-      : null;
+  if (!(event.target instanceof Element)) return;
+  const withdrawButton = event.target.closest('button[data-download-approval-withdraw]');
+  if (withdrawButton !== null) {
+    const approvalId = withdrawButton.dataset.downloadApprovalWithdraw ?? '';
+    if (approvalId !== '') void withdrawDownloadApproval(approvalId);
+    return;
+  }
+  const button = event.target.closest('button[data-download-approval-decision]');
   if (button === null) return;
   const encoded = button.dataset.downloadApprovalDecision ?? '';
   const separator = encoded.indexOf(':');
@@ -4932,6 +4941,37 @@ function handleDownloadApprovalAction(event) {
   const approvalId = encoded.slice(separator + 1);
   if (decision !== 'approve' && decision !== 'reject') return;
   void decideDownloadApproval(approvalId, decision);
+}
+
+async function withdrawDownloadApproval(approvalId) {
+  downloadApprovalErrorEl.hidden = true;
+  downloadApprovalErrorEl.textContent = '';
+  downloadApprovalStatusEl.dataset.state = 'saving';
+  downloadApprovalStatusEl.textContent = `Withdrawing download approval ${approvalId}...`;
+  try {
+    const response = await fetch(
+      `/workbench/download-approvals/${encodeURIComponent(approvalId)}/withdraw`,
+      {
+        method: 'POST',
+        headers: { accept: 'application/json' },
+      },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'download approval withdrawal failed');
+    if (pendingDownload !== null && pendingDownload.approvalId === approvalId) {
+      pendingDownload = null;
+      renderDownloadApprovalPending();
+    }
+    await loadDownloadApprovals();
+    await loadDownloadApprovalLedgerPage(false);
+    downloadApprovalStatusEl.dataset.state = 'ready';
+    downloadApprovalStatusEl.textContent = `Download approval ${approvalId} withdrawn.`;
+  } catch (error) {
+    downloadApprovalStatusEl.dataset.state = 'error';
+    downloadApprovalStatusEl.textContent = 'The download approval could not be withdrawn.';
+    downloadApprovalErrorEl.hidden = false;
+    downloadApprovalErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
 }
 
 async function exportOverviewHistory() {

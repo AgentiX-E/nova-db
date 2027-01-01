@@ -73,12 +73,17 @@ interface HookCalls {
     kind: WorkbenchDownloadApprovalKind;
     fingerprint: string;
   }>;
+  readonly withdraws: Array<{
+    approvalId: string;
+    reason: string | null;
+    actor: string;
+  }>;
 }
 
 function hooks(
   overrides: Partial<WorkbenchDownloadApprovalGatewayOptions> = {},
 ): { hooks: WorkbenchDownloadApprovalGatewayOptions; calls: HookCalls } {
-  const calls: HookCalls = { requests: [], decides: [], authorizes: [] };
+  const calls: HookCalls = { requests: [], decides: [], authorizes: [], withdraws: [] };
   const base: WorkbenchDownloadApprovalGatewayOptions = {
     bypassRoles: [],
     approverRoles: [],
@@ -101,6 +106,16 @@ function hooks(
     authorize: (approvalId, kind, fingerprint) => {
       calls.authorizes.push({ approvalId, kind, fingerprint });
       return approvalRecord({ approvalId, kind, fingerprint, state: 'consumed', consumedAt: 1_600 });
+    },
+    withdraw: (approvalId, reason, actor) => {
+      calls.withdraws.push({ approvalId, reason, actor });
+      return approvalRecord({
+        approvalId,
+        state: 'withdrawn',
+        decidedBy: actor,
+        decidedAt: 1_500,
+        reason,
+      });
     },
   };
   return { hooks: { ...base, ...overrides }, calls };
@@ -676,6 +691,121 @@ test('decisions map every approval and authorization failure to its error code',
   );
 });
 
+test('withdrawal route validates its body, forwards the reason and maps hook failures', async () => {
+  const { hooks: approvalHooks, calls } = hooks();
+  const options = { downloadApproval: approvalHooks };
+
+  const bare = await callRoute(
+    options,
+    'POST',
+    `/workbench/download-approvals/${APPROVAL_ID}/withdraw`,
+    undefined,
+    { principal: 'alice@ops' },
+  );
+  assert.equal(bare.status, 200);
+  assert.equal(bare.applied, 9);
+  assert.deepEqual(
+    (bare.results as { approval: WorkbenchDownloadApproval }).approval,
+    approvalRecord({
+      state: 'withdrawn',
+      decidedBy: 'alice@ops',
+      decidedAt: 1_500,
+      reason: null,
+    }),
+  );
+  assert.deepEqual(calls.withdraws, [
+    { approvalId: APPROVAL_ID, reason: null, actor: 'alice@ops' },
+  ]);
+
+  const reasoned = await callRoute(
+    options,
+    'POST',
+    `/workbench/download-approvals/${APPROVAL_ID}/withdraw`,
+    { reason: 'no longer needed' },
+    { principal: 'alice@ops' },
+  );
+  assert.equal(reasoned.status, 200);
+  assert.deepEqual(calls.withdraws[1], {
+    approvalId: APPROVAL_ID,
+    reason: 'no longer needed',
+    actor: 'alice@ops',
+  });
+
+  const explicitNull = await callRoute(
+    options,
+    'POST',
+    `/workbench/download-approvals/${APPROVAL_ID}/withdraw`,
+    { reason: null },
+  );
+  assert.equal(explicitNull.status, 200);
+  assert.equal(calls.withdraws[2]?.reason, null);
+
+  await expectRouteError(
+    callRoute(options, 'POST', `/workbench/download-approvals/${APPROVAL_ID}/withdraw?x=1`),
+    'E_VALIDATION_FAILED',
+    400,
+    /query parameter x is not supported here/,
+  );
+  for (const [body, pattern] of [
+    [{ reason: '' }, /download approval withdrawal\.reason/],
+    [{ reason: 'r'.repeat(201) }, /download approval withdrawal\.reason/],
+    [{ note: 'x' }, /download approval withdrawal\.note is not a supported field/],
+    [[], /download approval withdrawal body must be a JSON object/],
+    [null, /download approval withdrawal body must be a JSON object/],
+  ] as Array<[unknown, RegExp]>) {
+    await expectRouteError(
+      callRoute(
+        options,
+        'POST',
+        `/workbench/download-approvals/${APPROVAL_ID}/withdraw`,
+        body,
+      ),
+      'E_VIEW_BAD_INPUT',
+      422,
+      pattern,
+    );
+  }
+
+  await expectRouteError(
+    callRoute({}, 'POST', `/workbench/download-approvals/${APPROVAL_ID}/withdraw`),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /download approvals are not configured on this node/,
+  );
+
+  const { hooks: forbiddenHeaders } = hooks({
+    withdraw: () => {
+      throw new NovaError('E_VIEW_FORBIDDEN', 'only the requester may withdraw');
+    },
+  });
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: forbiddenHeaders },
+      'POST',
+      `/workbench/download-approvals/${APPROVAL_ID}/withdraw`,
+    ),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /only the requester may withdraw/,
+  );
+
+  const { hooks: conflictHeaders } = hooks({
+    withdraw: () => {
+      throw new NovaError('E_VIEW_CONFLICT', `download approval ${APPROVAL_ID} is already approved`);
+    },
+  });
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: conflictHeaders },
+      'POST',
+      `/workbench/download-approvals/${APPROVAL_ID}/withdraw`,
+    ),
+    'E_VIEW_CONFLICT',
+    409,
+    /is already approved/,
+  );
+});
+
 test('download approval decision routes are data plane writes', () => {
   const gateway = createWorkbenchGateway({
     workbench: workbenchConfig(),
@@ -687,6 +817,10 @@ test('download approval decision routes are data plane writes', () => {
   );
   assert.equal(
     gateway.dataPlaneOperation('POST', `/workbench/download-approvals/${APPROVAL_ID}/reject`),
+    'novadb.table:write',
+  );
+  assert.equal(
+    gateway.dataPlaneOperation('POST', `/workbench/download-approvals/${APPROVAL_ID}/withdraw`),
     'novadb.table:write',
   );
   assert.equal(gateway.dataPlaneOperation('GET', '/workbench/download-approvals'), 'novadb.view:read');

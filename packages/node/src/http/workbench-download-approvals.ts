@@ -1,17 +1,19 @@
 /**
  * Persisted download approvals for the Workbench extension.
  *
- * One atomically replaced schema 2 document (`0600`) under `dataDir` holds
+ * One atomically replaced schema 3 document (`0600`) under `dataDir` holds
  * the bounded approval table in creation order. A download without a usable
  * approval opens (or reuses) one pending record bound to the download kind
  * and canonical query fingerprint, its required approver count and its
  * collected decisions. Distinct approvers approve or reject it inside its
- * lifetime, and an approval that reached its required count is redeemed
- * exactly once by the download it was requested for. Expiry is derived from
- * the clock, so a restart neither revives nor loses an approval. Schema 1
- * documents that predate quorums load as one-approver records. Malformed,
- * unreadable or inconsistent documents load as an empty table. Persistence is
- * best effort: a failed write leaves the in-memory table intact.
+ * lifetime, its requester may withdraw it while it is pending, and an
+ * approval that reached its required count is redeemed exactly once by the
+ * download it was requested for. Expiry is derived from the clock, so a
+ * restart neither revives nor loses an approval. Schema 1 documents that
+ * predate quorums load as one-approver records and schema 2 documents load
+ * unchanged; malformed, unreadable or inconsistent documents load as an empty
+ * table. Persistence is best effort: a failed write leaves the in-memory
+ * table intact.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -41,7 +43,7 @@ import { parseWorkbenchOverviewAlertRoles } from './workbench-overview-alert-sil
 export const WORKBENCH_DOWNLOAD_APPROVAL_FILE = 'workbench-download-approvals.json';
 
 /** Schema version written to the approval document. */
-export const WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA = 2;
+export const WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA = 3;
 
 const OPTION_KEYS: ReadonlySet<string> = new Set([
   'enabled',
@@ -53,7 +55,7 @@ const OPTION_KEYS: ReadonlySet<string> = new Set([
   'readRoles',
 ]);
 const DOCUMENT_KEYS: ReadonlySet<string> = new Set(['schema', 'approvals']);
-const ACCEPTED_SCHEMAS: ReadonlySet<unknown> = new Set([1, 2]);
+const ACCEPTED_SCHEMAS: ReadonlySet<unknown> = new Set([1, 2, 3]);
 
 /** Server option enabling the download approval interceptor. */
 export interface WorkbenchDownloadApprovalOptions {
@@ -417,11 +419,60 @@ export class WorkbenchDownloadApprovalStore {
   }
 
   /**
+   * Withdraw one pending approval on behalf of its requester. Only the actor
+   * that opened the approval may withdraw it; any other actor raises
+   * `E_VIEW_FORBIDDEN` for every record state. Repeating a withdrawal is
+   * idempotent and keeps the first withdrawal time and reason, while
+   * withdrawing an expired, approved, rejected or consumed approval raises
+   * `E_VIEW_CONFLICT`; an unknown identifier raises `E_VIEW_NOT_FOUND`.
+   */
+  withdraw(approvalId: string, reason: string | null, actor: string): WorkbenchDownloadApproval {
+    const index = this.#records.findIndex((entry) => entry.approvalId === approvalId);
+    if (index < 0) {
+      throw new NovaError('E_VIEW_NOT_FOUND', `download approval ${approvalId} was not found`);
+    }
+    const record = this.#records[index]!;
+    if (actor !== record.requestedBy) {
+      throw new NovaError(
+        'E_VIEW_FORBIDDEN',
+        `download approval ${approvalId} can only be withdrawn by its requester`,
+      );
+    }
+    const now = this.#now();
+    const state = resolveWorkbenchDownloadApprovalState(record, now);
+    if (state === 'expired') {
+      throw new NovaError('E_VIEW_CONFLICT', `download approval ${approvalId} has expired`);
+    }
+    if (state === 'consumed') {
+      throw new NovaError('E_VIEW_CONFLICT', `download approval ${approvalId} was already used`);
+    }
+    if (state === 'withdrawn') return formatWorkbenchDownloadApproval(record, now);
+    if (state !== 'pending') {
+      throw new NovaError(
+        'E_VIEW_CONFLICT',
+        `download approval ${approvalId} is already ${state}`,
+      );
+    }
+    const updated: WorkbenchDownloadApprovalRecord = Object.freeze({
+      ...record,
+      state: 'withdrawn',
+      decidedBy: actor,
+      decidedAt: now,
+      reason,
+    });
+    this.#records = Object.freeze(
+      this.#records.map((entry, position) => (position === index ? updated : entry)),
+    );
+    this.#save();
+    return formatWorkbenchDownloadApproval(updated, now);
+  }
+
+  /**
    * Redeem one approved approval for the download it authorizes, consuming it
    * so it can never authorize a second download. A different kind or
-   * fingerprint, an expired, consumed, pending or rejected approval raises
-   * `E_VIEW_CONFLICT` or `E_VIEW_FORBIDDEN`; an unknown identifier raises
-   * `E_VIEW_NOT_FOUND`.
+   * fingerprint, an expired, consumed, pending, withdrawn or rejected approval
+   * raises `E_VIEW_CONFLICT` or `E_VIEW_FORBIDDEN`; an unknown identifier
+   * raises `E_VIEW_NOT_FOUND`.
    */
   authorize(
     approvalId: string,
@@ -446,6 +497,9 @@ export class WorkbenchDownloadApprovalStore {
     }
     if (state === 'rejected') {
       throw new NovaError('E_VIEW_FORBIDDEN', `download approval ${approvalId} was rejected`);
+    }
+    if (state === 'withdrawn') {
+      throw new NovaError('E_VIEW_FORBIDDEN', `download approval ${approvalId} was withdrawn`);
     }
     if (state === 'expired') {
       throw new NovaError('E_VIEW_CONFLICT', `download approval ${approvalId} has expired`);

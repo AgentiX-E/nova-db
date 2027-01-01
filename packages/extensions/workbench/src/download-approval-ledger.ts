@@ -2,8 +2,9 @@
  * Workbench download approval decision ledger.
  *
  * Every download approval record implies a small deterministic event history:
- * one `requested` event when the approval was opened and one `approved` or
- * `rejected` event for each distinct decision it collected. This module
+ * one `requested` event when the approval was opened, one `approved` or
+ * `rejected` event for each distinct decision it collected and one `withdrawn`
+ * event when its requester withdrew it while pending. This module
  * derives that chronological ledger from the retained approval records,
  * validates closed ledger queries, pages matching events newest first with an
  * exclusive sequence cursor and renders the portable schema 1 export document
@@ -26,6 +27,7 @@ export const WORKBENCH_DOWNLOAD_APPROVAL_LEDGER_ACTIONS = Object.freeze([
   'requested',
   'approved',
   'rejected',
+  'withdrawn',
 ] as const);
 
 /** One recognised decision ledger action. */
@@ -158,12 +160,11 @@ interface RawLedgerEvent {
   readonly subject: string;
   readonly reason: string | null;
   readonly requiredApprovals: number;
-  /** Event kind rank: requests order before decisions recorded at the same millisecond. */
+  /** Event kind rank: requests (0), decisions (1) and withdrawals (2) order at the same millisecond. */
   readonly rank: number;
   /** Position inside one approval record, preserving decision recording order. */
   readonly ordinal: number;
 }
-
 function compareLedgerEvents(left: RawLedgerEvent, right: RawLedgerEvent): number {
   if (left.at !== right.at) return left.at - right.at;
   if (left.approvalId !== right.approvalId) {
@@ -175,12 +176,14 @@ function compareLedgerEvents(left: RawLedgerEvent, right: RawLedgerEvent): numbe
 
 /**
  * Derive the chronological decision ledger from retained approval records.
- * Every record contributes one `requested` event followed by one `approved` or
- * `rejected` event per recorded decision. Events are ordered by timestamp,
- * then by approval identifier, then with requests before decisions recorded at
- * the same millisecond, and decisions keep their recording order; sequences
- * number the ordered events from 1. The derivation is deterministic: shuffling
- * the input records yields the same ledger.
+ * Every record contributes one `requested` event, one `approved` or
+ * `rejected` event per recorded decision and, when its requester withdrew it,
+ * one trailing `withdrawn` event. Events are ordered by timestamp, then by
+ * approval identifier, then with requests before decisions and decisions
+ * before withdrawals recorded at the same millisecond, and decisions keep
+ * their recording order; sequences number the ordered events from 1. The
+ * derivation is deterministic: shuffling the input records yields the same
+ * ledger.
  */
 export function buildWorkbenchDownloadApprovalLedger(
   approvals: readonly WorkbenchDownloadApproval[],
@@ -213,6 +216,20 @@ export function buildWorkbenchDownloadApprovalLedger(
         ordinal: index + 1,
       });
     });
+    if (approval.state === 'withdrawn') {
+      events.push({
+        at: approval.decidedAt!,
+        action: 'withdrawn',
+        actor: approval.decidedBy!,
+        approvalId: approval.approvalId,
+        kind: approval.kind,
+        subject: approval.subject,
+        reason: approval.reason,
+        requiredApprovals: approval.requiredApprovals,
+        rank: 2,
+        ordinal: 0,
+      });
+    }
   }
   events.sort(compareLedgerEvents);
   return Object.freeze(
