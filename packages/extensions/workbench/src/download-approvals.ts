@@ -21,6 +21,7 @@ export const WORKBENCH_DOWNLOAD_APPROVAL_KINDS = Object.freeze([
   'overview-history-export',
   'alarm-activity-export',
   'transcript-export',
+  'download-approval-export',
 ] as const);
 
 /** One guarded download endpoint. */

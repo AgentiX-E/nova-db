@@ -1415,3 +1415,310 @@ test('real HTTP flow: quorum approvals, listing filters and pagination across a 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+interface LedgerEntry {
+  readonly sequence: number;
+  readonly at: number;
+  readonly action: string;
+  readonly actor: string;
+  readonly approvalId: string;
+  readonly kind: string;
+  readonly subject: string;
+  readonly reason: string | null;
+  readonly requiredApprovals: number;
+}
+
+interface LedgerPage {
+  readonly entries: readonly LedgerEntry[];
+  readonly total: number;
+  readonly nextBefore: number | null;
+}
+
+async function expectRouteError(
+  promise: Promise<HttpResult>,
+  status: number,
+  code: string,
+): Promise<void> {
+  const result = await promise;
+  assert.equal(result.status, status);
+  assert.equal(result.json?.['code'], code);
+}
+
+test('real HTTP: ledger routes answer null when download approvals are disabled', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-ledger-off-'));
+  const server = createNovaServer(configFor(dir));
+  const { host, port } = await server.listen();
+  const base = `http://${host}:${port}`;
+  try {
+    const ledger = await http(base, 'GET', '/workbench/download-approvals/decisions');
+    assert.equal(ledger.status, 200);
+    assert.equal(ledger.json?.['results'], null);
+    const exported = await http(base, 'GET', '/workbench/download-approvals/decisions/export');
+    assert.equal(exported.status, 200);
+    assert.equal(exported.json?.['results'], null);
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real HTTP flow: decision ledger pages derived events and exports under approval', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-ledger-http-'));
+  const approvalOptions = {
+    ttlMs: 60_000,
+    approverRoles: ['workbench-approver'],
+    readRoles: ['workbench-reader'],
+  };
+  const approver = (actor: string) => ({
+    'x-novadb-roles': 'workbench-approver',
+    'x-novadb-principal': actor,
+  });
+  const reader = { 'x-novadb-roles': 'workbench-reader' };
+  let server = createNovaServer(configFor(dir), { workbenchDownloadApproval: approvalOptions });
+  let { host, port } = await server.listen();
+  let base = `http://${host}:${port}`;
+  try {
+    await expectRouteError(
+      http(base, 'GET', '/workbench/download-approvals/decisions'),
+      403,
+      'E_VIEW_FORBIDDEN',
+    );
+    await expectRouteError(
+      http(base, 'GET', '/workbench/download-approvals/decisions/export'),
+      403,
+      'E_VIEW_FORBIDDEN',
+    );
+
+    const requestA = await http(base, 'GET', '/workbench/overview/history/export?since=0', {
+      headers: { 'x-novadb-principal': 'alice@ops' },
+    });
+    assert.equal(requestA.status, 202);
+    const approvalA = approvalOf(requestA.json);
+    assert.equal(approvalA.kind, 'overview-history-export');
+    assert.equal(approvalA.subject, 'overview-history-export since=0');
+    const requestB = await http(base, 'GET', '/workbench/overview/history/export?since=10', {
+      headers: { 'x-novadb-principal': 'alice@ops' },
+    });
+    assert.equal(requestB.status, 202);
+    const approvalB = approvalOf(requestB.json);
+    assert.equal(approvalB.subject, 'overview-history-export since=10');
+
+    const approved = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approvalA.approvalId}/approve`,
+      { body: { decision: 'approve', reason: 'looks fine' }, headers: approver('bob@ops') },
+    );
+    assert.equal(approved.status, 200);
+    const rejected = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approvalB.approvalId}/reject`,
+      { body: { decision: 'reject' }, headers: approver('carol@ops') },
+    );
+    assert.equal(rejected.status, 200);
+
+    const ledger = await http(base, 'GET', '/workbench/download-approvals/decisions', {
+      headers: reader,
+    });
+    assert.equal(ledger.status, 200);
+    const page = ledger.json?.['results'] as LedgerPage;
+    assert.equal(page.total, 4);
+    assert.equal(page.entries.length, 4);
+    assert.equal(page.nextBefore, null);
+    assert.deepEqual(
+      page.entries.map((item) => item.sequence),
+      [4, 3, 2, 1],
+    );
+    const bobEntry = page.entries.find((item) => item.actor === 'bob@ops');
+    assert.ok(bobEntry !== undefined);
+    assert.equal(bobEntry.action, 'approved');
+    assert.equal(bobEntry.approvalId, approvalA.approvalId);
+    assert.equal(bobEntry.kind, 'overview-history-export');
+    assert.equal(bobEntry.subject, 'overview-history-export since=0');
+    assert.equal(bobEntry.reason, 'looks fine');
+    assert.equal(bobEntry.requiredApprovals, 1);
+
+    const firstPage = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/decisions?limit=2',
+      { headers: reader },
+    );
+    const firstResults = firstPage.json?.['results'] as LedgerPage;
+    assert.equal(firstResults.total, 4);
+    assert.equal(firstResults.entries.length, 2);
+    assert.deepEqual(
+      firstResults.entries.map((item) => item.sequence),
+      [4, 3],
+    );
+    assert.equal(firstResults.nextBefore, 3);
+    const secondPage = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/decisions?limit=2&before=3',
+      { headers: reader },
+    );
+    const secondResults = secondPage.json?.['results'] as LedgerPage;
+    assert.equal(secondResults.total, 4);
+    assert.equal(secondResults.nextBefore, null);
+    assert.deepEqual(
+      secondResults.entries.map((item) => item.sequence),
+      [2, 1],
+    );
+
+    const requestedOnly = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/decisions?action=requested',
+      { headers: reader },
+    );
+    assert.equal((requestedOnly.json?.['results'] as LedgerPage).total, 2);
+    const rejectedOnly = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/decisions?action=rejected',
+      { headers: reader },
+    );
+    const rejectedPage = rejectedOnly.json?.['results'] as LedgerPage;
+    assert.equal(rejectedPage.total, 1);
+    assert.equal(rejectedPage.entries[0]?.actor, 'carol@ops');
+    assert.equal(rejectedPage.entries[0]?.reason, null);
+    const byApproval = await http(
+      base,
+      'GET',
+      `/workbench/download-approvals/decisions?approvalId=${approvalB.approvalId}`,
+      { headers: reader },
+    );
+    assert.equal((byApproval.json?.['results'] as LedgerPage).total, 2);
+
+    for (const [query, status, code] of [
+      ['action=nope', 422, 'E_VIEW_BAD_INPUT'],
+      ['actor=', 422, 'E_VIEW_BAD_INPUT'],
+      ['limit=0', 422, 'E_VIEW_BAD_INPUT'],
+      ['before=0', 422, 'E_VIEW_BAD_INPUT'],
+      ['page=1', 400, 'E_VALIDATION_FAILED'],
+    ] as Array<[string, number, string]>) {
+      const invalid = await http(
+        base,
+        'GET',
+        `/workbench/download-approvals/decisions?${query}`,
+        { headers: reader },
+      );
+      assert.equal(invalid.status, status, query);
+      assert.equal(invalid.json?.['code'], code, query);
+    }
+    const invalidExport = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/decisions/export?limit=1',
+      { headers: reader },
+    );
+    assert.equal(invalidExport.status, 400);
+    assert.equal(invalidExport.json?.['code'], 'E_VALIDATION_FAILED');
+
+    // Exporting the ledger is itself a guarded download.
+    const exportRequest = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/decisions/export?action=approved&kind=overview-history-export',
+      { headers: { ...reader, 'x-novadb-principal': 'dave@ops' } },
+    );
+    assert.equal(exportRequest.status, 202);
+    const exportApproval = approvalOf(exportRequest.json);
+    assert.equal(exportApproval.kind, 'download-approval-export');
+    assert.equal(
+      exportApproval.subject,
+      'download-approval-export action=approved kind=overview-history-export',
+    );
+    const stillPending = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/decisions/export?action=approved&kind=overview-history-export',
+      {
+        headers: {
+          ...reader,
+          'x-novadb-principal': 'dave@ops',
+          [WORKBENCH_DOWNLOAD_APPROVAL_HEADER]: exportApproval.approvalId,
+        },
+      },
+    );
+    assert.equal(stillPending.status, 403);
+    const exportApproved = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${exportApproval.approvalId}/approve`,
+      { body: { decision: 'approve' }, headers: approver('bob@ops') },
+    );
+    assert.equal(exportApproved.status, 200);
+    const exported = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/decisions/export?action=approved&kind=overview-history-export',
+      {
+        headers: {
+          ...reader,
+          'x-novadb-principal': 'dave@ops',
+          [WORKBENCH_DOWNLOAD_APPROVAL_HEADER]: exportApproval.approvalId,
+        },
+      },
+    );
+    assert.equal(exported.status, 200);
+    assert.equal(exported.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.match(
+      exported.headers.get('content-disposition') ?? '',
+      /^attachment; filename="download-approval-decisions-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.json"$/,
+    );
+    const document = JSON.parse(exported.text) as {
+      schema: number;
+      exportedAt: string;
+      count: number;
+      entries: Array<{ action: string; actor: string; approvalId: string }>;
+    };
+    assert.equal(document.schema, 1);
+    assert.match(document.exportedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    assert.equal(document.count, 1);
+    assert.equal(document.entries[0]?.action, 'approved');
+    assert.equal(document.entries[0]?.actor, 'bob@ops');
+    assert.equal(document.entries[0]?.approvalId, approvalA.approvalId);
+    const secondRedeem = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/decisions/export?action=approved&kind=overview-history-export',
+      {
+        headers: {
+          ...reader,
+          'x-novadb-principal': 'dave@ops',
+          [WORKBENCH_DOWNLOAD_APPROVAL_HEADER]: exportApproval.approvalId,
+        },
+      },
+    );
+    assert.equal(secondRedeem.status, 409);
+    assert.equal(secondRedeem.json?.['code'], 'E_VIEW_CONFLICT');
+
+    await server.close();
+    server = createNovaServer(configFor(dir), { workbenchDownloadApproval: approvalOptions });
+    ({ host, port } = await server.listen());
+    base = `http://${host}:${port}`;
+
+    const afterRestart = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/decisions?kind=download-approval-export',
+      { headers: reader },
+    );
+    const restartPage = afterRestart.json?.['results'] as LedgerPage;
+    assert.equal(restartPage.total, 2);
+    assert.deepEqual(
+      restartPage.entries.map((item) => item.action).sort(),
+      ['approved', 'requested'],
+    );
+    const total = await http(base, 'GET', '/workbench/download-approvals/decisions', {
+      headers: reader,
+    });
+    assert.equal((total.json?.['results'] as LedgerPage).total, 6);
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

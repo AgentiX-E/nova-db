@@ -690,4 +690,294 @@ test('download approval decision routes are data plane writes', () => {
     'novadb.table:write',
   );
   assert.equal(gateway.dataPlaneOperation('GET', '/workbench/download-approvals'), 'novadb.view:read');
+  assert.equal(
+    gateway.dataPlaneOperation('GET', '/workbench/download-approvals/decisions'),
+    'novadb.view:read',
+  );
+  assert.equal(
+    gateway.dataPlaneOperation('GET', '/workbench/download-approvals/decisions/export'),
+    'novadb.view:read',
+  );
+});
+
+const LEDGER_RECORDS: readonly WorkbenchDownloadApproval[] = Object.freeze([
+  approvalRecord({
+    approvalId: 'dlv-0000000000000002',
+    kind: 'transcript-export',
+    fingerprint: workbenchDownloadApprovalFingerprint('transcript-export', 'viewId=v1'),
+    subject: 'transcript-export viewId=v1',
+    requestedAt: 2_000,
+    expiresAt: 62_000,
+    state: 'approved',
+    decidedBy: 'bob@ops',
+    decidedAt: 2_500,
+    reason: 'audited',
+    decisions: [{ actor: 'bob@ops', decision: 'approve', reason: 'audited', at: 2_500 }],
+  }),
+  approvalRecord({
+    approvalId: 'dlv-0000000000000001',
+    requestedAt: 1_000,
+    expiresAt: 61_000,
+  }),
+]);
+
+test('ledger route answers null without approval hooks, is role gated and pages derived events', async () => {
+  const unconfigured = await callRoute({}, 'GET', '/workbench/download-approvals/decisions');
+  assert.deepEqual(unconfigured, { status: 200, results: null, applied: 9 });
+
+  const { hooks: gated } = hooks({
+    readRoles: ['workbench-reader'],
+    list: () => LEDGER_RECORDS,
+  });
+  await expectRouteError(
+    callRoute({ downloadApproval: gated }, 'GET', '/workbench/download-approvals/decisions'),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /reading download approvals requires one of the roles: workbench-reader/,
+  );
+  const allowed = await callRoute(
+    { downloadApproval: gated },
+    'GET',
+    '/workbench/download-approvals/decisions',
+    undefined,
+    { headers: { 'x-novadb-roles': 'workbench-reader' } },
+  );
+  assert.equal(allowed.status, 200);
+
+  const { hooks: ledgerHooks } = hooks({ list: () => LEDGER_RECORDS });
+  const options = { downloadApproval: ledgerHooks };
+  const first = await callRoute(options, 'GET', '/workbench/download-approvals/decisions');
+  assert.equal(first.status, 200);
+  assert.equal(first.applied, 9);
+  const firstPage = first.results as {
+    entries: Array<{ sequence: number; action: string; actor: string; approvalId: string }>;
+    total: number;
+    nextBefore: number | null;
+  };
+  assert.equal(firstPage.total, 3);
+  assert.equal(firstPage.nextBefore, null);
+  assert.deepEqual(
+    firstPage.entries.map((item) => [item.sequence, item.action, item.actor, item.approvalId]),
+    [
+      [3, 'approved', 'bob@ops', 'dlv-0000000000000002'],
+      [2, 'requested', 'alice@ops', 'dlv-0000000000000002'],
+      [1, 'requested', 'alice@ops', 'dlv-0000000000000001'],
+    ],
+  );
+
+  const pageOne = await callRoute(
+    options,
+    'GET',
+    '/workbench/download-approvals/decisions?limit=1',
+  );
+  assert.deepEqual(
+    (pageOne.results as { entries: Array<{ sequence: number }>; nextBefore: number | null }).entries.map(
+      (item) => item.sequence,
+    ),
+    [3],
+  );
+  assert.equal(
+    (pageOne.results as { nextBefore: number | null }).nextBefore,
+    3,
+  );
+  const pageTwo = await callRoute(
+    options,
+    'GET',
+    '/workbench/download-approvals/decisions?limit=1&before=3',
+  );
+  assert.equal((pageTwo.results as { nextBefore: number | null }).nextBefore, 2);
+  const pageThree = await callRoute(
+    options,
+    'GET',
+    '/workbench/download-approvals/decisions?limit=1&before=2',
+  );
+  assert.equal((pageThree.results as { nextBefore: number | null }).nextBefore, null);
+
+  const approved = await callRoute(
+    options,
+    'GET',
+    '/workbench/download-approvals/decisions?action=approved',
+  );
+  assert.equal((approved.results as { total: number }).total, 1);
+  const byActor = await callRoute(
+    options,
+    'GET',
+    '/workbench/download-approvals/decisions?actor=alice%40ops',
+  );
+  assert.equal((byActor.results as { total: number }).total, 2);
+  const byKind = await callRoute(
+    options,
+    'GET',
+    '/workbench/download-approvals/decisions?kind=transcript-export',
+  );
+  assert.equal((byKind.results as { total: number }).total, 2);
+  const byApproval = await callRoute(
+    options,
+    'GET',
+    '/workbench/download-approvals/decisions?approvalId=dlv-0000000000000001',
+  );
+  assert.equal((byApproval.results as { total: number }).total, 1);
+
+  await expectRouteError(
+    callRoute(options, 'GET', '/workbench/download-approvals/decisions?page=1'),
+    'E_VALIDATION_FAILED',
+    400,
+    /query parameter page is not supported here/,
+  );
+  for (const [query, pattern] of [
+    ['action=consumed', /query\.action must be one of/],
+    ['actor=', /query\.actor must be 1\.\.128 printable characters/],
+    ['kind=download', /query\.kind must be one of/],
+    ['approvalId=dlv-x', /query\.approvalId must be a download approval identifier/],
+    ['limit=0', /query\.limit must be an integer between 1 and 200/],
+    ['before=0', /query\.before must be an integer between 1 and/],
+  ] as Array<[string, RegExp]>) {
+    await expectRouteError(
+      callRoute(options, 'GET', `/workbench/download-approvals/decisions?${query}`),
+      'E_VIEW_BAD_INPUT',
+      422,
+      pattern,
+    );
+  }
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: gated },
+      'GET',
+      '/workbench/download-approvals/decisions?action=consumed',
+    ),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /reading download approvals requires one of the roles: workbench-reader/,
+  );
+});
+
+test('ledger export opens a download approval and answers a filtered JSON attachment', async () => {
+  const unconfigured = await callRoute(
+    {},
+    'GET',
+    '/workbench/download-approvals/decisions/export?action=approved',
+  );
+  assert.deepEqual(unconfigured, { status: 200, results: null, applied: 9 });
+
+  const { hooks: gated } = hooks({
+    readRoles: ['workbench-reader'],
+    list: () => LEDGER_RECORDS,
+  });
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: gated },
+      'GET',
+      '/workbench/download-approvals/decisions/export',
+    ),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /reading download approvals requires one of the roles: workbench-reader/,
+  );
+
+  const { hooks: exportHooks, calls } = hooks({ list: () => LEDGER_RECORDS });
+  const options = { downloadApproval: exportHooks };
+  await expectRouteError(
+    callRoute(options, 'GET', '/workbench/download-approvals/decisions/export?limit=1'),
+    'E_VALIDATION_FAILED',
+    400,
+    /query parameter limit is not supported here/,
+  );
+  await expectRouteError(
+    callRoute(options, 'GET', '/workbench/download-approvals/decisions/export?action=nope'),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /query\.action must be one of requested, approved, rejected/,
+  );
+  assert.equal(calls.requests.length, 0);
+
+  // Without an approval redemption header the export opens one pending approval.
+  const pending = await callRoute(
+    options,
+    'GET',
+    '/workbench/download-approvals/decisions/export?action=approved',
+  );
+  assert.equal(pending.status, 202);
+  assert.equal(calls.requests.length, 1);
+  assert.equal(calls.requests[0]?.kind, 'download-approval-export');
+  assert.equal(calls.requests[0]?.subject, 'download-approval-export action=approved');
+  assert.equal(
+    calls.requests[0]?.fingerprint,
+    workbenchDownloadApprovalFingerprint('download-approval-export', 'action=approved'),
+  );
+  assert.equal(calls.requests[0]?.actor, 'alice@ops');
+  assert.equal(pending.raw, undefined);
+
+  const redeemed = await callRoute(
+    options,
+    'GET',
+    '/workbench/download-approvals/decisions/export?action=approved',
+    undefined,
+    { headers: { [WORKBENCH_DOWNLOAD_APPROVAL_HEADER]: APPROVAL_ID } },
+  );
+  assert.equal(redeemed.status, 200);
+  assert.equal(redeemed.results, null);
+  assert.equal(redeemed.applied, 9);
+  assert.equal(calls.authorizes.length, 1);
+  assert.equal(calls.authorizes[0]?.approvalId, APPROVAL_ID);
+  assert.equal(calls.authorizes[0]?.kind, 'download-approval-export');
+  assert.equal(
+    calls.authorizes[0]?.fingerprint,
+    workbenchDownloadApprovalFingerprint('download-approval-export', 'action=approved'),
+  );
+  assert.ok(redeemed.raw !== undefined);
+  assert.equal(redeemed.raw.status, 200);
+  assert.equal(redeemed.raw.contentType, 'application/json; charset=utf-8');
+  assert.equal(redeemed.raw.headers?.['x-workbench-transport'], 'http');
+  assert.match(
+    redeemed.raw.headers?.['content-disposition'] ?? '',
+    /^attachment; filename="download-approval-decisions-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.json"$/,
+  );
+  const exported = JSON.parse(redeemed.raw.body) as {
+    schema: number;
+    exportedAt: string;
+    count: number;
+    entries: Array<{ sequence: number; action: string }>;
+  };
+  assert.equal(exported.schema, 1);
+  assert.match(exported.exportedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  assert.equal(exported.count, 1);
+  assert.deepEqual(
+    exported.entries.map((item) => [item.sequence, item.action]),
+    [[3, 'approved']],
+  );
+
+  const unfiltered = await callRoute(
+    options,
+    'GET',
+    '/workbench/download-approvals/decisions/export',
+    undefined,
+    { headers: { [WORKBENCH_DOWNLOAD_APPROVAL_HEADER]: APPROVAL_ID } },
+  );
+  assert.equal(unfiltered.status, 200);
+  const everything = JSON.parse(unfiltered.raw?.body ?? '{}') as {
+    count: number;
+    entries: Array<{ sequence: number }>;
+  };
+  assert.equal(everything.count, 3);
+  assert.deepEqual(
+    everything.entries.map((item) => item.sequence),
+    [3, 2, 1],
+  );
+
+  // A bypass role downloads the ledger without opening an approval.
+  const { hooks: bypassHooks, calls: bypassCalls } = hooks({
+    list: () => LEDGER_RECORDS,
+    bypassRoles: ['workbench-operator'],
+  });
+  const bypassed = await callRoute(
+    { downloadApproval: bypassHooks },
+    'GET',
+    '/workbench/download-approvals/decisions/export',
+    undefined,
+    { headers: { 'x-novadb-roles': 'workbench-operator' } },
+  );
+  assert.equal(bypassed.status, 200);
+  assert.equal(bypassed.raw?.status, 200);
+  assert.equal(bypassCalls.requests.length, 0);
+  assert.equal(bypassCalls.authorizes.length, 0);
 });

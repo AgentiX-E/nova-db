@@ -182,6 +182,42 @@
               </table>
             </div>
           </div>
+          <div class="overview-download-approval-ledger" aria-labelledby="download-approval-ledger-heading">
+            <h4 id="download-approval-ledger-heading">Decision ledger</h4>
+            <p class="lede">Every download approval request and every recorded decision appears in this ledger, newest first. Walk older pages with the cursor below, and export the filtered ledger after the same approval gate that protects every other download.</p>
+            <div class="overview-controls">
+              <label for="download-approval-ledger-action">Action filter</label>
+              <select id="download-approval-ledger-action" name="downloadApprovalLedgerAction">
+                <option value="">All actions</option>
+                <option value="requested">Requested</option>
+                <option value="approved">Approved</option>
+                <option value="rejected">Rejected</option>
+              </select>
+              <button id="download-approval-ledger-refresh" type="button">Refresh decision ledger</button>
+              <button id="download-approval-ledger-export" type="button">Export decision ledger</button>
+              <button id="download-approval-ledger-more" type="button" disabled>Load older decisions</button>
+            </div>
+            <p id="download-approval-ledger-status" role="status" aria-live="polite" data-state="idle">Decision ledger not loaded.</p>
+            <div id="download-approval-ledger-error" role="alert" hidden></div>
+            <div class="table-scroll" tabindex="0">
+              <table>
+                <caption>Workbench download approval decision ledger</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Sequence</th>
+                    <th scope="col">At</th>
+                    <th scope="col">Action</th>
+                    <th scope="col">Actor</th>
+                    <th scope="col">Approval</th>
+                    <th scope="col">Kind</th>
+                    <th scope="col">Subject</th>
+                    <th scope="col">Reason</th>
+                  </tr>
+                </thead>
+                <tbody id="download-approval-ledger-rows"></tbody>
+              </table>
+            </div>
+          </div>
           <div class="overview-history-views" aria-labelledby="overview-history-views-heading">
             <h4 id="overview-history-views-heading">Saved views</h4>
             <p class="lede">Save the current time range, bucket size, statistic and point limit as a named view, then apply or delete it later. Shared views are readable by every caller; private views are visible only to the principal that saved them.</p>

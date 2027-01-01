@@ -15,6 +15,16 @@ import {
   type WorkbenchDownloadApprovalDecision,
   type WorkbenchDownloadApprovalKind,
 } from './download-approvals.ts';
+import {
+  WORKBENCH_DOWNLOAD_APPROVAL_LEDGER_EXPORT_CONTENT_TYPE,
+  buildWorkbenchDownloadApprovalLedger,
+  buildWorkbenchDownloadApprovalLedgerExport,
+  filterWorkbenchDownloadApprovalLedger,
+  parseWorkbenchDownloadApprovalLedgerFilters,
+  parseWorkbenchDownloadApprovalLedgerQuery,
+  selectWorkbenchDownloadApprovalLedger,
+  workbenchDownloadApprovalLedgerExportFilename,
+} from './download-approval-ledger.ts';
 import { formatSseFrame } from './agui.ts';
 import {
   WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS,
@@ -680,6 +690,20 @@ const DOWNLOAD_APPROVAL_LIST_QUERY_KEYS: ReadonlySet<string> = new Set([
   'limit',
   'offset',
 ]);
+const DOWNLOAD_APPROVAL_LEDGER_QUERY_KEYS: ReadonlySet<string> = new Set([
+  'action',
+  'actor',
+  'kind',
+  'approvalId',
+  'limit',
+  'before',
+]);
+const DOWNLOAD_APPROVAL_LEDGER_EXPORT_QUERY_KEYS: ReadonlySet<string> = new Set([
+  'action',
+  'actor',
+  'kind',
+  'approvalId',
+]);
 
 const OVERVIEW_ALERT_OUTBOX_FILTERS: ReadonlySet<string> = new Set([
   'all',
@@ -891,6 +915,63 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             offset: page.offset,
           },
           applied: lsn(),
+        };
+      });
+      host.add('GET', '/workbench/download-approvals/decisions', (_params, ctx) => {
+        checkQueryKeys(ctx.url, DOWNLOAD_APPROVAL_LEDGER_QUERY_KEYS);
+        if (downloadApproval === undefined) {
+          return { status: 200, results: null, applied: lsn() };
+        }
+        requireRoles(ctx.headers, downloadApproval.readRoles, 'reading download approvals');
+        const query = parseWorkbenchDownloadApprovalLedgerQuery({
+          action: ctx.url.searchParams.get('action'),
+          actor: ctx.url.searchParams.get('actor'),
+          kind: ctx.url.searchParams.get('kind'),
+          approvalId: ctx.url.searchParams.get('approvalId'),
+          limit: ctx.url.searchParams.get('limit'),
+          before: ctx.url.searchParams.get('before'),
+        });
+        return {
+          status: 200,
+          results: filterWorkbenchDownloadApprovalLedger(
+            buildWorkbenchDownloadApprovalLedger(downloadApproval.list()),
+            query,
+          ),
+          applied: lsn(),
+        };
+      });
+      host.add('GET', '/workbench/download-approvals/decisions/export', (_params, ctx) => {
+        checkQueryKeys(ctx.url, DOWNLOAD_APPROVAL_LEDGER_EXPORT_QUERY_KEYS);
+        if (downloadApproval === undefined) {
+          return { status: 200, results: null, applied: lsn() };
+        }
+        requireRoles(ctx.headers, downloadApproval.readRoles, 'reading download approvals');
+        const filters = parseWorkbenchDownloadApprovalLedgerFilters({
+          action: ctx.url.searchParams.get('action'),
+          actor: ctx.url.searchParams.get('actor'),
+          kind: ctx.url.searchParams.get('kind'),
+          approvalId: ctx.url.searchParams.get('approvalId'),
+        });
+        const pending = guardDownload('download-approval-export', ctx);
+        if (pending !== null) return pending;
+        const exportedAt = Date.now();
+        const entries = selectWorkbenchDownloadApprovalLedger(
+          buildWorkbenchDownloadApprovalLedger(downloadApproval.list()),
+          filters,
+        );
+        return {
+          status: 200,
+          results: null,
+          applied: lsn(),
+          raw: {
+            status: 200,
+            contentType: WORKBENCH_DOWNLOAD_APPROVAL_LEDGER_EXPORT_CONTENT_TYPE,
+            headers: {
+              'content-disposition': `attachment; filename="${workbenchDownloadApprovalLedgerExportFilename(exportedAt)}"`,
+              'x-workbench-transport': 'http',
+            },
+            body: buildWorkbenchDownloadApprovalLedgerExport(entries, exportedAt),
+          },
         };
       });
       const decideDownloadApproval = (

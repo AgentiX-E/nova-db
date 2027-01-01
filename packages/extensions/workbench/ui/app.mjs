@@ -38,6 +38,15 @@ const downloadApprovalPendingEl = document.querySelector('#download-approval-pen
 const downloadApprovalStatusEl = document.querySelector('#download-approval-status');
 const downloadApprovalErrorEl = document.querySelector('#download-approval-error');
 const downloadApprovalRowsEl = document.querySelector('#download-approval-rows');
+const downloadApprovalLedgerActionEl = document.querySelector('#download-approval-ledger-action');
+const downloadApprovalLedgerRefreshEl = document.querySelector(
+  '#download-approval-ledger-refresh',
+);
+const downloadApprovalLedgerExportEl = document.querySelector('#download-approval-ledger-export');
+const downloadApprovalLedgerMoreEl = document.querySelector('#download-approval-ledger-more');
+const downloadApprovalLedgerStatusEl = document.querySelector('#download-approval-ledger-status');
+const downloadApprovalLedgerErrorEl = document.querySelector('#download-approval-ledger-error');
+const downloadApprovalLedgerRowsEl = document.querySelector('#download-approval-ledger-rows');
 const overviewHistoryLimitEl = document.querySelector('#overview-history-limit');
 const overviewHistoryScopeEl = document.querySelector('#overview-history-scope');
 const overviewHistoryClusterPanelEl = document.querySelector('#overview-history-cluster-panel');
@@ -4496,6 +4505,8 @@ function historyRetentionRange(forDelete) {
 
 let pendingDownload = null;
 let downloadApprovalsCache = [];
+let downloadApprovalLedgerCache = [];
+let downloadApprovalLedgerNextBefore = null;
 
 function renderDownloadApprovalPending() {
   downloadApprovalRetryEl.disabled = pendingDownload === null;
@@ -4553,12 +4564,15 @@ async function downloadWithApproval(options) {
             pendingDownload = null;
             renderDownloadApprovalPending();
             await loadDownloadApprovals();
+            await loadDownloadApprovalLedgerPage(false);
+            if (typeof options.onRedeemed === 'function') await options.onRedeemed();
           }
           return outcome;
         },
       };
       renderDownloadApprovalPending();
       await loadDownloadApprovals();
+      await loadDownloadApprovalLedgerPage(false);
       return { pending: true, approval };
     }
     if (!response.ok) {
@@ -4682,6 +4696,163 @@ async function loadDownloadApprovals() {
   }
 }
 
+function downloadApprovalLedgerAction() {
+  const action =
+    downloadApprovalLedgerActionEl instanceof HTMLSelectElement
+      ? downloadApprovalLedgerActionEl.value
+      : '';
+  return action === '' ? null : action;
+}
+
+function renderDownloadApprovalLedgerRows() {
+  if (downloadApprovalLedgerCache.length === 0) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 8;
+    cell.textContent = 'No download approval decisions recorded.';
+    row.append(cell);
+    downloadApprovalLedgerRowsEl.replaceChildren(row);
+    return;
+  }
+  const rows = downloadApprovalLedgerCache.map((entry) => {
+    const row = document.createElement('tr');
+    row.dataset.downloadApprovalLedger = String(entry.sequence);
+    const cells = [
+      String(entry.sequence),
+      downloadApprovalTimestamp(entry.at),
+      String(entry.action),
+      String(entry.actor),
+      String(entry.approvalId),
+      String(entry.kind),
+      String(entry.subject),
+      entry.reason ? String(entry.reason) : '\u2014',
+    ];
+    for (const text of cells) {
+      const cell = document.createElement('td');
+      cell.textContent = text;
+      row.append(cell);
+    }
+    return row;
+  });
+  downloadApprovalLedgerRowsEl.replaceChildren(...rows);
+}
+
+function renderDownloadApprovalLedgerStatus() {
+  const suffix = downloadApprovalLedgerNextBefore === null ? '' : ', more available';
+  downloadApprovalLedgerMoreEl.disabled = downloadApprovalLedgerNextBefore === null;
+  downloadApprovalLedgerStatusEl.dataset.state = 'ready';
+  downloadApprovalLedgerStatusEl.textContent =
+    `Decision ledger loaded: ${downloadApprovalLedgerCache.length} event(s)${suffix}.`;
+}
+
+async function loadDownloadApprovalLedgerPage(append) {
+  downloadApprovalLedgerErrorEl.hidden = true;
+  downloadApprovalLedgerErrorEl.textContent = '';
+  downloadApprovalLedgerStatusEl.dataset.state = 'loading';
+  downloadApprovalLedgerStatusEl.textContent = 'Loading decision ledger...';
+  try {
+    const params = new URLSearchParams();
+    const action = downloadApprovalLedgerAction();
+    if (action !== null) params.set('action', action);
+    if (append && downloadApprovalLedgerNextBefore !== null) {
+      params.set('before', String(downloadApprovalLedgerNextBefore));
+    }
+    const query = params.toString();
+    const response = await fetch(
+      `/workbench/download-approvals/decisions${query === '' ? '' : `?${query}`}`,
+      { headers: { accept: 'application/json' } },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'decision ledger request failed');
+    const results =
+      body !== null && typeof body === 'object' && body.results !== undefined ? body.results : null;
+    if (results === null || typeof results !== 'object') {
+      downloadApprovalLedgerCache = [];
+      downloadApprovalLedgerNextBefore = null;
+      renderDownloadApprovalLedgerRows();
+      downloadApprovalLedgerMoreEl.disabled = true;
+      downloadApprovalLedgerStatusEl.dataset.state = 'idle';
+      downloadApprovalLedgerStatusEl.textContent =
+        'The decision ledger is not available on this node.';
+      return;
+    }
+    const entries = Array.isArray(results.entries) ? results.entries : [];
+    downloadApprovalLedgerCache = append
+      ? downloadApprovalLedgerCache.concat(entries)
+      : entries;
+    downloadApprovalLedgerNextBefore =
+      typeof results.nextBefore === 'number' ? results.nextBefore : null;
+    renderDownloadApprovalLedgerRows();
+    renderDownloadApprovalLedgerStatus();
+  } catch (error) {
+    if (!append) {
+      downloadApprovalLedgerCache = [];
+      downloadApprovalLedgerNextBefore = null;
+      renderDownloadApprovalLedgerRows();
+    }
+    downloadApprovalLedgerMoreEl.disabled = downloadApprovalLedgerNextBefore === null;
+    downloadApprovalLedgerStatusEl.dataset.state = 'error';
+    downloadApprovalLedgerStatusEl.textContent = 'The decision ledger could not be loaded.';
+    downloadApprovalLedgerErrorEl.hidden = false;
+    downloadApprovalLedgerErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function exportDownloadApprovalLedger() {
+  downloadApprovalLedgerErrorEl.hidden = true;
+  downloadApprovalLedgerErrorEl.textContent = '';
+  downloadApprovalLedgerStatusEl.dataset.state = 'loading';
+  downloadApprovalLedgerStatusEl.textContent = 'Exporting decision ledger...';
+  let exportedCount = 0;
+  try {
+    const action = downloadApprovalLedgerAction();
+    const query = action === null ? '' : `?action=${encodeURIComponent(action)}`;
+    const outcome = await downloadWithApproval({
+      url: `/workbench/download-approvals/decisions/export${query}`,
+      headers: { accept: 'application/json' },
+      label: 'download approval decision export',
+      onRedeemed: async () => {
+        downloadApprovalLedgerStatusEl.dataset.state = 'ready';
+        downloadApprovalLedgerStatusEl.textContent =
+          `Decision ledger exported: ${exportedCount} event(s) downloaded.`;
+      },
+      onDownload: async (response) => {
+        const text = await response.text();
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed !== null && typeof parsed === 'object' && Number.isFinite(parsed.count)) {
+            exportedCount = parsed.count;
+          }
+        } catch {
+          exportedCount = 0;
+        }
+        const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = downloadFilename(response, 'download-approval-decisions.json');
+        document.body.append(anchor);
+        anchor.click();
+        anchor.remove();
+        URL.revokeObjectURL(url);
+      },
+    });
+    if (outcome.pending) {
+      downloadApprovalLedgerStatusEl.dataset.state = 'idle';
+      downloadApprovalLedgerStatusEl.textContent =
+        `Decision ledger export awaits approval: ${outcome.approval.approvalId}.`;
+      return;
+    }
+    downloadApprovalLedgerStatusEl.dataset.state = 'ready';
+    downloadApprovalLedgerStatusEl.textContent =
+      `Decision ledger exported: ${exportedCount} event(s) downloaded.`;
+  } catch (error) {
+    downloadApprovalLedgerStatusEl.dataset.state = 'error';
+    downloadApprovalLedgerStatusEl.textContent = 'The decision ledger could not be exported.';
+    downloadApprovalLedgerErrorEl.hidden = false;
+    downloadApprovalLedgerErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
 async function decideDownloadApproval(approvalId, decision) {
   downloadApprovalErrorEl.hidden = true;
   downloadApprovalErrorEl.textContent = '';
@@ -4711,6 +4882,7 @@ async function decideDownloadApproval(approvalId, decision) {
       typeof decided === 'object' &&
       decided.state === 'pending';
     await loadDownloadApprovals();
+    await loadDownloadApprovalLedgerPage(false);
     downloadApprovalStatusEl.dataset.state = 'ready';
     downloadApprovalStatusEl.textContent = partial
       ? `Download approval ${approvalId} recorded: ${downloadApprovalProgress(decided)}.`
@@ -6378,6 +6550,7 @@ overviewHistoryAuditRefreshEl.addEventListener('click', () => {
 });
 downloadApprovalRefreshEl.addEventListener('click', () => {
   void loadDownloadApprovals();
+  void loadDownloadApprovalLedgerPage(false);
 });
 downloadApprovalFilterEl.addEventListener('change', () => {
   void loadDownloadApprovals();
@@ -6392,6 +6565,18 @@ downloadApprovalClearEl.addEventListener('click', () => {
   downloadApprovalStatusEl.textContent = 'Pending download cleared.';
 });
 downloadApprovalRowsEl.addEventListener('click', handleDownloadApprovalAction);
+downloadApprovalLedgerRefreshEl.addEventListener('click', () => {
+  void loadDownloadApprovalLedgerPage(false);
+});
+downloadApprovalLedgerActionEl.addEventListener('change', () => {
+  void loadDownloadApprovalLedgerPage(false);
+});
+downloadApprovalLedgerMoreEl.addEventListener('click', () => {
+  void loadDownloadApprovalLedgerPage(true);
+});
+downloadApprovalLedgerExportEl.addEventListener('click', () => {
+  void exportDownloadApprovalLedger();
+});
 overviewHistoryOlderEl.addEventListener('click', () => {
   void loadOlderHistory();
 });
@@ -7629,6 +7814,7 @@ renderStorageActivity();
 void loadOverview();
 void loadSavedViews();
 void loadDownloadApprovals();
+void loadDownloadApprovalLedgerPage(false);
 void loadViewAudit();
 void loadHistoryAudit();
 void loadOverviewAlerts();

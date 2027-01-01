@@ -80,7 +80,12 @@ function legacyRecord(fields: Record<string, unknown>): Record<string, unknown> 
 }
 
 test('kind, state and identifier guards accept the closed sets and reject everything else', () => {
-  for (const kind of ['overview-history-export', 'alarm-activity-export', 'transcript-export']) {
+  for (const kind of [
+    'overview-history-export',
+    'alarm-activity-export',
+    'transcript-export',
+    'download-approval-export',
+  ]) {
     assert.equal(isWorkbenchDownloadApprovalKind(kind), true);
   }
   for (const value of ['download', '', null, 7, {}, ['transcript-export']]) {
