@@ -5,6 +5,7 @@ import {
   WORKBENCH_OVERVIEW_HISTORY_EXPORT_SCHEMA,
   formatWorkbenchOverviewHistoryExport,
   parseWorkbenchOverviewHistoryDeleteRange,
+  parseWorkbenchOverviewHistoryDryRun,
   parseWorkbenchOverviewHistoryExportRange,
   removeWorkbenchOverviewHistorySamples,
   selectWorkbenchOverviewHistorySamples,
@@ -245,5 +246,23 @@ test('export filename embeds a portable compact timestamp and validates input', 
   assert.equal(workbenchOverviewHistoryExportFilename(0), 'overview-history-1970-01-01T00-00-00-000Z.json');
   for (const bad of [-1, 1.5, Number.NaN, 8_640_000_000_000_001]) {
     assert.throws(() => workbenchOverviewHistoryExportFilename(bad), rangeError);
+  }
+});
+
+test('delete dry run flag accepts only the exact true and false strings', () => {
+  assert.equal(parseWorkbenchOverviewHistoryDryRun(new URL('http://localhost/x')), false);
+  assert.equal(
+    parseWorkbenchOverviewHistoryDryRun(new URL('http://localhost/x?dryRun=true')),
+    true,
+  );
+  assert.equal(
+    parseWorkbenchOverviewHistoryDryRun(new URL('http://localhost/x?dryRun=false')),
+    false,
+  );
+  for (const value of ['yes', '1', 'TRUE', '']) {
+    assert.throws(
+      () => parseWorkbenchOverviewHistoryDryRun(new URL(`http://localhost/x?dryRun=${value}`)),
+      badInput,
+    );
   }
 });

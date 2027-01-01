@@ -38,10 +38,18 @@ import {
 import {
   WORKBENCH_OVERVIEW_HISTORY_EXPORT_CONTENT_TYPE,
   parseWorkbenchOverviewHistoryDeleteRange,
+  parseWorkbenchOverviewHistoryDryRun,
   parseWorkbenchOverviewHistoryExportRange,
   workbenchOverviewHistoryExportFilename,
   type WorkbenchOverviewHistoryRange,
 } from './overview-history-retention.ts';
+import {
+  parseWorkbenchOverviewHistoryAuditQuery,
+  type WorkbenchOverviewHistoryAuditEvent,
+  type WorkbenchOverviewHistoryAuditPage,
+  type WorkbenchOverviewHistoryAuditQuery,
+  type WorkbenchOverviewHistoryAuditRecordInput,
+} from './overview-history-audit.ts';
 import {
   evaluateWorkbenchOverviewAlerts,
   parseWorkbenchOverviewAlertRules,
@@ -310,6 +318,28 @@ export interface WorkbenchGatewayOptions {
    * in `x-novadb-roles`.
    */
   readonly overviewHistoryRetainRoles?: readonly string[];
+  /**
+   * Optional host preview hook counting retained samples inside an inclusive
+   * range without mutating the ring. Without it a dry run of
+   * `DELETE /workbench/overview/history` answers 422 `E_VIEW_BAD_INPUT`.
+   */
+  readonly overviewHistoryPreview?: (range: WorkbenchOverviewHistoryRange) => number;
+  /**
+   * Optional host recorder appending one history retention audit event and
+   * answering the stored event. Without it deletions and dry runs are not
+   * audited and the audit listing answers `null`.
+   */
+  readonly recordOverviewHistoryAudit?: (
+    input: WorkbenchOverviewHistoryAuditRecordInput,
+    now: number,
+  ) => WorkbenchOverviewHistoryAuditEvent;
+  /**
+   * Optional host reader for the history retention audit trail. Without it
+   * `GET /workbench/overview/history/audit` answers `null`.
+   */
+  readonly overviewHistoryAudit?: (
+    query: WorkbenchOverviewHistoryAuditQuery,
+  ) => WorkbenchOverviewHistoryAuditPage | null;
   /**
    * Optional host reader for saved overview history views. Without it
    * `GET /workbench/overview/history/views` answers `null`.
@@ -1101,24 +1131,54 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           },
         };
       });
+      const readHistoryAudit = options.overviewHistoryAudit;
+      host.add('GET', '/workbench/overview/history/audit', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['limit', 'before']));
+        const query = parseWorkbenchOverviewHistoryAuditQuery({
+          limit: ctx.url.searchParams.get('limit'),
+          before: ctx.url.searchParams.get('before'),
+        });
+        return {
+          status: 200,
+          results: readHistoryAudit === undefined ? null : readHistoryAudit(query),
+          applied: lsn(),
+        };
+      });
       const retainOverviewHistory = options.overviewHistoryRetain;
+      const previewOverviewHistory = options.overviewHistoryPreview;
+      const recordHistoryAudit = options.recordOverviewHistoryAudit;
       host.add('DELETE', '/workbench/overview/history', (_params, ctx) => {
-        checkQueryKeys(ctx.url, new Set(['since', 'until']));
+        checkQueryKeys(ctx.url, new Set(['since', 'until', 'dryRun']));
         requireRoles(
           ctx.headers,
           options.overviewHistoryRetainRoles ?? [],
           'deleting overview history samples',
         );
         const range = parseWorkbenchOverviewHistoryDeleteRange(ctx.url);
-        if (retainOverviewHistory === undefined) {
+        const dryRun = parseWorkbenchOverviewHistoryDryRun(ctx.url);
+        const retentionHook = dryRun ? previewOverviewHistory : retainOverviewHistory;
+        if (retentionHook === undefined) {
           throw new NovaError(
             'E_VIEW_BAD_INPUT',
             'overview history is not removable on this node',
           );
         }
+        const removed = retentionHook(range);
+        const audit =
+          recordHistoryAudit === undefined
+            ? undefined
+            : recordHistoryAudit(
+                {
+                  action: dryRun ? 'history.previewed' : 'history.deleted',
+                  actor: ctx.principal ?? '',
+                  range,
+                  removed,
+                },
+                Date.now(),
+              );
         return {
           status: 200,
-          results: { removed: retainOverviewHistory(range), range },
+          results: { removed, range, dryRun, ...(audit === undefined ? {} : { audit }) },
           applied: lsn(),
         };
       });

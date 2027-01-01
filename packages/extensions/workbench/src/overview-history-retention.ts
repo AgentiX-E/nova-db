@@ -98,6 +98,20 @@ export function parseWorkbenchOverviewHistoryDeleteRange(url: URL): WorkbenchOve
 }
 
 /**
+ * Parse the optional `dryRun` flag of a `DELETE /workbench/overview/history`
+ * query. Absent resolves to `false`; only the exact strings `true` and `false`
+ * are accepted and anything else is rejected with 422 `E_VIEW_BAD_INPUT` so a
+ * typo can never silently turn a preview into a destructive deletion.
+ */
+export function parseWorkbenchOverviewHistoryDryRun(url: URL): boolean {
+  const raw = url.searchParams.get('dryRun');
+  if (raw === null) return false;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  throw new NovaError('E_VIEW_BAD_INPUT', "dryRun must be 'true' or 'false'");
+}
+
+/**
  * Parse a `GET /workbench/overview/history/export` query. Both bounds are
  * optional, so an export without bounds covers every retained sample; invalid
  * or inverted bounds are rejected.

@@ -764,15 +764,73 @@ test('workbench overview history export and range deletion flow through real HTT
     assert.equal(unknownKey.status, 400);
     assert.equal(((await unknownKey.json()) as { code?: string }).code, 'E_VALIDATION_FAILED');
 
+    const previewed = await fetch(
+      `${base}/workbench/overview/history?since=${times[0]}&until=${times[0]}&dryRun=true`,
+      { method: 'DELETE', headers: adminHeaders },
+    );
+    assert.equal(previewed.status, 200);
+    const previewBody = (await previewed.json()) as {
+      results: {
+        removed: number;
+        range: { since: number | null; until: number | null };
+        dryRun: boolean;
+        audit: {
+          sequence: number;
+          action: string;
+          actor: string;
+          since: number | null;
+          until: number | null;
+          removed: number;
+        };
+      };
+    };
+    assert.deepEqual(previewBody.results.range, { since: times[0], until: times[0] });
+    assert.equal(previewBody.results.removed, 1);
+    assert.equal(previewBody.results.dryRun, true);
+    assert.equal(previewBody.results.audit.sequence, 1);
+    assert.equal(previewBody.results.audit.action, 'history.previewed');
+    assert.equal(previewBody.results.audit.actor, 'root@platform');
+    assert.equal(previewBody.results.audit.since, times[0]);
+    assert.equal(previewBody.results.audit.removed, 1);
+
+    const untouched = (await (await fetch(`${base}/workbench/overview/history`)).json()) as {
+      results: { total: number };
+    };
+    assert.equal(untouched.results.total, 3);
+
     const deleted = await fetch(
       `${base}/workbench/overview/history?since=${times[0]}&until=${times[0]}`,
       { method: 'DELETE', headers: adminHeaders },
     );
     assert.equal(deleted.status, 200);
-    assert.deepEqual(((await deleted.json()) as { results: unknown }).results, {
-      removed: 1,
-      range: { since: times[0], until: times[0] },
-    });
+    const deletedBody = (await deleted.json()) as {
+      results: {
+        removed: number;
+        range: { since: number | null; until: number | null };
+        dryRun: boolean;
+        audit: { sequence: number; action: string; removed: number };
+      };
+    };
+    assert.equal(deletedBody.results.removed, 1);
+    assert.deepEqual(deletedBody.results.range, { since: times[0], until: times[0] });
+    assert.equal(deletedBody.results.dryRun, false);
+    assert.equal(deletedBody.results.audit.sequence, 2);
+    assert.equal(deletedBody.results.audit.action, 'history.deleted');
+    assert.equal(deletedBody.results.audit.removed, 1);
+
+    const auditPage = (await (await fetch(`${base}/workbench/overview/history/audit`)).json()) as {
+      results: {
+        events: { sequence: number; action: string }[];
+        total: number;
+        nextBefore: number | null;
+      };
+    };
+    assert.equal(auditPage.results.total, 2);
+    assert.deepEqual(
+      auditPage.results.events.map((entry) => entry.action),
+      ['history.deleted', 'history.previewed'],
+    );
+    assert.equal(auditPage.results.nextBefore, null);
 
     const remaining = (await (await fetch(`${base}/workbench/overview/history`)).json()) as {
       results: { total: number; points: { at: number }[] };
@@ -802,8 +860,41 @@ test('workbench overview history export and range deletion flow through real HTT
     assert.equal(body.removed, 1);
     assert.equal(body.count, 2);
     assert.equal(body.total, 3);
+    const restartedAudit = (await (
+      await fetch(
+        `http://${restartedListen.host}:${restartedListen.port}/workbench/overview/history/audit`,
+      )
+    ).json()) as { results: { total: number; events: { action: string }[] } };
+    assert.equal(restartedAudit.results.total, 2);
+    assert.deepEqual(
+      restartedAudit.results.events.map((entry) => entry.action),
+      ['history.deleted', 'history.previewed'],
+    );
   } finally {
     await restarted.close();
     rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+test('history store previews a window without mutating samples or counters', () => {
+  let clock = 1_000;
+  const store = new WorkbenchOverviewHistoryStore({ maxSamples: 10, now: () => clock });
+  for (let index = 0; index < 3; index += 1) {
+    store.record(overview(index + 1));
+    clock += 10;
+  }
+  const before = store.query().points.map((point) => point.at);
+  assert.deepEqual(before, [1_000, 1_010, 1_020]);
+  const preview = store.previewRange({ since: 1_000, until: 1_010 });
+  assert.equal(preview, 2);
+  assert.equal(store.size, 3);
+  assert.equal(store.removed, 0);
+  assert.deepEqual(store.query().points.map((point) => point.at), before);
+  assert.equal(store.removeRange({ since: 1_000, until: 1_010 }), preview);
+  assert.equal(store.size, 1);
+  assert.equal(store.removed, 2);
+  assert.equal(store.previewRange({ since: 0, until: 0 }), 0);
+  assert.equal(store.previewRange({ since: 500, until: null }), 1);
+  assert.equal(store.previewRange({ since: 2_000, until: null }), 0);
+  assert.equal(store.previewRange({ since: null, until: 5_000 }), 1);
 });

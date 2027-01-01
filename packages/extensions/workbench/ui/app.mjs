@@ -53,6 +53,11 @@ const overviewHistoryViewAuditRefreshEl = document.querySelector('#overview-hist
 const overviewHistoryViewAuditStatusEl = document.querySelector('#overview-history-view-audit-status');
 const overviewHistoryViewAuditErrorEl = document.querySelector('#overview-history-view-audit-error');
 const overviewHistoryViewAuditRowsEl = document.querySelector('#overview-history-view-audit-rows');
+const overviewHistoryPreviewEl = document.querySelector('#overview-history-preview');
+const overviewHistoryAuditRefreshEl = document.querySelector('#overview-history-audit-refresh');
+const overviewHistoryAuditStatusEl = document.querySelector('#overview-history-audit-status');
+const overviewHistoryAuditErrorEl = document.querySelector('#overview-history-audit-error');
+const overviewHistoryAuditRowsEl = document.querySelector('#overview-history-audit-rows');
 const overviewClusterFilterEl = document.querySelector('#overview-cluster-filter');
 const overviewClusterSortEl = document.querySelector('#overview-cluster-sort');
 const overviewClusterDirectionEl = document.querySelector('#overview-cluster-direction');
@@ -4807,12 +4812,115 @@ async function deleteOverviewHistory() {
         : 0;
     overviewHistoryRetentionStatusEl.dataset.state = 'ready';
     overviewHistoryRetentionStatusEl.textContent = `Overview history deletion: ${removed} sample(s) removed.`;
+    await loadHistoryAudit();
     await loadOverviewHistory();
   } catch (error) {
     overviewHistoryRetentionStatusEl.dataset.state = 'error';
     overviewHistoryRetentionStatusEl.textContent = 'Overview history could not be deleted.';
     overviewHistoryErrorEl.hidden = false;
     overviewHistoryErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function previewOverviewHistory() {
+  const range = historyRetentionRange(true);
+  overviewHistoryErrorEl.hidden = true;
+  overviewHistoryErrorEl.textContent = '';
+  overviewHistoryRetentionStatusEl.dataset.state = 'loading';
+  overviewHistoryRetentionStatusEl.textContent = 'Previewing overview history deletion...';
+  try {
+    const params = new URLSearchParams({ dryRun: 'true' });
+    if (range.since !== null) params.set('since', String(range.since));
+    if (range.until !== null) params.set('until', String(range.until));
+    const response = await fetch(`/workbench/overview/history?${params.toString()}`, {
+      method: 'DELETE',
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview history preview failed');
+    const removed =
+      body.results !== null &&
+      typeof body.results === 'object' &&
+      Number.isFinite(body.results.removed)
+        ? body.results.removed
+        : 0;
+    overviewHistoryRetentionStatusEl.dataset.state = 'ready';
+    overviewHistoryRetentionStatusEl.textContent = `Overview history preview: ${removed} sample(s) would be removed.`;
+    await loadHistoryAudit();
+  } catch (error) {
+    overviewHistoryRetentionStatusEl.dataset.state = 'error';
+    overviewHistoryRetentionStatusEl.textContent = 'Overview history could not be previewed.';
+    overviewHistoryErrorEl.hidden = false;
+    overviewHistoryErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+function renderHistoryAudit(payload) {
+  overviewHistoryAuditErrorEl.hidden = true;
+  overviewHistoryAuditErrorEl.textContent = '';
+  if (payload === null || typeof payload !== 'object') {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 7;
+    cell.textContent = 'Deletion audit is not available on this node.';
+    row.append(cell);
+    overviewHistoryAuditRowsEl.replaceChildren(row);
+    overviewHistoryAuditStatusEl.dataset.state = 'idle';
+    overviewHistoryAuditStatusEl.textContent = 'Deletion audit is not available on this node.';
+    return;
+  }
+  const events = Array.isArray(payload.events) ? payload.events : [];
+  if (events.length === 0) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 7;
+    cell.textContent = 'No history retention actions recorded yet.';
+    row.append(cell);
+    overviewHistoryAuditRowsEl.replaceChildren(row);
+  } else {
+    const rows = events.map((event) => {
+      const row = document.createElement('tr');
+      row.dataset.historyAuditSequence = String(event.sequence);
+      const cells = [
+        String(event.sequence),
+        String(event.at),
+        String(event.action),
+        event.actor ? String(event.actor) : '\u2014',
+        event.since === null || event.since === undefined ? 'open' : String(event.since),
+        event.until === null || event.until === undefined ? 'open' : String(event.until),
+        String(event.removed),
+      ];
+      for (const text of cells) {
+        const cell = document.createElement('td');
+        cell.textContent = text;
+        row.append(cell);
+      }
+      return row;
+    });
+    overviewHistoryAuditRowsEl.replaceChildren(...rows);
+  }
+  overviewHistoryAuditStatusEl.dataset.state = 'ready';
+  overviewHistoryAuditStatusEl.textContent = `Deletion audit loaded: ${events.length} of ${String(payload.total)} event(s).`;
+}
+
+async function loadHistoryAudit() {
+  overviewHistoryAuditErrorEl.hidden = true;
+  overviewHistoryAuditErrorEl.textContent = '';
+  overviewHistoryAuditStatusEl.dataset.state = 'loading';
+  overviewHistoryAuditStatusEl.textContent = 'Loading deletion audit...';
+  try {
+    const response = await fetch('/workbench/overview/history/audit', {
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'deletion audit request failed');
+    renderHistoryAudit(body.results ?? null);
+  } catch (error) {
+    overviewHistoryAuditRowsEl.replaceChildren();
+    overviewHistoryAuditStatusEl.dataset.state = 'error';
+    overviewHistoryAuditStatusEl.textContent = 'Deletion audit could not be loaded.';
+    overviewHistoryAuditErrorEl.hidden = false;
+    overviewHistoryAuditErrorEl.textContent = error instanceof Error ? error.message : String(error);
   }
 }
 
@@ -6230,6 +6338,12 @@ overviewHistoryExportEl.addEventListener('click', () => {
 overviewHistoryDeleteEl.addEventListener('click', () => {
   void deleteOverviewHistory();
 });
+overviewHistoryPreviewEl.addEventListener('click', () => {
+  void previewOverviewHistory();
+});
+overviewHistoryAuditRefreshEl.addEventListener('click', () => {
+  void loadHistoryAudit();
+});
 downloadApprovalRefreshEl.addEventListener('click', () => {
   void loadDownloadApprovals();
 });
@@ -7481,6 +7595,7 @@ void loadOverview();
 void loadSavedViews();
 void loadDownloadApprovals();
 void loadViewAudit();
+void loadHistoryAudit();
 void loadOverviewAlerts();
 void loadReceivers();
 void loadSilences();

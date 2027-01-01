@@ -27,6 +27,7 @@ export * from './overview-alert-audit-sink.ts';
 export * from './overview-alert-receipts.ts';
 export * from './overview-history-views.ts';
 export * from './overview-history-view-audit.ts';
+export * from './overview-history-audit.ts';
 export * from './overview-alert-chat.ts';
 export * from './overview-alert-email.ts';
 export * from './overview-alert-scheduler.ts';

@@ -297,6 +297,10 @@ import {
   WorkbenchOverviewHistoryViewAuditStore,
 } from './workbench-overview-history-view-audit.ts';
 import {
+  WORKBENCH_OVERVIEW_HISTORY_AUDIT_FILE,
+  WorkbenchOverviewHistoryAuditStore,
+} from './workbench-overview-history-audit.ts';
+import {
   WORKBENCH_DOWNLOAD_APPROVAL_FILE,
   WorkbenchDownloadApprovalStore,
   parseWorkbenchDownloadApprovalOptions,
@@ -3693,6 +3697,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const overviewHistoryViewAudit = new WorkbenchOverviewHistoryViewAuditStore({
     filePath: join(config.dataDir, WORKBENCH_OVERVIEW_HISTORY_VIEW_AUDIT_FILE),
   });
+  const overviewHistoryAudit = new WorkbenchOverviewHistoryAuditStore({
+    filePath: join(config.dataDir, WORKBENCH_OVERVIEW_HISTORY_AUDIT_FILE),
+  });
   const workbenchDownloadApprovals =
     workbenchDownloadApproval === null
       ? null
@@ -4069,6 +4076,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           overviewHistoryExport: (range, exportedAt) =>
             overviewHistory.exportRange(range, exportedAt),
           overviewHistoryRetain: (range) => overviewHistory.removeRange(range),
+          overviewHistoryPreview: (range) => overviewHistory.previewRange(range),
+          recordOverviewHistoryAudit: (input, now) => overviewHistoryAudit.record(input, now),
+          overviewHistoryAudit: (query) => overviewHistoryAudit.page(query),
           ...(overviewHistoryRetainRoles === null ? {} : { overviewHistoryRetainRoles }),
           overviewHistoryViews: () => overviewHistoryViews.list(),
           ...(overviewHistoryViewRoles === null ? {} : { overviewHistoryViewRoles }),

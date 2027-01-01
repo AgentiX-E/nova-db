@@ -231,6 +231,14 @@ export class WorkbenchOverviewHistoryStore {
   }
 
   /**
+   * Count the retained samples inside an inclusive range without mutating the
+   * ring, the counters or the persisted document.
+   */
+  previewRange(range: WorkbenchOverviewHistoryRange): number {
+    return selectWorkbenchOverviewHistorySamples(this.#samples, range).length;
+  }
+
+  /**
    * Render the retained samples inside an inclusive range as a deterministic
    * schema 1 JSON export document stamped with `exportedAt`.
    */

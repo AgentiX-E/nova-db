@@ -184,7 +184,7 @@ test('history delete route requires a host hook, a bounded window and allowed ro
   );
   assert.deepEqual(removed, {
     status: 200,
-    results: { removed: 3, range: { since: 0, until: null } },
+    results: { removed: 3, range: { since: 0, until: null }, dryRun: false },
     applied: 7,
   });
   assert.deepEqual(calls, [{ since: 0, until: null }] as WorkbenchOverviewHistoryRange[]);
@@ -207,11 +207,179 @@ test('history delete route requires a host hook, a bounded window and allowed ro
     undefined,
     { headers: { 'x-novadb-roles': 'history-admin' } },
   );
-  assert.deepEqual(allowed.results, { removed: 1, range: { since: null, until: 50 } });
+  assert.deepEqual(allowed.results, {
+    removed: 1,
+    range: { since: null, until: 50 },
+    dryRun: false,
+  });
   assert.deepEqual(calls, [{ since: 0, until: null }, { since: null, until: 50 }]);
 
   await assert.rejects(
     () => callRoute(gated, 'DELETE', '/workbench/overview/history?until=50&extra=1'),
+    (error: unknown) => hasCode(error, 'E_VALIDATION_FAILED', 400),
+  );
+});
+
+test('history deletion dry runs answer the preview count without removing samples', async () => {
+  const previews: WorkbenchOverviewHistoryRange[] = [];
+  const removals: WorkbenchOverviewHistoryRange[] = [];
+  const audits: Record<string, unknown>[] = [];
+  const options = {
+    overviewHistoryRetain: (range: WorkbenchOverviewHistoryRange) => {
+      removals.push(range);
+      return 2;
+    },
+    overviewHistoryPreview: (range: WorkbenchOverviewHistoryRange) => {
+      previews.push(range);
+      return 5;
+    },
+    recordOverviewHistoryAudit: (input: Record<string, unknown>) => {
+      audits.push(input);
+      return { sequence: 1, at: '2027-01-01T00:00:00.000Z', ...input };
+    },
+  };
+
+  const preview = await callRoute(
+    options,
+    'DELETE',
+    '/workbench/overview/history?since=10&until=20&dryRun=true',
+    undefined,
+    { principal: 'operator@example.com' },
+  );
+  assert.equal(preview.status, 200);
+  assert.deepEqual(previews, [{ since: 10, until: 20 }]);
+  assert.deepEqual(removals, []);
+  assert.deepEqual(audits.length, 1);
+  assert.deepEqual(audits[0], {
+    action: 'history.previewed',
+    actor: 'operator@example.com',
+    range: { since: 10, until: 20 },
+    removed: 5,
+  });
+  assert.deepEqual((preview.results as Record<string, unknown>)['audit'], {
+    sequence: 1,
+    at: '2027-01-01T00:00:00.000Z',
+    action: 'history.previewed',
+    actor: 'operator@example.com',
+    range: { since: 10, until: 20 },
+    removed: 5,
+  });
+  assert.equal((preview.results as Record<string, unknown>)['dryRun'], true);
+
+  const deleted = await callRoute(
+    options,
+    'DELETE',
+    '/workbench/overview/history?until=20&dryRun=false',
+    undefined,
+    { principal: 'operator@example.com' },
+  );
+  assert.deepEqual(removals, [{ since: null, until: 20 }]);
+  assert.deepEqual(previews, [{ since: 10, until: 20 }]);
+  assert.equal(audits.length, 2);
+  assert.equal(audits[1]?.['action'], 'history.deleted');
+  assert.equal(audits[1]?.['removed'], 2);
+  assert.equal((deleted.results as Record<string, unknown>)['removed'], 2);
+  assert.equal((deleted.results as Record<string, unknown>)['dryRun'], false);
+
+  const anonymous = await callRoute(options, 'DELETE', '/workbench/overview/history?since=1&dryRun=true');
+  assert.equal(audits[2]?.['actor'], '');
+  assert.equal((anonymous.results as Record<string, unknown>)['removed'], 5);
+
+  await assert.rejects(
+    () => callRoute(options, 'DELETE', '/workbench/overview/history?since=1&dryRun=yes'),
+    (error: unknown) => hasCode(error, 'E_VIEW_BAD_INPUT', 422),
+  );
+
+  await assert.rejects(
+    () =>
+      callRoute(
+        { overviewHistoryRetain: () => 0 },
+        'DELETE',
+        '/workbench/overview/history?since=1&dryRun=true',
+      ),
+    (error: unknown) => hasCode(error, 'E_VIEW_BAD_INPUT', 422),
+  );
+  await assert.rejects(
+    () =>
+      callRoute(
+        { overviewHistoryPreview: () => 0 },
+        'DELETE',
+        '/workbench/overview/history?since=1',
+      ),
+    (error: unknown) => hasCode(error, 'E_VIEW_BAD_INPUT', 422),
+  );
+});
+
+test('history deletion route stays silent without an audit recorder and keeps the role gate for dry runs', async () => {
+  const reply = await callRoute(
+    { overviewHistoryPreview: () => 4, overviewHistoryRetain: () => 4 },
+    'DELETE',
+    '/workbench/overview/history?until=9&dryRun=true',
+  );
+  assert.deepEqual(reply.results, {
+    removed: 4,
+    range: { since: null, until: 9 },
+    dryRun: true,
+  });
+  const gated = {
+    overviewHistoryPreview: () => 4,
+    overviewHistoryRetainRoles: ['history-admin'],
+  };
+  await assert.rejects(
+    () => callRoute(gated, 'DELETE', '/workbench/overview/history?until=9&dryRun=true'),
+    (error: unknown) => hasCode(error, 'E_VIEW_FORBIDDEN', 403),
+  );
+  const allowed = await callRoute(
+    gated,
+    'DELETE',
+    '/workbench/overview/history?until=9&dryRun=true',
+    undefined,
+    { headers: { 'x-novadb-roles': 'history-admin' } },
+  );
+  assert.equal((allowed.results as Record<string, unknown>)['removed'], 4);
+});
+
+test('history audit route answers null without a hook and forwards validated paging queries', async () => {
+  const absent = await callRoute({}, 'GET', '/workbench/overview/history/audit');
+  assert.deepEqual(absent, { status: 200, results: null, applied: 7 });
+
+  const queries: Record<string, unknown>[] = [];
+  const reply = await callRoute(
+    {
+      overviewHistoryAudit: (query: { limit: number; before: number | null }) => {
+        queries.push({ ...query });
+        return { events: [], total: 0, nextBefore: null };
+      },
+    },
+    'GET',
+    '/workbench/overview/history/audit?limit=10&before=30',
+  );
+  assert.deepEqual(reply, {
+    status: 200,
+    results: { events: [], total: 0, nextBefore: null },
+    applied: 7,
+  });
+  assert.deepEqual([...queries], [{ limit: 10, before: 30 }]);
+
+  const defaults = await callRoute(
+    {
+      overviewHistoryAudit: (query: { limit: number; before: number | null }) => {
+        queries.push({ ...query });
+        return null;
+      },
+    },
+    'GET',
+    '/workbench/overview/history/audit',
+  );
+  assert.deepEqual(defaults, { status: 200, results: null, applied: 7 });
+  assert.deepEqual([...queries][1], { limit: 50, before: null });
+
+  await assert.rejects(
+    () => callRoute({}, 'GET', '/workbench/overview/history/audit?limit=0'),
+    (error: unknown) => hasCode(error, 'E_VIEW_BAD_INPUT', 422),
+  );
+  await assert.rejects(
+    () => callRoute({}, 'GET', '/workbench/overview/history/audit?extra=1'),
     (error: unknown) => hasCode(error, 'E_VALIDATION_FAILED', 400),
   );
 });

@@ -33,7 +33,7 @@
         <ul id="overview-cards" class="overview-grid" aria-label="System metrics summary"></ul>
         <div class="overview-history" aria-labelledby="overview-history-heading">
           <h3 id="overview-history-heading">Overview history</h3>
-          <p class="lede">Timestamped samples of this node, recorded when the overview is read or by the background sampler. Deltas show how fast requests, queries and rows grow between samples; aggregation folds nearby samples into fixed buckets. Switch Scope to Cluster to merge retained samples from configured replication peers. Export downloads the local samples inside the selected window as schema 1 JSON; Delete history range removes local samples inside that window after confirmation.</p>
+          <p class="lede">Timestamped samples of this node, recorded when the overview is read or by the background sampler. Deltas show how fast requests, queries and rows grow between samples; aggregation folds nearby samples into fixed buckets. Switch Scope to Cluster to merge retained samples from configured replication peers. Export downloads the local samples inside the selected window as schema 1 JSON; Preview range deletion counts the samples a window would remove without changing the ring, and Delete history range removes them after confirmation. Both deletion actions are recorded in the deletion audit trail.</p>
           <div class="overview-controls">
             <label for="overview-history-range">Time range</label>
             <select id="overview-history-range">
@@ -71,6 +71,7 @@
             <button id="overview-history-older" type="button" disabled>Load older samples</button>
             <button id="overview-history-reset-zoom" type="button" disabled>Reset zoom</button>
             <button id="overview-history-export" type="button">Export history JSON</button>
+            <button id="overview-history-preview" type="button">Preview range deletion</button>
             <button id="overview-history-delete" type="button">Delete history range</button>
           </div>
           <p id="overview-history-status" role="status" aria-live="polite" data-state="idle">Overview history not loaded.</p>
@@ -96,6 +97,32 @@
               </thead>
               <tbody id="overview-history-rows"></tbody>
             </table>
+          </div>
+          <div class="overview-history-audit" aria-labelledby="overview-history-audit-heading">
+            <h4 id="overview-history-audit-heading">Deletion audit</h4>
+            <p class="lede">Range deletion previews and deletions recorded on this node, newest first.</p>
+            <div class="overview-controls">
+              <button id="overview-history-audit-refresh" type="button">Refresh deletion audit</button>
+            </div>
+            <p id="overview-history-audit-status" role="status" aria-live="polite" data-state="idle">Deletion audit not loaded.</p>
+            <div id="overview-history-audit-error" role="alert" hidden></div>
+            <div class="table-scroll" tabindex="0">
+              <table>
+                <caption>Overview history deletion audit trail</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Sequence</th>
+                    <th scope="col">At</th>
+                    <th scope="col">Action</th>
+                    <th scope="col">Actor</th>
+                    <th scope="col">Since</th>
+                    <th scope="col">Until</th>
+                    <th scope="col">Samples</th>
+                  </tr>
+                </thead>
+                <tbody id="overview-history-audit-rows"></tbody>
+              </table>
+            </div>
           </div>
           <div id="overview-history-cluster-panel" class="overview-history-cluster" aria-labelledby="overview-history-cluster-heading" hidden>
             <h4 id="overview-history-cluster-heading">Cluster history nodes</h4>

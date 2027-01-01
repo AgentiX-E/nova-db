@@ -2057,6 +2057,35 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     );
 
     await page.selectOption('#overview-history-range', '5m');
+    await page.click('#overview-history-preview');
+    await page.waitForFunction(
+      (count: number) => {
+        const node = (
+          globalThis as unknown as {
+            document: { querySelector: (query: string) => { textContent: string | null } | null };
+          }
+        ).document.querySelector('#overview-history-retention-status');
+        return (
+          node !== null &&
+          (node.textContent ?? '') ===
+            `Overview history preview: ${count} sample(s) would be removed.`
+        );
+      },
+      exportedHistory.count,
+    );
+    assert.equal(await page.locator('#overview-history-rows tr').count(), exportedHistory.count);
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as {
+          document: { querySelector: (query: string) => { textContent: string | null } | null };
+        }
+      ).document.querySelector('#overview-history-audit-status');
+      return node !== null && (node.textContent ?? '') === 'Deletion audit loaded: 1 of 1 event(s).';
+    });
+    assert.match(
+      (await page.locator('#overview-history-audit-rows tr').textContent()) ?? '',
+      /history\.previewed/,
+    );
     page.once('dialog', (dialog) => {
       void dialog.accept();
     });
@@ -2095,6 +2124,28 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
     assert.equal(postDeleteExport.count, 0);
     assert.equal(postDeleteExport.removed, exportedHistory.count);
     assert.deepEqual(postDeleteExport.samples, []);
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as {
+          document: { querySelector: (query: string) => { textContent: string | null } | null };
+        }
+      ).document.querySelector('#overview-history-audit-status');
+      return node !== null && (node.textContent ?? '') === 'Deletion audit loaded: 2 of 2 event(s).';
+    });
+    const auditRows = await page.locator('#overview-history-audit-rows tr').allTextContents();
+    assert.equal(auditRows.length, 2);
+    assert.match(auditRows[0] ?? '', /history\.deleted/);
+    assert.match(auditRows[0] ?? '', new RegExp(String(exportedHistory.count)));
+    assert.match(auditRows[1] ?? '', /history\.previewed/);
+    await page.click('#overview-history-audit-refresh');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as {
+          document: { querySelector: (query: string) => { textContent: string | null } | null };
+        }
+      ).document.querySelector('#overview-history-audit-status');
+      return node !== null && (node.textContent ?? '').startsWith('Deletion audit loaded:');
+    });
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {
