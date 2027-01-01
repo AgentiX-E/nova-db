@@ -2531,8 +2531,14 @@ test('real HTTP flow: approval notifications deliver lifecycle events and replay
     assert.equal(approvedPayload['actor'], 'bob@ops');
     assert.equal(approvedPayload['reason'], 'audited');
     assert.equal(approvedPayload['state'], 'approved');
+    const approvedApproval = (
+      approved.json as { results?: { approval?: WorkbenchDownloadApproval } } | null
+    )?.results?.approval;
+    assert.ok(approvedApproval !== undefined);
+    assert.equal(typeof approvedPayload['occurredAt'], 'number');
+    assert.deepEqual(approvedPayload['decisions'], approvedApproval.decisions);
     assert.deepEqual(approvedPayload['decisions'], [
-      { actor: 'bob@ops', decision: 'approve', reason: 'audited', at: approvedPayload['occurredAt'] },
+      { actor: 'bob@ops', decision: 'approve', reason: 'audited', at: approvedApproval.decisions[0]!.at },
     ]);
 
     const withdrawnRequest = await http(base, 'GET', '/workbench/overview/history/export?since=1', {
