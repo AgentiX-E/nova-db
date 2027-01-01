@@ -17818,6 +17818,78 @@ document faces over committed ontology records, with an `ontology` startup block
   remain pending, and npm publication stays paused by request. No new npm dependency, linking,
   API key or evaluation logic was introduced.
 
+## D-N14x corrections (AWS connector plane)
+
+- **Scope.** The AWS extension (`packages/extensions/aws`, `@agentix-e/novadb-extension-aws`)
+  grew from a credential descriptor plus static connector names into the connector plane the
+  AWS extension design requires: a bounded connector registry behind `GET`/`POST
+  /admin/connectors` and a capability-gated data plane behind `POST /connectors/:id/pull`,
+  `POST /connectors/:id/push` and `GET /connectors/:id/health`. The node HTTP server passes
+  route parameters into the extension context and feeds the new `aws.region`,
+  `aws.endpoint` and `aws.requestTimeoutMs` startup settings into the gateway.
+- **Registry (`src/connectors.ts`).** A connector registration is a closed five-field schema
+  (`id`, `kind`, `location`, `credentialsRef`, `priority`): ids match a lowercase kebab
+  identifier up to 64 characters, kinds are the nine AWS connector kinds, `credentialsRef`
+  defaults to `aws://default` and matches `aws://<name>`, priorities default to 100 in
+  0-1000, unknown fields and malformed values raise `422 E_AWS_BAD_CONNECTORS`, duplicate
+  ids raise `409 E_AWS_CONNECTOR_CONFLICT` and the 65th connector raises
+  `409 E_AWS_CONNECTORS_LIMIT`. Listings sort by kind, priority descending and id, and
+  carry the kind capability set. Each kind owns a closed location grammar decoded by
+  `parseAwsConnectorLocation` (`s3://<bucket>`, an absolute http(s) queue URL for `sqs`,
+  `arn:aws:sns:...` for `sns`, `dynamodb://<table>`, `kinesis://<stream>`,
+  `cloudwatch://<namespace>`, `cloudwatch-logs://<log-group>[:<log-stream>]`,
+  `aurora://<database>/<cluster-arn>/<secret-arn>`, and an absolute http(s) domain URL with
+  one index segment for `opensearch`).
+- **Drivers (`src/drivers.ts`).** Nine default drivers import the official AWS SDK v3
+  clients, `@aws-sdk/credential-providers` and `@opensearch-project/opensearch` lazily,
+  sign every call with SigV4 and pin `@smithy/node-http-handler` to HTTP/1.1 with the
+  configured timeout so local AWS-compatible endpoints work. `sns` is write-only: its
+  capability set omits `batch-read` and the gateway rejects `pull` with
+  `403 E_CAPABILITY_UNSUPPORTED` before any network call. SDK responses are mapped to the
+  row shapes documented in the user manual; `aurora` decodes RDS Data API fields (null,
+  string, long, double, boolean, blob as base64); `kinesis` continues from the shard
+  iterator cursor and reports a closed shard as `nextCursor: null`. Driver validation
+  failures raise `422 E_AWS_BAD_QUERY`; SDK and transport failures are wrapped into
+  retryable `502 E_AWS_CONNECTOR_FAILED`, while `health` answers `200 {ok, message}` with
+  the failure text instead of throwing.
+- **Credentials and extension hook (`src/providers.ts`, `src/gateway.ts`).**
+  `createAwsCredentialSource` maps the closed provider set (`default`, `env`, `ini`,
+  `instance-metadata`, `token-file`) to the official SDK provider chain and bounds the
+  resolved identity with `expireAfterMs` using its own memoisation, because the SDK
+  `expireAfter` helper refuses durations under five minutes while the descriptor accepts
+  1000-86400000 ms. `defineAwsExtension({credentials, overrides})` returns the hook set
+  accepted by `createAwsGateway`: the credential hook wraps the base source and driver
+  overrides replace named kinds, leaving the remaining kinds on the default drivers.
+- **Configuration (`packages/specs/src/core/config.ts`, `packages/node/src/config.ts`).**
+  `UserConfig.aws` carries `region` (default `AWS_REGION` when valid, else `us-east-1`),
+  `endpoint` (`null` or an absolute http(s) URL without credentials, query or fragment) and
+  `requestTimeoutMs` (`5000`, range 100-60000); unknown keys and malformed values raise
+  `ConfigError` on the `aws.*` path.
+- **Dependency closure (`scripts/layout-gate.mjs`).** The AWS extension is the single
+  documented exception to the empty runtime dependency closure rule: it may declare only
+  the closed AWS SDK allowlist (`@aws-sdk/client-*`, `@aws-sdk/credential-providers`,
+  `@opensearch-project/opensearch`, `@smithy/node-http-handler`) and may import only that
+  allowlist at runtime. It still must not import any NovaDB package at runtime.
+- **Verification.** `packages/extensions/aws/test/aws-connectors.test.ts` covers location
+  decoding and every malformed grammar, registration defaults and rejections, registry
+  ordering, conflicts and the capacity limit, credential sources for every provider plus
+  the hook, request validation before any network call, the 502 mapping and soft health
+  failure, and a protocol-native local server that exercises all nine default drivers over
+  real TCP and SigV4 (asserting recorded `AWS4-HMAC-SHA256` headers and wire bodies), plus
+  override drivers, missing-capability rejections and a credential hook proven through the
+  signed `Authorization` header. `packages/node/test/aws-connectors-http.test.ts` covers
+  `aws.*` configuration parsing (defaults, environment region, every rejection), the full
+  HTTP flow through a live NovaDB server (admin registration, listing, duplicate, malformed
+  body, push, pull, health, capability refusal, unknown id, 502 failure, credential
+  rotation) and route removal when `extensions.aws` is false. `npm run verify` stays green
+  with every source file at or above 95 percent in all four coverage dimensions.
+- **Honest remaining.** The AWS design still lists `POST /queries` SQL routing through a
+  named connector, `s3` object-store backend registration through this package (the node
+  package owns the S3 protocol backend), cross-connector transactions, connector-scoped
+  usage metering and per-connector policy authorization. GCP keeps its descriptor-only
+  shape and DVS keeps its own deterministic registry; neither gained drivers here. No npm
+  publication, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

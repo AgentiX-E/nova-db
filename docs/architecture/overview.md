@@ -1040,7 +1040,13 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   session tokens with `422 E_AWS_BAD_CREDENTIALS`, reports whether credentials come from the
   default chain or configuration, and describes nine connectors with direction capabilities
   (streaming for `kinesis`, CDC for `dynamodb`/`opensearch`, write-only for `sns`, batch
-  read/write for the rest).
+  read/write for the rest). Since D-N14x the package also runs the connector plane: a
+  bounded registry (`GET`/`POST /admin/connectors`, at most 64 connectors, duplicate ids
+  and unknown kinds rejected) and a capability-gated data plane
+  (`POST /connectors/{id}/pull`, `POST /connectors/{id}/push`, `GET /connectors/{id}/health`)
+  whose nine default drivers call the official AWS SDK v3 clients and the OpenSearch client
+  with SigV4 over HTTP/1.1, while `defineAwsExtension({credentials, overrides})` lets a
+  second-party package wrap the credential chain and replace drivers.
 - **GCP (`packages/extensions/gcp`, `@agentix-e/novadb-extension-gcp`).** Mirrors the AWS
   control-plane shape for `GET`/`POST /admin/gcp/credentials` with its own provider set
   (`default`, `environment`, `service-account`, `metadata`), refuses embedded private keys or
