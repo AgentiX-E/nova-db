@@ -17680,6 +17680,78 @@ document faces over committed ontology records, with an `ontology` startup block
   remain pending, and npm publication stays paused by request. No new npm dependency, linking,
   API key or evaluation logic was introduced.
 
+## D-N14v corrections (download approval notification rotation audit and operator-supplied secrets)
+
+- **Model.** `packages/extensions/workbench/src/download-approval-notifications.ts` adds
+  `MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_OPERATOR_SECRET_LENGTH` (32),
+  `WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_FINGERPRINT_PREFIX` (`sha256:`),
+  `WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_FINGERPRINT_LENGTH` (16),
+  `parseWorkbenchDownloadApprovalNotificationOperatorSecret` (absent yields `null`, a supplied
+  value must be a visible ASCII string of 32..512 characters, anything else is rejected with 422
+  `E_VIEW_BAD_INPUT`), `generateWorkbenchDownloadApprovalNotificationSecret` (`dlsec_` plus 192
+  random bits as 48 hex digits), `workbenchDownloadApprovalNotificationSecretFingerprint`
+  (`sha256:` plus 16 digest hex digits) and
+  `isWorkbenchDownloadApprovalNotificationSecretFingerprint`.
+- **Audit model.** `packages/extensions/workbench/src/download-approval-notify-audit.ts` adds the
+  pure rotation audit trail: `WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_AUDIT_ACTIONS` (`secret.rotated`),
+  `WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SECRET_SOURCES` (`generated`, `operator`),
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_AUDIT_EVENTS` (200),
+  `DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_AUDIT_LIMIT` (50),
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_AUDIT_ACTOR_LENGTH` (128), the frozen event carrying
+  sequence, ISO `at`, action, target, actor, source, `windowMs`, `fingerprint`,
+  `previousFingerprint` and ISO `expiresAt`, strict parsers rejecting unknown keys, malformed
+  identifiers, timestamps, actors, sources, out-of-bounds windows and malformed fingerprints with
+  422 `E_VIEW_BAD_INPUT`, list parsing bounded by the trail cap, validated queries (`limit`,
+  exclusive `before`, `target`, `actor`, `source`) and newest-first filtering returning
+  `{ events, matched, total, nextBefore }`.
+- **Store.** `packages/node/src/http/workbench-download-approval-notify-audit.ts` adds
+  `WorkbenchDownloadApprovalNotifyAuditStore` backed by one atomically replaced `0600` schema 1
+  `workbench-download-approval-notify-audit.json` document (`schema`, `sequence`, `events`).
+  Malformed, unreadable or inconsistent documents (wrong schema, extra keys, non-increasing
+  sequence numbers or a sequence that does not match the retained events) load as an empty trail;
+  `record` assigns the next sequence, stamps the ISO instant, trims to the 200 most recent events
+  and only then persists; a failed write keeps the in-memory trail intact; `list(limit)` returns
+  the newest bounded events and raises `RangeError` outside 1..200; `page(query)` validates the
+  query and applies the shared filter.
+- **Server and gateway.** `packages/node/src/http/server.ts` creates the audit store under
+  `dataDir`, accepts `windowMs` and an optional operator `secret` in the rotation body, rejects a
+  supplied secret equal to the current signing secret with 422 `E_VIEW_BAD_INPUT`, generates the
+  replacement through the model helper or uses the operator value, records the `secret.rotated`
+  event with the acting principal, source, window, fingerprints and expiry after the rotation is
+  persisted and the outbox target table refreshed, and returns the unchanged
+  `{ target, secret, expiresAt }` shape. `packages/extensions/workbench/src/gateway.ts` passes
+  the acting principal to `rotateSecret`, adds
+  `GET /workbench/download-approvals/notifications/rotations` guarded by the approval read roles
+  and classified as `novadb.view:read`, validates the closed query set and returns `null` without
+  configured approvals, notifications or audit hook.
+- **Verification.** Model tests cover the operator secret parser (absent, shortest, longest,
+  visible and every rejected shape), generated secret prefix and randomness, fingerprint
+  stability, distinctness and non-reversibility, event parsing of every field and rejection path,
+  list bounds and element paths, query defaults and rejected values, and target/actor/source
+  filtering with exclusive cursor paging. Node tests cover the audit store (sequence assignment,
+  bounded trimming, file mode, persistence and restart, every corrupt-document inconsistency,
+  failed writes, rejected records leaving the trail intact, page filtering and invalid queries);
+  the real HTTP flow rotates with generated and operator-supplied secrets, asserts the audit page
+  after the first rotation and after a restart (paging, source/actor/target filters, fingerprints
+  and expiry), rejects malformed, short, unchanged and unsupported-body requests, verifies
+  outbound signatures with operator-supplied and previous secrets and asserts the audit document
+  never contains any secret; gateway tests cover the rotation audit route, its role gate, query
+  rejection, missing configuration and the `novadb.view:read` classification. `npm run verify`
+  stays green.
+- **Honest remaining.** Download approval notification signing-secret rotation is now audited and
+  accepts operator-supplied secrets, but Slack and PagerDuty native payloads, SMTP email
+  transport, cross-node outbox, receipt and approval-store replication, push updates and a
+  standalone delivery-detail endpoint with read auditing remain pending; alert receivers still
+  lack bearer token and SMTP password rotation, cross-node receiver and silence synchronization,
+  alert history aggregation and scheduler leader election, per-attempt delivery audit events, HTML
+  emails, acknowledgement timeout escalation and multi-sink fan-out with receiver ACKs; cluster
+  history remains read-only and exports carry raw samples without sketch summaries; sketch
+  summaries are not persisted; saved views remain node-local without cross-node synchronization,
+  tenant isolation, export or read auditing; extension-level external call approvals, the fixed
+  DeepSeek competitor comparison, E statistical enhancements and the final release-gate rerun
+  remain pending, and npm publication stays paused by request. No new npm dependency, linking,
+  API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
