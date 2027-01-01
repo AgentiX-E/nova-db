@@ -14,6 +14,11 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
   E_AWS_CONNECTORS_LIMIT: { status: 409, title: 'AWS connector registry is full', retryable: false },
   E_AWS_BAD_QUERY: { status: 422, title: 'AWS connector request is malformed', retryable: false },
   E_AWS_CONNECTOR_FAILED: { status: 502, title: 'AWS connector call failed', retryable: true },
+  E_AWS_BAD_APPROVAL: { status: 422, title: 'AWS push approval request is malformed', retryable: false },
+  E_AWS_APPROVAL_NOT_FOUND: { status: 404, title: 'AWS push approval is not recorded', retryable: false },
+  E_AWS_APPROVAL_CONFLICT: { status: 409, title: 'AWS push approval is not pending', retryable: false },
+  E_AWS_APPROVAL_FORBIDDEN: { status: 403, title: 'AWS push approval requires a different approver', retryable: false },
+  E_AWS_APPROVAL_LIMIT: { status: 409, title: 'AWS push approval ledger is full', retryable: false },
   E_CAPABILITY_UNSUPPORTED: { status: 403, title: 'Connector capability is not supported', retryable: false },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };

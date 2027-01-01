@@ -330,7 +330,13 @@ function harness(options: Parameters<typeof createAwsGateway>[0] = {}): Harness 
       assert.ok(handler, `route ${method} ${routeKey} must be registered`);
       const finalParams =
         connectorRoute === null ? params : { ...params, id: connectorRoute[1] as string };
-      return await handler({ tenant: 'acme', body, params: finalParams });
+      return await handler({
+        tenant: 'acme',
+        body,
+        params: finalParams,
+        principal: 'root@platform',
+        url: new URL('http://127.0.0.1/'),
+      });
     },
   };
 }
@@ -434,6 +440,7 @@ test('connector registration validates the closed schema and applies defaults', 
     location: 'dynamodb://orders',
     credentialsRef: 'aws://default',
     priority: 100,
+    approval: 'none',
   });
   assert.deepEqual(
     parseAwsConnectorRegistration({
@@ -449,6 +456,23 @@ test('connector registration validates the closed schema and applies defaults', 
       location: 'dynamodb://orders',
       credentialsRef: 'aws://prod',
       priority: 1000,
+      approval: 'none',
+    },
+  );
+  assert.deepEqual(
+    parseAwsConnectorRegistration({
+      id: 'orders-3',
+      kind: 'dynamodb',
+      location: 'dynamodb://orders',
+      approval: 'required',
+    }),
+    {
+      id: 'orders-3',
+      kind: 'dynamodb',
+      location: 'dynamodb://orders',
+      credentialsRef: 'aws://default',
+      priority: 100,
+      approval: 'required',
     },
   );
 
@@ -470,6 +494,8 @@ test('connector registration validates the closed schema and applies defaults', 
     { id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders', priority: 1.5 },
     { id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders', priority: -1 },
     { id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders', priority: 1001 },
+    { id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders', approval: 'always' },
+    { id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders', approval: true },
   ];
   for (const body of invalid) {
     assert.throws(

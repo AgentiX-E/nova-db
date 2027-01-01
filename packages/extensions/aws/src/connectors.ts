@@ -8,8 +8,11 @@ export const DEFAULT_AWS_CONNECTOR_PRIORITY = 100;
 export const DEFAULT_AWS_CREDENTIALS_REF = 'aws://default';
 export const AWS_CONNECTOR_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 export const AWS_CREDENTIALS_REF_PATTERN = /^aws:\/\/[a-z][a-z0-9-]{0,31}$/;
+export const AWS_CONNECTOR_APPROVAL_POLICIES = ['none', 'required'] as const;
+export type AwsConnectorApprovalPolicy = (typeof AWS_CONNECTOR_APPROVAL_POLICIES)[number];
+export const DEFAULT_AWS_CONNECTOR_APPROVAL: AwsConnectorApprovalPolicy = 'none';
 
-const CONNECTOR_FIELDS: readonly string[] = ['id', 'kind', 'location', 'credentialsRef', 'priority'];
+const CONNECTOR_FIELDS: readonly string[] = ['id', 'kind', 'location', 'credentialsRef', 'priority', 'approval'];
 
 const S3_LOCATION = /^s3:\/\/[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 const SNS_LOCATION = /^arn:aws[a-z-]*:sns:[a-z0-9-]+:\d{12}:[A-Za-z0-9_-]{1,256}(?:\.fifo)?$/;
@@ -26,6 +29,7 @@ export interface AwsConnectorRegistration {
   readonly location: string;
   readonly credentialsRef: string;
   readonly priority: number;
+  readonly approval: AwsConnectorApprovalPolicy;
 }
 
 export interface AwsConnectorListEntry extends AwsConnectorRegistration {
@@ -185,7 +189,25 @@ export function parseAwsConnectorRegistration(body: unknown): AwsConnectorRegist
       field: 'priority',
     });
   }
-  return Object.freeze({ id, kind: kind as AwsConnectorKind, location, credentialsRef, priority: priorityRaw });
+  const approvalRaw = body['approval'] === undefined ? DEFAULT_AWS_CONNECTOR_APPROVAL : body['approval'];
+  if (
+    typeof approvalRaw !== 'string' ||
+    !(AWS_CONNECTOR_APPROVAL_POLICIES as readonly string[]).includes(approvalRaw)
+  ) {
+    throw new NovaError(
+      'E_AWS_BAD_CONNECTORS',
+      `approval must be one of ${AWS_CONNECTOR_APPROVAL_POLICIES.join(', ')}`,
+      { field: 'approval' },
+    );
+  }
+  return Object.freeze({
+    id,
+    kind: kind as AwsConnectorKind,
+    location,
+    credentialsRef,
+    priority: priorityRaw,
+    approval: approvalRaw as AwsConnectorApprovalPolicy,
+  });
 }
 
 export interface AwsConnectorRegistry {

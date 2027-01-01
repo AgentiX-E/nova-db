@@ -622,6 +622,10 @@ import {
   type ExtensionReleaseOptions,
   type ExtensionUpgradePorts,
 } from './extension-upgrades.ts';
+import {
+  AWS_CONNECTOR_APPROVAL_FILE,
+  AwsConnectorPushApprovalStore,
+} from './aws-connector-approvals.ts';
 
 const BASE_CAPABILITIES: readonly string[] = [
   'tables',
@@ -4570,6 +4574,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         region: config.aws.region,
         endpoint: config.aws.endpoint,
         requestTimeoutMs: config.aws.requestTimeoutMs,
+        approvals: new AwsConnectorPushApprovalStore({
+          filePath: join(config.dataDir, AWS_CONNECTOR_APPROVAL_FILE),
+        }),
       })
     : null;
   const gcpGateway = config.extensions.gcp ? createGcpGateway() : null;

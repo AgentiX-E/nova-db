@@ -7,11 +7,23 @@ import {
   type AwsCredentialsConfig,
 } from './credentials.ts';
 import {
+  AWS_CONNECTOR_ID_PATTERN,
   createAwsConnectorRegistry,
   parseAwsConnectorLocation,
   type AwsConnectorRegistration,
   type AwsConnectorRegistry,
 } from './connectors.ts';
+import {
+  AWS_PUSH_APPROVAL_STATES,
+  MAX_AWS_PUSH_APPROVAL_ITEMS,
+  MAX_AWS_PUSH_APPROVALS,
+  createAwsPushApprovals,
+  formatAwsPushApproval,
+  parseAwsPushApprovalReason,
+  type AwsPushApprovalLedger,
+  type AwsPushApprovalQuery,
+  type AwsPushApprovalState,
+} from './approvals.ts';
 import { createAwsDrivers, type AwsConnectorDriver, type AwsDriverContext } from './drivers.ts';
 import { NovaError } from './errors.ts';
 import { createAwsCredentialSource, type AwsCredentialSourceHook } from './providers.ts';
@@ -25,6 +37,8 @@ export interface AwsHttpContext {
   readonly tenant: string;
   readonly body: unknown;
   readonly params: Readonly<Record<string, string>>;
+  readonly principal: string;
+  readonly url: URL;
 }
 
 export interface AwsHttpReply {
@@ -53,6 +67,8 @@ export interface AwsGatewayOptions {
   readonly endpoint?: string | null;
   readonly requestTimeoutMs?: number;
   readonly extension?: AwsExtensionOptions;
+  /** Durable push-approval ledger supplied by the host; omitted keeps approvals in memory. */
+  readonly approvals?: AwsPushApprovalLedger;
 }
 
 export interface AwsGateway {
@@ -87,11 +103,83 @@ function parsePullBody(body: unknown): { readonly query: unknown; readonly curso
   return { query, cursor: cursorRaw === undefined ? null : (cursorRaw as string) };
 }
 
-function parsePushBody(body: unknown): unknown {
+function parsePushBody(body: unknown): { readonly items: unknown; readonly reason: string | null } {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
     throw new NovaError('E_AWS_BAD_QUERY', 'push request body must be an object');
   }
-  return (body as Record<string, unknown>)['items'];
+  const record = body as Record<string, unknown>;
+  return { items: record['items'], reason: parseAwsPushApprovalReason(record['reason'], 'reason') };
+}
+
+function parseDecisionBody(body: unknown): string | null {
+  if (body === undefined || body === null) return null;
+  if (typeof body !== 'object' || Array.isArray(body)) {
+    throw new NovaError('E_AWS_BAD_APPROVAL', 'approval decision body must be an object');
+  }
+  const record = body as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== 'reason') {
+      throw new NovaError('E_AWS_BAD_APPROVAL', `approval decision field ${key} is not declared`, { field: key });
+    }
+  }
+  return parseAwsPushApprovalReason(record['reason'], 'reason');
+}
+
+function parseApprovalQuery(url: URL): AwsPushApprovalQuery {
+  for (const key of url.searchParams.keys()) {
+    if (key !== 'state' && key !== 'connectorId' && key !== 'limit') {
+      throw new NovaError('E_AWS_BAD_APPROVAL', `approval query parameter ${key} is not declared`, {
+        field: key,
+      });
+    }
+  }
+  const stateRaw = url.searchParams.get('state');
+  if (stateRaw !== null && !(AWS_PUSH_APPROVAL_STATES as readonly string[]).includes(stateRaw)) {
+    throw new NovaError(
+      'E_AWS_BAD_APPROVAL',
+      `state must be one of ${AWS_PUSH_APPROVAL_STATES.join(', ')}`,
+      { field: 'state' },
+    );
+  }
+  const connectorId = url.searchParams.get('connectorId');
+  if (connectorId !== null && !AWS_CONNECTOR_ID_PATTERN.test(connectorId)) {
+    throw new NovaError('E_AWS_BAD_APPROVAL', 'connectorId must match a connector identifier', {
+      field: 'connectorId',
+    });
+  }
+  const limitRaw = url.searchParams.get('limit');
+  let limit: number | undefined;
+  if (limitRaw !== null) {
+    if (!/^[1-9][0-9]{0,2}$/.test(limitRaw) || Number(limitRaw) > MAX_AWS_PUSH_APPROVALS) {
+      throw new NovaError(
+        'E_AWS_BAD_APPROVAL',
+        `limit must be an integer between 1 and ${MAX_AWS_PUSH_APPROVALS}`,
+        { field: 'limit' },
+      );
+    }
+    limit = Number(limitRaw);
+  }
+  return {
+    ...(stateRaw === null ? {} : { state: stateRaw as AwsPushApprovalState }),
+    ...(connectorId === null ? {} : { connectorId }),
+    ...(limit === undefined ? {} : { limit }),
+  };
+}
+
+function validatePushItems(items: unknown): readonly unknown[] {
+  if (!Array.isArray(items) || items.length === 0 || items.length > MAX_AWS_PUSH_APPROVAL_ITEMS) {
+    throw new NovaError(
+      'E_AWS_BAD_QUERY',
+      `items must be an array of between 1 and ${MAX_AWS_PUSH_APPROVAL_ITEMS} objects`,
+      { field: 'items' },
+    );
+  }
+  return items.map((item, index) => {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new NovaError('E_AWS_BAD_QUERY', `items[${index}] must be an object`, { index });
+    }
+    return item;
+  });
 }
 
 /**
@@ -107,6 +195,7 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
   let credentialSource = createAwsCredentialSource(credentials, extension?.credentials);
   const drivers = createAwsDrivers(extension?.overrides);
   const registry = createAwsConnectorRegistry();
+  const approvals = options.approvals ?? createAwsPushApprovals();
 
   const contextFor = (registration: AwsConnectorRegistration): AwsDriverContext => {
     return {
@@ -174,7 +263,22 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
             { id: entry.id, kind: entry.kind },
           );
         }
-        const items = parsePushBody(ctx.body);
+        const body = parsePushBody(ctx.body);
+        const items = validatePushItems(body.items);
+        if (entry.approval === 'required') {
+          const approval = approvals.request({
+            connectorId: entry.id,
+            connectorKind: entry.kind,
+            requestedBy: ctx.principal,
+            reason: body.reason,
+            items,
+          });
+          return {
+            status: 202,
+            results: { approval: formatAwsPushApproval(approval) },
+            applied: host.lsn(),
+          };
+        }
         try {
           const result = await driver.push(items, contextFor(entry));
           return {
@@ -185,6 +289,58 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
         } catch (error) {
           throw connectorFailure(entry.id, entry.kind, error);
         }
+      });
+      host.add('GET', '/aws/push-approvals', (ctx) => {
+        return {
+          status: 200,
+          results: { approvals: approvals.list(parseApprovalQuery(ctx.url)) },
+          applied: host.lsn(),
+        };
+      });
+      host.add('POST', '/aws/push-approvals/:approvalId/approve', async (ctx) => {
+        const decisionReason = parseDecisionBody(ctx.body);
+        const record = approvals.claim(String(ctx.params['approvalId']), ctx.principal, decisionReason);
+        let entry: ReturnType<typeof registry.get>;
+        try {
+          entry = registry.get(record.connectorId);
+        } catch (error) {
+          const failure = connectorFailure(record.connectorId, record.connectorKind, error);
+          approvals.fail(record.approvalId, {
+            code: failure.code,
+            detail: failure.detail ?? failure.message,
+          });
+          throw failure;
+        }
+        const driver = drivers.get(entry.kind)!;
+        if (driver.push === undefined || !entry.capabilities.includes('batch-write')) {
+          const failure = new NovaError(
+            'E_CAPABILITY_UNSUPPORTED',
+            `AWS connector ${entry.id} (${entry.kind}) does not support push`,
+            { id: entry.id, kind: entry.kind },
+          );
+          approvals.fail(record.approvalId, { code: failure.code, detail: failure.message });
+          throw failure;
+        }
+        try {
+          const result = await driver.push(record.items, contextFor(entry));
+          const completed = approvals.complete(record.approvalId, {
+            applied: result.applied,
+            degraded: result.degraded,
+          });
+          return { status: 200, results: { approval: completed }, applied: host.lsn() };
+        } catch (error) {
+          const failure = connectorFailure(entry.id, entry.kind, error);
+          approvals.fail(record.approvalId, {
+            code: failure.code,
+            detail: failure.detail ?? failure.message,
+          });
+          throw failure;
+        }
+      });
+      host.add('POST', '/aws/push-approvals/:approvalId/reject', (ctx) => {
+        const decisionReason = parseDecisionBody(ctx.body);
+        const rejected = approvals.reject(String(ctx.params['approvalId']), ctx.principal, decisionReason);
+        return { status: 200, results: { approval: rejected }, applied: host.lsn() };
       });
       host.add('GET', '/connectors/:id/health', async (ctx) => {
         const entry = registry.get(String(ctx.params['id']));

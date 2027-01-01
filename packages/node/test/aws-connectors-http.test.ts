@@ -211,6 +211,7 @@ test('aws connector plane serves admin, pull, push and health routes over real H
         location: 's3://connector-bucket',
         credentialsRef: 'aws://default',
         priority: 100,
+        approval: 'none',
       },
     });
     const duplicate = await call(app.base, 'POST', '/admin/connectors', {

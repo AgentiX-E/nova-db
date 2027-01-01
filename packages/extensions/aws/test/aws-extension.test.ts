@@ -114,10 +114,19 @@ test('aws error catalogue and gateway credential endpoints', async () => {
     'POST /admin/connectors',
     'POST /connectors/:id/pull',
     'POST /connectors/:id/push',
+    'GET /aws/push-approvals',
+    'POST /aws/push-approvals/:approvalId/approve',
+    'POST /aws/push-approvals/:approvalId/reject',
     'GET /connectors/:id/health',
   ]);
   await (async () => {
-    const ctx = (body: unknown): AwsHttpContext => ({ tenant: 'acme', body, params: {} });
+    const ctx = (body: unknown): AwsHttpContext => ({
+      tenant: 'acme',
+      body,
+      params: {},
+      principal: 'root@platform',
+      url: new URL('http://127.0.0.1/'),
+    });
     const initial = await routes.get('GET /admin/aws/credentials')!(ctx(undefined));
     assert.equal(initial.applied, 9);
     assert.deepEqual(initial.results, awsCredentialDescriptor(DEFAULT_AWS_CREDENTIALS));
