@@ -17164,6 +17164,63 @@ document faces over committed ontology records, with an `ontology` startup block
   paused by request. No new npm dependency, linking, API key or evaluation logic was
   introduced.
 
+## D-N14k corrections (download approval withdrawal)
+
+- **Model.** `packages/extensions/workbench/src/download-approvals.ts` adds `withdrawn` to both
+  `WORKBENCH_DOWNLOAD_APPROVAL_STATES` and `WORKBENCH_DOWNLOAD_APPROVAL_PERSISTED_STATES`, the
+  `WorkbenchDownloadApprovalWithdrawalInput` interface (`{ reason: string | null }`) and
+  `parseWorkbenchDownloadApprovalWithdrawal`. An absent body (`undefined`) resolves to a reasonless
+  withdrawal; every other value must be a JSON object whose only supported field is an optional
+  printable `reason` of 1..200 characters, so `null`, arrays, scalars, unknown keys and malformed
+  reasons answer 422 `E_VIEW_BAD_INPUT`.
+- **Record validation.** A withdrawn record must record the withdrawer and withdrawal time
+  (`decidedBy`, `decidedAt`), must name its requester as `decidedBy`, must keep `decidedAt` inside
+  `[requestedAt, expiresAt)` and not before its last recorded decision, must hold fewer approvals
+  than its quorum, must not collect a rejection and must carry no `consumedAt`. A schema 1 record
+  without quorum fields cannot be withdrawn and is rejected.
+- **Ledger.** `WORKBENCH_DOWNLOAD_APPROVAL_LEDGER_ACTIONS` adds `withdrawn`.
+  `buildWorkbenchDownloadApprovalLedger` derives one trailing `withdrawn` event per withdrawn
+  approval with actor `decidedBy`, timestamp `decidedAt` and the record reason; events are ordered
+  by timestamp, then approval identifier, then rank (request 0, decision 1, withdrawal 2), so a
+  withdrawal recorded at the same millisecond as its last approval follows it. The action is
+  selectable through the ledger filters and included in exports.
+- **Store and schema.** `WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA` is 3 and accepted schemas are
+  1, 2 and 3. `WorkbenchDownloadApprovalStore.withdraw(approvalId, reason, actor)` raises
+  `E_VIEW_NOT_FOUND` for unknown identifiers and `E_VIEW_FORBIDDEN` for any actor other than the
+  requester in every record state; an expired or consumed approval raises `E_VIEW_CONFLICT`, a
+  repeated withdrawal by the requester is idempotent and keeps the first time and reason, and only
+  a pending approval transitions to `withdrawn`. `decide` on a withdrawn approval raises
+  `E_VIEW_CONFLICT` (`is already withdrawn`) and `authorize` raises `E_VIEW_FORBIDDEN`
+  (`was withdrawn`).
+- **Gateway and wiring.** `WorkbenchDownloadApprovalGatewayOptions` adds a `withdraw` hook.
+  `POST /workbench/download-approvals/:approvalId/withdraw` accepts no query keys (400 on unknown
+  keys), answers 422 `E_VIEW_BAD_INPUT` when the interceptor is not configured, parses the optional
+  body, forwards `(approvalId, reason, principal)` to the host and answers 200 `{ approval }`.
+  The route maps to the `novadb.table:write` data-plane operation and `server.ts` wires the hook to
+  the store.
+- **UI.** Pending approval rows gain a `Withdraw` button
+  (`data-download-approval-withdraw="<approvalId>"`). Withdrawing shows
+  `Withdrawing download approval <id>...` and then `Download approval <id> withdrawn.`, refreshes
+  the approval list and the decision ledger, clears a pending download that carried the withdrawn
+  approval and reports `The download approval could not be withdrawn.` with the server detail when
+  refused. The state filter adds `Withdrawn`, the ledger action filter adds `Withdrawn`, and both
+  panel ledes mention withdrawal.
+- **Semantics.** Withdrawal is a terminal persisted state that never derives `expired`; it retains
+  any partial approvals already collected in `decisions`; the approval store document schema is 3
+  and still loads schema 1 and schema 2 documents.
+- **Honest remaining.** The approval store remains node-local: there is no cross-node approval
+  replication, no approver notification (email or webhook), no approval group model or
+  per-download policy level, no approval listing UI paging controls and no alert-audit integration;
+  alerts still lack bearer token and SMTP password rotation, cross-node receiver and silence
+  synchronization, alert history aggregation and scheduler leader election, per-attempt delivery
+  audit events, HTML emails, acknowledgement timeout escalation and multi-sink fan-out with
+  receiver ACKs; cluster history remains read-only and exports carry raw samples without sketch
+  summaries; sketch summaries are not persisted; saved views remain node-local without cross-node
+  synchronization, tenant isolation, export or read auditing; extension-level external call
+  approvals, the fixed DeepSeek competitor comparison, E statistical enhancements and the final
+  release-gate rerun remain pending, and npm publication stays paused by request. No new npm
+  dependency, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
