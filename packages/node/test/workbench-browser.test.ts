@@ -4055,6 +4055,86 @@ test('workbench notification panel filters, pages and replays download approval 
       );
     });
 
+    const approvedDeliveryId = delivered.notifications[0]!.deliveryId;
+    const [searched] = await Promise.all([
+      page.waitForResponse(
+        (response) =>
+          response.url().includes('/workbench/download-approvals/notifications?') &&
+          response.url().includes('q=approved'),
+      ),
+      (async () => {
+        await page.fill('#download-approval-notifications-q', 'approved');
+        await page.click('#download-approval-notifications-search');
+      })(),
+    ]);
+    assert.equal(searched.status(), 200);
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#download-approval-notifications-status')?.textContent ===
+        'Notification deliveries loaded: 1 of 1 delivery(s).'
+      );
+    });
+    assert.equal(await page.locator('#download-approval-notifications-rows tr').count(), 1);
+    assert.equal(
+      await page.locator('#download-approval-notification-detail').isHidden(),
+      true,
+    );
+    await page.click(
+      `#download-approval-notifications-rows button[data-download-approval-notification-view="${approvedDeliveryId}"]`,
+    );
+    assert.equal(
+      await page.locator('#download-approval-notification-detail').isVisible(),
+      true,
+    );
+    assert.equal(
+      await page.locator('#download-approval-notification-detail-status').textContent(),
+      `Notification delivery ${approvedDeliveryId} details.`,
+    );
+    const detailFields =
+      (await page.locator('#download-approval-notification-detail-fields').textContent()) ?? '';
+    assert.match(detailFields, new RegExp(approvedDeliveryId));
+    assert.match(detailFields, /approved/);
+    assert.match(detailFields, /1 of 1/);
+    const detailBody =
+      (await page.locator('#download-approval-notification-detail-body').textContent()) ?? '';
+    assert.match(detailBody, /"event": "approved"/);
+    assert.match(detailBody, new RegExp(firstApproval));
+    await page.click('#download-approval-notification-detail-close');
+    assert.equal(
+      await page.locator('#download-approval-notification-detail').isHidden(),
+      true,
+    );
+
+    await page.fill('#download-approval-notifications-q', 'nothing-matches-this');
+    await page.press('#download-approval-notifications-q', 'Enter');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#download-approval-notifications-status')?.textContent ===
+        'Notification deliveries loaded: 0 of 0 delivery(s).'
+      );
+    });
+    assert.equal(
+      await page.locator('#download-approval-notifications-rows').textContent(),
+      'No download approval notifications recorded.',
+    );
+    await page.fill('#download-approval-notifications-q', '');
+    await page.click('#download-approval-notifications-search');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      return (
+        scope.document.querySelector('#download-approval-notifications-status')?.textContent ===
+        'Notification deliveries loaded: 2 of 2 delivery(s).'
+      );
+    });
+
     receiverMode = 'fail';
     const deadApproval = await requestExport(1, 'carol@ops');
     const deadPage = await waitForNotifications((view) =>
@@ -4091,6 +4171,19 @@ test('workbench notification panel filters, pages and replays download approval 
         .locator(`button[data-download-approval-notification-replay="${deadEntry.deliveryId}"]`)
         .count(),
       1,
+    );
+    await page.click(
+      `#download-approval-notifications-rows button[data-download-approval-notification-view="${deadEntry.deliveryId}"]`,
+    );
+    const deadDetailFields =
+      (await page.locator('#download-approval-notification-detail-fields').textContent()) ?? '';
+    assert.match(deadDetailFields, /dead/);
+    assert.match(deadDetailFields, /webhook responded 500: hook down/);
+    assert.match(deadDetailFields, /500/);
+    await page.click('#download-approval-notification-detail-close');
+    assert.equal(
+      await page.locator('#download-approval-notification-detail').isHidden(),
+      true,
     );
 
     receiverMode = 'ok';

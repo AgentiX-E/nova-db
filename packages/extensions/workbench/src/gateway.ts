@@ -750,6 +750,7 @@ const DOWNLOAD_APPROVAL_NOTIFICATION_QUERY_KEYS: ReadonlySet<string> = new Set([
   'event',
   'kind',
   'target',
+  'q',
   'limit',
   'offset',
 ]);
@@ -982,6 +983,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           event: ctx.url.searchParams.get('event'),
           kind: ctx.url.searchParams.get('kind'),
           target: ctx.url.searchParams.get('target'),
+          q: ctx.url.searchParams.get('q'),
           limit: ctx.url.searchParams.get('limit'),
           offset: ctx.url.searchParams.get('offset'),
         });

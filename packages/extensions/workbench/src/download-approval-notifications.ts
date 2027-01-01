@@ -95,6 +95,9 @@ export const MIN_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS = 100;
 /** Largest accepted webhook timeout in milliseconds. */
 export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TIMEOUT_MS = 30_000;
 
+/** Largest accepted search term length of the notification delivery listing. */
+export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SEARCH_LENGTH = 128;
+
 /** Default page size of the notification delivery listing. */
 export const DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_LIST_LIMIT = 50;
 
@@ -131,6 +134,7 @@ const LIST_QUERY_KEYS: ReadonlySet<string> = new Set([
   'event',
   'kind',
   'target',
+  'q',
   'limit',
   'offset',
 ]);
@@ -183,6 +187,8 @@ export interface WorkbenchDownloadApprovalNotificationListQuery {
   readonly event: WorkbenchDownloadApprovalNotificationEvent | null;
   readonly kind: WorkbenchDownloadApprovalKind | null;
   readonly target: string | null;
+  /** Case-insensitive substring matched against delivery metadata and payload. */
+  readonly q: string | null;
   readonly limit: number;
   readonly offset: number;
 }
@@ -194,6 +200,7 @@ export interface WorkbenchDownloadApprovalNotificationListQueryInput {
   readonly event?: string | null;
   readonly kind?: string | null;
   readonly target?: string | null;
+  readonly q?: string | null;
   readonly limit?: string | number | null;
   readonly offset?: string | number | null;
 }
@@ -365,6 +372,20 @@ export function parseWorkbenchDownloadApprovalNotificationListQuery(
     }
     target = rawTarget;
   }
+  const rawQ = input.q;
+  let q: string | null = null;
+  if (rawQ !== undefined && rawQ !== null) {
+    if (
+      typeof rawQ !== 'string' ||
+      rawQ.length === 0 ||
+      rawQ.length > MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SEARCH_LENGTH
+    ) {
+      reject(
+        `query.q must be a non-empty string of at most ${MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SEARCH_LENGTH} characters`,
+      );
+    }
+    q = rawQ;
+  }
   const limit = parseListInteger(
     input.limit,
     'query.limit',
@@ -373,27 +394,44 @@ export function parseWorkbenchDownloadApprovalNotificationListQuery(
     DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_LIST_LIMIT,
   );
   const offset = parseListInteger(input.offset, 'query.offset', 0, Number.MAX_SAFE_INTEGER, 0);
-  return Object.freeze({ state, approvalId, event, kind, target, limit, offset });
+  return Object.freeze({ state, approvalId, event, kind, target, q, limit, offset });
 }
 
 /**
  * Filter a newest-first delivery listing by exact delivery state, approval
- * identifier, event, download kind and delivery target and return the
- * requested window. `total` counts every retained delivery matching the
- * filters before the window is applied.
+ * identifier, event, download kind and delivery target, plus an optional
+ * case-insensitive free-text search that matches the delivery, target and
+ * approval identifiers, event, kind, state, last error and serialized payload
+ * body, and return the requested window. `total` counts every retained
+ * delivery matching the filters before the window is applied.
  */
 export function filterWorkbenchDownloadApprovalNotifications(
   notifications: readonly WorkbenchDownloadApprovalNotificationEntry[],
   query: WorkbenchDownloadApprovalNotificationListQuery,
 ): WorkbenchDownloadApprovalNotificationListPage {
-  const matching = notifications.filter(
-    (entry) =>
-      (query.state === null || entry.state === query.state) &&
-      (query.approvalId === null || entry.approvalId === query.approvalId) &&
-      (query.event === null || entry.event === query.event) &&
-      (query.kind === null || entry.kind === query.kind) &&
-      (query.target === null || entry.targetId === query.target),
-  );
+  const needle = query.q === null ? null : query.q.toLowerCase();
+  const matching = notifications.filter((entry) => {
+    if (
+      (query.state !== null && entry.state !== query.state) ||
+      (query.approvalId !== null && entry.approvalId !== query.approvalId) ||
+      (query.event !== null && entry.event !== query.event) ||
+      (query.kind !== null && entry.kind !== query.kind) ||
+      (query.target !== null && entry.targetId !== query.target)
+    ) {
+      return false;
+    }
+    if (needle === null) return true;
+    return (
+      entry.deliveryId.toLowerCase().includes(needle) ||
+      entry.targetId.toLowerCase().includes(needle) ||
+      entry.approvalId.toLowerCase().includes(needle) ||
+      entry.kind.toLowerCase().includes(needle) ||
+      entry.event.toLowerCase().includes(needle) ||
+      entry.state.toLowerCase().includes(needle) ||
+      (entry.lastError !== null && entry.lastError.toLowerCase().includes(needle)) ||
+      entry.body.toLowerCase().includes(needle)
+    );
+  });
   const page = matching.slice(query.offset, query.offset + query.limit);
   return Object.freeze({
     notifications: Object.freeze(page),

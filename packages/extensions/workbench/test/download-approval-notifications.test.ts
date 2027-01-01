@@ -6,6 +6,7 @@ import {
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_LIST_LIMIT,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_LIST_LIMIT,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SEARCH_LENGTH,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATIONS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGETS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID_LENGTH,
@@ -90,6 +91,7 @@ test('notification constants and validators accept only closed values', () => {
   assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATIONS, 128);
   assert.equal(DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_LIST_LIMIT, 50);
   assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_LIST_LIMIT, 200);
+  assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SEARCH_LENGTH, 128);
   assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGETS, 8);
   assert.equal(DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID, 'default');
   assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID_LENGTH, 32);
@@ -171,6 +173,7 @@ test('notification listing query parses defaults, filters and window values', ()
     event: null,
     kind: null,
     target: null,
+    q: null,
     limit: 50,
     offset: 0,
   });
@@ -181,6 +184,7 @@ test('notification listing query parses defaults, filters and window values', ()
       event: 'approved',
       kind: 'transcript-export',
       target: 'security-team',
+      q: 'Security',
       limit: '25',
       offset: 4,
     }),
@@ -190,6 +194,7 @@ test('notification listing query parses defaults, filters and window values', ()
       event: 'approved',
       kind: 'transcript-export',
       target: 'security-team',
+      q: 'Security',
       limit: 25,
       offset: 4,
     },
@@ -201,6 +206,7 @@ test('notification listing query parses defaults, filters and window values', ()
       event: null,
       kind: null,
       target: null,
+      q: null,
       limit: 200,
     }),
     {
@@ -209,6 +215,7 @@ test('notification listing query parses defaults, filters and window values', ()
       event: null,
       kind: null,
       target: null,
+      q: null,
       limit: 200,
       offset: 0,
     },
@@ -280,6 +287,18 @@ test('notification listing query parses defaults, filters and window values', ()
     /query\.limit must be an integer between 1 and 200/,
   );
   badInput(
+    () => parseWorkbenchDownloadApprovalNotificationListQuery({ q: '' }),
+    /query\.q must be a non-empty string of at most 128 characters/,
+  );
+  badInput(
+    () => parseWorkbenchDownloadApprovalNotificationListQuery({ q: 'a'.repeat(129) }),
+    /query\.q must be a non-empty string of at most 128 characters/,
+  );
+  badInput(
+    () => parseWorkbenchDownloadApprovalNotificationListQuery({ q: 7 as unknown as string }),
+    /query\.q must be a non-empty string of at most 128 characters/,
+  );
+  badInput(
     () => parseWorkbenchDownloadApprovalNotificationListQuery({ offset: -1 }),
     /query\.offset must be an integer between 0 and/,
   );
@@ -316,6 +335,7 @@ test('notification listing filters by delivery state, approval and event and pag
     event: null,
     kind: null,
     target: null,
+    q: null,
     limit: 2,
     offset: 1,
   });
@@ -335,6 +355,7 @@ test('notification listing filters by delivery state, approval and event and pag
     event: null,
     kind: null,
     target: null,
+    q: null,
     limit: 50,
     offset: 0,
   });
@@ -350,6 +371,7 @@ test('notification listing filters by delivery state, approval and event and pag
     event: null,
     kind: null,
     target: null,
+    q: null,
     limit: 50,
     offset: 0,
   });
@@ -361,6 +383,7 @@ test('notification listing filters by delivery state, approval and event and pag
     event: 'approved',
     kind: null,
     target: null,
+    q: null,
     limit: 50,
     offset: 0,
   });
@@ -386,6 +409,7 @@ test('notification listing filters by delivery state, approval and event and pag
       event: null,
       kind: 'transcript-export',
       target: null,
+      q: null,
       limit: 50,
       offset: 0,
     },
@@ -402,6 +426,7 @@ test('notification listing filters by delivery state, approval and event and pag
     event: null,
     kind: 'alarm-activity-export',
     target: null,
+    q: null,
     limit: 50,
     offset: 0,
   });
@@ -414,6 +439,7 @@ test('notification listing filters by delivery state, approval and event and pag
     event: 'requested',
     kind: null,
     target: null,
+    q: null,
     limit: 1,
     offset: 0,
   });
@@ -437,6 +463,7 @@ test('notification listing filters by delivery state, approval and event and pag
       event: null,
       kind: null,
       target: 'security-team',
+      q: null,
       limit: 50,
       offset: 0,
     },
@@ -464,6 +491,7 @@ test('notification listing filters by delivery state, approval and event and pag
       event: 'approved',
       kind: 'overview-history-export',
       target: 'security-team',
+      q: null,
       limit: 50,
       offset: 0,
     },
@@ -471,5 +499,109 @@ test('notification listing filters by delivery state, approval and event and pag
   assert.deepEqual(
     combined.notifications.map((item) => item.deliveryId),
     ['dln-0000000000000007'],
+  );
+});
+
+test('notification listing searches metadata, errors and payload case-insensitively', () => {
+  const listing = [
+    entry({
+      deliveryId: 'dln-1111111111111111',
+      targetId: 'security-team',
+      approvalId: 'dlv-aaaaaaaaaaaaaaaa',
+      event: 'requested',
+      state: 'dead',
+      lastError: 'webhook responded 500: hook down',
+      body: JSON.stringify({
+        event: 'requested',
+        approvalId: 'dlv-aaaaaaaaaaaaaaaa',
+        subject: 'overview-history-export since=1',
+        requestedBy: 'alice@ops',
+        reason: null,
+      }),
+    }),
+    entry({
+      deliveryId: 'dln-2222222222222222',
+      targetId: 'approvers',
+      approvalId: 'dlv-bbbbbbbbbbbbbbbb',
+      kind: 'transcript-export',
+      event: 'approved',
+      state: 'delivered',
+      body: JSON.stringify({
+        event: 'approved',
+        approvalId: 'dlv-bbbbbbbbbbbbbbbb',
+        subject: 'transcript-export since=2',
+        requestedBy: 'carol@ops',
+        reason: 'Audited Export',
+      }),
+    }),
+  ];
+  const query = {
+    state: null,
+    approvalId: null,
+    event: null,
+    kind: null,
+    target: null,
+    q: null,
+    limit: 50,
+    offset: 0,
+  };
+  const search = (q: string) =>
+    filterWorkbenchDownloadApprovalNotifications(listing, { ...query, q });
+
+  assert.deepEqual(
+    search('SECURITY').notifications.map((item) => item.deliveryId),
+    ['dln-1111111111111111'],
+  );
+  assert.deepEqual(
+    search('DLN-2222').notifications.map((item) => item.deliveryId),
+    ['dln-2222222222222222'],
+  );
+  assert.deepEqual(
+    search('dlv-aaaa').notifications.map((item) => item.deliveryId),
+    ['dln-1111111111111111'],
+  );
+  assert.deepEqual(
+    search('transcript').notifications.map((item) => item.deliveryId),
+    ['dln-2222222222222222'],
+  );
+  assert.deepEqual(
+    search('APPROVED').notifications.map((item) => item.deliveryId),
+    ['dln-2222222222222222'],
+  );
+  assert.deepEqual(
+    search('DELIVERED').notifications.map((item) => item.deliveryId),
+    ['dln-2222222222222222'],
+  );
+  assert.deepEqual(
+    search('hook down').notifications.map((item) => item.deliveryId),
+    ['dln-1111111111111111'],
+  );
+  assert.deepEqual(
+    search('audited export').notifications.map((item) => item.deliveryId),
+    ['dln-2222222222222222'],
+  );
+  assert.equal(search('missing-needle').total, 0);
+  assert.deepEqual(search('missing-needle').notifications, []);
+  const narrowed = filterWorkbenchDownloadApprovalNotifications(listing, {
+    ...query,
+    target: 'approvers',
+    q: 'security',
+  });
+  assert.equal(narrowed.total, 0);
+  const unmatchableError = filterWorkbenchDownloadApprovalNotifications(
+    [entry({ lastError: null, body: '{}' })],
+    { ...query, q: 'hook' },
+  );
+  assert.equal(unmatchableError.total, 0);
+  const paged = filterWorkbenchDownloadApprovalNotifications(listing, {
+    ...query,
+    q: 'ops',
+    limit: 1,
+    offset: 1,
+  });
+  assert.equal(paged.total, 2);
+  assert.deepEqual(
+    paged.notifications.map((item) => item.deliveryId),
+    ['dln-2222222222222222'],
   );
 });

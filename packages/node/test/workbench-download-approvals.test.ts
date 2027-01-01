@@ -2673,6 +2673,54 @@ test('real HTTP flow: approval notifications deliver lifecycle events and replay
       { headers: readHeaders },
     );
     assert.equal(badTarget.status, 422);
+    const searched = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications?q=too+broad',
+      { headers: readHeaders },
+    );
+    assert.equal(searched.status, 200);
+    const searchedPage = notificationsOf(searched);
+    assert.ok(searchedPage.length >= 1);
+    assert.equal(
+      searchedPage.every((entry) => entry.event === 'rejected'),
+      true,
+    );
+    const searchedByApproval = await http(
+      base,
+      'GET',
+      `/workbench/download-approvals/notifications?q=${firstApproval.approvalId}`,
+      { headers: readHeaders },
+    );
+    assert.equal(searchedByApproval.status, 200);
+    const searchedByApprovalPage = notificationsOf(searchedByApproval);
+    assert.ok(searchedByApprovalPage.length >= 2);
+    assert.equal(
+      searchedByApprovalPage.every((entry) => entry.approvalId === firstApproval.approvalId),
+      true,
+    );
+    const searchedNone = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications?q=zzz-no-match',
+      { headers: readHeaders },
+    );
+    assert.equal(searchedNone.status, 200);
+    assert.deepEqual(notificationsOf(searchedNone), []);
+    const badSearch = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications?q=',
+      { headers: readHeaders },
+    );
+    assert.equal(badSearch.status, 422);
+    const longSearch = await http(
+      base,
+      'GET',
+      `/workbench/download-approvals/notifications?q=${'a'.repeat(129)}`,
+      { headers: readHeaders },
+    );
+    assert.equal(longSearch.status, 422);
 
     responseMode = 'fail';
     const deadRequest = await http(base, 'GET', '/workbench/overview/history/export?since=3', {

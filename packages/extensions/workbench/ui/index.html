@@ -251,6 +251,9 @@
               <select id="download-approval-notifications-target" name="downloadApprovalNotificationTarget">
                 <option value="">All targets</option>
               </select>
+              <label for="download-approval-notifications-q">Search deliveries</label>
+              <input id="download-approval-notifications-q" type="search" maxlength="128" spellcheck="false" placeholder="delivery, approval, target, subject or reason" />
+              <button id="download-approval-notifications-search" type="button">Search notification deliveries</button>
               <button id="download-approval-notifications-refresh" type="button">Refresh notification deliveries</button>
               <button id="download-approval-notifications-more" type="button" disabled>Load older deliveries</button>
             </div>
@@ -277,6 +280,14 @@
                 <tbody id="download-approval-notifications-rows"></tbody>
               </table>
             </div>
+            <section id="download-approval-notification-detail" class="overview-download-approval-notification-detail" aria-labelledby="download-approval-notification-detail-heading" hidden>
+              <h5 id="download-approval-notification-detail-heading">Delivery details</h5>
+              <p id="download-approval-notification-detail-status" role="status" aria-live="polite">No delivery selected.</p>
+              <dl id="download-approval-notification-detail-fields"></dl>
+              <h6>Notification payload</h6>
+              <pre id="download-approval-notification-detail-body" tabindex="0"></pre>
+              <button id="download-approval-notification-detail-close" type="button">Close delivery details</button>
+            </section>
           </div>
           <div class="overview-history-views" aria-labelledby="overview-history-views-heading">
             <h4 id="overview-history-views-heading">Saved views</h4>

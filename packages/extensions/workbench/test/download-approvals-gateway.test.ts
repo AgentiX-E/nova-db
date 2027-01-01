@@ -1046,7 +1046,7 @@ test('notification listing answers null without a configured outbox, is role gat
   const listed = await callRoute(
     { downloadApproval: gated.hooks },
     'GET',
-    '/workbench/download-approvals/notifications?state=dead&approvalId=dlv-0123456789abcdef&event=approved&kind=overview-history-export&target=security-team&limit=10&offset=2',
+    '/workbench/download-approvals/notifications?state=dead&approvalId=dlv-0123456789abcdef&event=approved&kind=overview-history-export&target=security-team&q=security&limit=10&offset=2',
     undefined,
     { headers: { 'x-novadb-roles': 'workbench-reader' } },
   );
@@ -1059,6 +1059,7 @@ test('notification listing answers null without a configured outbox, is role gat
       event: 'approved',
       kind: 'overview-history-export',
       target: 'security-team',
+      q: 'security',
       limit: 10,
       offset: 2,
     },
@@ -1111,6 +1112,18 @@ test('notification listing answers null without a configured outbox, is role gat
     'E_VIEW_BAD_INPUT',
     422,
     /query\.target must be a lower-case notification target identifier of 1\.\.32 characters/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: gated.hooks },
+      'GET',
+      '/workbench/download-approvals/notifications?q=',
+      undefined,
+      { headers: { 'x-novadb-roles': 'workbench-reader' } },
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /query\.q must be a non-empty string of at most 128 characters/,
   );
 });
 

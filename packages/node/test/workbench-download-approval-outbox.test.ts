@@ -47,6 +47,7 @@ const ALL_QUERY = {
   event: null,
   kind: null,
   target: null,
+  q: null,
   limit: 50,
   offset: 0,
 } as const;
