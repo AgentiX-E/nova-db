@@ -17221,6 +17221,43 @@ document faces over committed ontology records, with an `ontology` startup block
   release-gate rerun remain pending, and npm publication stays paused by request. No new npm
   dependency, linking, API key or evaluation logic was introduced.
 
+## D-N14l corrections (per-kind download approval policies)
+
+- **Model.** `packages/extensions/workbench/src/download-approvals.ts` exports
+  `WorkbenchDownloadApprovalPolicy` (resolved `{ kind, ttlMs, requiredApprovals, allowSelfApproval, approverRoles }`),
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_POLICIES` (4) and
+  `workbenchDownloadApprovalPolicyFor(policies, kind)`, which returns the policy of that exact kind or
+  `null` when the kind uses the node-wide defaults.
+- **Configuration.** `workbenchDownloadApproval.policies` is a closed list of at most four entries,
+  one per guarded kind. Each entry names a supported `kind` and at least one of `ttlMs`
+  (1000..86400000), `requiredApprovals` (1..5), `allowSelfApproval` or `approverRoles` (a non-empty
+  list of distinct role names); duplicate kinds, unknown keys, entries without an override and
+  out-of-range values raise `ConfigError` at startup with paths under
+  `workbenchDownloadApproval.policies`. Every omitted field is resolved from the node-wide defaults
+  while the option is parsed, so settings always carry fully resolved policies.
+- **Store.** The approval store keeps the existing schema 3 document. A requested approval takes
+  `expiresAt = requestedAt + ttlMs` and `requiredApprovals` from the policy of its kind, or from the
+  node-wide settings when the kind has no policy, so policy values persist in the record and survive
+  restarts without a schema change. `decide` applies the policy's `allowSelfApproval` instead of the
+  node-wide flag.
+- **Gateway.** `WorkbenchDownloadApprovalGatewayOptions` adds `policies`. When approving or rejecting,
+  the gateway looks up the kind of the named approval in the host listing and requires the approver
+  roles of that kind's policy; kinds without a policy and unknown identifiers use the node-wide
+  `approverRoles`. `server.ts` wires the resolved settings policies into the gateway.
+- **Honest remaining.** The approval store remains node-local: there is no cross-node approval
+  replication, no approver notification (email or webhook), no approval listing UI paging controls and
+  no alert-audit integration; policies are keyed by download kind only, not by requester, tenant or
+  request size, and an unknown approval identifier is still gated by the node-wide approver roles
+  before the 404 answer; alerts still lack bearer token and SMTP password rotation, cross-node
+  receiver and silence synchronization, alert history aggregation and scheduler leader election,
+  per-attempt delivery audit events, HTML emails, acknowledgement timeout escalation and multi-sink
+  fan-out with receiver ACKs; cluster history remains read-only and exports carry raw samples without
+  sketch summaries; sketch summaries are not persisted; saved views remain node-local without
+  cross-node synchronization, tenant isolation, export or read auditing; extension-level external
+  call approvals, the fixed DeepSeek competitor comparison, E statistical enhancements and the final
+  release-gate rerun remain pending, and npm publication stays paused by request. No new npm
+  dependency, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
