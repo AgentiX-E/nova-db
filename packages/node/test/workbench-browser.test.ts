@@ -2740,6 +2740,90 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
         (node.textContent ?? '') === 'Receiver audit loaded: 20 of 40 matched event(s), 40 retained.'
       );
     });
+    const silenceNow = Date.now();
+    const silenceHeaders = (principal: string): Record<string, string> => ({
+      accept: 'application/json',
+      'content-type': 'application/json',
+      'x-novadb-principal': principal,
+    });
+    const createdSilence = await fetch(`${base}/workbench/overview/alerts/silences`, {
+      method: 'POST',
+      headers: silenceHeaders('alice@ops'),
+      body: JSON.stringify({
+        id: 'audit-window',
+        ruleId: 'slow-errors',
+        startsAt: silenceNow - 1_000,
+        endsAt: silenceNow + 60_000,
+        reason: 'audited window',
+      }),
+    });
+    assert.equal(createdSilence.status, 201);
+    await createdSilence.text();
+    const patchedSilence = await fetch(`${base}/workbench/overview/alerts/silences/audit-window`, {
+      method: 'PATCH',
+      headers: silenceHeaders('bob@ops'),
+      body: JSON.stringify({ endsAt: silenceNow + 120_000, reason: 'extended window' }),
+    });
+    assert.equal(patchedSilence.status, 200);
+    await patchedSilence.text();
+    const deletedSilence = await fetch(`${base}/workbench/overview/alerts/silences/audit-window`, {
+      method: 'DELETE',
+      headers: { accept: 'application/json', 'x-novadb-principal': 'carol@ops' },
+    });
+    assert.equal(deletedSilence.status, 200);
+    await deletedSilence.text();
+
+    await page.selectOption('#overview-receiver-audit-action', 'silence.updated');
+    await page.fill('#overview-receiver-audit-silence', 'audit-window');
+    await page.click('#overview-receiver-audit-apply');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receiver-audit-status');
+      return (
+        node !== null &&
+        (node.textContent ?? '') === 'Receiver audit loaded: 1 of 1 matched event(s), 43 retained.'
+      );
+    });
+    const silenceAuditRow =
+      (await page.locator('#overview-receiver-audit-rows tr').first().textContent()) ?? '';
+    assert.match(silenceAuditRow, /silence\.updated/);
+    assert.match(silenceAuditRow, /audit-window/);
+    assert.match(silenceAuditRow, /bob@ops/);
+    assert.match(silenceAuditRow, /endsAt, reason/);
+    await page.selectOption('#overview-receiver-audit-action', '');
+    await page.click('#overview-receiver-audit-apply');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receiver-audit-status');
+      return (
+        node !== null &&
+        (node.textContent ?? '') === 'Receiver audit loaded: 3 of 3 matched event(s), 43 retained.'
+      );
+    });
+    assert.equal(await page.locator('#overview-receiver-audit-rows tr').count(), 3);
+    await page.click('#overview-receiver-audit-reset');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as {
+          document: {
+            querySelector: (query: string) => { textContent: string | null; value?: string } | null;
+          };
+        }
+      ).document.querySelector('#overview-receiver-audit-status');
+      const silenceInput = (
+        globalThis as unknown as {
+          document: { querySelector: (query: string) => { value?: string } | null };
+        }
+      ).document.querySelector('#overview-receiver-audit-silence');
+      return (
+        node !== null &&
+        silenceInput !== null &&
+        silenceInput.value === '' &&
+        (node.textContent ?? '') === 'Receiver audit loaded: 20 of 43 matched event(s), 43 retained.'
+      );
+    });
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {

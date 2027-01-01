@@ -1,17 +1,22 @@
 /**
- * Workbench overview alert receiver audit trail and signing-secret rotation.
+ * Workbench overview alert receiver and silence audit trail and signing-secret
+ * rotation.
  *
  * Every runtime receiver mutation (create, replace, remove and signing-secret
- * rotation) produces one bounded audit event naming the action, the receiver,
- * its format, the acting principal and the sanitized receiver field names that
- * changed. Events never carry secret, token or password values. Rotating a
- * signing secret keeps the replaced secret acceptable for a bounded window so
- * downstream webhook consumers can migrate to the new signature without
- * dropping deliveries. Everything in this module is pure and shared by the
- * persisted stores, the outbox signer and the HTTP routes.
+ * rotation), silence mutation (create, update and remove), delivery replay and
+ * recorded receipt produces one bounded audit event naming the action, the
+ * affected receiver or silence identifier, the acting principal and the
+ * sanitized field names that changed. Events never carry secret, token or
+ * password values. Rotating a signing secret keeps the replaced secret
+ * acceptable for a bounded window so downstream webhook consumers can migrate
+ * to the new signature without dropping deliveries. Everything in this module
+ * is pure and shared by the persisted stores, the outbox signer and the HTTP
+ * routes.
  */
 import { NovaError } from './errors.ts';
 import { WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMATS } from './overview-alert-chat.ts';
+import type { WorkbenchOverviewAlertMatcher } from './overview-alert-matchers.ts';
+import { isWorkbenchOverviewAlertSilenceId } from './overview-alert-notifications.ts';
 import { isWorkbenchOverviewAlertReceiverName } from './overview-alert-routing.ts';
 import {
   WORKBENCH_OVERVIEW_ALERT_RECEIPT_STATUSES,
@@ -19,7 +24,7 @@ import {
   type WorkbenchOverviewAlertReceiptStatus,
 } from './overview-alert-receipts.ts';
 
-/** Receiver mutations recorded in the audit trail. */
+/** Receiver and silence mutations recorded in the audit trail. */
 export const WORKBENCH_OVERVIEW_ALERT_AUDIT_ACTIONS = Object.freeze([
   'receiver.created',
   'receiver.replaced',
@@ -27,11 +32,20 @@ export const WORKBENCH_OVERVIEW_ALERT_AUDIT_ACTIONS = Object.freeze([
   'receiver.secret-rotated',
   'delivery.replayed',
   'receipt.recorded',
+  'silence.created',
+  'silence.updated',
+  'silence.deleted',
 ] as const);
 
 /** One recognised audit action. */
 export type WorkbenchOverviewAlertAuditAction =
   (typeof WORKBENCH_OVERVIEW_ALERT_AUDIT_ACTIONS)[number];
+
+/** Silence mutations recorded in the audit trail. */
+export type WorkbenchOverviewAlertSilenceAuditAction =
+  | 'silence.created'
+  | 'silence.updated'
+  | 'silence.deleted';
 
 /**
  * Receiver field names that may appear in `changedFields`, in the canonical
@@ -50,9 +64,30 @@ export const WORKBENCH_OVERVIEW_ALERT_AUDIT_RECEIVER_FIELDS = Object.freeze([
   'repeatIntervalMs',
 ] as const);
 
-/** One recognised changed-field name. */
+/** One recognised changed-field name of a receiver mutation. */
 export type WorkbenchOverviewAlertAuditReceiverField =
   (typeof WORKBENCH_OVERVIEW_ALERT_AUDIT_RECEIVER_FIELDS)[number];
+
+/**
+ * Silence field names that may appear in `changedFields`, in the canonical
+ * order used by {@link workbenchOverviewAlertSilenceChangedFields}.
+ */
+export const WORKBENCH_OVERVIEW_ALERT_AUDIT_SILENCE_FIELDS = Object.freeze([
+  'ruleId',
+  'matchers',
+  'startsAt',
+  'endsAt',
+  'reason',
+] as const);
+
+/** One recognised changed-field name of a silence mutation. */
+export type WorkbenchOverviewAlertAuditSilenceField =
+  (typeof WORKBENCH_OVERVIEW_ALERT_AUDIT_SILENCE_FIELDS)[number];
+
+/** One recognised changed-field name in an audit event. */
+export type WorkbenchOverviewAlertAuditField =
+  | WorkbenchOverviewAlertAuditReceiverField
+  | WorkbenchOverviewAlertAuditSilenceField;
 
 /** Largest number of audit events kept on one node. */
 export const MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_EVENTS = 200;
@@ -72,18 +107,25 @@ export const MAX_WORKBENCH_OVERVIEW_ALERT_SECRET_ROTATION_WINDOW_MS = 604_800_00
 /** Default signing-secret rotation window in ms (one day). */
 export const DEFAULT_WORKBENCH_OVERVIEW_ALERT_SECRET_ROTATION_WINDOW_MS = 86_400_000;
 
-/** One sanitized receiver mutation event. */
+/** One sanitized receiver or silence mutation event. */
 export interface WorkbenchOverviewAlertAuditEvent {
   readonly sequence: number;
   /** ISO 8601 UTC timestamp of the mutation. */
   readonly at: string;
   readonly action: WorkbenchOverviewAlertAuditAction;
-  readonly receiver: string;
-  readonly format: string;
+  /** Receiver involved in the event, or `null` for silence events. */
+  readonly receiver: string | null;
+  /** Receiver format, or `null` for silence events. */
+  readonly format: string | null;
+  /**
+   * Silence identifier carried by `silence.*` events; `null` for every other
+   * action and for events persisted before silences were audited.
+   */
+  readonly silenceId: string | null;
   /** Principal that requested the mutation; empty when unknown. */
   readonly actor: string;
-  /** Receiver field names that changed, never their values. */
-  readonly changedFields: readonly WorkbenchOverviewAlertAuditReceiverField[];
+  /** Field names that changed, never their values. */
+  readonly changedFields: readonly WorkbenchOverviewAlertAuditField[];
   /** ISO 8601 UTC end of the previous-secret window, or `null`. */
   readonly expiresAt: string | null;
   /**
@@ -103,6 +145,8 @@ export interface WorkbenchOverviewAlertAuditQuery {
   readonly action: WorkbenchOverviewAlertAuditAction | null;
   /** Exact receiver name filter, or `null` for every receiver. */
   readonly receiver: string | null;
+  /** Exact silence identifier filter, or `null` for every silence. */
+  readonly silenceId: string | null;
   /** Exact acting principal filter, or `null` for every actor. */
   readonly actor: string | null;
   /** Inclusive ISO 8601 lower bound, or `null`. */
@@ -117,6 +161,7 @@ export interface WorkbenchOverviewAlertAuditQueryInput {
   readonly before?: string | number | null;
   readonly action?: string | null;
   readonly receiver?: string | null;
+  readonly silenceId?: string | null;
   readonly actor?: string | null;
   readonly since?: string | null;
   readonly until?: string | null;
@@ -153,10 +198,16 @@ const AUDIT_EVENT_KEYS: ReadonlySet<string> = new Set([
   'action',
   'receiver',
   'format',
+  'silenceId',
   'actor',
   'changedFields',
   'expiresAt',
   'receiptStatus',
+]);
+const SILENCE_AUDIT_ACTIONS: ReadonlySet<string> = new Set([
+  'silence.created',
+  'silence.updated',
+  'silence.deleted',
 ]);
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
 const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
@@ -178,6 +229,12 @@ function isIsoTimestamp(value: unknown): value is string {
   );
 }
 
+function isSilenceAuditAction(
+  action: WorkbenchOverviewAlertAuditAction,
+): action is WorkbenchOverviewAlertSilenceAuditAction {
+  return SILENCE_AUDIT_ACTIONS.has(action);
+}
+
 /** Whether `value` is one of the recorded audit actions. */
 export function isWorkbenchOverviewAlertAuditAction(
   value: unknown,
@@ -188,35 +245,35 @@ export function isWorkbenchOverviewAlertAuditAction(
   );
 }
 
-function isAuditReceiverField(value: unknown): value is WorkbenchOverviewAlertAuditReceiverField {
-  return (
-    typeof value === 'string' &&
-    (WORKBENCH_OVERVIEW_ALERT_AUDIT_RECEIVER_FIELDS as readonly string[]).includes(value)
-  );
-}
-
-function parseChangedFields(
+function parseChangedFields<T extends string>(
   value: unknown,
   path: string,
-): readonly WorkbenchOverviewAlertAuditReceiverField[] {
-  if (!Array.isArray(value)) reject(`${path} must be an array of receiver field names`);
+  allowed: readonly T[],
+  label: string,
+): readonly T[] {
+  if (!Array.isArray(value)) reject(`${path} must be an array of ${label} field names`);
   const seen = new Set<string>();
   for (const entry of value) {
-    if (!isAuditReceiverField(entry)) {
-      reject(`${path} must only name receiver fields: ${WORKBENCH_OVERVIEW_ALERT_AUDIT_RECEIVER_FIELDS.join(', ')}`);
+    if (typeof entry !== 'string' || !(allowed as readonly string[]).includes(entry)) {
+      reject(`${path} must only name ${label} fields: ${allowed.join(', ')}`);
     }
     if (seen.has(entry)) reject(`${path} must not repeat ${entry}`);
     seen.add(entry);
   }
-  return Object.freeze([...value] as WorkbenchOverviewAlertAuditReceiverField[]);
+  return Object.freeze([...value] as T[]);
 }
 
 /**
  * Validate one untrusted audit event and return a frozen copy. Unknown keys,
  * malformed identifiers, non-ISO timestamps, unknown actions or formats and
- * field names outside the receiver field set are rejected with 422
- * `E_VIEW_BAD_INPUT`. `expiresAt` must be set exactly for
- * `receiver.secret-rotated` events.
+ * field names outside the action's field set are rejected with 422
+ * `E_VIEW_BAD_INPUT`. Receiver events carry a receiver name and format and a
+ * `null` `silenceId`; silence events carry a `silenceId` and `null` receiver
+ * and format. `changedFields` names receiver fields for receiver actions,
+ * silence fields for silence actions and stays empty for `delivery.replayed`
+ * and `receipt.recorded`. `expiresAt` must be set exactly for
+ * `receiver.secret-rotated` events and `receiptStatus` exactly for
+ * `receipt.recorded` events.
  */
 export function parseWorkbenchOverviewAlertAuditEvent(
   value: unknown,
@@ -236,16 +293,39 @@ export function parseWorkbenchOverviewAlertAuditEvent(
   if (!isWorkbenchOverviewAlertAuditAction(action)) {
     reject(`${path}.action must be one of ${WORKBENCH_OVERVIEW_ALERT_AUDIT_ACTIONS.join(', ')}`);
   }
-  const receiver = value['receiver'];
-  if (!isWorkbenchOverviewAlertReceiverName(receiver)) {
-    reject(`${path}.receiver must be a lowercase receiver name of at most 32 characters`);
+  const silenceAction = isSilenceAuditAction(action);
+  const rawReceiver = value['receiver'];
+  let receiver: string | null;
+  if (silenceAction) {
+    if (rawReceiver !== null) reject(`${path}.receiver must be null for ${action} events`);
+    receiver = null;
+  } else {
+    if (!isWorkbenchOverviewAlertReceiverName(rawReceiver)) {
+      reject(`${path}.receiver must be a lowercase receiver name of at most 32 characters`);
+    }
+    receiver = rawReceiver;
   }
-  const format = value['format'];
-  if (
-    typeof format !== 'string' ||
-    !(WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMATS as readonly string[]).includes(format)
-  ) {
-    reject(`${path}.format must be one of ${WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMATS.join(', ')}`);
+  const rawFormat = value['format'];
+  let format: string | null;
+  if (silenceAction) {
+    if (rawFormat !== null) reject(`${path}.format must be null for ${action} events`);
+    format = null;
+  } else {
+    if (
+      typeof rawFormat !== 'string' ||
+      !(WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMATS as readonly string[]).includes(rawFormat)
+    ) {
+      reject(`${path}.format must be one of ${WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMATS.join(', ')}`);
+    }
+    format = rawFormat;
+  }
+  const rawSilenceId = value['silenceId'] ?? null;
+  if (silenceAction) {
+    if (!isWorkbenchOverviewAlertSilenceId(rawSilenceId)) {
+      reject(`${path}.silenceId must be a valid silence identifier for ${action} events`);
+    }
+  } else if (rawSilenceId !== null) {
+    reject(`${path}.silenceId must be null for ${action} events`);
   }
   const actor = value['actor'];
   if (
@@ -257,7 +337,28 @@ export function parseWorkbenchOverviewAlertAuditEvent(
       `${path}.actor must be a string of at most ${MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_ACTOR_LENGTH} printable characters`,
     );
   }
-  const changedFields = parseChangedFields(value['changedFields'], `${path}.changedFields`);
+  let changedFields: readonly WorkbenchOverviewAlertAuditField[];
+  if (silenceAction) {
+    changedFields = parseChangedFields(
+      value['changedFields'],
+      `${path}.changedFields`,
+      WORKBENCH_OVERVIEW_ALERT_AUDIT_SILENCE_FIELDS,
+      'silence',
+    );
+  } else if (action.startsWith('receiver.')) {
+    changedFields = parseChangedFields(
+      value['changedFields'],
+      `${path}.changedFields`,
+      WORKBENCH_OVERVIEW_ALERT_AUDIT_RECEIVER_FIELDS,
+      'receiver',
+    );
+  } else {
+    const rawChangedFields = value['changedFields'];
+    if (!Array.isArray(rawChangedFields) || rawChangedFields.length > 0) {
+      reject(`${path}.changedFields must be empty for ${action} events`);
+    }
+    changedFields = Object.freeze([]);
+  }
   const expiresAt = value['expiresAt'];
   if (expiresAt !== null && !isIsoTimestamp(expiresAt)) {
     reject(`${path}.expiresAt must be null or an ISO 8601 UTC timestamp`);
@@ -280,15 +381,13 @@ export function parseWorkbenchOverviewAlertAuditEvent(
   if (action !== 'receipt.recorded' && rawReceiptStatus !== null) {
     reject(`${path}.receiptStatus must be null for ${action} events`);
   }
-  if (action === 'receipt.recorded' && changedFields.length > 0) {
-    reject(`${path}.changedFields must be empty for receipt.recorded events`);
-  }
   return Object.freeze({
     sequence,
     at,
     action,
     receiver,
     format,
+    silenceId: rawSilenceId as string | null,
     actor,
     changedFields,
     expiresAt,
@@ -414,6 +513,10 @@ export function parseWorkbenchOverviewAlertAuditQuery(
   if (rawReceiver !== null && !isWorkbenchOverviewAlertReceiverName(rawReceiver)) {
     reject('receiver must be a lowercase receiver name of at most 32 characters');
   }
+  const rawSilenceId = input.silenceId ?? null;
+  if (rawSilenceId !== null && !isWorkbenchOverviewAlertSilenceId(rawSilenceId)) {
+    reject('silenceId must be a valid silence identifier');
+  }
   const rawActor = input.actor ?? null;
   if (
     rawActor !== null &&
@@ -441,6 +544,7 @@ export function parseWorkbenchOverviewAlertAuditQuery(
     before,
     action: rawAction as WorkbenchOverviewAlertAuditAction | null,
     receiver: rawReceiver,
+    silenceId: rawSilenceId,
     actor: rawActor,
     since,
     until,
@@ -462,6 +566,7 @@ export function filterWorkbenchOverviewAlertAuditEvents(
   const filtered = events.filter((event) => {
     if (query.action !== null && event.action !== query.action) return false;
     if (query.receiver !== null && event.receiver !== query.receiver) return false;
+    if (query.silenceId !== null && event.silenceId !== query.silenceId) return false;
     if (query.actor !== null && event.actor !== query.actor) return false;
     if (sinceMs !== null && Date.parse(event.at) < sinceMs) return false;
     if (untilMs !== null && Date.parse(event.at) > untilMs) return false;
@@ -553,4 +658,102 @@ export function workbenchOverviewAlertReceiptAuditInput(
     expiresAt: null,
     receiptStatus: receipt.status,
   });
+}
+
+/** Sanitized silence fields compared by {@link workbenchOverviewAlertSilenceChangedFields}. */
+export interface WorkbenchOverviewAlertSilenceAuditShape {
+  readonly ruleId: string | null;
+  readonly matchers: readonly WorkbenchOverviewAlertMatcher[];
+  readonly startsAt: number;
+  readonly endsAt: number;
+  readonly reason: string;
+}
+
+/** Sanitized fields of a silence mutation that the audit trail needs. */
+export interface WorkbenchOverviewAlertSilenceAuditSilence
+  extends WorkbenchOverviewAlertSilenceAuditShape {
+  readonly id: string;
+  readonly createdBy: string;
+}
+
+/**
+ * Sanitized silence field names that differ between two silence snapshots,
+ * in the canonical order of {@link WORKBENCH_OVERVIEW_ALERT_AUDIT_SILENCE_FIELDS}.
+ * Values are compared for equality only and never returned.
+ */
+export function workbenchOverviewAlertSilenceChangedFields(
+  before: WorkbenchOverviewAlertSilenceAuditShape,
+  after: WorkbenchOverviewAlertSilenceAuditShape,
+): readonly WorkbenchOverviewAlertAuditSilenceField[] {
+  const changed: WorkbenchOverviewAlertAuditSilenceField[] = [];
+  if (before.ruleId !== after.ruleId) changed.push('ruleId');
+  if (JSON.stringify(before.matchers) !== JSON.stringify(after.matchers)) changed.push('matchers');
+  if (before.startsAt !== after.startsAt) changed.push('startsAt');
+  if (before.endsAt !== after.endsAt) changed.push('endsAt');
+  if (before.reason !== after.reason) changed.push('reason');
+  return Object.freeze(changed);
+}
+
+function silenceAuditInput(
+  action: WorkbenchOverviewAlertSilenceAuditAction,
+  silence: WorkbenchOverviewAlertSilenceAuditSilence,
+  actor: string,
+  changedFields: readonly WorkbenchOverviewAlertAuditSilenceField[],
+): {
+  readonly action: WorkbenchOverviewAlertSilenceAuditAction;
+  readonly receiver: null;
+  readonly format: null;
+  readonly silenceId: string;
+  readonly actor: string;
+  readonly changedFields: readonly WorkbenchOverviewAlertAuditSilenceField[];
+  readonly expiresAt: null;
+} {
+  return Object.freeze({
+    action,
+    receiver: null,
+    format: null,
+    silenceId: silence.id,
+    actor: actor.length === 0 ? `silence:${silence.id}` : actor,
+    changedFields: Object.freeze([...changedFields]),
+    expiresAt: null,
+  });
+}
+
+/**
+ * Build the audit record input for one completed silence mutation, or `null`
+ * when the snapshots do not describe that mutation. A created silence has no
+ * `before` snapshot, an updated silence has both snapshots and records the
+ * changed silence field names, and a deleted silence has no `after`
+ * snapshot; created and deleted events keep `changedFields` empty. An empty
+ * actor falls back to `silence:<id>` so every mutation stays attributable.
+ */
+export function workbenchOverviewAlertSilenceMutationAuditInput(
+  action: WorkbenchOverviewAlertSilenceAuditAction,
+  before: WorkbenchOverviewAlertSilenceAuditSilence | null,
+  after: WorkbenchOverviewAlertSilenceAuditSilence | null,
+  actor: string,
+): {
+  readonly action: WorkbenchOverviewAlertSilenceAuditAction;
+  readonly receiver: null;
+  readonly format: null;
+  readonly silenceId: string;
+  readonly actor: string;
+  readonly changedFields: readonly WorkbenchOverviewAlertAuditSilenceField[];
+  readonly expiresAt: null;
+} | null {
+  if (action === 'silence.created') {
+    if (before !== null || after === null) return null;
+    return silenceAuditInput(action, after, actor, []);
+  }
+  if (action === 'silence.updated') {
+    if (before === null || after === null) return null;
+    return silenceAuditInput(
+      action,
+      after,
+      actor,
+      workbenchOverviewAlertSilenceChangedFields(before, after),
+    );
+  }
+  if (before === null || after !== null) return null;
+  return silenceAuditInput(action, before, actor, []);
 }

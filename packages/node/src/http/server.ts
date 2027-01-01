@@ -415,6 +415,7 @@ import {
   buildWorkbenchOverviewAlertNotification,
   workbenchOverviewAlertReceiptAuditInput,
   workbenchOverviewAlertReplayAuditInput,
+  workbenchOverviewAlertSilenceMutationAuditInput,
   buildWorkbenchOverviewAlertReceiverView,
   buildWorkbenchOverviewAlertRepeatNotification,
   createWorkbenchGateway,
@@ -431,6 +432,8 @@ import {
   type WorkbenchOverviewAlertAuditAction,
   type WorkbenchOverviewAlertAuditReceiverField,
   type WorkbenchOverviewAlertLabels,
+  type WorkbenchOverviewAlertSilence,
+  type WorkbenchOverviewAlertSilenceAuditAction,
   type WorkbenchOverviewAlertNotification,
   type WorkbenchExtensionLifecycleAction,
   type WorkbenchExtensionLifecycleControl,
@@ -3688,6 +3691,16 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     });
   const overviewAlertManagementView = () =>
     overviewAlertNotify === null ? null : alertManagementView(overviewAlertNotify.endpoint);
+  const recordSilenceAudit = (
+    action: WorkbenchOverviewAlertSilenceAuditAction,
+    before: WorkbenchOverviewAlertSilence | null,
+    after: WorkbenchOverviewAlertSilence | null,
+    actor: string,
+    now: number,
+  ): void => {
+    const input = workbenchOverviewAlertSilenceMutationAuditInput(action, before, after, actor);
+    if (input !== null) overviewAlertAudit.record(input, now);
+  };
   const overviewAlertReceiverManagement =
     overviewAlertNotify === null
       ? {}
@@ -3994,19 +4007,38 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           overviewHistoryViewAudit: (query) => overviewHistoryViewAudit.page(query),
           evaluateOverviewAlerts,
           overviewAlertSilences: (now) => overviewAlertSilences.list(now),
-          addOverviewAlertSilence: (silence, now) => overviewAlertSilences.add(silence, now),
-          updateOverviewAlertSilence: (silence, now) =>
-            overviewAlertSilences.update(silence, now),
-          removeOverviewAlertSilence: (silenceId, now) =>
-            overviewAlertSilences.remove(silenceId, now),
+          addOverviewAlertSilence: (silence, now, actor) => {
+            const silences = overviewAlertSilences.add(silence, now);
+            recordSilenceAudit('silence.created', null, silence, actor, now);
+            return silences;
+          },
+          updateOverviewAlertSilence: (silence, now, actor) => {
+            const before =
+              overviewAlertSilences.list(now).find((entry) => entry.id === silence.id) ?? null;
+            const stored = overviewAlertSilences.update(silence, now);
+            recordSilenceAudit('silence.updated', before, stored, actor, now);
+            return stored;
+          },
+          removeOverviewAlertSilence: (silenceId, now, actor) => {
+            const before =
+              overviewAlertSilences.list(now).find((entry) => entry.id === silenceId) ?? null;
+            const removed = overviewAlertSilences.remove(silenceId, now);
+            recordSilenceAudit(
+              'silence.deleted',
+              before,
+              removed ? null : before,
+              actor,
+              now,
+            );
+            return removed;
+          },
           ...(overviewAlertSilenceRoles === null ? {} : { overviewAlertSilenceRoles }),
           ...(overviewAlertReceiverRoles === null ? {} : { overviewAlertReceiverRoles }),
           ...(overviewAlertReadRoles === null ? {} : { overviewAlertReadRoles }),
           overviewAlertSilenceOwnerActions,
           ...overviewAlertReceiverManagement,
           overviewAlertManagement: overviewAlertManagementView,
-          overviewAlertAudit: (query) =>
-            overviewAlertNotify === null ? null : overviewAlertAudit.page(query),
+          overviewAlertAudit: (query) => overviewAlertAudit.page(query),
           overviewAlertDeliveries: (state) => {
             if (overviewAlertNotify === null) return null;
             void flushOverviewAlertOutbox(overviewAlertNotify);

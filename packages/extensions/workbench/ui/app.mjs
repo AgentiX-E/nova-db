@@ -91,6 +91,7 @@ const overviewReceiverAuditErrorEl = document.querySelector('#overview-receiver-
 const overviewReceiverAuditRowsEl = document.querySelector('#overview-receiver-audit-rows');
 const overviewReceiverAuditActionEl = document.querySelector('#overview-receiver-audit-action');
 const overviewReceiverAuditReceiverEl = document.querySelector('#overview-receiver-audit-receiver');
+const overviewReceiverAuditSilenceEl = document.querySelector('#overview-receiver-audit-silence');
 const overviewReceiverAuditActorEl = document.querySelector('#overview-receiver-audit-actor');
 const overviewReceiverAuditApplyEl = document.querySelector('#overview-receiver-audit-apply');
 const overviewReceiverAuditResetEl = document.querySelector('#overview-receiver-audit-reset');
@@ -5063,6 +5064,8 @@ function receiverAuditQueryString(before) {
   if (action !== '') params.set('action', action);
   const receiver = overviewReceiverAuditReceiverEl.value.trim();
   if (receiver !== '') params.set('receiver', receiver);
+  const silenceId = overviewReceiverAuditSilenceEl.value.trim();
+  if (silenceId !== '') params.set('silenceId', silenceId);
   const actor = overviewReceiverAuditActorEl.value.trim();
   if (actor !== '') params.set('actor', actor);
   if (before !== null) params.set('before', String(before));
@@ -5073,7 +5076,7 @@ function renderReceiverAuditRows() {
   if (receiverAuditEvents.length === 0) {
     const emptyRow = document.createElement('tr');
     const cell = document.createElement('td');
-    cell.colSpan = 8;
+    cell.colSpan = 9;
     cell.textContent = 'No receiver audit events match these filters.';
     emptyRow.append(cell);
     overviewReceiverAuditRowsEl.replaceChildren(emptyRow);
@@ -5088,12 +5091,16 @@ function renderReceiverAuditRows() {
     const actor = typeof event.actor === 'string' && event.actor !== '' ? event.actor : 'Unknown';
     const receiptStatus =
       typeof event.receiptStatus === 'string' ? event.receiptStatus : '-';
+    const receiver = typeof event.receiver === 'string' ? event.receiver : '-';
+    const format = typeof event.format === 'string' ? event.format : '-';
+    const silenceId = typeof event.silenceId === 'string' ? event.silenceId : '-';
     const cells = [
       String(event.sequence ?? ''),
       String(event.at ?? ''),
       String(event.action ?? ''),
-      String(event.receiver ?? ''),
-      String(event.format ?? ''),
+      receiver,
+      format,
+      silenceId,
       actor,
       changed,
       receiptStatus,
@@ -5851,6 +5858,7 @@ overviewReceiverAuditApplyEl.addEventListener('click', () => {
 overviewReceiverAuditResetEl.addEventListener('click', () => {
   overviewReceiverAuditActionEl.value = '';
   overviewReceiverAuditReceiverEl.value = '';
+  overviewReceiverAuditSilenceEl.value = '';
   overviewReceiverAuditActorEl.value = '';
   void loadReceiverAudit();
 });

@@ -331,16 +331,23 @@ export interface WorkbenchGatewayOptions {
   /**
    * Optional host writer appending one silence; without it
    * `POST /workbench/overview/alerts/silences` answers 422 `E_VIEW_BAD_INPUT`.
+   * The acting principal is forwarded so the host can audit the mutation.
    */
   readonly addOverviewAlertSilence?: (
     silence: WorkbenchOverviewAlertSilence,
     now: number,
+    actor: string,
   ) => readonly WorkbenchOverviewAlertSilence[];
   /**
    * Optional host remover deleting one silence; without it
-   * `DELETE /workbench/overview/alerts/silences/:silenceId` answers 422.
+   * `DELETE /workbench/overview/alerts/silences/:silenceId` answers 422. The
+   * acting principal is forwarded so the host can audit the mutation.
    */
-  readonly removeOverviewAlertSilence?: (silenceId: string, now: number) => boolean;
+  readonly removeOverviewAlertSilence?: (
+    silenceId: string,
+    now: number,
+    actor: string,
+  ) => boolean;
   /**
    * Roles allowed to create and delete overview alert silences, read from
    * the `x-novadb-roles` request header. An empty or absent list permits any
@@ -376,6 +383,7 @@ export interface WorkbenchGatewayOptions {
   readonly updateOverviewAlertSilence?: (
     silence: WorkbenchOverviewAlertSilence,
     now: number,
+    actor: string,
   ) => WorkbenchOverviewAlertSilence | null;
   /**
    * Optional host writer creating one runtime alert receiver and returning
@@ -994,8 +1002,9 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           );
         }
         const now = Date.now();
-        const silence = parseWorkbenchOverviewAlertSilence(ctx.body, now, ctx.principal ?? '');
-        const silences = addSilence(silence, now);
+        const actor = ctx.principal ?? '';
+        const silence = parseWorkbenchOverviewAlertSilence(ctx.body, now, actor);
+        const silences = addSilence(silence, now, actor);
         return {
           status: 201,
           results: { silence, silences, count: silences.length },
@@ -1028,7 +1037,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           });
         }
         const updated = parseWorkbenchOverviewAlertSilenceUpdate(ctx.body, existing);
-        const stored = updateSilence(updated, now);
+        const stored = updateSilence(updated, now, ctx.principal ?? '');
         if (stored === null) {
           throw new NovaError('E_VIEW_NOT_FOUND', `silence ${silenceId} is not configured`, {
             silenceId,
@@ -1064,7 +1073,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           ? null
           : listed.find((silence) => silence.id === silenceId) ?? null;
         authorizeSilenceMutation(ctx, target);
-        if (!removeSilence(silenceId, now)) {
+        if (!removeSilence(silenceId, now, ctx.principal ?? '')) {
           throw new NovaError('E_VIEW_NOT_FOUND', `silence ${silenceId} is not configured`, {
             silenceId,
           });
@@ -1185,7 +1194,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       host.add('GET', '/workbench/overview/alerts/audit', (_params, ctx) => {
         checkQueryKeys(
           ctx.url,
-          new Set(['limit', 'before', 'action', 'receiver', 'actor', 'since', 'until']),
+          new Set(['limit', 'before', 'action', 'receiver', 'silenceId', 'actor', 'since', 'until']),
         );
         requireAlertRead(ctx.headers);
         const query = parseWorkbenchOverviewAlertAuditQuery({
@@ -1193,6 +1202,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           before: ctx.url.searchParams.get('before'),
           action: ctx.url.searchParams.get('action'),
           receiver: ctx.url.searchParams.get('receiver'),
+          silenceId: ctx.url.searchParams.get('silenceId'),
           actor: ctx.url.searchParams.get('actor'),
           since: ctx.url.searchParams.get('since'),
           until: ctx.url.searchParams.get('until'),

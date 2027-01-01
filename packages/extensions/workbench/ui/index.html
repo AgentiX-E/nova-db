@@ -397,7 +397,7 @@
           </div>
           <div class="overview-receiver-audit" aria-labelledby="overview-receiver-audit-heading">
             <h4 id="overview-receiver-audit-heading">Receiver audit trail</h4>
-            <p class="lede">Sanitized receiver mutations and delivery replays, most recent first. Events record the action, receiver, format, acting principal, changed receiver field names and the end of a rotation window, never secret, token or password values. Filters narrow the trail by action, receiver, actor and cursor page.</p>
+            <p class="lede">Sanitized receiver, delivery, receipt and silence mutations, most recent first. Events record the action, receiver or silence identifier, format, acting principal, changed field names and the end of a rotation window, never secret, token or password values. Receiver events carry a receiver name and format; silence events carry a silence identifier and null receiver and format. Filters narrow the trail by action, receiver, silence, actor and cursor page.</p>
             <div class="overview-receiver-audit-filters">
               <div class="field">
                 <label for="overview-receiver-audit-action">Action</label>
@@ -409,11 +409,18 @@
                   <option value="receiver.secret-rotated">receiver.secret-rotated</option>
                   <option value="delivery.replayed">delivery.replayed</option>
                   <option value="receipt.recorded">receipt.recorded</option>
+                  <option value="silence.created">silence.created</option>
+                  <option value="silence.updated">silence.updated</option>
+                  <option value="silence.deleted">silence.deleted</option>
                 </select>
               </div>
               <div class="field">
                 <label for="overview-receiver-audit-receiver">Receiver</label>
                 <input id="overview-receiver-audit-receiver" name="auditReceiver" type="text" maxlength="32" placeholder="any receiver" autocomplete="off">
+              </div>
+              <div class="field">
+                <label for="overview-receiver-audit-silence">Silence</label>
+                <input id="overview-receiver-audit-silence" name="auditSilence" type="text" maxlength="64" placeholder="any silence" autocomplete="off">
               </div>
               <div class="field">
                 <label for="overview-receiver-audit-actor">Actor</label>
@@ -435,6 +442,7 @@
                     <th scope="col">Action</th>
                     <th scope="col">Receiver</th>
                     <th scope="col">Format</th>
+                    <th scope="col">Silence</th>
                     <th scope="col">Actor</th>
                     <th scope="col">Changed fields</th>
                     <th scope="col">Receipt status</th>
@@ -446,7 +454,7 @@
           </div>
           <div class="overview-alert-silences" aria-labelledby="overview-alert-silences-heading">
             <h4 id="overview-alert-silences-heading">Alert silences</h4>
-            <p class="lede">Silence notifications for one rule or every rule during a bounded window. Firing and resolved events inside a silence are recorded as suppressed deliveries and are never sent. Each silence records the principal that created it, and mutations may be restricted to configured roles. Extend pushes the window one hour past its current end; edits and removals persist under the data directory.</p>
+            <p class="lede">Silence notifications for one rule or every rule during a bounded window. Firing and resolved events inside a silence are recorded as suppressed deliveries and are never sent. Each silence records the principal that created it, and mutations may be restricted to configured roles. Extend pushes the window one hour past its current end; edits and removals persist under the data directory and record silence.created, silence.updated and silence.deleted events in the audit trail above.</p>
             <button id="overview-silences-refresh" type="button">Refresh alert silences</button>
             <p id="overview-silences-status" role="status" aria-live="polite" data-state="idle">Alert silences not loaded.</p>
             <div id="overview-silences-error" role="alert" hidden></div>

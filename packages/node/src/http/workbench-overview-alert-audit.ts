@@ -1,5 +1,6 @@
 /**
- * Persisted audit trail of Workbench overview alert receiver mutations.
+ * Persisted audit trail of Workbench overview alert receiver, silence and
+ * delivery mutations.
  *
  * One atomically replaced schema 1 document (`0600`) under `dataDir` holds
  * the bounded audit events. Malformed, unreadable or inconsistent documents
@@ -20,9 +21,9 @@ import {
   parseWorkbenchOverviewAlertAuditQuery,
   type WorkbenchOverviewAlertAuditAction,
   type WorkbenchOverviewAlertAuditEvent,
+  type WorkbenchOverviewAlertAuditField,
   type WorkbenchOverviewAlertAuditPage,
   type WorkbenchOverviewAlertAuditQueryInput,
-  type WorkbenchOverviewAlertAuditReceiverField,
   type WorkbenchOverviewAlertReceiptStatus,
 } from '@agentix-e/novadb-extension-workbench';
 import { isPlainObject } from '../envelope.ts';
@@ -44,10 +45,14 @@ export interface WorkbenchOverviewAlertAuditStoreOptions {
 /** Sanitized mutation recorded in the audit trail. */
 export interface WorkbenchOverviewAlertAuditRecordInput {
   readonly action: WorkbenchOverviewAlertAuditAction;
-  readonly receiver: string;
-  readonly format: string;
+  /** Receiver name, or `null` for silence events. */
+  readonly receiver: string | null;
+  /** Receiver format, or `null` for silence events. */
+  readonly format: string | null;
+  /** Silence identifier for `silence.*` events; defaults to `null`. */
+  readonly silenceId?: string | null;
   readonly actor: string;
-  readonly changedFields: readonly WorkbenchOverviewAlertAuditReceiverField[];
+  readonly changedFields: readonly WorkbenchOverviewAlertAuditField[];
   readonly expiresAt: string | null;
   /** Receipt state for `receipt.recorded` events; defaults to `null`. */
   readonly receiptStatus?: WorkbenchOverviewAlertReceiptStatus | null;
@@ -147,6 +152,7 @@ export class WorkbenchOverviewAlertAuditStore {
       action: input.action,
       receiver: input.receiver,
       format: input.format,
+      silenceId: input.silenceId ?? null,
       actor: input.actor,
       changedFields: input.changedFields,
       expiresAt: input.expiresAt,

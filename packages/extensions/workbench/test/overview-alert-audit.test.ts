@@ -10,12 +10,16 @@ import {
   MIN_WORKBENCH_OVERVIEW_ALERT_SECRET_ROTATION_WINDOW_MS,
   WORKBENCH_OVERVIEW_ALERT_AUDIT_ACTIONS,
   WORKBENCH_OVERVIEW_ALERT_AUDIT_RECEIVER_FIELDS,
+  WORKBENCH_OVERVIEW_ALERT_AUDIT_SILENCE_FIELDS,
   isWorkbenchOverviewAlertAuditAction,
   parseWorkbenchOverviewAlertAuditEvent,
   parseWorkbenchOverviewAlertAuditEvents,
   parseWorkbenchOverviewAlertSecretRotationWindowMs,
   workbenchOverviewAlertReceiverChangedFields,
+  workbenchOverviewAlertSilenceChangedFields,
+  workbenchOverviewAlertSilenceMutationAuditInput,
   type WorkbenchOverviewAlertReceiverAuditShape,
+  type WorkbenchOverviewAlertSilenceAuditSilence,
 } from '../src/overview-alert-audit.ts';
 
 function isBadInput(error: unknown): boolean {
@@ -78,6 +82,9 @@ test('audit constants are bounded and consistent', () => {
     'receiver.secret-rotated',
     'delivery.replayed',
     'receipt.recorded',
+    'silence.created',
+    'silence.updated',
+    'silence.deleted',
   ]);
   assert.deepEqual(WORKBENCH_OVERVIEW_ALERT_AUDIT_RECEIVER_FIELDS, [
     'format',
@@ -90,6 +97,13 @@ test('audit constants are bounded and consistent', () => {
     'baseDelayMs',
     'retryJitterMs',
     'repeatIntervalMs',
+  ]);
+  assert.deepEqual(WORKBENCH_OVERVIEW_ALERT_AUDIT_SILENCE_FIELDS, [
+    'ruleId',
+    'matchers',
+    'startsAt',
+    'endsAt',
+    'reason',
   ]);
   assert.equal(MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_EVENTS, 200);
   assert.equal(DEFAULT_WORKBENCH_OVERVIEW_ALERT_AUDIT_LIMIT, 50);
@@ -123,6 +137,7 @@ test('audit events parse, freeze and default the path label', () => {
     action: 'receiver.created',
     receiver: 'oncall',
     format: 'json',
+    silenceId: null,
     actor: 'root@platform',
     changedFields: [],
     expiresAt: null,
@@ -204,6 +219,74 @@ test('audit event parsing rejects malformed shapes with 422 E_VIEW_BAD_INPUT', (
       action: 'receipt.recorded',
       receiptStatus: 'resolved',
       expiresAt: '2027-01-01T00:00:00.000Z',
+    }),
+    event({ action: 'delivery.replayed', changedFields: ['url'] }),
+    event({ silenceId: 'maintenance' }),
+    event({
+      action: 'silence.created',
+      receiver: 'oncall',
+      format: null,
+      silenceId: 'maintenance',
+    }),
+    event({
+      action: 'silence.created',
+      receiver: null,
+      format: 'json',
+      silenceId: 'maintenance',
+    }),
+    event({
+      action: 'silence.created',
+      receiver: null,
+      format: null,
+      silenceId: 'BAD',
+    }),
+    event({
+      action: 'silence.created',
+      receiver: null,
+      format: null,
+      silenceId: 5,
+    }),
+    event({
+      action: 'silence.updated',
+      receiver: null,
+      format: null,
+      silenceId: 'maintenance',
+      changedFields: ['url'],
+    }),
+    event({
+      action: 'silence.updated',
+      receiver: null,
+      format: null,
+      silenceId: 'maintenance',
+      changedFields: ['reason', 'reason'],
+    }),
+    event({
+      action: 'silence.updated',
+      receiver: null,
+      format: null,
+      silenceId: 'maintenance',
+      changedFields: 'reason',
+    }),
+    event({
+      action: 'silence.updated',
+      receiver: null,
+      format: null,
+      silenceId: 'maintenance',
+      changedFields: [5],
+    }),
+    event({
+      action: 'silence.created',
+      receiver: null,
+      format: null,
+      silenceId: 'maintenance',
+      expiresAt: '2027-01-01T00:00:00.000Z',
+    }),
+    event({
+      action: 'silence.created',
+      receiver: null,
+      format: null,
+      silenceId: 'maintenance',
+      receiptStatus: 'acknowledged',
     }),
   ];
   for (const candidate of cases) {
@@ -390,5 +473,199 @@ test('receiver field diffs are sanitized, ordered and value-free', () => {
       'retryJitterMs',
       'repeatIntervalMs',
     ],
+  );
+});
+
+test('silence audit events parse with nullable receiver and format', () => {
+  const created = parseWorkbenchOverviewAlertAuditEvent(
+    event({
+      action: 'silence.created',
+      receiver: null,
+      format: null,
+      silenceId: 'maintenance',
+      actor: 'alice@ops',
+    }),
+  );
+  assert.deepEqual(created, {
+    sequence: 1,
+    at: '2026-12-31T00:00:00.000Z',
+    action: 'silence.created',
+    receiver: null,
+    format: null,
+    silenceId: 'maintenance',
+    actor: 'alice@ops',
+    changedFields: [],
+    expiresAt: null,
+    receiptStatus: null,
+  });
+  assert.equal(Object.isFrozen(created), true);
+  assert.equal(Object.isFrozen(created.changedFields), true);
+
+  const updated = parseWorkbenchOverviewAlertAuditEvent(
+    event({
+      action: 'silence.updated',
+      receiver: null,
+      format: null,
+      silenceId: 'maintenance',
+      changedFields: ['endsAt', 'reason'],
+    }),
+    'events[3]',
+  );
+  assert.equal(updated.action, 'silence.updated');
+  assert.deepEqual(updated.changedFields, ['endsAt', 'reason']);
+
+  const deleted = parseWorkbenchOverviewAlertAuditEvent(
+    event({
+      action: 'silence.deleted',
+      receiver: null,
+      format: null,
+      silenceId: 'maintenance',
+      actor: 'silence:maintenance',
+    }),
+  );
+  assert.equal(deleted.silenceId, 'maintenance');
+  assert.equal(deleted.actor, 'silence:maintenance');
+
+  const legacy = event();
+  delete legacy['silenceId'];
+  assert.equal(parseWorkbenchOverviewAlertAuditEvent(legacy).silenceId, null);
+});
+
+test('silence field diffs are sanitized, ordered and value-free', () => {
+  const base: WorkbenchOverviewAlertSilenceAuditSilence = {
+    id: 'maintenance',
+    ruleId: 'errors',
+    matchers: [],
+    startsAt: 1_000,
+    endsAt: 2_000,
+    reason: 'planned window',
+    createdBy: 'alice@ops',
+  };
+  assert.deepEqual(workbenchOverviewAlertSilenceChangedFields(base, { ...base }), []);
+  assert.equal(
+    Object.isFrozen(workbenchOverviewAlertSilenceChangedFields(base, { ...base })),
+    true,
+  );
+  assert.deepEqual(
+    workbenchOverviewAlertSilenceChangedFields(base, {
+      ...base,
+      ruleId: null,
+      matchers: [{ label: 'severity', operator: '=', value: 'critical' }] as never,
+      startsAt: 1_500,
+      endsAt: 3_000,
+      reason: 'extended',
+    }),
+    ['ruleId', 'matchers', 'startsAt', 'endsAt', 'reason'],
+  );
+  assert.deepEqual(
+    workbenchOverviewAlertSilenceChangedFields(base, {
+      ...base,
+      matchers: [{ label: 'severity', operator: '=', value: 'critical' }] as never,
+    }),
+    ['matchers'],
+  );
+  assert.deepEqual(
+    workbenchOverviewAlertSilenceChangedFields(
+      {
+        ...base,
+        matchers: [{ label: 'severity', operator: '=', value: 'critical' }] as never,
+      },
+      {
+        ...base,
+        matchers: [{ label: 'severity', operator: '=', value: 'critical' }] as never,
+      },
+    ),
+    [],
+  );
+});
+
+test('silence mutation audit inputs follow created, updated and deleted snapshots', () => {
+  const before: WorkbenchOverviewAlertSilenceAuditSilence = {
+    id: 'maintenance',
+    ruleId: 'errors',
+    matchers: [],
+    startsAt: 1_000,
+    endsAt: 2_000,
+    reason: 'planned window',
+    createdBy: 'alice@ops',
+  };
+  const after: WorkbenchOverviewAlertSilenceAuditSilence = {
+    ...before,
+    endsAt: 3_000,
+    reason: 'extended',
+  };
+
+  const created = workbenchOverviewAlertSilenceMutationAuditInput(
+    'silence.created',
+    null,
+    before,
+    'alice@ops',
+  );
+  assert.deepEqual(created, {
+    action: 'silence.created',
+    receiver: null,
+    format: null,
+    silenceId: 'maintenance',
+    actor: 'alice@ops',
+    changedFields: [],
+    expiresAt: null,
+  });
+  assert.equal(created !== null && Object.isFrozen(created), true);
+  assert.equal(created !== null && Object.isFrozen(created.changedFields), true);
+  assert.equal(
+    workbenchOverviewAlertSilenceMutationAuditInput('silence.created', before, after, 'alice@ops'),
+    null,
+  );
+  assert.equal(
+    workbenchOverviewAlertSilenceMutationAuditInput('silence.created', null, null, 'alice@ops'),
+    null,
+  );
+
+  const updated = workbenchOverviewAlertSilenceMutationAuditInput(
+    'silence.updated',
+    before,
+    after,
+    '',
+  );
+  assert.deepEqual(updated, {
+    action: 'silence.updated',
+    receiver: null,
+    format: null,
+    silenceId: 'maintenance',
+    actor: 'silence:maintenance',
+    changedFields: ['endsAt', 'reason'],
+    expiresAt: null,
+  });
+  assert.equal(
+    workbenchOverviewAlertSilenceMutationAuditInput('silence.updated', null, after, 'alice@ops'),
+    null,
+  );
+  assert.equal(
+    workbenchOverviewAlertSilenceMutationAuditInput('silence.updated', before, null, 'alice@ops'),
+    null,
+  );
+
+  const deleted = workbenchOverviewAlertSilenceMutationAuditInput(
+    'silence.deleted',
+    before,
+    null,
+    'bob@ops',
+  );
+  assert.deepEqual(deleted, {
+    action: 'silence.deleted',
+    receiver: null,
+    format: null,
+    silenceId: 'maintenance',
+    actor: 'bob@ops',
+    changedFields: [],
+    expiresAt: null,
+  });
+  assert.equal(
+    workbenchOverviewAlertSilenceMutationAuditInput('silence.deleted', null, null, 'bob@ops'),
+    null,
+  );
+  assert.equal(
+    workbenchOverviewAlertSilenceMutationAuditInput('silence.deleted', before, after, 'bob@ops'),
+    null,
   );
 });

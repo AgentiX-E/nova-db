@@ -113,6 +113,7 @@ function auditEvent(sequence: number): WorkbenchOverviewAlertAuditEvent {
     action: 'receiver.created',
     receiver: 'oncall',
     format: 'json',
+    silenceId: null,
     actor: 'root@platform',
     changedFields: Object.freeze([]),
     expiresAt: null,
@@ -170,11 +171,24 @@ test('audit route validates filters, cursor pages and rejects malformed queries'
       before: null,
       action: null,
       receiver: null,
+      silenceId: null,
       actor: null,
       since: null,
       until: null,
     },
   ]);
+  const bySilence = await callRoute(options, 'GET', `${base}?silenceId=maintenance&limit=1`);
+  assert.equal(bySilence.status, 200);
+  assert.deepEqual(seen[seen.length - 1], {
+    limit: 1,
+    before: null,
+    action: null,
+    receiver: null,
+    silenceId: 'maintenance',
+    actor: null,
+    since: null,
+    until: null,
+  });
 
   const limited = await callRoute(options, 'GET', `${base}?limit=2`);
   assert.equal(limited.status, 200);
@@ -202,6 +216,7 @@ test('audit route validates filters, cursor pages and rejects malformed queries'
     before: 3,
     action: 'receiver.created',
     receiver: 'oncall',
+    silenceId: null,
     actor: 'root@platform',
     since: '2026-12-31T00:00:00.000Z',
     until: '2026-12-31T01:00:00.000Z',
@@ -214,6 +229,8 @@ test('audit route validates filters, cursor pages and rejects malformed queries'
     'before=0',
     'action=receiver.rotated',
     'receiver=OnCall',
+    'silenceId=BAD',
+    'silenceId=',
     'actor=',
     'since=bad',
     'until=bad',
@@ -413,4 +430,75 @@ test('receipt routes forward signed headers and expose recorded receipts', async
     }),
     (error: unknown) => isValidationFailed(error),
   );
+});
+
+test('silence mutation routes forward the acting principal to the host writer', async () => {
+  const now = Date.now();
+  const body = {
+    id: 'maintenance',
+    ruleId: 'errors',
+    startsAt: now - 1_000,
+    endsAt: now + 60_000,
+    reason: 'window',
+  };
+  const actors: string[] = [];
+  const silences: Array<Record<string, unknown>> = [];
+  const options = {
+    overviewAlertSilences: () => silences,
+    addOverviewAlertSilence: (
+      silence: Record<string, unknown>,
+      _now: number,
+      actor: string,
+    ) => {
+      actors.push(`create:${actor}`);
+      silences.push(silence);
+      return silences;
+    },
+    updateOverviewAlertSilence: (
+      silence: Record<string, unknown>,
+      _now: number,
+      actor: string,
+    ) => {
+      actors.push(`update:${actor}`);
+      return silence;
+    },
+    removeOverviewAlertSilence: (silenceId: string, _now: number, actor: string) => {
+      actors.push(`remove:${silenceId}:${actor}`);
+      return silenceId === 'maintenance';
+    },
+  };
+  const context = { principal: 'zoe@example.test' };
+  const created = await callRoute(
+    options,
+    'POST',
+    'http://localhost/workbench/overview/alerts/silences',
+    body,
+    context,
+  );
+  assert.equal(created.status, 201);
+  assert.equal(
+    (await callRoute(
+      options,
+      'PATCH',
+      'http://localhost/workbench/overview/alerts/silences/maintenance',
+      { endsAt: now + 120_000 },
+      context,
+    )).status,
+    200,
+  );
+  assert.equal(
+    (await callRoute(
+      options,
+      'DELETE',
+      'http://localhost/workbench/overview/alerts/silences/maintenance',
+      undefined,
+      context,
+    )).status,
+    200,
+  );
+  assert.deepEqual(actors, [
+    'create:zoe@example.test',
+    'update:zoe@example.test',
+    'remove:maintenance:zoe@example.test',
+  ]);
 });

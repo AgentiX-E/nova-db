@@ -26,7 +26,9 @@ function auditEvent(
   overrides: {
     readonly at?: string;
     readonly action?: WorkbenchOverviewAlertAuditAction;
-    readonly receiver?: string;
+    readonly receiver?: string | null;
+    readonly format?: string | null;
+    readonly silenceId?: string | null;
     readonly actor?: string;
   } = {},
 ): WorkbenchOverviewAlertAuditEvent {
@@ -34,8 +36,9 @@ function auditEvent(
     sequence,
     at: overrides.at ?? '2026-12-31T00:00:00.000Z',
     action: overrides.action ?? 'receiver.created',
-    receiver: overrides.receiver ?? 'oncall',
-    format: 'json',
+    receiver: overrides.receiver === undefined ? 'oncall' : overrides.receiver,
+    format: overrides.format === undefined ? 'json' : overrides.format,
+    silenceId: overrides.silenceId ?? null,
     actor: overrides.actor ?? 'root@platform',
     changedFields: Object.freeze([]),
     expiresAt: null,
@@ -49,6 +52,7 @@ test('parseWorkbenchOverviewAlertAuditQuery fills defaults and accepts strings a
     before: null,
     action: null,
     receiver: null,
+    silenceId: null,
     actor: null,
     since: null,
     until: null,
@@ -58,6 +62,7 @@ test('parseWorkbenchOverviewAlertAuditQuery fills defaults and accepts strings a
     before: '15',
     action: 'delivery.replayed',
     receiver: 'oncall',
+    silenceId: 'maintenance',
     actor: 'alice@ops',
     since: '2026-12-31T00:00:00.000Z',
     until: '2026-12-31T01:00:00.000Z',
@@ -67,6 +72,7 @@ test('parseWorkbenchOverviewAlertAuditQuery fills defaults and accepts strings a
     before: 15,
     action: 'delivery.replayed',
     receiver: 'oncall',
+    silenceId: 'maintenance',
     actor: 'alice@ops',
     since: '2026-12-31T00:00:00.000Z',
     until: '2026-12-31T01:00:00.000Z',
@@ -80,12 +86,14 @@ test('parseWorkbenchOverviewAlertAuditQuery fills defaults and accepts strings a
     before: null,
     action: null,
     receiver: null,
+    silenceId: null,
     actor: null,
     since: null,
     until: null,
   });
   assert.equal(nulls.limit, DEFAULT_WORKBENCH_OVERVIEW_ALERT_AUDIT_LIMIT);
   assert.equal(nulls.before, null);
+  assert.equal(nulls.silenceId, null);
   const bounds = parseWorkbenchOverviewAlertAuditQuery({
     limit: String(MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_EVENTS),
     before: String(Number.MAX_SAFE_INTEGER),
@@ -110,10 +118,13 @@ test('parseWorkbenchOverviewAlertAuditQuery rejects malformed values with 422 me
     [{ before: 0 }, 'before must be an integer between 1 and 9007199254740991'],
     [
       { action: 'receiver.rotated' },
-      'action must be one of receiver.created, receiver.replaced, receiver.deleted, receiver.secret-rotated, delivery.replayed, receipt.recorded',
+      'action must be one of receiver.created, receiver.replaced, receiver.deleted, receiver.secret-rotated, delivery.replayed, receipt.recorded, silence.created, silence.updated, silence.deleted',
     ],
     [{ receiver: 'OnCall' }, 'receiver must be a lowercase receiver name of at most 32 characters'],
     [{ receiver: '' }, 'receiver must be a lowercase receiver name of at most 32 characters'],
+    [{ silenceId: 'BAD' }, 'silenceId must be a valid silence identifier'],
+    [{ silenceId: '' }, 'silenceId must be a valid silence identifier'],
+    [{ silenceId: 5 }, 'silenceId must be a valid silence identifier'],
     [
       { actor: '' },
       'actor must be a non-empty string of at most 128 printable characters',
@@ -141,6 +152,8 @@ test('parseWorkbenchOverviewAlertAuditQuery rejects malformed values with 422 me
 
 test('filterWorkbenchOverviewAlertAuditEvents filters, pages and reports accounting', () => {
   const events = [
+    auditEvent(8, { at: '2026-12-31T08:00:00.000Z', action: 'silence.deleted', receiver: null, format: null, silenceId: 'weekend', actor: 'bob@ops' }),
+    auditEvent(7, { at: '2026-12-31T07:00:00.000Z', action: 'silence.updated', receiver: null, format: null, silenceId: 'weekend' }),
     auditEvent(6, { at: '2026-12-31T06:00:00.000Z', action: 'delivery.replayed', receiver: 'pager', actor: 'bob@ops' }),
     auditEvent(5, { at: '2026-12-31T05:00:00.000Z', action: 'receiver.deleted', receiver: 'plain' }),
     auditEvent(4, { at: '2026-12-31T04:00:00.000Z', action: 'receiver.secret-rotated', actor: 'bob@ops' }),
@@ -154,32 +167,33 @@ test('filterWorkbenchOverviewAlertAuditEvents filters, pages and reports account
       before: overrides.before ?? null,
       action: overrides.action ?? null,
       receiver: overrides.receiver ?? null,
+      silenceId: overrides.silenceId ?? null,
       actor: overrides.actor ?? null,
       since: overrides.since ?? null,
       until: overrides.until ?? null,
     });
 
   const first = filterWorkbenchOverviewAlertAuditEvents(events, query());
-  assert.deepEqual(first.events.map((event) => event.sequence), [6, 5]);
-  assert.equal(first.matched, 6);
-  assert.equal(first.total, 6);
-  assert.equal(first.nextBefore, 5);
+  assert.deepEqual(first.events.map((event) => event.sequence), [8, 7]);
+  assert.equal(first.matched, 8);
+  assert.equal(first.total, 8);
+  assert.equal(first.nextBefore, 7);
   assert.equal(Object.isFrozen(first), true);
   assert.equal(Object.isFrozen(first.events), true);
 
-  const second = filterWorkbenchOverviewAlertAuditEvents(events, query({ before: 5 }));
-  assert.deepEqual(second.events.map((event) => event.sequence), [4, 3]);
-  assert.equal(second.matched, 6);
-  assert.equal(second.total, 6);
-  assert.equal(second.nextBefore, 3);
+  const second = filterWorkbenchOverviewAlertAuditEvents(events, query({ before: 7 }));
+  assert.deepEqual(second.events.map((event) => event.sequence), [6, 5]);
+  assert.equal(second.matched, 8);
+  assert.equal(second.total, 8);
+  assert.equal(second.nextBefore, 5);
 
   const last = filterWorkbenchOverviewAlertAuditEvents(events, query({ before: 3 }));
   assert.deepEqual(last.events.map((event) => event.sequence), [2, 1]);
-  assert.equal(last.matched, 6);
+  assert.equal(last.matched, 8);
   assert.equal(last.nextBefore, null);
 
-  const exact = filterWorkbenchOverviewAlertAuditEvents(events, query({ limit: 6 }));
-  assert.equal(exact.events.length, 6);
+  const exact = filterWorkbenchOverviewAlertAuditEvents(events, query({ limit: 8 }));
+  assert.equal(exact.events.length, 8);
   assert.equal(exact.nextBefore, null);
 
   const empty = filterWorkbenchOverviewAlertAuditEvents([], query());
@@ -193,7 +207,7 @@ test('filterWorkbenchOverviewAlertAuditEvents filters, pages and reports account
     query({ action: 'delivery.replayed', receiver: 'oncall' }),
   );
   assert.equal(noMatch.matched, 0);
-  assert.equal(noMatch.total, 6);
+  assert.equal(noMatch.total, 8);
   assert.equal(noMatch.nextBefore, null);
 
   const byAction = filterWorkbenchOverviewAlertAuditEvents(events, query({ action: 'receiver.created' }));
@@ -203,22 +217,34 @@ test('filterWorkbenchOverviewAlertAuditEvents filters, pages and reports account
   const byReceiver = filterWorkbenchOverviewAlertAuditEvents(events, query({ receiver: 'plain' }));
   assert.deepEqual(byReceiver.events.map((event) => event.sequence), [5, 2]);
 
+  const bySilence = filterWorkbenchOverviewAlertAuditEvents(
+    events,
+    query({ silenceId: 'weekend', limit: 8 }),
+  );
+  assert.deepEqual(bySilence.events.map((event) => event.sequence), [8, 7]);
+  assert.equal(bySilence.matched, 2);
+  const missingSilence = filterWorkbenchOverviewAlertAuditEvents(
+    events,
+    query({ silenceId: 'maintenance' }),
+  );
+  assert.equal(missingSilence.matched, 0);
+
   const byActor = filterWorkbenchOverviewAlertAuditEvents(events, query({ actor: 'bob@ops', limit: 1 }));
-  assert.deepEqual(byActor.events.map((event) => event.sequence), [6]);
-  assert.equal(byActor.matched, 2);
-  assert.equal(byActor.nextBefore, 6);
+  assert.deepEqual(byActor.events.map((event) => event.sequence), [8]);
+  assert.equal(byActor.matched, 3);
+  assert.equal(byActor.nextBefore, 8);
 
   const window = filterWorkbenchOverviewAlertAuditEvents(
     events,
     query({
-      limit: 6,
+      limit: 8,
       since: '2026-12-31T02:00:00.000Z',
       until: '2026-12-31T05:00:00.000Z',
     }),
   );
   assert.deepEqual(window.events.map((event) => event.sequence), [5, 4, 3, 2]);
   assert.equal(window.matched, 4);
-  assert.equal(window.total, 6);
+  assert.equal(window.total, 8);
 });
 
 test('workbenchOverviewAlertReplayAuditInput resolves the receiver format with a json fallback', () => {
