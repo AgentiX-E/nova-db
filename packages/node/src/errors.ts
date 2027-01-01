@@ -17,6 +17,7 @@ export type NovaErrorCode =
   | 'E_PAYLOAD_TOO_LARGE'
   | 'E_VIEW_ALREADY_EXISTS'
   | 'E_VIEW_NOT_FOUND'
+  | 'E_VIEW_CONFLICT'
   | 'E_VIEW_REFERENCED'
   | 'E_JOB_NOT_FOUND'
   | 'E_JOB_TERMINAL'
@@ -361,6 +362,7 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_PAYLOAD_TOO_LARGE: { status: 413, title: 'Payload too large', retryable: false },
   E_VIEW_ALREADY_EXISTS: { status: 409, title: 'View already exists', retryable: false },
   E_VIEW_NOT_FOUND: { status: 404, title: 'View not found', retryable: false },
+  E_VIEW_CONFLICT: { status: 409, title: 'View state conflicts with the requested change', retryable: false },
   E_VIEW_REFERENCED: { status: 409, title: 'View is referenced', retryable: false },
   E_JOB_NOT_FOUND: { status: 404, title: 'Job not found', retryable: false },
   E_JOB_TERMINAL: { status: 409, title: 'Job is already terminal', retryable: false },

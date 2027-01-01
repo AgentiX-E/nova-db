@@ -331,6 +331,11 @@ import {
   WorkbenchOverviewAlertSecretRotationStore,
 } from './workbench-overview-alert-rotations.ts';
 import {
+  WORKBENCH_OVERVIEW_ALERT_RECEIPTS_FILE,
+  WorkbenchOverviewAlertReceiptStore,
+  verifyWorkbenchOverviewAlertReceiptRequest,
+} from './workbench-overview-alert-receipts.ts';
+import {
   parseWorkbenchOverviewAlertRoles,
   parseWorkbenchOverviewAlertSilenceRoles,
 } from './workbench-overview-alert-silence-roles.ts';
@@ -408,6 +413,7 @@ import {
   MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT,
   buildWorkbenchOverviewAlertManagementView,
   buildWorkbenchOverviewAlertNotification,
+  workbenchOverviewAlertReceiptAuditInput,
   workbenchOverviewAlertReplayAuditInput,
   buildWorkbenchOverviewAlertReceiverView,
   buildWorkbenchOverviewAlertRepeatNotification,
@@ -3649,6 +3655,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const overviewAlertRotations = new WorkbenchOverviewAlertSecretRotationStore({
     filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_ROTATIONS_FILE),
   });
+  const overviewAlertReceipts = new WorkbenchOverviewAlertReceiptStore({
+    filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_RECEIPTS_FILE),
+  });
   const initialAlertEndpoint =
     overviewAlertNotifyEndpoint === null
       ? null
@@ -4022,6 +4031,34 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             }
             return entry;
           },
+          recordOverviewAlertReceipt: (headers, body, now) => {
+            if (overviewAlertNotify === null) {
+              throw new NovaError(
+                'E_VIEW_BAD_INPUT',
+                'overview alert notifications are not configured on this node',
+              );
+            }
+            const input = verifyWorkbenchOverviewAlertReceiptRequest({
+              headers,
+              body,
+              receivers: overviewAlertNotify.endpoint.receivers,
+              rotations: overviewAlertRotations.list(now),
+              now,
+            });
+            const recorded = overviewAlertReceipts.record(input, now);
+            if (!recorded.duplicate) {
+              overviewAlertAudit.record(
+                workbenchOverviewAlertReceiptAuditInput(
+                  recorded.receipt,
+                  overviewAlertNotify.endpoint.receivers,
+                ),
+                now,
+              );
+            }
+            return recorded;
+          },
+          overviewAlertReceipts: () =>
+            overviewAlertNotify === null ? null : overviewAlertReceipts.list(),
           saveOverviewAlertRules: (rules) => {
             overviewAlertStore.replace(rules);
             overviewAlertTracker.reconcile(rules);

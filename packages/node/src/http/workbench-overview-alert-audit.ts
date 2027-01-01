@@ -23,6 +23,7 @@ import {
   type WorkbenchOverviewAlertAuditPage,
   type WorkbenchOverviewAlertAuditQueryInput,
   type WorkbenchOverviewAlertAuditReceiverField,
+  type WorkbenchOverviewAlertReceiptStatus,
 } from '@agentix-e/novadb-extension-workbench';
 import { isPlainObject } from '../envelope.ts';
 
@@ -48,6 +49,8 @@ export interface WorkbenchOverviewAlertAuditRecordInput {
   readonly actor: string;
   readonly changedFields: readonly WorkbenchOverviewAlertAuditReceiverField[];
   readonly expiresAt: string | null;
+  /** Receipt state for `receipt.recorded` events; defaults to `null`. */
+  readonly receiptStatus?: WorkbenchOverviewAlertReceiptStatus | null;
 }
 
 function decodeDocument(
@@ -147,6 +150,7 @@ export class WorkbenchOverviewAlertAuditStore {
       actor: input.actor,
       changedFields: input.changedFields,
       expiresAt: input.expiresAt,
+      receiptStatus: input.receiptStatus ?? null,
     });
     this.#sequence = event.sequence;
     const next = [...this.#events, event];

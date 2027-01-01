@@ -77,6 +77,7 @@ test('audit constants are bounded and consistent', () => {
     'receiver.deleted',
     'receiver.secret-rotated',
     'delivery.replayed',
+    'receipt.recorded',
   ]);
   assert.deepEqual(WORKBENCH_OVERVIEW_ALERT_AUDIT_RECEIVER_FIELDS, [
     'format',
@@ -125,6 +126,7 @@ test('audit events parse, freeze and default the path label', () => {
     actor: 'root@platform',
     changedFields: [],
     expiresAt: null,
+    receiptStatus: null,
   });
   assert.equal(Object.isFrozen(created), true);
   assert.equal(Object.isFrozen(created.changedFields), true);
@@ -192,6 +194,17 @@ test('audit event parsing rejects malformed shapes with 422 E_VIEW_BAD_INPUT', (
     event({ expiresAt: 5 }),
     event({ expiresAt: '2027-01-01T00:00:00.000Z' }),
     event({ action: 'receiver.secret-rotated', changedFields: ['secret'] }),
+    event({ receiptStatus: 'acknowledged' }),
+    event({ action: 'delivery.replayed', receiptStatus: 'resolved' }),
+    event({ action: 'receipt.recorded' }),
+    event({ action: 'receipt.recorded', receiptStatus: 'unknown' }),
+    event({ action: 'receipt.recorded', receiptStatus: 5 }),
+    event({ action: 'receipt.recorded', receiptStatus: 'resolved', changedFields: ['url'] }),
+    event({
+      action: 'receipt.recorded',
+      receiptStatus: 'resolved',
+      expiresAt: '2027-01-01T00:00:00.000Z',
+    }),
   ];
   for (const candidate of cases) {
     assert.throws(
@@ -199,6 +212,31 @@ test('audit event parsing rejects malformed shapes with 422 E_VIEW_BAD_INPUT', (
       (error: unknown) => badInputWith(error, 'entries[0]'),
       JSON.stringify(candidate),
     );
+  }
+});
+
+test('receipt audit events carry the receipt state while legacy events default to null', () => {
+  const receiptEvent = parseWorkbenchOverviewAlertAuditEvent(
+    event({
+      action: 'receipt.recorded',
+      receiptStatus: 'acknowledged',
+      actor: 'receipt:oncall',
+    }),
+  );
+  assert.equal(receiptEvent.action, 'receipt.recorded');
+  assert.equal(receiptEvent.receiptStatus, 'acknowledged');
+  assert.equal(receiptEvent.actor, 'receipt:oncall');
+  assert.deepEqual(receiptEvent.changedFields, []);
+
+  const legacy = event();
+  delete legacy['receiptStatus'];
+  const parsedLegacy = parseWorkbenchOverviewAlertAuditEvent(legacy);
+  assert.equal(parsedLegacy.receiptStatus, null);
+  for (const status of ['acknowledged', 'resolved', 'rejected']) {
+    const parsed = parseWorkbenchOverviewAlertAuditEvent(
+      event({ action: 'receipt.recorded', receiptStatus: status }),
+    );
+    assert.equal(parsed.receiptStatus, status);
   }
 });
 

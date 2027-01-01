@@ -223,6 +223,7 @@ test('audit store records, persists, trims and lists bounded events', () => {
     actor: 'root@platform',
     changedFields: [],
     expiresAt: null,
+    receiptStatus: null,
   });
   assert.equal(first.sequence, 1);
   const second = memory.record(

@@ -408,6 +408,7 @@
                   <option value="receiver.deleted">receiver.deleted</option>
                   <option value="receiver.secret-rotated">receiver.secret-rotated</option>
                   <option value="delivery.replayed">delivery.replayed</option>
+                  <option value="receipt.recorded">receipt.recorded</option>
                 </select>
               </div>
               <div class="field">
@@ -436,6 +437,7 @@
                     <th scope="col">Format</th>
                     <th scope="col">Actor</th>
                     <th scope="col">Changed fields</th>
+                    <th scope="col">Receipt status</th>
                   </tr>
                 </thead>
                 <tbody id="overview-receiver-audit-rows"></tbody>
@@ -514,6 +516,29 @@
                   </tr>
                 </thead>
                 <tbody id="overview-delivery-rows"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="overview-alert-receipts" aria-labelledby="overview-alert-receipts-heading">
+            <h4 id="overview-alert-receipts-heading">Alert delivery receipts</h4>
+            <p class="lede">Downstream receivers acknowledge, resolve or reject a delivered alert by posting a signed receipt. Receipts are authenticated with the receiver's current secret or the previous secret during its rotation window, advance forward only (a terminal resolved or rejected receipt never rolls back), and keep the newest receipt per delivery. Receipts are listed newest first.</p>
+            <button id="overview-receipts-refresh" type="button">Refresh alert receipts</button>
+            <p id="overview-receipts-status" role="status" aria-live="polite" data-state="idle">Alert receipts not loaded.</p>
+            <div id="overview-receipts-error" role="alert" hidden></div>
+            <div class="table-scroll" tabindex="0">
+              <table>
+                <caption>Alert delivery receipts</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Received at</th>
+                    <th scope="col">Delivery</th>
+                    <th scope="col">Receiver</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Actor</th>
+                    <th scope="col">Note</th>
+                  </tr>
+                </thead>
+                <tbody id="overview-receipt-rows"></tbody>
               </table>
             </div>
           </div>

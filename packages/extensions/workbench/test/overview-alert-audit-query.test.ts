@@ -6,6 +6,7 @@ import {
   MAX_WORKBENCH_OVERVIEW_ALERT_AUDIT_EVENTS,
   filterWorkbenchOverviewAlertAuditEvents,
   parseWorkbenchOverviewAlertAuditQuery,
+  workbenchOverviewAlertReceiptAuditInput,
   workbenchOverviewAlertReplayAuditInput,
   type WorkbenchOverviewAlertAuditAction,
   type WorkbenchOverviewAlertAuditEvent,
@@ -38,6 +39,7 @@ function auditEvent(
     actor: overrides.actor ?? 'root@platform',
     changedFields: Object.freeze([]),
     expiresAt: null,
+    receiptStatus: null,
   });
 }
 
@@ -108,7 +110,7 @@ test('parseWorkbenchOverviewAlertAuditQuery rejects malformed values with 422 me
     [{ before: 0 }, 'before must be an integer between 1 and 9007199254740991'],
     [
       { action: 'receiver.rotated' },
-      'action must be one of receiver.created, receiver.replaced, receiver.deleted, receiver.secret-rotated, delivery.replayed',
+      'action must be one of receiver.created, receiver.replaced, receiver.deleted, receiver.secret-rotated, delivery.replayed, receipt.recorded',
     ],
     [{ receiver: 'OnCall' }, 'receiver must be a lowercase receiver name of at most 32 characters'],
     [{ receiver: '' }, 'receiver must be a lowercase receiver name of at most 32 characters'],
@@ -248,4 +250,37 @@ test('workbenchOverviewAlertReplayAuditInput resolves the receiver format with a
     changedFields: [],
     expiresAt: null,
   });
+});
+
+test('workbenchOverviewAlertReceiptAuditInput attributes receipts without leaking secrets', () => {
+  const named = workbenchOverviewAlertReceiptAuditInput(
+    { receiver: 'oncall', status: 'acknowledged', actor: 'pager@ext' },
+    [{ name: 'oncall', format: 'json' }],
+  );
+  assert.deepEqual(named, {
+    action: 'receipt.recorded',
+    receiver: 'oncall',
+    format: 'json',
+    actor: 'pager@ext',
+    changedFields: [],
+    expiresAt: null,
+    receiptStatus: 'acknowledged',
+  });
+  assert.equal(Object.isFrozen(named), true);
+  assert.equal(Object.isFrozen(named.changedFields), true);
+
+  const anonymous = workbenchOverviewAlertReceiptAuditInput(
+    { receiver: 'mailer', status: 'resolved', actor: '' },
+    [{ name: 'mailer', format: 'email' }],
+  );
+  assert.equal(anonymous.actor, 'receipt:mailer');
+  assert.equal(anonymous.format, 'email');
+  assert.equal(anonymous.receiptStatus, 'resolved');
+
+  const removed = workbenchOverviewAlertReceiptAuditInput(
+    { receiver: 'gone', status: 'rejected', actor: 'bot' },
+    [],
+  );
+  assert.equal(removed.format, 'json');
+  assert.equal(removed.actor, 'bot');
 });

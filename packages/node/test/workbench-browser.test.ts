@@ -6,7 +6,11 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, type Page } from 'playwright-core';
-import { parseSseFrames } from '@agentix-e/novadb-extension-workbench';
+import {
+  parseSseFrames,
+  parseWorkbenchOverviewAlertReceiptInput,
+  workbenchOverviewAlertReceiptSignature,
+} from '@agentix-e/novadb-extension-workbench';
 import { parseUserConfig } from '../src/config.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 
@@ -2358,6 +2362,15 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
       await page.locator('#overview-receivers-status').textContent(),
       'Alert receivers loaded: 1 receiver(s), 0 route node(s), 1 inhibition(s).',
     );
+    await page.waitForSelector('#overview-receipts-status[data-state="ready"]');
+    assert.equal(
+      await page.locator('#overview-receipts-status').textContent(),
+      'Alert receipts: 0 recorded.',
+    );
+    assert.match(
+      (await page.locator('#overview-receipt-rows tr').first().textContent()) ?? '',
+      /No alert delivery receipts recorded yet\./,
+    );
     const receiverHeaders = await page.locator('.overview-alert-receivers thead th').allTextContents();
     assert.deepEqual(receiverHeaders, [
       'Receiver',
@@ -2613,6 +2626,119 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
         globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
       ).document.querySelector('#overview-receiver-audit-status');
       return node !== null && (node.textContent ?? '') === 'Receiver audit loaded: 20 of 37 matched event(s), 37 retained.';
+    });
+    const receiptSecret = 'whsec_browser_receipt';
+    const createdReceiver = await fetch(`${base}/workbench/overview/alerts/receivers`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'receipts',
+        url: webhookUrl,
+        secret: receiptSecret,
+      }),
+    });
+    assert.equal(createdReceiver.status, 201);
+    await createdReceiver.text();
+    const postReceipt = async (status: string, note: string): Promise<Response> => {
+      const timestamp = Date.now();
+      const body = {
+        deliveryId: 'd77',
+        receiver: 'receipts',
+        status,
+        actor: 'pagerduty@ext',
+        note,
+      };
+      const input = parseWorkbenchOverviewAlertReceiptInput(body);
+      return fetch(`${base}/workbench/overview/alerts/receipts`, {
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/json',
+          'x-nova-alert-receipt-timestamp': String(timestamp),
+          'x-nova-alert-receipt-signature': workbenchOverviewAlertReceiptSignature(
+            receiptSecret,
+            input,
+            timestamp,
+          ),
+        },
+        body: JSON.stringify(body),
+      });
+    };
+    const acknowledgedReceipt = await postReceipt('acknowledged', 'acknowledged by pager');
+    assert.equal(acknowledgedReceipt.status, 201);
+    await acknowledgedReceipt.text();
+    await page.click('#overview-receipts-refresh');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector: (query: string) => { textContent: string | null } | null };
+      };
+      const status = scope.document.querySelector('#overview-receipts-status');
+      const row = scope.document.querySelector('#overview-receipt-rows tr');
+      return (
+        status !== null &&
+        (status.textContent ?? '') === 'Alert receipts: 1 recorded.' &&
+        row !== null &&
+        /acknowledged/.test(row.textContent ?? '')
+      );
+    });
+    const acknowledgedRow =
+      (await page.locator('#overview-receipt-rows tr').first().textContent()) ?? '';
+    assert.match(acknowledgedRow, /d77/);
+    assert.match(acknowledgedRow, /receipts/);
+    assert.match(acknowledgedRow, /acknowledged/);
+    assert.match(acknowledgedRow, /pagerduty@ext/);
+    assert.match(acknowledgedRow, /acknowledged by pager/);
+
+    const resolvedReceipt = await postReceipt('resolved', 'recovered');
+    assert.equal(resolvedReceipt.status, 201);
+    await resolvedReceipt.text();
+    await page.click('#overview-receipts-refresh');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector: (query: string) => { dataset?: Record<string, string> } | null;
+        };
+      };
+      const row = scope.document.querySelector('#overview-receipt-rows tr');
+      return row !== null && row.dataset?.receiptStatus === 'resolved';
+    });
+    assert.equal(
+      await page.locator('#overview-receipts-status').textContent(),
+      'Alert receipts: 1 recorded.',
+    );
+    assert.match(
+      (await page.locator('#overview-receipt-rows tr').first().textContent()) ?? '',
+      /resolved/,
+    );
+    const conflictReceipt = await postReceipt('acknowledged', 'late callback');
+    assert.equal(conflictReceipt.status, 409);
+    await conflictReceipt.text();
+
+    await page.selectOption('#overview-receiver-audit-action', 'receipt.recorded');
+    await page.click('#overview-receiver-audit-apply');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receiver-audit-status');
+      return (
+        node !== null &&
+        (node.textContent ?? '') === 'Receiver audit loaded: 2 of 2 matched event(s), 40 retained.'
+      );
+    });
+    const receiptAuditRow =
+      (await page.locator('#overview-receiver-audit-rows tr').first().textContent()) ?? '';
+    assert.match(receiptAuditRow, /receipt\.recorded/);
+    assert.match(receiptAuditRow, /resolved/);
+    assert.match(receiptAuditRow, /pagerduty@ext/);
+    await page.click('#overview-receiver-audit-reset');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-receiver-audit-status');
+      return (
+        node !== null &&
+        (node.textContent ?? '') === 'Receiver audit loaded: 20 of 40 matched event(s), 40 retained.'
+      );
     });
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);

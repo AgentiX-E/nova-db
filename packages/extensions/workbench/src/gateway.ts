@@ -58,6 +58,11 @@ import {
   type WorkbenchOverviewAlertAuditPage,
   type WorkbenchOverviewAlertAuditQuery,
 } from './overview-alert-audit.ts';
+import {
+  WORKBENCH_OVERVIEW_ALERT_RECEIPT_SIGNATURE_HEADER,
+  WORKBENCH_OVERVIEW_ALERT_RECEIPT_TIMESTAMP_HEADER,
+  type WorkbenchOverviewAlertReceipt,
+} from './overview-alert-receipts.ts';
 import type {
   WorkbenchOverviewAlertManagementView,
   WorkbenchOverviewAlertReceiverView,
@@ -460,6 +465,35 @@ export interface WorkbenchGatewayOptions {
     deliveryId: string,
     actor: string,
   ) => WorkbenchOverviewAlertDeliveryView | null;
+  /**
+   * Optional host recorder for signed inbound delivery receipts. The route
+   * forwards the receipt timestamp and signature headers, the parsed request
+   * body and the node clock to the host, which authenticates the receiver,
+   * records the receipt and answers the stored receipt. Without it
+   * `POST /workbench/overview/alerts/receipts` answers 422 `E_VIEW_BAD_INPUT`.
+   */
+  readonly recordOverviewAlertReceipt?: (
+    headers: WorkbenchOverviewAlertReceiptHeaders,
+    body: unknown,
+    now: number,
+  ) => WorkbenchOverviewAlertReceiptOutcome;
+  /**
+   * Optional host reader for recorded delivery receipts, most recent first.
+   * Without it `GET /workbench/overview/alerts/receipts` answers `null`.
+   */
+  readonly overviewAlertReceipts?: () => readonly WorkbenchOverviewAlertReceipt[] | null;
+}
+
+/** Receipt authentication headers forwarded from an inbound request. */
+export interface WorkbenchOverviewAlertReceiptHeaders {
+  readonly timestamp: string | undefined;
+  readonly signature: string | undefined;
+}
+
+/** Recorded receipt returned by the receipt route. */
+export interface WorkbenchOverviewAlertReceiptOutcome {
+  readonly receipt: WorkbenchOverviewAlertReceipt;
+  readonly duplicate: boolean;
 }
 
 /** Listing filters accepted by the alert delivery ledger route. */
@@ -1224,6 +1258,37 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           return { status: 200, results: { entry }, applied: lsn() };
         },
       );
+
+      const recordOverviewAlertReceipt = options.recordOverviewAlertReceipt;
+      host.add('POST', '/workbench/overview/alerts/receipts', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        if (recordOverviewAlertReceipt === undefined) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'overview alert receipts are not accepted on this node',
+          );
+        }
+        const headers = ctx.headers ?? {};
+        const result = recordOverviewAlertReceipt(
+          {
+            timestamp: headerValue(headers[WORKBENCH_OVERVIEW_ALERT_RECEIPT_TIMESTAMP_HEADER]),
+            signature: headerValue(headers[WORKBENCH_OVERVIEW_ALERT_RECEIPT_SIGNATURE_HEADER]),
+          },
+          ctx.body,
+          Date.now(),
+        );
+        return { status: result.duplicate ? 200 : 201, results: result, applied: lsn() };
+      });
+      const readOverviewAlertReceipts = options.overviewAlertReceipts;
+      host.add('GET', '/workbench/overview/alerts/receipts', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        requireAlertRead(ctx.headers);
+        return {
+          status: 200,
+          results: readOverviewAlertReceipts === undefined ? null : readOverviewAlertReceipts(),
+          applied: lsn(),
+        };
+      });
 
       const readExtensionObservation = (): WorkbenchExtensionObservation | null =>
         options.extensionObservation === undefined ? null : options.extensionObservation();

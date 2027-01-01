@@ -13,6 +13,11 @@
 import { NovaError } from './errors.ts';
 import { WORKBENCH_OVERVIEW_ALERT_RECEIVER_FORMATS } from './overview-alert-chat.ts';
 import { isWorkbenchOverviewAlertReceiverName } from './overview-alert-routing.ts';
+import {
+  WORKBENCH_OVERVIEW_ALERT_RECEIPT_STATUSES,
+  isWorkbenchOverviewAlertReceiptStatus,
+  type WorkbenchOverviewAlertReceiptStatus,
+} from './overview-alert-receipts.ts';
 
 /** Receiver mutations recorded in the audit trail. */
 export const WORKBENCH_OVERVIEW_ALERT_AUDIT_ACTIONS = Object.freeze([
@@ -21,6 +26,7 @@ export const WORKBENCH_OVERVIEW_ALERT_AUDIT_ACTIONS = Object.freeze([
   'receiver.deleted',
   'receiver.secret-rotated',
   'delivery.replayed',
+  'receipt.recorded',
 ] as const);
 
 /** One recognised audit action. */
@@ -80,6 +86,11 @@ export interface WorkbenchOverviewAlertAuditEvent {
   readonly changedFields: readonly WorkbenchOverviewAlertAuditReceiverField[];
   /** ISO 8601 UTC end of the previous-secret window, or `null`. */
   readonly expiresAt: string | null;
+  /**
+   * Receipt state carried by `receipt.recorded` events; `null` for every
+   * other action and for events persisted before receipts existed.
+   */
+  readonly receiptStatus: WorkbenchOverviewAlertReceiptStatus | null;
 }
 
 /** One validated audit listing query. */
@@ -145,6 +156,7 @@ const AUDIT_EVENT_KEYS: ReadonlySet<string> = new Set([
   'actor',
   'changedFields',
   'expiresAt',
+  'receiptStatus',
 ]);
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
 const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
@@ -256,6 +268,21 @@ export function parseWorkbenchOverviewAlertAuditEvent(
   if (action !== 'receiver.secret-rotated' && expiresAt !== null) {
     reject(`${path}.expiresAt must be null for ${action} events`);
   }
+  const rawReceiptStatus = value['receiptStatus'] ?? null;
+  if (rawReceiptStatus !== null && !isWorkbenchOverviewAlertReceiptStatus(rawReceiptStatus)) {
+    reject(
+      `${path}.receiptStatus must be null or one of ${WORKBENCH_OVERVIEW_ALERT_RECEIPT_STATUSES.join(', ')}`,
+    );
+  }
+  if (action === 'receipt.recorded' && rawReceiptStatus === null) {
+    reject(`${path}.receiptStatus must be set for receipt.recorded events`);
+  }
+  if (action !== 'receipt.recorded' && rawReceiptStatus !== null) {
+    reject(`${path}.receiptStatus must be null for ${action} events`);
+  }
+  if (action === 'receipt.recorded' && changedFields.length > 0) {
+    reject(`${path}.changedFields must be empty for receipt.recorded events`);
+  }
   return Object.freeze({
     sequence,
     at,
@@ -265,6 +292,7 @@ export function parseWorkbenchOverviewAlertAuditEvent(
     actor,
     changedFields,
     expiresAt,
+    receiptStatus: rawReceiptStatus as WorkbenchOverviewAlertReceiptStatus | null,
   });
 }
 
@@ -486,5 +514,43 @@ export function workbenchOverviewAlertReplayAuditInput(
     actor,
     changedFields: Object.freeze([]),
     expiresAt: null,
+  });
+}
+
+/** Sanitized fields of a recorded receipt that the audit trail needs. */
+export interface WorkbenchOverviewAlertReceiptAuditReceipt {
+  readonly receiver: string;
+  readonly status: WorkbenchOverviewAlertReceiptStatus;
+  readonly actor: string;
+}
+
+/**
+ * Build the audit record input for one recorded alert delivery receipt. The
+ * receiver is looked up to recover its format, falling back to `json` when
+ * the receiver was removed after the receipt. An absent receipt actor is
+ * recorded as `receipt:<receiver>` so every receipt stays attributable to
+ * the signing receiver without carrying any secret value.
+ */
+export function workbenchOverviewAlertReceiptAuditInput(
+  receipt: WorkbenchOverviewAlertReceiptAuditReceipt,
+  receivers: readonly WorkbenchOverviewAlertReplayAuditReceiver[],
+): {
+  readonly action: 'receipt.recorded';
+  readonly receiver: string;
+  readonly format: string;
+  readonly actor: string;
+  readonly changedFields: readonly WorkbenchOverviewAlertAuditReceiverField[];
+  readonly expiresAt: null;
+  readonly receiptStatus: WorkbenchOverviewAlertReceiptStatus;
+} {
+  const receiver = receivers.find((entry) => entry.name === receipt.receiver);
+  return Object.freeze({
+    action: 'receipt.recorded' as const,
+    receiver: receipt.receiver,
+    format: receiver === undefined ? 'json' : receiver.format,
+    actor: receipt.actor.length === 0 ? `receipt:${receipt.receiver}` : receipt.actor,
+    changedFields: Object.freeze([]),
+    expiresAt: null,
+    receiptStatus: receipt.status,
   });
 }

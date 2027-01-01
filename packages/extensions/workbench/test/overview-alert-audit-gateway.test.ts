@@ -116,6 +116,7 @@ function auditEvent(sequence: number): WorkbenchOverviewAlertAuditEvent {
     actor: 'root@platform',
     changedFields: Object.freeze([]),
     expiresAt: null,
+    receiptStatus: null,
   });
 }
 
@@ -336,4 +337,80 @@ test('receiver mutation routes forward the acting principal to the host writer',
     'replace:oncall:zoe@example.test',
     'remove:oncall:zoe@example.test',
   ]);
+});
+
+test('receipt routes forward signed headers and expose recorded receipts', async () => {
+  const base = 'http://localhost/workbench/overview/alerts/receipts';
+  const stored = Object.freeze({
+    sequence: 1,
+    deliveryId: 'd12',
+    receiver: 'oncall',
+    status: 'acknowledged' as const,
+    actor: 'pager@ext',
+    note: '',
+    receivedAt: '2026-12-31T00:00:00.000Z',
+  });
+  const calls: Array<{
+    headers: { timestamp: string | undefined; signature: string | undefined };
+    body: unknown;
+    now: number;
+  }> = [];
+  const options = {
+    recordOverviewAlertReceipt: (
+      headers: { timestamp: string | undefined; signature: string | undefined },
+      body: unknown,
+      now: number,
+    ) => {
+      calls.push({ headers, body, now });
+      return { receipt: stored, duplicate: calls.length === 2 };
+    },
+    overviewAlertReceipts: () => [stored] as const,
+  };
+  const created = await callRoute(options, 'POST', base, { deliveryId: 'd12' }, {
+    headers: {
+      'x-nova-alert-receipt-timestamp': '1700000000000',
+      'x-nova-alert-receipt-signature': 'sha256=abc',
+    },
+  });
+  assert.equal(created.status, 201);
+  assert.deepEqual(created.results, { receipt: stored, duplicate: false });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0]!.headers, {
+    timestamp: '1700000000000',
+    signature: 'sha256=abc',
+  });
+  assert.deepEqual(calls[0]!.body, { deliveryId: 'd12' });
+  assert.ok(Math.abs(calls[0]!.now - Date.now()) < 5_000);
+
+  const duplicate = await callRoute(options, 'POST', base, { deliveryId: 'd12' });
+  assert.equal(duplicate.status, 200);
+  assert.deepEqual(duplicate.results, { receipt: stored, duplicate: true });
+  assert.deepEqual(calls[1]!.headers, { timestamp: undefined, signature: undefined });
+
+  await assert.rejects(callRoute({}, 'POST', base, {}), (error: unknown) => isBadInput(error));
+  await assert.rejects(callRoute(options, 'POST', `${base}?force=1`, {}), (error: unknown) =>
+    isValidationFailed(error),
+  );
+
+  const listed = await callRoute(options, 'GET', base);
+  assert.equal(listed.status, 200);
+  assert.deepEqual(listed.results, [stored]);
+  const absent = await callRoute({}, 'GET', base);
+  assert.equal(absent.results, null);
+
+  const guarded = {
+    overviewAlertReadRoles: ['alert-viewer'],
+    overviewAlertReceipts: options.overviewAlertReceipts,
+  };
+  await assert.rejects(callRoute(guarded, 'GET', base), (error: unknown) => isForbidden(error));
+  const allowed = await callRoute(guarded, 'GET', base, undefined, {
+    headers: { 'x-novadb-roles': 'alert-viewer' },
+  });
+  assert.equal(allowed.status, 200);
+  await assert.rejects(
+    callRoute(guarded, 'GET', `${base}?limit=1`, undefined, {
+      headers: { 'x-novadb-roles': 'alert-viewer' },
+    }),
+    (error: unknown) => isValidationFailed(error),
+  );
 });

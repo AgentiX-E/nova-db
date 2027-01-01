@@ -109,6 +109,10 @@ const overviewDeliveriesRefreshEl = document.querySelector('#overview-deliveries
 const overviewDeliveriesStatusEl = document.querySelector('#overview-deliveries-status');
 const overviewDeliveriesErrorEl = document.querySelector('#overview-deliveries-error');
 const overviewDeliveryRowsEl = document.querySelector('#overview-delivery-rows');
+const overviewReceiptsRefreshEl = document.querySelector('#overview-receipts-refresh');
+const overviewReceiptsStatusEl = document.querySelector('#overview-receipts-status');
+const overviewReceiptsErrorEl = document.querySelector('#overview-receipts-error');
+const overviewReceiptRowsEl = document.querySelector('#overview-receipt-rows');
 const storageRefreshEl = document.querySelector('#storage-refresh');
 const storageStatusEl = document.querySelector('#storage-status');
 const storageErrorEl = document.querySelector('#storage-error');
@@ -5039,6 +5043,7 @@ async function loadReceivers() {
     if (!response.ok) throw responseError(response, body, 'overview alert receivers request failed');
     renderReceivers(body.results ?? null);
     await loadReceiverAudit();
+    await loadReceipts();
   } catch (error) {
     overviewReceiverRowsEl.replaceChildren();
     overviewReceiversStatusEl.dataset.state = 'error';
@@ -5068,7 +5073,7 @@ function renderReceiverAuditRows() {
   if (receiverAuditEvents.length === 0) {
     const emptyRow = document.createElement('tr');
     const cell = document.createElement('td');
-    cell.colSpan = 7;
+    cell.colSpan = 8;
     cell.textContent = 'No receiver audit events match these filters.';
     emptyRow.append(cell);
     overviewReceiverAuditRowsEl.replaceChildren(emptyRow);
@@ -5081,6 +5086,8 @@ function renderReceiverAuditRows() {
       ? event.changedFields.join(', ')
       : 'None';
     const actor = typeof event.actor === 'string' && event.actor !== '' ? event.actor : 'Unknown';
+    const receiptStatus =
+      typeof event.receiptStatus === 'string' ? event.receiptStatus : '-';
     const cells = [
       String(event.sequence ?? ''),
       String(event.at ?? ''),
@@ -5089,6 +5096,7 @@ function renderReceiverAuditRows() {
       String(event.format ?? ''),
       actor,
       changed,
+      receiptStatus,
     ];
     for (const text of cells) {
       const cell = document.createElement('td');
@@ -5593,6 +5601,71 @@ async function loadDeliveries() {
   }
 }
 
+function renderReceipts(payload) {
+  if (payload === null || typeof payload !== 'object') {
+    overviewReceiptRowsEl.replaceChildren();
+    overviewReceiptsStatusEl.dataset.state = 'idle';
+    overviewReceiptsStatusEl.textContent = 'Alert receipts are not available on this node.';
+    return;
+  }
+  const receipts = Array.isArray(payload) ? payload : [];
+  if (receipts.length === 0) {
+    const emptyRow = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 6;
+    cell.textContent = 'No alert delivery receipts recorded yet.';
+    emptyRow.append(cell);
+    overviewReceiptRowsEl.replaceChildren(emptyRow);
+  } else {
+    const rows = receipts.map((receipt) => {
+      const row = document.createElement('tr');
+      row.dataset.receiptDelivery = String(receipt.deliveryId ?? '');
+      row.dataset.receiptStatus = String(receipt.status ?? '');
+      const actor =
+        typeof receipt.actor === 'string' && receipt.actor !== '' ? receipt.actor : '-';
+      const note = typeof receipt.note === 'string' && receipt.note !== '' ? receipt.note : '-';
+      const cells = [
+        String(receipt.receivedAt ?? ''),
+        String(receipt.deliveryId ?? ''),
+        String(receipt.receiver ?? ''),
+        String(receipt.status ?? ''),
+        actor,
+        note,
+      ];
+      for (const text of cells) {
+        const cell = document.createElement('td');
+        cell.textContent = text;
+        row.append(cell);
+      }
+      return row;
+    });
+    overviewReceiptRowsEl.replaceChildren(...rows);
+  }
+  overviewReceiptsStatusEl.dataset.state = 'ready';
+  overviewReceiptsStatusEl.textContent = `Alert receipts: ${receipts.length} recorded.`;
+}
+
+async function loadReceipts() {
+  overviewReceiptsErrorEl.hidden = true;
+  overviewReceiptsErrorEl.textContent = '';
+  overviewReceiptsStatusEl.dataset.state = 'loading';
+  overviewReceiptsStatusEl.textContent = 'Loading alert receipts...';
+  try {
+    const response = await fetch('/workbench/overview/alerts/receipts', {
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview alert receipts request failed');
+    renderReceipts(body.results ?? null);
+  } catch (error) {
+    overviewReceiptRowsEl.replaceChildren();
+    overviewReceiptsStatusEl.dataset.state = 'error';
+    overviewReceiptsStatusEl.textContent = 'Alert receipts could not be loaded.';
+    overviewReceiptsErrorEl.hidden = false;
+    overviewReceiptsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
 async function replayDelivery(event) {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
@@ -5794,6 +5867,9 @@ overviewSilenceRowsEl.addEventListener('click', extendSilence);
 overviewSilenceRowsEl.addEventListener('click', removeSilence);
 overviewDeliveriesRefreshEl.addEventListener('click', () => {
   void loadDeliveries();
+});
+overviewReceiptsRefreshEl.addEventListener('click', () => {
+  void loadReceipts();
 });
 overviewDeliveryRowsEl.addEventListener('click', replayDelivery);
 for (const control of [
