@@ -17462,6 +17462,53 @@ document faces over committed ontology records, with an `ontology` startup block
   pending, and npm publication stays paused by request. No new npm dependency, linking, API key or
   evaluation logic was introduced.
 
+## D-N14r corrections (download approval notification target summaries, cancellation and purge)
+
+- **Model.** `WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_STATES` adds `cancelled` after
+  `dead`. `packages/extensions/workbench/src/download-approval-notifications.ts` exports
+  `WorkbenchDownloadApprovalNotificationTargetSummary` and
+  `summarizeWorkbenchDownloadApprovalNotifications(entries, targetIds)`, which counts pending,
+  delivered, dead and cancelled deliveries per target across every retained entry, sorted by
+  target identifier, covering configured targets with zero entries and targets that remain only in
+  retained entries. `WorkbenchDownloadApprovalNotificationListPage` gains optional frozen
+  `summaries`, attached by the durable outbox on every listing page regardless of listing filters.
+- **Outbox.** `packages/node/src/http/workbench-download-approval-outbox.ts` writes schema 3 while
+  schema 1 and 2 documents still load. `cancel(deliveryId)` moves a pending delivery to
+  `cancelled`, clears its schedule and returns the frozen entry (`null` for unknown identifiers,
+  422 `E_VIEW_BAD_INPUT` for non-pending entries); an attempt outcome that lands after an in-flight
+  cancellation is discarded so the entry stays cancelled. `replayDead(target)` returns every dead
+  delivery, optionally scoped to one target, to `pending` with a fresh attempt budget and an
+  immediate schedule. `purge(target)` removes delivered, dead and cancelled deliveries, optionally
+  scoped to one target, keeps pending deliveries and returns the removed count; both bulk
+  operations skip persistence when nothing matches.
+- **Gateway and host wiring.** `POST /workbench/download-approvals/notifications/:deliveryId/cancel`,
+  `POST /workbench/download-approvals/notifications/replay-dead` and
+  `POST /workbench/download-approvals/notifications/purge` are gated by `approverRoles` with the
+  exact action strings `cancelling`, `replaying dead` and `purging download approval notifications`,
+  reject unsupported query parameters with 400, validate delivery identifiers and the optional
+  `target` query with 422 `E_VIEW_BAD_INPUT`, answer `{ entry }`, `{ replayed }` and `{ removed }`
+  and 404 `E_VIEW_NOT_FOUND` for unknown identifiers; all three map to `novadb.table:write` in
+  `dataPlaneOperation`. `packages/node/src/http/server.ts` wires the new outbox hooks.
+- **Workbench UI.** `packages/extensions/workbench/ui/index.html` and `ui/app.mjs` add a per-target
+  totals list fed by `summaries`, a `cancelled` state option, a Cancel button on pending rows, and
+  Replay dead deliveries and Purge terminal deliveries controls that forward the selected target
+  filter; mutations reload the listing and report counts.
+- **Honest remaining.** Notifications still have no SMTP email transport, no Slack or PagerDuty
+  payload formats, no inbound acknowledgement receipts, no cross-node outbox replication, no push
+  updates and no dedicated delivery detail endpoint; signatures cover the body only with no
+  timestamped replay window; rotation is declared in configuration and applies on restart rather
+  than through a runtime endpoint; the derived `expired` state raises no event because expiry is
+  lazy; the approval store stays node-local with no cross-node approval replication. Alerts still
+  lack bearer token and SMTP password rotation, cross-node receiver and silence synchronization,
+  alert history aggregation and scheduler leader election, per-attempt delivery audit events, HTML
+  emails, acknowledgement timeout escalation and multi-sink fan-out with receiver ACKs; cluster
+  history remains read-only and exports carry raw samples without sketch summaries; sketch summaries
+  are not persisted; saved views remain node-local without cross-node synchronization, tenant
+  isolation, export or read auditing; extension-level external call approvals, the fixed DeepSeek
+  competitor comparison, E statistical enhancements and the final release-gate rerun remain
+  pending, and npm publication stays paused by request. No new npm dependency, linking, API key or
+  evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
