@@ -8,7 +8,10 @@
  * collected decisions. Distinct approvers approve or reject it inside its
  * lifetime, its requester may withdraw it while it is pending, and an
  * approval that reached its required count is redeemed exactly once by the
- * download it was requested for. Expiry is derived from the clock, so a
+ * download it was requested for. Each guarded download kind may carry a
+ * resolved policy that overrides the node-wide lifetime, quorum, self-approval
+ * rule and approver roles, applied when the approval is requested and decided.
+ * Expiry is derived from the clock, so a
  * restart neither revives nor loses an approval. Schema 1 documents that
  * predate quorums load as one-approver records and schema 2 documents load
  * unchanged; malformed, unreadable or inconsistent documents load as an empty
@@ -21,18 +24,23 @@ import { dirname } from 'node:path';
 import {
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM,
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_POLICIES,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_RECORDS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
   MIN_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
+  WORKBENCH_DOWNLOAD_APPROVAL_KINDS,
   formatWorkbenchDownloadApproval,
   isWorkbenchDownloadApprovalId,
+  isWorkbenchDownloadApprovalKind,
   parseWorkbenchDownloadApprovalRecords,
   resolveWorkbenchDownloadApprovalState,
+  workbenchDownloadApprovalPolicyFor,
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalDecision,
   type WorkbenchDownloadApprovalDecisionEntry,
   type WorkbenchDownloadApprovalKind,
+  type WorkbenchDownloadApprovalPolicy,
   type WorkbenchDownloadApprovalRecord,
 } from '@agentix-e/novadb-extension-workbench';
 import { isPlainObject } from '../envelope.ts';
@@ -53,7 +61,21 @@ const OPTION_KEYS: ReadonlySet<string> = new Set([
   'bypassRoles',
   'approverRoles',
   'readRoles',
+  'policies',
 ]);
+const POLICY_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'kind',
+  'ttlMs',
+  'requiredApprovals',
+  'allowSelfApproval',
+  'approverRoles',
+]);
+const POLICY_OVERRIDE_KEYS = [
+  'ttlMs',
+  'requiredApprovals',
+  'allowSelfApproval',
+  'approverRoles',
+] as const;
 const DOCUMENT_KEYS: ReadonlySet<string> = new Set(['schema', 'approvals']);
 const ACCEPTED_SCHEMAS: ReadonlySet<unknown> = new Set([1, 2, 3]);
 
@@ -73,6 +95,17 @@ export interface WorkbenchDownloadApprovalOptions {
   readonly approverRoles?: readonly string[];
   /** Roles that list approvals; empty permits any caller. */
   readonly readRoles?: readonly string[];
+  /** Per-kind overrides of lifetime, quorum, self-approval and approver roles. */
+  readonly policies?: readonly WorkbenchDownloadApprovalPolicyOptions[];
+}
+
+/** Raw per-kind approval policy override accepted as a server option. */
+export interface WorkbenchDownloadApprovalPolicyOptions {
+  readonly kind: WorkbenchDownloadApprovalKind;
+  readonly ttlMs?: number;
+  readonly requiredApprovals?: number;
+  readonly allowSelfApproval?: boolean;
+  readonly approverRoles?: readonly string[];
 }
 
 /** Validated, frozen download approval settings. */
@@ -83,6 +116,7 @@ export interface WorkbenchDownloadApprovalSettings {
   readonly bypassRoles: readonly string[];
   readonly approverRoles: readonly string[];
   readonly readRoles: readonly string[];
+  readonly policies: readonly WorkbenchDownloadApprovalPolicy[];
 }
 
 /** One download awaiting or holding an approval. */
@@ -111,10 +145,126 @@ function parseRoleList(value: unknown, path: string): readonly string[] {
   return parseWorkbenchOverviewAlertRoles(value, path)!;
 }
 
+function parseApprovalTtlMs(value: unknown, path: string, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < MIN_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS ||
+    value > MAX_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS
+  ) {
+    throw new ConfigError(
+      path,
+      `must be an integer between ${MIN_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS} and ${MAX_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS}`,
+    );
+  }
+  return value;
+}
+
+function parseApprovalQuorum(value: unknown, path: string, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > MAX_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM
+  ) {
+    throw new ConfigError(
+      path,
+      `must be an integer between 1 and ${MAX_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM}`,
+    );
+  }
+  return value;
+}
+
+function parseApprovalBoolean(value: unknown, path: string, fallback: boolean): boolean {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'boolean') {
+    throw new ConfigError(path, 'must be a boolean');
+  }
+  return value;
+}
+
+interface DownloadApprovalPolicyDefaults {
+  readonly ttlMs: number;
+  readonly requiredApprovals: number;
+  readonly allowSelfApproval: boolean;
+  readonly approverRoles: readonly string[];
+}
+
+function parseDownloadApprovalPolicies(
+  value: unknown,
+  defaults: DownloadApprovalPolicyDefaults,
+): readonly WorkbenchDownloadApprovalPolicy[] {
+  if (value === undefined) return Object.freeze([]);
+  const path = 'workbenchDownloadApproval.policies';
+  if (!Array.isArray(value)) {
+    throw new ConfigError(path, 'must be an array of policy objects');
+  }
+  if (value.length > MAX_WORKBENCH_DOWNLOAD_APPROVAL_POLICIES) {
+    throw new ConfigError(
+      path,
+      `must contain at most ${MAX_WORKBENCH_DOWNLOAD_APPROVAL_POLICIES} policies`,
+    );
+  }
+  const seen = new Set<string>();
+  const policies: WorkbenchDownloadApprovalPolicy[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const entry = value[index];
+    const entryPath = `${path}[${index}]`;
+    if (!isPlainObject(entry)) {
+      throw new ConfigError(entryPath, 'must be an object');
+    }
+    for (const key of Object.keys(entry)) {
+      if (!POLICY_OPTION_KEYS.has(key)) {
+        throw new ConfigError(`${entryPath}.${key}`, 'is not a supported option');
+      }
+    }
+    const kind = entry['kind'];
+    if (!isWorkbenchDownloadApprovalKind(kind)) {
+      throw new ConfigError(
+        `${entryPath}.kind`,
+        `must be one of ${WORKBENCH_DOWNLOAD_APPROVAL_KINDS.join(', ')}`,
+      );
+    }
+    if (seen.has(kind)) {
+      throw new ConfigError(`${entryPath}.kind`, `duplicates the policy of ${kind}`);
+    }
+    seen.add(kind);
+    if (POLICY_OVERRIDE_KEYS.every((key) => entry[key] === undefined)) {
+      throw new ConfigError(entryPath, 'must override at least one policy field');
+    }
+    const rawRoles = entry['approverRoles'];
+    const approverRoles =
+      rawRoles === undefined
+        ? defaults.approverRoles
+        : parseWorkbenchOverviewAlertRoles(rawRoles, `${entryPath}.approverRoles`)!;
+    policies.push(
+      Object.freeze({
+        kind,
+        ttlMs: parseApprovalTtlMs(entry['ttlMs'], `${entryPath}.ttlMs`, defaults.ttlMs),
+        requiredApprovals: parseApprovalQuorum(
+          entry['requiredApprovals'],
+          `${entryPath}.requiredApprovals`,
+          defaults.requiredApprovals,
+        ),
+        allowSelfApproval: parseApprovalBoolean(
+          entry['allowSelfApproval'],
+          `${entryPath}.allowSelfApproval`,
+          defaults.allowSelfApproval,
+        ),
+        approverRoles,
+      }),
+    );
+  }
+  return Object.freeze(policies);
+}
+
 /**
  * Validate the optional `workbenchDownloadApproval` server option. Returns
  * `null` when the option is absent or disabled; invalid values raise
- * `ConfigError` at startup.
+ * `ConfigError` at startup. Each accepted policy entry resolves against the
+ * node-wide defaults, so an omitted field inherits the global setting.
  */
 export function parseWorkbenchDownloadApprovalOptions(
   value: unknown,
@@ -136,49 +286,41 @@ export function parseWorkbenchDownloadApprovalOptions(
     throw new ConfigError('workbenchDownloadApproval.enabled', 'must be a boolean');
   }
   if (enabled === false) return null;
-  const rawTtl = value['ttlMs'];
-  let ttlMs = DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS;
-  if (rawTtl !== undefined) {
-    if (
-      typeof rawTtl !== 'number' ||
-      !Number.isSafeInteger(rawTtl) ||
-      rawTtl < MIN_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS ||
-      rawTtl > MAX_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS
-    ) {
-      throw new ConfigError(
-        'workbenchDownloadApproval.ttlMs',
-        `must be an integer between ${MIN_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS} and ${MAX_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS}`,
-      );
-    }
-    ttlMs = rawTtl;
-  }
-  const rawQuorum = value['requiredApprovals'];
-  let requiredApprovals = DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM;
-  if (rawQuorum !== undefined) {
-    if (
-      typeof rawQuorum !== 'number' ||
-      !Number.isSafeInteger(rawQuorum) ||
-      rawQuorum < 1 ||
-      rawQuorum > MAX_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM
-    ) {
-      throw new ConfigError(
-        'workbenchDownloadApproval.requiredApprovals',
-        `must be an integer between 1 and ${MAX_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM}`,
-      );
-    }
-    requiredApprovals = rawQuorum;
-  }
-  const rawSelf = value['allowSelfApproval'];
-  if (rawSelf !== undefined && typeof rawSelf !== 'boolean') {
-    throw new ConfigError('workbenchDownloadApproval.allowSelfApproval', 'must be a boolean');
-  }
+  const ttlMs = parseApprovalTtlMs(
+    value['ttlMs'],
+    'workbenchDownloadApproval.ttlMs',
+    DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
+  );
+  const requiredApprovals = parseApprovalQuorum(
+    value['requiredApprovals'],
+    'workbenchDownloadApproval.requiredApprovals',
+    DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM,
+  );
+  const allowSelfApproval = parseApprovalBoolean(
+    value['allowSelfApproval'],
+    'workbenchDownloadApproval.allowSelfApproval',
+    false,
+  );
+  const bypassRoles = parseRoleList(value['bypassRoles'], 'workbenchDownloadApproval.bypassRoles');
+  const approverRoles = parseRoleList(
+    value['approverRoles'],
+    'workbenchDownloadApproval.approverRoles',
+  );
+  const readRoles = parseRoleList(value['readRoles'], 'workbenchDownloadApproval.readRoles');
+  const policies = parseDownloadApprovalPolicies(value['policies'], {
+    ttlMs,
+    requiredApprovals,
+    allowSelfApproval,
+    approverRoles,
+  });
   return Object.freeze({
     ttlMs,
     requiredApprovals,
-    allowSelfApproval: rawSelf ?? false,
-    bypassRoles: parseRoleList(value['bypassRoles'], 'workbenchDownloadApproval.bypassRoles'),
-    approverRoles: parseRoleList(value['approverRoles'], 'workbenchDownloadApproval.approverRoles'),
-    readRoles: parseRoleList(value['readRoles'], 'workbenchDownloadApproval.readRoles'),
+    allowSelfApproval,
+    bypassRoles,
+    approverRoles,
+    readRoles,
+    policies,
   });
 }
 
@@ -310,6 +452,10 @@ export class WorkbenchDownloadApprovalStore {
       return state === 'pending' || state === 'approved';
     });
     if (existing !== undefined) return formatWorkbenchDownloadApproval(existing, now);
+    const policy = workbenchDownloadApprovalPolicyFor(this.#settings.policies, input.kind);
+    const ttlMs = policy === null ? this.#settings.ttlMs : policy.ttlMs;
+    const requiredApprovals =
+      policy === null ? this.#settings.requiredApprovals : policy.requiredApprovals;
     const record: WorkbenchDownloadApprovalRecord = Object.freeze({
       approvalId: this.#allocateId(),
       kind: input.kind,
@@ -317,8 +463,8 @@ export class WorkbenchDownloadApprovalStore {
       subject: input.subject,
       requestedBy: input.actor,
       requestedAt: now,
-      expiresAt: now + this.#settings.ttlMs,
-      requiredApprovals: this.#settings.requiredApprovals,
+      expiresAt: now + ttlMs,
+      requiredApprovals,
       state: 'pending',
       decidedBy: null,
       decidedAt: null,
@@ -367,7 +513,11 @@ export class WorkbenchDownloadApprovalStore {
         `download approval ${approvalId} is already ${state}`,
       );
     }
-    if (!this.#settings.allowSelfApproval && actor === record.requestedBy) {
+    const policy = workbenchDownloadApprovalPolicyFor(this.#settings.policies, record.kind);
+    if (
+      !(policy === null ? this.#settings.allowSelfApproval : policy.allowSelfApproval) &&
+      actor === record.requestedBy
+    ) {
       throw new NovaError(
         'E_VIEW_FORBIDDEN',
         `download approval ${approvalId} cannot be decided by its requester`,

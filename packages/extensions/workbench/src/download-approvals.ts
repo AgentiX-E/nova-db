@@ -9,7 +9,9 @@
  * approver, expires after a bounded lifetime, may be withdrawn by its
  * requester while still pending and is redeemed exactly once by the download
  * it was requested for. A node can require up to five distinct approvals
- * before a download is released.
+ * before a download is released, and each guarded download kind may carry its
+ * own resolved policy overriding the node-wide lifetime, quorum, self-approval
+ * rule and approver roles.
  *
  * Everything in this module is pure and shared by the persisted store, the
  * gateway and the reference page.
@@ -84,6 +86,9 @@ export const DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM = 1;
 
 /** Largest accepted number of distinct approvals required. */
 export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM = 5;
+
+/** Largest number of per-kind approval policies one node accepts. */
+export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_POLICIES = 4;
 
 /** Largest number of approvals retained on one node. */
 export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_RECORDS = 500;
@@ -177,6 +182,19 @@ export interface WorkbenchDownloadApprovalWithdrawalInput {
   readonly reason: string | null;
 }
 
+/** Resolved approval policy of one guarded download kind. */
+export interface WorkbenchDownloadApprovalPolicy {
+  readonly kind: WorkbenchDownloadApprovalKind;
+  /** Approval lifetime in milliseconds (1000..86400000). */
+  readonly ttlMs: number;
+  /** Distinct approvals required before the download is released (1..5). */
+  readonly requiredApprovals: number;
+  /** Whether the requester may decide their own approval of this kind. */
+  readonly allowSelfApproval: boolean;
+  /** Roles permitted to decide approvals of this kind; empty permits any caller. */
+  readonly approverRoles: readonly string[];
+}
+
 /** Validated filters and window of the approval listing. */
 export interface WorkbenchDownloadApprovalListQuery {
   readonly state: WorkbenchDownloadApprovalState | null;
@@ -257,6 +275,17 @@ export function isWorkbenchDownloadApprovalState(
     typeof value === 'string' &&
     (WORKBENCH_DOWNLOAD_APPROVAL_STATES as readonly string[]).includes(value)
   );
+}
+
+/**
+ * Pick the resolved policy of `kind` from `policies`, or `null` when the kind
+ * falls back to the node-wide approval settings.
+ */
+export function workbenchDownloadApprovalPolicyFor(
+  policies: readonly WorkbenchDownloadApprovalPolicy[],
+  kind: WorkbenchDownloadApprovalKind,
+): WorkbenchDownloadApprovalPolicy | null {
+  return policies.find((policy) => policy.kind === kind) ?? null;
 }
 
 /** Whether `value` is one persisted approval state. */

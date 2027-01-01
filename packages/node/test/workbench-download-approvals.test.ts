@@ -28,6 +28,7 @@ function settings(
     bypassRoles: [],
     approverRoles: [],
     readRoles: [],
+    policies: [],
     ...overrides,
   });
 }
@@ -67,6 +68,7 @@ test('option parsing validates the closed option shape', () => {
     bypassRoles: [],
     approverRoles: [],
     readRoles: [],
+    policies: [],
   });
   assert.equal(Object.isFrozen(defaults), true);
   const full = parseWorkbenchDownloadApprovalOptions({
@@ -77,6 +79,7 @@ test('option parsing validates the closed option shape', () => {
     bypassRoles: ['workbench-operator'],
     approverRoles: ['workbench-approver', 'workbench-admin'],
     readRoles: ['workbench-reader'],
+    policies: [{ kind: 'transcript-export', requiredApprovals: 2 }],
   });
   assert.deepEqual(full, {
     ttlMs: 1_000,
@@ -85,6 +88,15 @@ test('option parsing validates the closed option shape', () => {
     bypassRoles: ['workbench-operator'],
     approverRoles: ['workbench-approver', 'workbench-admin'],
     readRoles: ['workbench-reader'],
+    policies: [
+      {
+        kind: 'transcript-export',
+        ttlMs: 1_000,
+        requiredApprovals: 2,
+        allowSelfApproval: true,
+        approverRoles: ['workbench-approver', 'workbench-admin'],
+      },
+    ],
   });
   assert.equal(parseWorkbenchDownloadApprovalOptions({ ttlMs: 86_400_000 })?.ttlMs, 86_400_000);
   assert.equal(parseWorkbenchDownloadApprovalOptions({ requiredApprovals: 5 })?.requiredApprovals, 5);
@@ -109,6 +121,85 @@ test('option parsing validates the closed option shape', () => {
     [{ bypassRoles: ['a', 'a'] }, 'workbenchDownloadApproval.bypassRoles[1]'],
     [{ approverRoles: [1] }, 'workbenchDownloadApproval.approverRoles[0]'],
     [{ readRoles: {} }, 'workbenchDownloadApproval.readRoles'],
+  ];
+  for (const [value, path] of cases) {
+    assert.throws(
+      () => parseWorkbenchDownloadApprovalOptions(value),
+      (error: unknown) => error instanceof ConfigError && error.path === path,
+      `expected ConfigError at ${path}`,
+    );
+  }
+});
+
+test('option parsing resolves per-kind approval policies over the node defaults', () => {
+  assert.deepEqual(parseWorkbenchDownloadApprovalOptions({ policies: [] })?.policies, []);
+  const parsed = parseWorkbenchDownloadApprovalOptions({
+    ttlMs: 600_000,
+    requiredApprovals: 1,
+    allowSelfApproval: false,
+    approverRoles: ['workbench-approver'],
+    policies: [
+      { kind: 'overview-history-export', ttlMs: 5_000, requiredApprovals: 3 },
+      { kind: 'transcript-export', allowSelfApproval: true, approverRoles: ['privacy-officer'] },
+      { kind: 'alarm-activity-export', ttlMs: 1_000 },
+      { kind: 'download-approval-export', requiredApprovals: 5 },
+    ],
+  });
+  assert.deepEqual(parsed?.policies, [
+    {
+      kind: 'overview-history-export',
+      ttlMs: 5_000,
+      requiredApprovals: 3,
+      allowSelfApproval: false,
+      approverRoles: ['workbench-approver'],
+    },
+    {
+      kind: 'transcript-export',
+      ttlMs: 600_000,
+      requiredApprovals: 1,
+      allowSelfApproval: true,
+      approverRoles: ['privacy-officer'],
+    },
+    {
+      kind: 'alarm-activity-export',
+      ttlMs: 1_000,
+      requiredApprovals: 1,
+      allowSelfApproval: false,
+      approverRoles: ['workbench-approver'],
+    },
+    {
+      kind: 'download-approval-export',
+      ttlMs: 600_000,
+      requiredApprovals: 5,
+      allowSelfApproval: false,
+      approverRoles: ['workbench-approver'],
+    },
+  ]);
+  assert.equal(Object.isFrozen(parsed?.policies), true);
+  assert.equal(Object.isFrozen(parsed?.policies?.[0]), true);
+  assert.equal(Object.isFrozen(parsed?.policies?.[0]?.approverRoles), true);
+
+  const repeated = { kind: 'overview-history-export', ttlMs: 1_000 };
+  const cases: Array<[unknown, string]> = [
+    [{ policies: 'none' }, 'workbenchDownloadApproval.policies'],
+    [{ policies: {} }, 'workbenchDownloadApproval.policies'],
+    [{ policies: [null] }, 'workbenchDownloadApproval.policies[0]'],
+    [{ policies: ['overview-history-export'] }, 'workbenchDownloadApproval.policies[0]'],
+    [{ policies: [{ kind: 'overview-history-export' }] }, 'workbenchDownloadApproval.policies[0]'],
+    [{ policies: [{ kind: 'overview-history-export', note: 1 }] }, 'workbenchDownloadApproval.policies[0].note'],
+    [{ policies: [{ ttlMs: 1_000 }] }, 'workbenchDownloadApproval.policies[0].kind'],
+    [{ policies: [{ kind: 'download' }] }, 'workbenchDownloadApproval.policies[0].kind'],
+    [{ policies: [{ kind: 'overview-history-export', ttlMs: 999 }] }, 'workbenchDownloadApproval.policies[0].ttlMs'],
+    [{ policies: [{ kind: 'overview-history-export', ttlMs: 86_400_001 }] }, 'workbenchDownloadApproval.policies[0].ttlMs'],
+    [{ policies: [{ kind: 'overview-history-export', ttlMs: '1000' }] }, 'workbenchDownloadApproval.policies[0].ttlMs'],
+    [{ policies: [{ kind: 'overview-history-export', requiredApprovals: 0 }] }, 'workbenchDownloadApproval.policies[0].requiredApprovals'],
+    [{ policies: [{ kind: 'overview-history-export', requiredApprovals: 6 }] }, 'workbenchDownloadApproval.policies[0].requiredApprovals'],
+    [{ policies: [{ kind: 'overview-history-export', allowSelfApproval: 'yes' }] }, 'workbenchDownloadApproval.policies[0].allowSelfApproval'],
+    [{ policies: [{ kind: 'overview-history-export', approverRoles: [] }] }, 'workbenchDownloadApproval.policies[0].approverRoles'],
+    [{ policies: [{ kind: 'overview-history-export', approverRoles: ['bad role'] }] }, 'workbenchDownloadApproval.policies[0].approverRoles[0]'],
+    [{ policies: [{ kind: 'overview-history-export', approverRoles: ['a', 'a'] }] }, 'workbenchDownloadApproval.policies[0].approverRoles[1]'],
+    [{ policies: [repeated, repeated] }, 'workbenchDownloadApproval.policies[1].kind'],
+    [{ policies: [repeated, repeated, repeated, repeated, repeated] }, 'workbenchDownloadApproval.policies'],
   ];
   for (const [value, path] of cases) {
     assert.throws(
@@ -965,6 +1056,236 @@ test('server gates the transcript route through the same approval store', async 
     });
     assert.equal(malformed.status, 422);
     assert.equal(malformed.json?.['code'], 'E_VIEW_BAD_INPUT');
+  } finally {
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('store applies per-kind policies for lifetime, quorum and self-approval', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-policy-store-'));
+  const filePath = join(dir, WORKBENCH_DOWNLOAD_APPROVAL_FILE);
+  try {
+    let now = 10_000;
+    const platform = settings({
+      policies: [
+        {
+          kind: 'overview-history-export',
+          ttlMs: 5_000,
+          requiredApprovals: 2,
+          allowSelfApproval: false,
+          approverRoles: [],
+        },
+        {
+          kind: 'transcript-export',
+          ttlMs: 60_000,
+          requiredApprovals: 1,
+          allowSelfApproval: true,
+          approverRoles: [],
+        },
+      ],
+    });
+    const store = new WorkbenchDownloadApprovalStore({
+      filePath,
+      settings: platform,
+      now: () => now,
+      newId: idGenerator(),
+    });
+
+    const overview = store.request({
+      kind: 'overview-history-export',
+      fingerprint: 'a'.repeat(24),
+      subject: 'overview-history-export',
+      actor: 'alice@ops',
+    });
+    assert.equal(overview.requiredApprovals, 2);
+    assert.equal(overview.expiresAt, now + 5_000);
+
+    const transcript = store.request({
+      kind: 'transcript-export',
+      fingerprint: 'b'.repeat(24),
+      subject: 'transcript-export',
+      actor: 'alice@ops',
+    });
+    assert.equal(transcript.requiredApprovals, 1);
+    assert.equal(transcript.expiresAt, now + 60_000);
+
+    expectNovaError(
+      () => store.decide(overview.approvalId, 'approve', null, 'alice@ops'),
+      'E_VIEW_FORBIDDEN',
+      403,
+      /cannot be decided by its requester/,
+    );
+    const selfApproved = store.decide(transcript.approvalId, 'approve', null, 'alice@ops');
+    assert.equal(selfApproved.state, 'approved');
+
+    const activity = store.request({
+      kind: 'alarm-activity-export',
+      fingerprint: 'c'.repeat(24),
+      subject: 'alarm-activity-export',
+      actor: 'alice@ops',
+    });
+    assert.equal(activity.requiredApprovals, 1);
+    assert.equal(activity.expiresAt, now + 60_000);
+    expectNovaError(
+      () => store.decide(activity.approvalId, 'approve', null, 'alice@ops'),
+      'E_VIEW_FORBIDDEN',
+      403,
+      /cannot be decided by its requester/,
+    );
+
+    const first = store.decide(overview.approvalId, 'approve', 'audited', 'bob@ops');
+    assert.equal(first.state, 'pending');
+    assert.equal(first.decisions.length, 1);
+    assert.equal(first.requiredApprovals, 2);
+    const second = store.decide(overview.approvalId, 'approve', 'audited', 'carol@ops');
+    assert.equal(second.state, 'approved');
+    assert.equal(second.decisions.length, 2);
+
+    now = 12_000;
+    const reloaded = new WorkbenchDownloadApprovalStore({
+      filePath,
+      settings: platform,
+      now: () => now,
+    });
+    const byId = new Map(reloaded.list().map((entry) => [entry.approvalId, entry]));
+    assert.equal(byId.get(overview.approvalId)?.requiredApprovals, 2);
+    assert.equal(byId.get(overview.approvalId)?.expiresAt, 15_000);
+    assert.equal(byId.get(overview.approvalId)?.state, 'approved');
+    assert.equal(byId.get(transcript.approvalId)?.state, 'approved');
+    assert.equal(byId.get(activity.approvalId)?.state, 'pending');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('real HTTP flow: per-kind policies drive quorum, lifetime and approver groups', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-download-approval-policy-http-'));
+  const server = createNovaServer(configFor(dir), {
+    workbenchDownloadApproval: {
+      ttlMs: 60_000,
+      requiredApprovals: 1,
+      approverRoles: ['workbench-approver'],
+      policies: [
+        {
+          kind: 'overview-history-export',
+          ttlMs: 120_000,
+          requiredApprovals: 2,
+          approverRoles: ['data-approver'],
+        },
+        {
+          kind: 'transcript-export',
+          allowSelfApproval: true,
+          approverRoles: ['privacy-officer'],
+        },
+      ],
+    },
+  });
+  const { host, port } = await server.listen();
+  const base = `http://${host}:${port}`;
+  try {
+    const pending = await http(base, 'GET', '/workbench/overview/history/export', {
+      headers: { 'x-novadb-principal': 'alice@ops' },
+    });
+    assert.equal(pending.status, 202);
+    const approval = approvalOf(pending.json);
+    assert.equal(approval.requiredApprovals, 2);
+    assert.equal(approval.expiresAt - approval.requestedAt, 120_000);
+
+    const wrongGroup = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approval.approvalId}/approve`,
+      {
+        body: { decision: 'approve' },
+        headers: { 'x-novadb-roles': 'workbench-approver', 'x-novadb-principal': 'bob@ops' },
+      },
+    );
+    assert.equal(wrongGroup.status, 403);
+    assert.equal(wrongGroup.json?.['code'], 'E_VIEW_FORBIDDEN');
+    assert.match(String(wrongGroup.json?.['detail']), /data-approver/);
+
+    const first = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approval.approvalId}/approve`,
+      {
+        body: { decision: 'approve', reason: 'first sign-off' },
+        headers: { 'x-novadb-roles': 'data-approver', 'x-novadb-principal': 'bob@ops' },
+      },
+    );
+    assert.equal(first.status, 200);
+    assert.equal(approvalOf(first.json).state, 'pending');
+    assert.equal(approvalOf(first.json).decisions.length, 1);
+
+    const second = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${approval.approvalId}/approve`,
+      {
+        body: { decision: 'approve', reason: 'second sign-off' },
+        headers: { 'x-novadb-roles': 'data-approver', 'x-novadb-principal': 'carol@ops' },
+      },
+    );
+    assert.equal(second.status, 200);
+    assert.equal(approvalOf(second.json).state, 'approved');
+
+    const created = await http(base, 'POST', '/workbench/views', {
+      body: {
+        viewId: 'policy-view',
+        kind: 'chart.board',
+        payload: { queryRef: 'query:1', alt: 'Revenue', mark: 'bar', decidedBy: 'server' },
+      },
+    });
+    assert.equal(created.status, 201);
+    const transcriptPending = await http(
+      base,
+      'GET',
+      '/workbench/transcript?viewId=policy-view',
+      { headers: { 'x-novadb-principal': 'alice@ops' } },
+    );
+    assert.equal(transcriptPending.status, 202);
+    const transcriptApproval = approvalOf(transcriptPending.json);
+    assert.equal(transcriptApproval.kind, 'transcript-export');
+    assert.equal(transcriptApproval.requiredApprovals, 1);
+    assert.equal(transcriptApproval.expiresAt - transcriptApproval.requestedAt, 60_000);
+
+    const transcriptWrongGroup = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${transcriptApproval.approvalId}/approve`,
+      {
+        body: { decision: 'approve' },
+        headers: { 'x-novadb-roles': 'workbench-approver', 'x-novadb-principal': 'bob@ops' },
+      },
+    );
+    assert.equal(transcriptWrongGroup.status, 403);
+    assert.match(String(transcriptWrongGroup.json?.['detail']), /privacy-officer/);
+
+    const selfApproved = await http(
+      base,
+      'POST',
+      `/workbench/download-approvals/${transcriptApproval.approvalId}/approve`,
+      {
+        body: { decision: 'approve' },
+        headers: { 'x-novadb-roles': 'privacy-officer', 'x-novadb-principal': 'alice@ops' },
+      },
+    );
+    assert.equal(selfApproved.status, 200);
+    assert.equal(approvalOf(selfApproved.json).state, 'approved');
+    assert.equal(approvalOf(selfApproved.json).decidedBy, 'alice@ops');
+
+    assert.throws(
+      () =>
+        createNovaServer(configFor(dir), {
+          workbenchDownloadApproval: {
+            policies: [{ kind: 'overview-history-export', ttlMs: 5 }],
+          },
+        }),
+      (error: unknown) =>
+        error instanceof ConfigError &&
+        error.path === 'workbenchDownloadApproval.policies[0].ttlMs',
+    );
   } finally {
     await server.close();
     rmSync(dir, { recursive: true, force: true });

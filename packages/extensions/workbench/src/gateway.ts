@@ -11,10 +11,12 @@ import {
   parseWorkbenchDownloadApprovalListQuery,
   parseWorkbenchDownloadApprovalWithdrawal,
   workbenchDownloadApprovalFingerprint,
+  workbenchDownloadApprovalPolicyFor,
   workbenchDownloadApprovalSubject,
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalDecision,
   type WorkbenchDownloadApprovalKind,
+  type WorkbenchDownloadApprovalPolicy,
 } from './download-approvals.ts';
 import {
   WORKBENCH_DOWNLOAD_APPROVAL_LEDGER_EXPORT_CONTENT_TYPE,
@@ -602,6 +604,8 @@ export interface WorkbenchDownloadApprovalGatewayOptions {
   readonly approverRoles: readonly string[];
   /** Roles allowed to list approvals; empty permits any caller. */
   readonly readRoles: readonly string[];
+  /** Resolved per-kind policy overrides; kinds without a policy use the node defaults. */
+  readonly policies: readonly WorkbenchDownloadApprovalPolicy[];
   /** Pending and recorded approvals, most recent first. */
   readonly list: () => readonly WorkbenchDownloadApproval[];
   /** Open (or reuse) the pending approval of one download. */
@@ -995,7 +999,17 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             'download approvals are not configured on this node',
           );
         }
-        requireRoles(ctx.headers, downloadApproval.approverRoles, 'deciding download approvals');
+        const approvalKind =
+          downloadApproval.list().find((entry) => entry.approvalId === approvalId)?.kind ?? null;
+        const policy =
+          approvalKind === null
+            ? null
+            : workbenchDownloadApprovalPolicyFor(downloadApproval.policies, approvalKind);
+        requireRoles(
+          ctx.headers,
+          policy === null ? downloadApproval.approverRoles : policy.approverRoles,
+          'deciding download approvals',
+        );
         const input = parseWorkbenchDownloadApprovalDecision(ctx.body, decision);
         const approval = downloadApproval.decide(approvalId, decision, input.reason, ctx.principal);
         return { status: 200, results: { approval }, applied: lsn() };

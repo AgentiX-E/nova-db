@@ -4121,6 +4121,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                   bypassRoles: workbenchDownloadApprovals.settings.bypassRoles,
                   approverRoles: workbenchDownloadApprovals.settings.approverRoles,
                   readRoles: workbenchDownloadApprovals.settings.readRoles,
+                  policies: workbenchDownloadApprovals.settings.policies,
                   list: () => workbenchDownloadApprovals.store.list(),
                   request: (
                     kind: WorkbenchDownloadApprovalKind,

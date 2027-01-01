@@ -16,6 +16,7 @@ import {
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalDecision,
   type WorkbenchDownloadApprovalKind,
+  type WorkbenchDownloadApprovalPolicy,
 } from '../src/download-approvals.ts';
 
 function workbenchConfig(): WorkbenchConfig {
@@ -88,6 +89,7 @@ function hooks(
     bypassRoles: [],
     approverRoles: [],
     readRoles: [],
+    policies: [],
     list: () => Object.freeze([approvalRecord()]),
     request: (kind, fingerprint, subject, actor) => {
       calls.requests.push({ kind, fingerprint, subject, actor });
@@ -657,6 +659,125 @@ test('decisions enforce the route role, the body decision and forward the reason
     reason: null,
     actor: 'carol@ops',
   });
+});
+
+test('per-kind policies gate decisions by the approver roles of each approval kind', async () => {
+  const transcriptId = 'dlv-feedfacefeedface';
+  const activityId = 'dlv-00000000000000aa';
+  const records = [
+    approvalRecord(),
+    approvalRecord({
+      approvalId: transcriptId,
+      kind: 'transcript-export',
+      fingerprint: workbenchDownloadApprovalFingerprint('transcript-export', ''),
+      subject: 'transcript-export',
+    }),
+    approvalRecord({
+      approvalId: activityId,
+      kind: 'alarm-activity-export',
+      fingerprint: workbenchDownloadApprovalFingerprint('alarm-activity-export', ''),
+      subject: 'alarm-activity-export',
+    }),
+  ];
+  const policies: readonly WorkbenchDownloadApprovalPolicy[] = Object.freeze([
+    Object.freeze({
+      kind: 'overview-history-export',
+      ttlMs: 60_000,
+      requiredApprovals: 1,
+      allowSelfApproval: false,
+      approverRoles: Object.freeze(['data-approver']),
+    }),
+    Object.freeze({
+      kind: 'transcript-export',
+      ttlMs: 30_000,
+      requiredApprovals: 1,
+      allowSelfApproval: false,
+      approverRoles: Object.freeze([]),
+    }),
+  ]);
+  const { hooks: approvalHooks, calls } = hooks({
+    approverRoles: ['workbench-approver'],
+    policies,
+    list: () => Object.freeze(records),
+  });
+  const options = { downloadApproval: approvalHooks };
+
+  await expectRouteError(
+    callRoute(
+      options,
+      'POST',
+      `/workbench/download-approvals/${APPROVAL_ID}/approve`,
+      { decision: 'approve' },
+      { headers: { 'x-novadb-roles': 'workbench-approver' } },
+    ),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /deciding download approvals requires one of the roles: data-approver/,
+  );
+  await expectRouteError(
+    callRoute(
+      options,
+      'POST',
+      `/workbench/download-approvals/${activityId}/approve`,
+      { decision: 'approve' },
+      { headers: { 'x-novadb-roles': 'data-approver' } },
+    ),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /deciding download approvals requires one of the roles: workbench-approver/,
+  );
+  await expectRouteError(
+    callRoute(
+      options,
+      'POST',
+      '/workbench/download-approvals/dlv-ffffffffffffffff/approve',
+      { decision: 'approve' },
+      { headers: { 'x-novadb-roles': 'data-approver' } },
+    ),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /deciding download approvals requires one of the roles: workbench-approver/,
+  );
+  assert.equal(calls.decides.length, 0);
+
+  const policyApproved = await callRoute(
+    options,
+    'POST',
+    `/workbench/download-approvals/${APPROVAL_ID}/approve`,
+    { decision: 'approve' },
+    { headers: { 'x-novadb-roles': 'data-approver' }, principal: 'bob@ops' },
+  );
+  assert.equal(policyApproved.status, 200);
+  assert.equal(
+    (policyApproved.results as { approval: WorkbenchDownloadApproval }).approval.state,
+    'approved',
+  );
+
+  const openDecision = await callRoute(
+    options,
+    'POST',
+    `/workbench/download-approvals/${transcriptId}/reject`,
+    { decision: 'reject' },
+    { headers: { 'x-novadb-roles': 'reader' }, principal: 'carol@ops' },
+  );
+  assert.equal(openDecision.status, 200);
+  assert.equal(
+    (openDecision.results as { approval: WorkbenchDownloadApproval }).approval.state,
+    'rejected',
+  );
+
+  const globalDecision = await callRoute(
+    options,
+    'POST',
+    `/workbench/download-approvals/${activityId}/approve`,
+    { decision: 'approve' },
+    { headers: { 'x-novadb-roles': 'workbench-approver' }, principal: 'dave@ops' },
+  );
+  assert.equal(globalDecision.status, 200);
+  assert.deepEqual(
+    calls.decides.map((call) => call.approvalId),
+    [APPROVAL_ID, transcriptId, activityId],
+  );
 });
 
 test('decisions map every approval and authorization failure to its error code', async () => {

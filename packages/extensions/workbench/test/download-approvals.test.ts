@@ -5,6 +5,7 @@ import { NovaError } from '../src/errors.ts';
 import {
   DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_LIST_LIMIT,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_LIST_LIMIT,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_POLICIES,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_RECORDS,
   MAX_WORKBENCH_DOWNLOAD_APPROVAL_SUBJECT_LENGTH,
   canonicalWorkbenchDownloadQuery,
@@ -21,10 +22,12 @@ import {
   parseWorkbenchDownloadApprovalWithdrawal,
   resolveWorkbenchDownloadApprovalState,
   workbenchDownloadApprovalFingerprint,
+  workbenchDownloadApprovalPolicyFor,
   workbenchDownloadApprovalSubject,
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalDecisionEntry,
   type WorkbenchDownloadApprovalKind,
+  type WorkbenchDownloadApprovalPolicy,
   type WorkbenchDownloadApprovalRecord,
 } from '../src/download-approvals.ts';
 
@@ -913,4 +916,29 @@ test('state projection expires pending and approved approvals only', () => {
   assert.equal(view.state, 'expired');
   assert.equal(Object.isFrozen(view), true);
   assert.equal(formatWorkbenchDownloadApproval(record, 1_200).state, 'pending');
+});
+
+test('per-kind policies are selected by exact kind with node defaults as fallback', () => {
+  assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_POLICIES, 4);
+  const overview: WorkbenchDownloadApprovalPolicy = Object.freeze({
+    kind: 'overview-history-export',
+    ttlMs: 5_000,
+    requiredApprovals: 2,
+    allowSelfApproval: false,
+    approverRoles: Object.freeze(['data-approver']),
+  });
+  const transcript: WorkbenchDownloadApprovalPolicy = Object.freeze({
+    kind: 'transcript-export',
+    ttlMs: 60_000,
+    requiredApprovals: 1,
+    allowSelfApproval: true,
+    approverRoles: Object.freeze([]),
+  });
+  const policies: readonly WorkbenchDownloadApprovalPolicy[] = Object.freeze([overview, transcript]);
+  assert.equal(workbenchDownloadApprovalPolicyFor(policies, 'overview-history-export'), overview);
+  assert.equal(workbenchDownloadApprovalPolicyFor(policies, 'transcript-export'), transcript);
+  assert.equal(workbenchDownloadApprovalPolicyFor(policies, 'alarm-activity-export'), null);
+  assert.equal(workbenchDownloadApprovalPolicyFor(policies, 'download-approval-export'), null);
+  assert.equal(workbenchDownloadApprovalPolicyFor([], 'overview-history-export'), null);
+  assert.equal(Object.isFrozen(policies), true);
 });
