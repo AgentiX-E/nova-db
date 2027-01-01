@@ -220,6 +220,59 @@
               </table>
             </div>
           </div>
+          <div class="overview-download-approval-notifications" aria-labelledby="download-approval-notifications-heading">
+            <h4 id="download-approval-notifications-heading">Notification deliveries</h4>
+            <p class="lede">When a node configures a download approval webhook, every new request and every decision or withdrawal becomes a delivery in this table, newest first. Filter deliveries by state, event and download kind, walk older pages below, and replay a dead delivery once the receiver recovers.</p>
+            <div class="overview-controls">
+              <label for="download-approval-notifications-state">Delivery state</label>
+              <select id="download-approval-notifications-state" name="downloadApprovalNotificationState">
+                <option value="">All states</option>
+                <option value="pending">Pending</option>
+                <option value="delivered">Delivered</option>
+                <option value="dead">Dead</option>
+              </select>
+              <label for="download-approval-notifications-event">Event</label>
+              <select id="download-approval-notifications-event" name="downloadApprovalNotificationEvent">
+                <option value="">All events</option>
+                <option value="requested">Requested</option>
+                <option value="approved">Approved</option>
+                <option value="rejected">Rejected</option>
+                <option value="withdrawn">Withdrawn</option>
+              </select>
+              <label for="download-approval-notifications-kind">Download kind</label>
+              <select id="download-approval-notifications-kind" name="downloadApprovalNotificationKind">
+                <option value="">All kinds</option>
+                <option value="overview-history-export">overview-history-export</option>
+                <option value="alarm-activity-export">alarm-activity-export</option>
+                <option value="transcript-export">transcript-export</option>
+                <option value="download-approval-export">download-approval-export</option>
+              </select>
+              <button id="download-approval-notifications-refresh" type="button">Refresh notification deliveries</button>
+              <button id="download-approval-notifications-more" type="button" disabled>Load older deliveries</button>
+            </div>
+            <p id="download-approval-notifications-status" role="status" aria-live="polite" data-state="idle">Notification deliveries not loaded.</p>
+            <div id="download-approval-notifications-error" role="alert" hidden></div>
+            <div class="table-scroll" tabindex="0">
+              <table>
+                <caption>Workbench download approval notification deliveries</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Delivery</th>
+                    <th scope="col">Approval</th>
+                    <th scope="col">Kind</th>
+                    <th scope="col">Event</th>
+                    <th scope="col">State</th>
+                    <th scope="col">Attempts</th>
+                    <th scope="col">Last status</th>
+                    <th scope="col">Error</th>
+                    <th scope="col">Delivered</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="download-approval-notifications-rows"></tbody>
+              </table>
+            </div>
+          </div>
           <div class="overview-history-views" aria-labelledby="overview-history-views-heading">
             <h4 id="overview-history-views-heading">Saved views</h4>
             <p class="lede">Save the current time range, bucket size, statistic and point limit as a named view, then apply or delete it later. Shared views are readable by every caller; private views are visible only to the principal that saved them.</p>

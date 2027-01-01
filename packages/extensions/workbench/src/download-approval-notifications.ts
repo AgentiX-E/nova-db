@@ -7,11 +7,14 @@
  * snapshot and the acting principal. Delivery entries record the outbox state
  * of one payload (pending, delivered or dead), and callers can filter the
  * newest-first delivery listing by delivery state, approval identifier and
- * event. Persistence, HTTP delivery and retries live in the node package.
+ * event and download kind. Persistence, HTTP delivery and retries live in the
+ * node package.
  */
 import { NovaError } from './errors.ts';
 import {
+  WORKBENCH_DOWNLOAD_APPROVAL_KINDS,
   isWorkbenchDownloadApprovalId,
+  isWorkbenchDownloadApprovalKind,
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalDecisionEntry,
   type WorkbenchDownloadApprovalKind,
@@ -112,6 +115,7 @@ const LIST_QUERY_KEYS: ReadonlySet<string> = new Set([
   'state',
   'approvalId',
   'event',
+  'kind',
   'limit',
   'offset',
 ]);
@@ -160,6 +164,7 @@ export interface WorkbenchDownloadApprovalNotificationListQuery {
   readonly state: WorkbenchDownloadApprovalNotificationDeliveryState | null;
   readonly approvalId: string | null;
   readonly event: WorkbenchDownloadApprovalNotificationEvent | null;
+  readonly kind: WorkbenchDownloadApprovalKind | null;
   readonly limit: number;
   readonly offset: number;
 }
@@ -169,6 +174,7 @@ export interface WorkbenchDownloadApprovalNotificationListQueryInput {
   readonly state?: string | null;
   readonly approvalId?: string | null;
   readonly event?: string | null;
+  readonly kind?: string | null;
   readonly limit?: string | number | null;
   readonly offset?: string | number | null;
 }
@@ -308,6 +314,16 @@ export function parseWorkbenchDownloadApprovalNotificationListQuery(
     }
     event = rawEvent;
   }
+  const rawKind = input.kind;
+  let kind: WorkbenchDownloadApprovalKind | null = null;
+  if (rawKind !== undefined && rawKind !== null) {
+    if (!isWorkbenchDownloadApprovalKind(rawKind)) {
+      reject(
+        `query.kind must be one of ${WORKBENCH_DOWNLOAD_APPROVAL_KINDS.join(', ')}`,
+      );
+    }
+    kind = rawKind;
+  }
   const limit = parseListInteger(
     input.limit,
     'query.limit',
@@ -316,13 +332,14 @@ export function parseWorkbenchDownloadApprovalNotificationListQuery(
     DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_LIST_LIMIT,
   );
   const offset = parseListInteger(input.offset, 'query.offset', 0, Number.MAX_SAFE_INTEGER, 0);
-  return Object.freeze({ state, approvalId, event, limit, offset });
+  return Object.freeze({ state, approvalId, event, kind, limit, offset });
 }
 
 /**
  * Filter a newest-first delivery listing by exact delivery state, approval
- * identifier and event and return the requested window. `total` counts every
- * retained delivery matching the filters before the window is applied.
+ * identifier, event and download kind and return the requested window.
+ * `total` counts every retained delivery matching the filters before the
+ * window is applied.
  */
 export function filterWorkbenchDownloadApprovalNotifications(
   notifications: readonly WorkbenchDownloadApprovalNotificationEntry[],
@@ -332,7 +349,8 @@ export function filterWorkbenchDownloadApprovalNotifications(
     (entry) =>
       (query.state === null || entry.state === query.state) &&
       (query.approvalId === null || entry.approvalId === query.approvalId) &&
-      (query.event === null || entry.event === query.event),
+      (query.event === null || entry.event === query.event) &&
+      (query.kind === null || entry.kind === query.kind),
   );
   const page = matching.slice(query.offset, query.offset + query.limit);
   return Object.freeze({

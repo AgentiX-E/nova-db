@@ -43,6 +43,7 @@ const ALL_QUERY = {
   state: null,
   approvalId: null,
   event: null,
+  kind: null,
   limit: 50,
   offset: 0,
 } as const;
@@ -279,6 +280,8 @@ test('outbox delivers notification payloads with delivery headers and persists t
     assert.equal(outbox.list({ ...ALL_QUERY, state: 'pending' }).total, 1);
     assert.equal(outbox.list({ ...ALL_QUERY, approvalId: source.approvalId }).total, 1);
     assert.equal(outbox.list({ ...ALL_QUERY, event: 'approved' }).total, 0);
+    assert.equal(outbox.list({ ...ALL_QUERY, kind: source.kind }).total, 1);
+    assert.equal(outbox.list({ ...ALL_QUERY, kind: 'transcript-export' }).total, 0);
     const pastEnd = filterWorkbenchDownloadApprovalNotifications(
       outbox.list(ALL_QUERY).notifications,
       { ...ALL_QUERY, limit: 1, offset: 5 },

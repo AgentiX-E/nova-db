@@ -47,6 +47,31 @@ const downloadApprovalLedgerMoreEl = document.querySelector('#download-approval-
 const downloadApprovalLedgerStatusEl = document.querySelector('#download-approval-ledger-status');
 const downloadApprovalLedgerErrorEl = document.querySelector('#download-approval-ledger-error');
 const downloadApprovalLedgerRowsEl = document.querySelector('#download-approval-ledger-rows');
+const downloadApprovalNotificationsStateEl = document.querySelector(
+  '#download-approval-notifications-state',
+);
+const downloadApprovalNotificationsEventEl = document.querySelector(
+  '#download-approval-notifications-event',
+);
+const downloadApprovalNotificationsKindEl = document.querySelector(
+  '#download-approval-notifications-kind',
+);
+const downloadApprovalNotificationsRefreshEl = document.querySelector(
+  '#download-approval-notifications-refresh',
+);
+const downloadApprovalNotificationsMoreEl = document.querySelector(
+  '#download-approval-notifications-more',
+);
+const downloadApprovalNotificationsStatusEl = document.querySelector(
+  '#download-approval-notifications-status',
+);
+const downloadApprovalNotificationsErrorEl = document.querySelector(
+  '#download-approval-notifications-error',
+);
+const downloadApprovalNotificationsRowsEl = document.querySelector(
+  '#download-approval-notifications-rows',
+);
+const DOWNLOAD_APPROVAL_NOTIFICATION_PAGE_SIZE = 20;
 const overviewHistoryLimitEl = document.querySelector('#overview-history-limit');
 const overviewHistoryScopeEl = document.querySelector('#overview-history-scope');
 const overviewHistoryClusterPanelEl = document.querySelector('#overview-history-cluster-panel');
@@ -4507,6 +4532,8 @@ let pendingDownload = null;
 let downloadApprovalsCache = [];
 let downloadApprovalLedgerCache = [];
 let downloadApprovalLedgerNextBefore = null;
+let downloadApprovalNotificationsCache = [];
+let downloadApprovalNotificationsTotal = 0;
 
 function renderDownloadApprovalPending() {
   downloadApprovalRetryEl.disabled = pendingDownload === null;
@@ -4573,6 +4600,7 @@ async function downloadWithApproval(options) {
       renderDownloadApprovalPending();
       await loadDownloadApprovals();
       await loadDownloadApprovalLedgerPage(false);
+      await loadDownloadApprovalNotificationPage(false);
       return { pending: true, approval };
     }
     if (!response.ok) {
@@ -4803,6 +4831,154 @@ async function loadDownloadApprovalLedgerPage(append) {
   }
 }
 
+function downloadApprovalNotificationFilter(element) {
+  return element instanceof HTMLSelectElement && element.value !== '' ? element.value : null;
+}
+
+function renderDownloadApprovalNotificationRows() {
+  if (downloadApprovalNotificationsCache.length === 0) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 10;
+    cell.textContent = 'No download approval notifications recorded.';
+    row.append(cell);
+    downloadApprovalNotificationsRowsEl.replaceChildren(row);
+    return;
+  }
+  const rows = downloadApprovalNotificationsCache.map((entry) => {
+    const row = document.createElement('tr');
+    row.dataset.downloadApprovalNotification = String(entry.deliveryId);
+    const cells = [
+      String(entry.deliveryId),
+      String(entry.approvalId),
+      String(entry.kind),
+      String(entry.event),
+      String(entry.state),
+      `${String(entry.attempts)} of ${String(entry.maxAttempts)}`,
+      entry.lastStatusCode === null ? '\u2014' : String(entry.lastStatusCode),
+      entry.lastError === null ? '\u2014' : String(entry.lastError),
+      downloadApprovalTimestamp(entry.deliveredAt),
+    ];
+    for (const text of cells) {
+      const cell = document.createElement('td');
+      cell.textContent = text;
+      row.append(cell);
+    }
+    const actions = document.createElement('td');
+    if (entry.state === 'dead') {
+      const replayButton = document.createElement('button');
+      replayButton.type = 'button';
+      replayButton.dataset.downloadApprovalNotificationReplay = String(entry.deliveryId);
+      replayButton.textContent = 'Replay';
+      replayButton.setAttribute(
+        'aria-label',
+        `Replay notification delivery ${String(entry.deliveryId)}`,
+      );
+      actions.append(replayButton);
+    } else {
+      actions.textContent = '\u2014';
+    }
+    row.append(actions);
+    return row;
+  });
+  downloadApprovalNotificationsRowsEl.replaceChildren(...rows);
+}
+
+function renderDownloadApprovalNotificationStatus() {
+  const shown = downloadApprovalNotificationsCache.length;
+  downloadApprovalNotificationsMoreEl.disabled = shown >= downloadApprovalNotificationsTotal;
+  downloadApprovalNotificationsStatusEl.dataset.state = 'ready';
+  downloadApprovalNotificationsStatusEl.textContent = `Notification deliveries loaded: ${String(shown)} of ${String(downloadApprovalNotificationsTotal)} delivery(s).`;
+}
+
+async function loadDownloadApprovalNotificationPage(append) {
+  downloadApprovalNotificationsErrorEl.hidden = true;
+  downloadApprovalNotificationsErrorEl.textContent = '';
+  downloadApprovalNotificationsStatusEl.dataset.state = 'loading';
+  downloadApprovalNotificationsStatusEl.textContent = 'Loading notification deliveries...';
+  try {
+    const params = new URLSearchParams();
+    const state = downloadApprovalNotificationFilter(downloadApprovalNotificationsStateEl);
+    const event = downloadApprovalNotificationFilter(downloadApprovalNotificationsEventEl);
+    const kind = downloadApprovalNotificationFilter(downloadApprovalNotificationsKindEl);
+    if (state !== null) params.set('state', state);
+    if (event !== null) params.set('event', event);
+    if (kind !== null) params.set('kind', kind);
+    params.set('limit', String(DOWNLOAD_APPROVAL_NOTIFICATION_PAGE_SIZE));
+    params.set(
+      'offset',
+      String(append ? downloadApprovalNotificationsCache.length : 0),
+    );
+    const response = await fetch(
+      `/workbench/download-approvals/notifications?${params.toString()}`,
+      { headers: { accept: 'application/json' } },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'notification deliveries request failed');
+    const results =
+      body !== null && typeof body === 'object' && body.results !== undefined ? body.results : null;
+    if (results === null || typeof results !== 'object') {
+      downloadApprovalNotificationsCache = [];
+      downloadApprovalNotificationsTotal = 0;
+      renderDownloadApprovalNotificationRows();
+      downloadApprovalNotificationsMoreEl.disabled = true;
+      downloadApprovalNotificationsStatusEl.dataset.state = 'idle';
+      downloadApprovalNotificationsStatusEl.textContent =
+        'Notification deliveries are not configured on this node.';
+      return;
+    }
+    const entries = Array.isArray(results.notifications) ? results.notifications : [];
+    downloadApprovalNotificationsCache = append
+      ? downloadApprovalNotificationsCache.concat(entries)
+      : entries;
+    downloadApprovalNotificationsTotal =
+      typeof results.total === 'number' ? results.total : downloadApprovalNotificationsCache.length;
+    renderDownloadApprovalNotificationRows();
+    renderDownloadApprovalNotificationStatus();
+  } catch (error) {
+    if (!append) {
+      downloadApprovalNotificationsCache = [];
+      downloadApprovalNotificationsTotal = 0;
+      renderDownloadApprovalNotificationRows();
+    }
+    downloadApprovalNotificationsMoreEl.disabled = true;
+    downloadApprovalNotificationsStatusEl.dataset.state = 'error';
+    downloadApprovalNotificationsStatusEl.textContent =
+      'Notification deliveries could not be loaded.';
+    downloadApprovalNotificationsErrorEl.hidden = false;
+    downloadApprovalNotificationsErrorEl.textContent =
+      error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function replayDownloadApprovalNotification(deliveryId) {
+  downloadApprovalNotificationsErrorEl.hidden = true;
+  downloadApprovalNotificationsErrorEl.textContent = '';
+  downloadApprovalNotificationsStatusEl.dataset.state = 'saving';
+  downloadApprovalNotificationsStatusEl.textContent =
+    `Replaying notification delivery ${deliveryId}...`;
+  try {
+    const response = await fetch(
+      `/workbench/download-approvals/notifications/${encodeURIComponent(deliveryId)}/replay`,
+      { method: 'POST', headers: { accept: 'application/json' } },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'notification replay failed');
+    await loadDownloadApprovalNotificationPage(false);
+    downloadApprovalNotificationsStatusEl.dataset.state = 'ready';
+    downloadApprovalNotificationsStatusEl.textContent =
+      `Notification delivery ${deliveryId} replayed: ${String(downloadApprovalNotificationsCache.length)} of ${String(downloadApprovalNotificationsTotal)} delivery(s) loaded.`;
+  } catch (error) {
+    downloadApprovalNotificationsMoreEl.disabled = downloadApprovalNotificationsCache.length >= downloadApprovalNotificationsTotal;
+    downloadApprovalNotificationsStatusEl.dataset.state = 'error';
+    downloadApprovalNotificationsStatusEl.textContent =
+      'The notification delivery could not be replayed.';
+    downloadApprovalNotificationsErrorEl.hidden = false;
+    downloadApprovalNotificationsErrorEl.textContent =
+      error instanceof Error ? error.message : String(error);
+  }
+}
+
 async function exportDownloadApprovalLedger() {
   downloadApprovalLedgerErrorEl.hidden = true;
   downloadApprovalLedgerErrorEl.textContent = '';
@@ -4888,6 +5064,7 @@ async function decideDownloadApproval(approvalId, decision) {
       decided.state === 'pending';
     await loadDownloadApprovals();
     await loadDownloadApprovalLedgerPage(false);
+    await loadDownloadApprovalNotificationPage(false);
     downloadApprovalStatusEl.dataset.state = 'ready';
     downloadApprovalStatusEl.textContent = partial
       ? `Download approval ${approvalId} recorded: ${downloadApprovalProgress(decided)}.`
@@ -4964,6 +5141,7 @@ async function withdrawDownloadApproval(approvalId) {
     }
     await loadDownloadApprovals();
     await loadDownloadApprovalLedgerPage(false);
+    await loadDownloadApprovalNotificationPage(false);
     downloadApprovalStatusEl.dataset.state = 'ready';
     downloadApprovalStatusEl.textContent = `Download approval ${approvalId} withdrawn.`;
   } catch (error) {
@@ -6591,6 +6769,7 @@ overviewHistoryAuditRefreshEl.addEventListener('click', () => {
 downloadApprovalRefreshEl.addEventListener('click', () => {
   void loadDownloadApprovals();
   void loadDownloadApprovalLedgerPage(false);
+  void loadDownloadApprovalNotificationPage(false);
 });
 downloadApprovalFilterEl.addEventListener('change', () => {
   void loadDownloadApprovals();
@@ -6616,6 +6795,30 @@ downloadApprovalLedgerMoreEl.addEventListener('click', () => {
 });
 downloadApprovalLedgerExportEl.addEventListener('click', () => {
   void exportDownloadApprovalLedger();
+});
+downloadApprovalNotificationsRefreshEl.addEventListener('click', () => {
+  void loadDownloadApprovalNotificationPage(false);
+});
+downloadApprovalNotificationsStateEl.addEventListener('change', () => {
+  void loadDownloadApprovalNotificationPage(false);
+});
+downloadApprovalNotificationsEventEl.addEventListener('change', () => {
+  void loadDownloadApprovalNotificationPage(false);
+});
+downloadApprovalNotificationsKindEl.addEventListener('change', () => {
+  void loadDownloadApprovalNotificationPage(false);
+});
+downloadApprovalNotificationsMoreEl.addEventListener('click', () => {
+  void loadDownloadApprovalNotificationPage(true);
+});
+downloadApprovalNotificationsRowsEl.addEventListener('click', (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const button = target.closest('button[data-download-approval-notification-replay]');
+  if (button === null) return;
+  const deliveryId = button.dataset.downloadApprovalNotificationReplay;
+  if (deliveryId === undefined || deliveryId === '') return;
+  void replayDownloadApprovalNotification(deliveryId);
 });
 overviewHistoryOlderEl.addEventListener('click', () => {
   void loadOlderHistory();
@@ -7855,6 +8058,7 @@ void loadOverview();
 void loadSavedViews();
 void loadDownloadApprovals();
 void loadDownloadApprovalLedgerPage(false);
+void loadDownloadApprovalNotificationPage(false);
 void loadViewAudit();
 void loadHistoryAudit();
 void loadOverviewAlerts();

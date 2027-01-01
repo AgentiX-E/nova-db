@@ -2601,6 +2601,29 @@ test('real HTTP flow: approval notifications deliver lifecycle events and replay
     const filteredPage = notificationsOf(filtered);
     assert.equal(filteredPage.length, 1);
     assert.equal(filteredPage[0]?.event, 'withdrawn');
+    const byKind = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications?kind=overview-history-export&limit=2',
+      { headers: readHeaders },
+    );
+    assert.equal(byKind.status, 200);
+    assert.equal(notificationsOf(byKind).length, 2);
+    const otherKind = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications?kind=transcript-export',
+      { headers: readHeaders },
+    );
+    assert.equal(otherKind.status, 200);
+    assert.deepEqual(notificationsOf(otherKind), []);
+    const badKind = await http(
+      base,
+      'GET',
+      '/workbench/download-approvals/notifications?kind=overview-export',
+      { headers: readHeaders },
+    );
+    assert.equal(badKind.status, 422);
     const badQuery = await http(
       base,
       'GET',
