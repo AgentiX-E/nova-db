@@ -21,6 +21,7 @@ export * from './overview-alert-matchers.ts';
 export * from './overview-alert-routing.ts';
 export * from './overview-alert-grouping.ts';
 export * from './overview-alert-audit.ts';
+export * from './overview-alert-audit-sink.ts';
 export * from './overview-alert-receipts.ts';
 export * from './overview-history-views.ts';
 export * from './overview-history-view-audit.ts';

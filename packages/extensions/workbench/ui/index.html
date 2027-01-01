@@ -397,7 +397,7 @@
           </div>
           <div class="overview-receiver-audit" aria-labelledby="overview-receiver-audit-heading">
             <h4 id="overview-receiver-audit-heading">Receiver audit trail</h4>
-            <p class="lede">Sanitized receiver, delivery, receipt and silence mutations, most recent first. Events record the action, receiver or silence identifier, format, acting principal, changed field names and the end of a rotation window, never secret, token or password values. Receiver events carry a receiver name and format; silence events carry a silence identifier and null receiver and format. Filters narrow the trail by action, receiver, silence, actor and cursor page.</p>
+            <p class="lede">Sanitized receiver, delivery, receipt and silence mutations, most recent first. Events record the action, receiver or silence identifier, format, acting principal, changed field names and the end of a rotation window, never secret, token or password values. Receiver events carry a receiver name and format; silence events carry a silence identifier and null receiver and format. Filters narrow the trail by action, receiver, silence, actor and cursor page. When an external audit sink is configured, every event is also shipped to it in ascending sequence order.</p>
             <div class="overview-receiver-audit-filters">
               <div class="field">
                 <label for="overview-receiver-audit-action">Action</label>
@@ -450,6 +450,12 @@
                 </thead>
                 <tbody id="overview-receiver-audit-rows"></tbody>
               </table>
+            </div>
+            <div class="overview-audit-sink" aria-labelledby="overview-audit-sink-heading">
+              <h5 id="overview-audit-sink-heading">External audit sink</h5>
+              <p class="lede">Optional append-only endpoint receiving every audit event in ascending sequence order. Batches carry an idempotency key, an optional bearer token and an optional HMAC-SHA256 signature. Counters report delivered, pending, dropped and failed batches; the last error is never a token or secret value.</p>
+              <p id="overview-audit-sink-status" role="status" aria-live="polite" data-state="idle">External audit sink not loaded.</p>
+              <div id="overview-audit-sink-error" role="alert" hidden></div>
             </div>
           </div>
           <div class="overview-alert-silences" aria-labelledby="overview-alert-silences-heading">

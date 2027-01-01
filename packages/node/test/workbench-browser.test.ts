@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createHmac } from 'node:crypto';
+import { createServer, type IncomingHttpHeaders } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -2240,6 +2241,7 @@ test('workbench overview summarizes live metrics, exposes section navigation and
 test('workbench overview alert deliveries panel shows receivers and suppression reasons', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-alert-deliveries-'));
   const requests: string[] = [];
+  const sinkPosts: Array<{ headers: IncomingHttpHeaders; body: string }> = [];
   const hook = createServer((req, res) => {
     let body = '';
     req.setEncoding('utf8');
@@ -2247,7 +2249,11 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
       body += chunk;
     });
     req.on('end', () => {
-      requests.push(body);
+      if (req.url === '/audit-sink') {
+        sinkPosts.push({ headers: req.headers, body });
+      } else {
+        requests.push(body);
+      }
       res.statusCode = 200;
       res.end('ok');
     });
@@ -2270,6 +2276,16 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
       inhibitions: [{ sourceRuleId: 'source-down', targetRuleId: 'target-errors' }],
       groupBy: ['alertname'],
       groupWaitMs: 0,
+    },
+    overviewAlertAuditSink: {
+      url: `http://127.0.0.1:${address.port}/audit-sink`,
+      token: 'sink-bearer-token',
+      secret: 'sink-hmac-secret',
+      batchSize: 4,
+      intervalMs: 20,
+      baseDelayMs: 20,
+      maxDelayMs: 50,
+      timeoutMs: 800,
     },
   });
   const { host, port } = await server.listen();
@@ -2824,6 +2840,64 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
         (node.textContent ?? '') === 'Receiver audit loaded: 20 of 43 matched event(s), 43 retained.'
       );
     });
+    const drained = await (async () => {
+      const deadline = Date.now() + 5000;
+      for (;;) {
+        const response = await fetch(`${base}/workbench/overview/alerts/audit/sink`);
+        const payload = (await response.json()) as {
+          results: { deliveredEvents: number; pending: number; droppedEvents: number } | null;
+        };
+        if (
+          payload.results !== null &&
+          payload.results.pending === 0 &&
+          payload.results.deliveredEvents >= 43
+        ) {
+          return payload.results;
+        }
+        if (Date.now() > deadline) throw new Error('audit sink did not drain in time');
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+    })();
+    assert.equal(drained.deliveredEvents, 43);
+    assert.equal(drained.droppedEvents, 0);
+    await page.click('#overview-receivers-refresh');
+    await page.waitForFunction(() => {
+      const node = (
+        globalThis as unknown as { document: { querySelector: (query: string) => { textContent: string | null } | null } }
+      ).document.querySelector('#overview-audit-sink-status');
+      return (
+        node !== null &&
+        (node.textContent ?? '') ===
+          'External audit sink: 43 event(s) delivered, 0 pending, 0 dropped, 0 failed attempt(s).'
+      );
+    });
+    const sinkEvents: Array<{ sequence: number; batchId: string; body: string }> = [];
+    for (const post of sinkPosts) {
+      const payload = JSON.parse(post.body) as {
+        schema: number;
+        batchId: string;
+        events: Array<{ sequence: number }>;
+      };
+      assert.equal(payload.schema, 1);
+      assert.equal(post.headers['authorization'], 'Bearer sink-bearer-token');
+      assert.equal(post.headers['x-novadb-audit-batch'], payload.batchId);
+      assert.equal(
+        post.headers['x-novadb-audit-signature'],
+        `sha256=${createHmac('sha256', 'sink-hmac-secret').update(post.body).digest('hex')}`,
+      );
+      assert.ok(payload.events.length >= 1 && payload.events.length <= 4);
+      sinkEvents.push(
+        ...payload.events.map((entry) => ({ sequence: entry.sequence, batchId: payload.batchId, body: post.body })),
+      );
+    }
+    assert.equal(sinkEvents.length, 43);
+    assert.deepEqual(
+      sinkEvents.map((entry) => entry.sequence),
+      Array.from({ length: 43 }, (_, index) => index + 1),
+    );
+    const sinkText = (await page.locator('.overview-audit-sink').textContent()) ?? '';
+    assert.equal(sinkText.includes('sink-bearer-token'), false);
+    assert.equal(sinkText.includes('sink-hmac-secret'), false);
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {

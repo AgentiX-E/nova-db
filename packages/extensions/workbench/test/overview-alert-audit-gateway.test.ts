@@ -502,3 +502,43 @@ test('silence mutation routes forward the acting principal to the host writer', 
     'remove:maintenance:zoe@example.test',
   ]);
 });
+
+test('audit sink route exposes host sink state under alert read roles', async () => {
+  const base = 'http://localhost/workbench/overview/alerts/audit/sink';
+  const absent = await callRoute({}, 'GET', base);
+  assert.equal(absent.status, 200);
+  assert.equal(absent.results, null);
+
+  const view = {
+    url: 'https://audit.example.test/ingest',
+    authenticated: true,
+    signed: true,
+    pending: 2,
+    deliveredEvents: 5,
+    droppedEvents: 0,
+    failedAttempts: 1,
+    lastDeliveredAt: '2026-12-31T00:00:00.000Z',
+    lastAttemptAt: '2026-12-31T00:00:01.000Z',
+    lastStatus: 204,
+    lastError: null,
+  };
+  const options = {
+    overviewAlertAuditSink: () => view,
+    overviewAlertReadRoles: ['alert-viewer'],
+  };
+  await assert.rejects(
+    callRoute(options, 'GET', base),
+    (error: unknown) => isForbidden(error),
+  );
+  const allowed = await callRoute(options, 'GET', base, undefined, {
+    headers: { 'x-novadb-roles': 'alert-viewer' },
+  });
+  assert.equal(allowed.status, 200);
+  assert.deepEqual(allowed.results, view);
+  await assert.rejects(
+    callRoute(options, 'GET', `${base}?extra=1`, undefined, {
+      headers: { 'x-novadb-roles': 'alert-viewer' },
+    }),
+    (error: unknown) => isValidationFailed(error),
+  );
+});

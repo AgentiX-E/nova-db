@@ -327,6 +327,11 @@ import {
   WorkbenchOverviewAlertAuditStore,
 } from './workbench-overview-alert-audit.ts';
 import {
+  WORKBENCH_OVERVIEW_ALERT_AUDIT_SINK_FILE,
+  WorkbenchOverviewAlertAuditSink,
+  parseWorkbenchOverviewAlertAuditSinkOptions,
+} from './workbench-overview-alert-audit-sink.ts';
+import {
   WORKBENCH_OVERVIEW_ALERT_ROTATIONS_FILE,
   WorkbenchOverviewAlertSecretRotationStore,
 } from './workbench-overview-alert-rotations.ts';
@@ -431,6 +436,7 @@ import {
   type WorkbenchAssetLoader,
   type WorkbenchOverviewAlertAuditAction,
   type WorkbenchOverviewAlertAuditReceiverField,
+  type WorkbenchOverviewAlertAuditSinkInput,
   type WorkbenchOverviewAlertLabels,
   type WorkbenchOverviewAlertSilence,
   type WorkbenchOverviewAlertSilenceAuditAction,
@@ -1446,6 +1452,18 @@ export interface NovaServerOptions {
    */
   readonly overviewAlertDeliveryIntervalMs?: number;
   /**
+   * Optional external append-only audit sink receiving every Workbench
+   * overview alert audit event (receiver mutations, secret rotations,
+   * delivery replays, inbound receipts and silence lifecycle changes) in
+   * ascending sequence order. Batches post to `url` with an idempotency
+   * header, optional bearer token and optional HMAC-SHA256 signature; failed
+   * attempts keep the batch pending with exponential backoff and the backlog
+   * persists under `dataDir` across restarts. Delivery state is exposed by
+   * `GET /workbench/overview/alerts/audit/sink`. Omit this option to disable
+   * external shipping.
+   */
+  readonly overviewAlertAuditSink?: WorkbenchOverviewAlertAuditSinkInput;
+  /**
    * Optional roles permitted to create, edit and delete overview alert
    * silences, read from the `x-novadb-roles` request header. Absent leaves
    * silence mutations open to any caller; a present list must name 1..8
@@ -1729,6 +1747,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     options.overviewAlertDeliveryIntervalMs === undefined
       ? null
       : parseWorkbenchOverviewAlertDeliveryIntervalMs(options.overviewAlertDeliveryIntervalMs);
+  const overviewAlertAuditSinkConfig =
+    options.overviewAlertAuditSink === undefined
+      ? null
+      : parseWorkbenchOverviewAlertAuditSinkOptions(options.overviewAlertAuditSink);
   const overviewAlertSilenceRoles = parseWorkbenchOverviewAlertSilenceRoles(
     options.overviewAlertSilenceRoles,
   );
@@ -3655,6 +3677,24 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const overviewAlertAudit = new WorkbenchOverviewAlertAuditStore({
     filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_AUDIT_FILE),
   });
+  const overviewAlertAuditSink =
+    overviewAlertAuditSinkConfig === null
+      ? null
+      : new WorkbenchOverviewAlertAuditSink({
+          config: overviewAlertAuditSinkConfig,
+          filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_AUDIT_SINK_FILE),
+        });
+  const recordOverviewAlertAudit = (
+    input: Parameters<WorkbenchOverviewAlertAuditStore['record']>[0],
+    now: number,
+  ): ReturnType<WorkbenchOverviewAlertAuditStore['record']> => {
+    const event = overviewAlertAudit.record(input, now);
+    if (overviewAlertAuditSink !== null) {
+      overviewAlertAuditSink.enqueue(event);
+      void overviewAlertAuditSink.flush();
+    }
+    return event;
+  };
   const overviewAlertRotations = new WorkbenchOverviewAlertSecretRotationStore({
     filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_ROTATIONS_FILE),
   });
@@ -3699,7 +3739,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     now: number,
   ): void => {
     const input = workbenchOverviewAlertSilenceMutationAuditInput(action, before, after, actor);
-    if (input !== null) overviewAlertAudit.record(input, now);
+    if (input !== null) recordOverviewAlertAudit(input, now);
   };
   const overviewAlertReceiverManagement =
     overviewAlertNotify === null
@@ -3719,7 +3759,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             changedFields: readonly WorkbenchOverviewAlertAuditReceiverField[],
             expiresAt: string | null,
           ): void => {
-            overviewAlertAudit.record(
+            recordOverviewAlertAudit(
               {
                 action,
                 receiver: receiver.name,
@@ -3863,6 +3903,15 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       tick: () => flushOverviewAlertOutbox(notify),
     });
     overviewAlertScheduler.start();
+  }
+  let overviewAlertAuditSinkScheduler: WorkbenchOverviewAlertScheduler | null = null;
+  if (overviewAlertAuditSink !== null) {
+    const sink = overviewAlertAuditSink;
+    overviewAlertAuditSinkScheduler = new WorkbenchOverviewAlertScheduler({
+      intervalMs: overviewAlertAuditSinkConfig!.intervalMs,
+      tick: () => sink.flush(),
+    });
+    overviewAlertAuditSinkScheduler.start();
   }
   const evaluateOverviewAlerts = () => {
     const now = Date.now();
@@ -4039,6 +4088,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           ...overviewAlertReceiverManagement,
           overviewAlertManagement: overviewAlertManagementView,
           overviewAlertAudit: (query) => overviewAlertAudit.page(query),
+          overviewAlertAuditSink: () =>
+            overviewAlertAuditSink === null ? null : overviewAlertAuditSink.view(),
           overviewAlertDeliveries: (state) => {
             if (overviewAlertNotify === null) return null;
             void flushOverviewAlertOutbox(overviewAlertNotify);
@@ -4051,7 +4102,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             if (overviewAlertNotify === null) return null;
             const entry = overviewAlertNotify.outbox.replay(deliveryId);
             if (entry !== null) {
-              overviewAlertAudit.record(
+              recordOverviewAlertAudit(
                 workbenchOverviewAlertReplayAuditInput(
                   entry,
                   overviewAlertNotify.endpoint.receivers,
@@ -4079,7 +4130,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             });
             const recorded = overviewAlertReceipts.record(input, now);
             if (!recorded.duplicate) {
-              overviewAlertAudit.record(
+              recordOverviewAlertAudit(
                 workbenchOverviewAlertReceiptAuditInput(
                   recorded.receipt,
                   overviewAlertNotify.endpoint.receivers,
@@ -8431,6 +8482,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       if (approvalOutboxTimer !== null) clearInterval(approvalOutboxTimer);
       overviewSampler?.stop();
       overviewAlertScheduler?.stop();
+      overviewAlertAuditSinkScheduler?.stop();
       fleetReplicator?.dispose();
       clusterReplicationSync?.dispose();
       clusterReplicationDirectory?.dispose();

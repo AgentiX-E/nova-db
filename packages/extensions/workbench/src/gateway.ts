@@ -58,6 +58,7 @@ import {
   type WorkbenchOverviewAlertAuditPage,
   type WorkbenchOverviewAlertAuditQuery,
 } from './overview-alert-audit.ts';
+import type { WorkbenchOverviewAlertAuditSinkView } from './overview-alert-audit-sink.ts';
 import {
   WORKBENCH_OVERVIEW_ALERT_RECEIPT_SIGNATURE_HEADER,
   WORKBENCH_OVERVIEW_ALERT_RECEIPT_TIMESTAMP_HEADER,
@@ -451,6 +452,13 @@ export interface WorkbenchGatewayOptions {
   readonly overviewAlertAudit?: (
     query: WorkbenchOverviewAlertAuditQuery,
   ) => WorkbenchOverviewAlertAuditPage | null;
+  /**
+   * Optional host reader for the external append-only audit sink state:
+   * sanitized endpoint, pending, delivered, dropped and failure counters and
+   * the last attempt outcome, never the bearer token or HMAC secret. Without
+   * it `GET /workbench/overview/alerts/audit/sink` answers `null`.
+   */
+  readonly overviewAlertAuditSink?: () => WorkbenchOverviewAlertAuditSinkView | null;
   /**
    * Optional host reader for the sanitized alert management view: receiver
    * inventory with secrets reduced to flags, route node count, inhibition
@@ -1212,6 +1220,17 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         return {
           status: 200,
           results: page,
+          applied: lsn(),
+        };
+      });
+      const readOverviewAlertAuditSink = options.overviewAlertAuditSink;
+      host.add('GET', '/workbench/overview/alerts/audit/sink', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        requireAlertRead(ctx.headers);
+        return {
+          status: 200,
+          results:
+            readOverviewAlertAuditSink === undefined ? null : readOverviewAlertAuditSink(),
           applied: lsn(),
         };
       });

@@ -96,6 +96,8 @@ const overviewReceiverAuditActorEl = document.querySelector('#overview-receiver-
 const overviewReceiverAuditApplyEl = document.querySelector('#overview-receiver-audit-apply');
 const overviewReceiverAuditResetEl = document.querySelector('#overview-receiver-audit-reset');
 const overviewReceiverAuditOlderEl = document.querySelector('#overview-receiver-audit-older');
+const overviewAuditSinkStatusEl = document.querySelector('#overview-audit-sink-status');
+const overviewAuditSinkErrorEl = document.querySelector('#overview-audit-sink-error');
 const overviewSilencesRefreshEl = document.querySelector('#overview-silences-refresh');
 const overviewSilencesStatusEl = document.querySelector('#overview-silences-status');
 const overviewSilencesErrorEl = document.querySelector('#overview-silences-error');
@@ -5045,6 +5047,7 @@ async function loadReceivers() {
     renderReceivers(body.results ?? null);
     await loadReceiverAudit();
     await loadReceipts();
+    await loadAuditSink();
   } catch (error) {
     overviewReceiverRowsEl.replaceChildren();
     overviewReceiversStatusEl.dataset.state = 'error';
@@ -5172,6 +5175,42 @@ async function loadReceiverAudit(options = {}) {
     overviewReceiverAuditStatusEl.textContent = 'Receiver audit could not be loaded.';
     overviewReceiverAuditErrorEl.hidden = false;
     overviewReceiverAuditErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function loadAuditSink() {
+  overviewAuditSinkErrorEl.hidden = true;
+  overviewAuditSinkErrorEl.textContent = '';
+  overviewAuditSinkStatusEl.dataset.state = 'loading';
+  overviewAuditSinkStatusEl.textContent = 'Loading external audit sink...';
+  try {
+    const response = await fetch('/workbench/overview/alerts/audit/sink', {
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) {
+      throw responseError(response, body, 'overview alert audit sink request failed');
+    }
+    const view = body.results ?? null;
+    if (view === null || typeof view !== 'object') {
+      overviewAuditSinkStatusEl.dataset.state = 'idle';
+      overviewAuditSinkStatusEl.textContent =
+        'External audit sink is not configured on this node.';
+      return;
+    }
+    const delivered = Number.isFinite(view.deliveredEvents) ? view.deliveredEvents : 0;
+    const pending = Number.isFinite(view.pending) ? view.pending : 0;
+    const dropped = Number.isFinite(view.droppedEvents) ? view.droppedEvents : 0;
+    const failed = Number.isFinite(view.failedAttempts) ? view.failedAttempts : 0;
+    overviewAuditSinkStatusEl.dataset.state = 'ready';
+    overviewAuditSinkStatusEl.textContent =
+      `External audit sink: ${delivered} event(s) delivered, ${pending} pending, ` +
+      `${dropped} dropped, ${failed} failed attempt(s).`;
+  } catch (error) {
+    overviewAuditSinkStatusEl.dataset.state = 'error';
+    overviewAuditSinkStatusEl.textContent = 'External audit sink could not be loaded.';
+    overviewAuditSinkErrorEl.hidden = false;
+    overviewAuditSinkErrorEl.textContent = error instanceof Error ? error.message : String(error);
   }
 }
 
@@ -5854,6 +5893,7 @@ overviewReceiverFormEl.addEventListener('submit', addReceiver);
 overviewReceiverRowsEl.addEventListener('click', rotateReceiver);
 overviewReceiverAuditApplyEl.addEventListener('click', () => {
   void loadReceiverAudit();
+  void loadAuditSink();
 });
 overviewReceiverAuditResetEl.addEventListener('click', () => {
   overviewReceiverAuditActionEl.value = '';
@@ -5861,6 +5901,7 @@ overviewReceiverAuditResetEl.addEventListener('click', () => {
   overviewReceiverAuditSilenceEl.value = '';
   overviewReceiverAuditActorEl.value = '';
   void loadReceiverAudit();
+  void loadAuditSink();
 });
 overviewReceiverAuditOlderEl.addEventListener('click', () => {
   if (receiverAuditNextBefore === null) return;
