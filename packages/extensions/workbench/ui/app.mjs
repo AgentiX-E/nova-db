@@ -5015,7 +5015,7 @@ function renderReceivers(payload) {
         rotate.type = 'button';
         rotate.textContent = 'Rotate secret';
         rotate.dataset.overviewReceiverRotate = receiver.name;
-        rotate.setAttribute('aria-label', `Rotate signing secret for alert receiver ${receiver.name}`);
+        rotate.setAttribute('aria-label', `Rotate secret for alert receiver ${receiver.name}`);
         action.append(rotate);
       }
       const button = document.createElement('button');

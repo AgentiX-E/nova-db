@@ -456,10 +456,23 @@ async function attachAxe(page: Page): Promise<() => Promise<string[]>> {
   return async () =>
     page.evaluate(async () => {
       const scope = globalThis as unknown as {
-        axe: { run: () => Promise<{ violations: { id: string; help: string }[] }> };
+        axe: {
+          run: () => Promise<{
+            violations: {
+              id: string;
+              help: string;
+              nodes: { target: unknown[]; html: string }[];
+            }[];
+          }>;
+        };
       };
       const report = await scope.axe.run();
-      return report.violations.map((violation) => `${violation.id}: ${violation.help}`);
+      return report.violations.map(
+        (violation) =>
+          `${violation.id}: ${violation.help} [${violation.nodes
+            .map((node) => `${JSON.stringify(node.target)} ${node.html.slice(0, 160)}`)
+            .join('; ')}]`,
+      );
     });
 }
 
