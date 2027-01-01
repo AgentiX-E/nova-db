@@ -747,7 +747,7 @@ document faces over committed ontology records, with an `ontology` startup block
   parsing, XML/JSON encoding, every action and rejection matrix, visibility/delay/
   retention/purge/tags/batches/FIFO/dedup and the gateway error paths) plus updated
   `mqs-extension.test.ts`, and `packages/node/test/mqs-sqs-http.test.ts` (3 real HTTP
-  tests: official `@aws-sdk/client-sqs@3.1195.0` end-to-end interop, raw Query/XML plus
+  tests: official `@aws-sdk/client-sqs@3.1200.0` end-to-end interop, raw Query/XML plus
   JSON cross-encoding shared state and tenant isolation, and `extensions.mqs: false`
   404). Verified by 504 real tests, 109 source files at or above 95 percent in all four
   dimensions (96 at 100 percent; new `wire.ts` and `sqs.ts` at 100 percent in all four),
@@ -1140,7 +1140,7 @@ document faces over committed ontology records, with an `ontology` startup block
   `packages/node/test/mqs-kafka-wire.test.ts` assert per-topic Metadata error codes before
   and after binding; `packages/node/test/mqs-governance-http.test.ts` walks forward pages
   over real HTTP and rejects `after=-1`; `packages/node/test/mqs-sqs-http.test.ts`
-  exercises a real official `@aws-sdk/client-sqs@3.1195.0` long poll over HTTP. Verified
+  exercises a real official `@aws-sdk/client-sqs@3.1200.0` long poll over HTTP. Verified
   by 541 real tests, 114 source files at or above 95 percent in all four dimensions (99 at
   100 percent; `governance.ts` branches 99.71 percent, `kafka.ts` branches 99.55 percent,
   `server.ts` branches 99.48 percent), lint clean across 227 modules, the layout gate
