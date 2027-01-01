@@ -17026,6 +17026,71 @@ document faces over committed ontology records, with an `ontology` startup block
   and npm publication stays paused by request. No new npm dependency, linking, API key or
   evaluation logic was introduced.
 
+## D-N14i corrections (download approval quorum, decision history and listing filters)
+
+- **Model.** `packages/extensions/workbench/src/download-approvals.ts` adds
+  `DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM` (1),
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_QUORUM` (5),
+  `DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_LIST_LIMIT` (50),
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_LIST_LIMIT` (200),
+  `WorkbenchDownloadApprovalDecisionEntry` (`actor`, `decision`, `reason`, `at`),
+  `WorkbenchDownloadApprovalListQuery`, `WorkbenchDownloadApprovalListQueryInput`,
+  `WorkbenchDownloadApprovalListPage`, `parseWorkbenchDownloadApprovalListQuery` and
+  `filterWorkbenchDownloadApprovals` (decision entries are validated by an internal parser).
+  `WorkbenchDownloadApprovalRecord` now carries `requiredApprovals` (1..5) and an ordered
+  `decisions` list holding at most `requiredApprovals` entries with unique actors, timestamps
+  inside the approval lifetime and non-decreasing times. Record validation enforces that a
+  pending approval has fewer than the required approvals and no rejection, an approved or
+  consumed approval has exactly the required number of approvals, a rejected approval ends
+  with one rejection, `decidedBy`/`decidedAt`/`reason` mirror the last decision, and schema 1
+  records that omit both `requiredApprovals` and `decisions` normalize to a one-approver
+  record whose single decision is derived from the final decision fields. The listing query
+  accepts the closed keys `state`, `kind`, `requestedBy`, `limit` (1..200, default 50) and
+  `offset` (0..`Number.MAX_SAFE_INTEGER`, default 0) and rejects everything else with 422
+  `E_VIEW_BAD_INPUT`; `filterWorkbenchDownloadApprovals` filters by exact projected state,
+  kind and requester and returns the requested window with `total` counted before slicing.
+- **Gateway.** `GET /workbench/download-approvals` now accepts the closed query keys `state`,
+  `kind`, `requestedBy`, `limit` and `offset`, validates them after the read-role gate, and
+  answers `{ approvals, total, limit, offset }`; unknown query keys still answer 400
+  `E_VALIDATION_FAILED`, invalid values answer 422 `E_VIEW_BAD_INPUT`, and an unconfigured
+  interceptor still answers `results: null`. The download and decision routes keep their
+  role gates, header validation, closed body and data-plane classification.
+- **Store and wiring.** `packages/node/src/http/workbench-download-approvals.ts` writes
+  `workbench-download-approvals.json` as schema 2 and still reads schema 1 documents;
+  `parseWorkbenchDownloadApprovalOptions` accepts `requiredApprovals` (integer 1..5, default
+  1, invalid values raise `ConfigError` at path
+  `workbenchDownloadApproval.requiredApprovals`). `WorkbenchDownloadApprovalStore.request`
+  stamps the configured quorum and an empty decision list, and `decide` records one decision
+  per distinct approver: a repeated identical decision while pending is idempotent without a
+  write, a reversal answers 409 `E_VIEW_CONFLICT` (`was already approved by <actor>`), the
+  approval stays pending until `requiredApprovals` approvals are collected and becomes
+  `approved` with `decidedBy` naming the quorum-completing approver, and the first rejection
+  rejects it immediately. Expiry, consumption, self-approval, unknown identifiers and
+  terminal-first eviction keep their previous semantics.
+- **UI.** The Workbench page adds `#download-approval-filter` (`State filter`, all states plus
+  the five projected states), reloads `/workbench/download-approvals?state=<value>` on
+  change, renders a ninth `Approvals` column as `<approved> of <required> approved` and
+  reports a recorded partial approval as `Download approval <id> recorded: k of n approved.`.
+- **Semantics.** Quorums are captured per record at request time, so changing the node
+  option never rewrites pending approvals. An approval needs `requiredApprovals` distinct
+  approvers; the requester still cannot decide unless `allowSelfApproval` is set; a rejected
+  or expired approval never releases a download; an approved approval is still redeemed
+  exactly once and only for the bound download kind and fingerprint.
+- **Honest remaining.** The approval ledger remains node-local: there is no cross-node
+  approval replication, no approver notification (email or webhook), no decision export and
+  no alert-audit integration; the UI filter does not expose paging controls even though the
+  route pages with `limit`/`offset`; there is no approval group model or per-download policy
+  level. Alerts still lack bearer token and SMTP password rotation, cross-node receiver and
+  silence synchronization, alert history aggregation and scheduler leader election,
+  per-attempt delivery audit events, HTML emails, acknowledgement timeout escalation and
+  multi-sink fan-out with receiver ACKs; cluster history remains read-only and exports carry
+  raw samples without sketch summaries; sketch summaries are not persisted; saved views
+  remain node-local without cross-node synchronization, tenant isolation, export or read
+  auditing; extension-level external call approvals, the fixed DeepSeek competitor
+  comparison, E statistical enhancements and the final release-gate rerun remain pending,
+  and npm publication stays paused by request. No new npm dependency, linking, API key or
+  evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
