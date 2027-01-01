@@ -17091,6 +17091,79 @@ document faces over committed ontology records, with an `ontology` startup block
   and npm publication stays paused by request. No new npm dependency, linking, API key or
   evaluation logic was introduced.
 
+## D-N14j corrections (download approval decision ledger, cursor paging and gated export)
+
+- **Model.** `packages/extensions/workbench/src/download-approval-ledger.ts` adds
+  `WORKBENCH_DOWNLOAD_APPROVAL_LEDGER_ACTIONS` (`requested`, `approved`, `rejected`),
+  `WorkbenchDownloadApprovalLedgerAction`,
+  `DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_LEDGER_LIMIT` (50),
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_LEDGER_LIMIT` (200),
+  `WORKBENCH_DOWNLOAD_APPROVAL_LEDGER_EXPORT_SCHEMA` (1), the export prefix
+  `download-approval-decisions-`, the export content type
+  `application/json; charset=utf-8`, `WorkbenchDownloadApprovalLedgerEntry` (`sequence`,
+  `at`, `action`, `actor`, `approvalId`, `kind`, `subject`, `reason`, `requiredApprovals`),
+  `WorkbenchDownloadApprovalLedgerFilters`, `WorkbenchDownloadApprovalLedgerQuery`,
+  `WorkbenchDownloadApprovalLedgerQueryInput`, `WorkbenchDownloadApprovalLedgerPage`
+  (`entries`, `total`, `nextBefore`), `isWorkbenchDownloadApprovalLedgerAction`,
+  `buildWorkbenchDownloadApprovalLedger`, `parseWorkbenchDownloadApprovalLedgerFilters`,
+  `parseWorkbenchDownloadApprovalLedgerQuery`, `selectWorkbenchDownloadApprovalLedger`,
+  `filterWorkbenchDownloadApprovalLedger`, `buildWorkbenchDownloadApprovalLedgerExport`
+  and `workbenchDownloadApprovalLedgerExportFilename`.
+  `WORKBENCH_DOWNLOAD_APPROVAL_KINDS` adds `download-approval-export`, so exporting the
+  ledger is itself one of the guarded downloads.
+- **Derivation.** Every retained approval contributes one `requested` event (actor
+  `requestedBy`) and one `approved` or `rejected` event per recorded decision (actor and
+  reason from the decision). Events are ordered by timestamp, then by approval identifier,
+  then with requests before decisions recorded at the same millisecond, and decisions keep
+  their recording order; sequences number the ordered events from 1. Shuffling the input
+  records yields the identical ledger.
+- **Gateway.** `GET /workbench/download-approvals/decisions` accepts the closed query keys
+  `action`, `actor`, `kind`, `approvalId`, `limit` and `before`; an unconfigured interceptor
+  answers `results: null`, the read-role gate runs before parsing, unknown query keys answer
+  400 `E_VALIDATION_FAILED`, malformed values answer 422 `E_VIEW_BAD_INPUT`, and the route
+  answers the newest-first page `{ entries, total, nextBefore }` where `before` is
+  exclusive and `total` counts matching events before the cursor and page window.
+  `GET /workbench/download-approvals/decisions/export` accepts the closed query keys
+  `action`, `actor`, `kind` and `approvalId`, applies the same configuration and read-role
+  gates, validates the filters before touching the approval guard, opens a pending
+  `download-approval-export` approval or redeems the presented
+  `x-novadb-download-approval` header, honours `bypassRoles` and answers the raw JSON
+  attachment `download-approval-decisions-<compact ISO timestamp>.json` carrying
+  `{ schema: 1, exportedAt, count, entries }` with every matching event newest first (not
+  capped by the listing page size).
+- **UI.** The Workbench page adds a `Decision ledger` panel with
+  `#download-approval-ledger-action` (`Action filter`: all, requested, approved, rejected),
+  `#download-approval-ledger-refresh`, `#download-approval-ledger-export`,
+  `#download-approval-ledger-more` (`Load older decisions`, enabled only while `nextBefore`
+  is present), `#download-approval-ledger-status` (`Decision ledger loaded: N event(s).` or
+  `Decision ledger loaded: N event(s), more available.`, `Decision ledger export awaits
+  approval: <id>.`, `Decision ledger exported: N event(s) downloaded.`),
+  `#download-approval-ledger-error` and an eight-column `#download-approval-ledger-rows`
+  table (Sequence, At, Action, Actor, Approval, Kind, Subject, Reason). The ledger reloads
+  after approval refreshes, decisions, pending requests and redemptions, and the shared
+  download helper invokes an optional `onRedeemed` callback after a redeemed download so
+  the exported status text is not overwritten by the ledger refresh.
+- **Semantics.** The ledger is derived, never persisted: the approval store document schema
+  is unchanged, no extra file is written, and expired approvals still contribute their
+  recorded request and decisions. Ledger export carries attribution metadata only (no
+  payloads), uses the same single-redemption rule as other downloads (a reused approval
+  answers 409 `E_VIEW_CONFLICT`), and never bypasses the read-role gate.
+- **Honest remaining.** The approval ledger remains node-local: there is no cross-node
+  approval replication, no approver notification (email or webhook) and no alert-audit
+  integration; the approval listing UI still lacks paging controls even though the route
+  pages with `limit`/`offset` (the decision ledger now pages with a cursor); there is no
+  approval group model or per-download policy level. Alerts still lack bearer token and
+  SMTP password rotation, cross-node receiver and silence synchronization, alert history
+  aggregation and scheduler leader election, per-attempt delivery audit events, HTML
+  emails, acknowledgement timeout escalation and multi-sink fan-out with receiver ACKs;
+  cluster history remains read-only and exports carry raw samples without sketch
+  summaries; sketch summaries are not persisted; saved views remain node-local without
+  cross-node synchronization, tenant isolation, export or read auditing; extension-level
+  external call approvals, the fixed DeepSeek competitor comparison, E statistical
+  enhancements and the final release-gate rerun remain pending, and npm publication stays
+  paused by request. No new npm dependency, linking, API key or evaluation logic was
+  introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
