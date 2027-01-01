@@ -17338,6 +17338,53 @@ document faces over committed ontology records, with an `ontology` startup block
   npm publication stays paused by request. No new npm dependency, linking, API key or evaluation logic was
   introduced.
 
+## D-N14o corrections (download approval notification target fan-out)
+
+- **Model.** `packages/extensions/workbench/src/download-approval-notifications.ts` adds the target
+  identifier validator `isWorkbenchDownloadApprovalNotificationTargetId`, the constants
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGETS` (8),
+  `DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID` (`default`),
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_TARGET_ID_LENGTH` (32) and
+  `WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER` (`x-nova-download-approval-target`). Delivery
+  entries carry `targetId`; the listing query accepts `target` (absent or null means every target, a valid
+  identifier narrows the listing and any other value raises 422 `E_VIEW_BAD_INPUT`). Filtering applies
+  `target` alongside state, approval, event and kind before the offset window, and pages may carry the
+  sorted configured `targets` supplied by the outbox.
+- **Configuration.** `packages/node/src/http/workbench-download-approvals.ts` adds the closed optional
+  `workbenchDownloadApproval.notify.targets` option (1..8 target objects with `id`, optional `url`, `token`,
+  `maxAttempts`, `baseDelayMs`, `timeoutMs`, `events` and `kinds`). Top-level fields act as shared defaults;
+  `url` is required unless every target supplies one; absent `targets` resolves to the implicit `default`
+  target. Target identifiers must match `[a-z0-9][a-z0-9-]{0,31}` and be unique, `token: null` clears an
+  inherited token, and `events` and `kinds` must be non-empty deduplicated subsets of the closed event and
+  download-kind lists. Rejections name `workbenchDownloadApproval.notify.targets[i].<field>`.
+- **Outbox.** `packages/node/src/http/workbench-download-approval-outbox.ts` writes schema 2 (each entry
+  carries `targetId`) and still loads schema 1 documents as `default` deliveries. `enqueue` now returns the
+  frozen entries it created, one per subscribed target with that target's URL, bearer token, attempt
+  budget, backoff and timeout; events or download kinds matched by no target create no entry. Deliveries
+  post the target header; a pending delivery whose target is no longer configured is retired as an
+  immediate dead letter (`attempts = maxAttempts`, `lastError = 'notification target "<id>" is not
+  configured'`). Listing pages include the sorted configured `targets`.
+- **Gateway and server.** `GET /workbench/download-approvals/notifications` accepts the `target` query key
+  and forwards it to the query parser; the replay route is unchanged and composition still wires one outbox
+  per node so every event fans out through the same durable queue.
+- **Workbench UI.** The Notification deliveries panel adds a Target column and a target select placed after
+  the download-kind select; options are rebuilt from the `targets` of each listing response, preserving a
+  still-configured selection and falling back to All targets otherwise.
+- **Honest remaining.** Notifications still have no SMTP email transport, no Slack or PagerDuty payload
+  formats, no HMAC signature header or secret rotation, no inbound acknowledgement receipts, no cross-node
+  outbox replication and no per-target dead-letter administration beyond single-delivery replay; the
+  notification panel still has no free-text search, delivery detail drill-down, cancel or purge action and
+  no push updates; the derived `expired` state raises no event because expiry is lazy; the approval store
+  stays node-local with no cross-node approval replication. Alerts still lack bearer token and SMTP password
+  rotation, cross-node receiver and silence synchronization, alert history aggregation and scheduler leader
+  election, per-attempt delivery audit events, HTML emails, acknowledgement timeout escalation and
+  multi-sink fan-out with receiver ACKs; cluster history remains read-only and exports carry raw samples
+  without sketch summaries; sketch summaries are not persisted; saved views remain node-local without
+  cross-node synchronization, tenant isolation, export or read auditing; extension-level external call
+  approvals, the fixed DeepSeek competitor comparison, E statistical enhancements and the final
+  release-gate rerun remain pending, and npm publication stays paused by request. No new npm dependency,
+  linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
