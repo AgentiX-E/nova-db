@@ -16668,6 +16668,56 @@ document faces over committed ontology records, with an `ontology` startup block
   npm publication stays paused by request. No new npm dependency, linking, API key or evaluation
   logic was introduced.
 
+## D-N14d corrections (alert silence lifecycle audit)
+
+- **Audit model.** `packages/extensions/workbench/src/overview-alert-audit.ts` adds the
+  `silence.created`, `silence.updated` and `silence.deleted` actions,
+  `WORKBENCH_OVERVIEW_ALERT_AUDIT_SILENCE_FIELDS` (`['ruleId', 'matchers', 'startsAt', 'endsAt',
+  'reason']`), `WorkbenchOverviewAlertAuditSilenceField`,
+  `WorkbenchOverviewAlertAuditField` and the `silenceId` event field. Receiver events keep a
+  receiver name and format and a `null` `silenceId`; silence events require a validated silence
+  identifier and `receiver: null`, `format: null`; legacy events without `silenceId` normalize to
+  `null`. `changedFields` names receiver fields for `receiver.*`, silence fields for `silence.*`
+  and must stay empty for `delivery.replayed` and `receipt.recorded`. Audit queries add a
+  `silenceId` filter validated as a silence identifier (422 `E_VIEW_BAD_INPUT` otherwise).
+  `workbenchOverviewAlertSilenceChangedFields` diffs silence snapshots in canonical order and
+  `workbenchOverviewAlertSilenceMutationAuditInput` maps before/after snapshots to record inputs:
+  created events have no before snapshot, updated events carry both and record the changed
+  names, deleted events have no after snapshot, created and deleted events keep `changedFields`
+  empty and an empty actor falls back to `silence:<id>`.
+- **Gateway and node wiring.** `addOverviewAlertSilence`, `updateOverviewAlertSilence` and
+  `removeOverviewAlertSilence` receive the acting principal as a third argument, and
+  `GET /workbench/overview/alerts/audit` accepts the `silenceId` query key. The node audit store
+  widens receiver and format to nullable and persists `silenceId`. `server.ts` wraps the silence
+  store so create, update and delete record one audit event each (no-op updates keep an empty
+  changed list, missing silences answer 404 without an event) and the audit route now always
+  returns the retained page, so nodes without `overviewAlertNotify` read an empty page before the
+  first event instead of `null`.
+- **UI and browser evidence.** The Workbench audit panel adds the three `silence.*` action
+  options, a `Silence` filter (`#overview-receiver-audit-silence`, cleared by Reset), a `Silence`
+  column and `-` rendering for silence receiver and format cells. The browser suite creates,
+  extends and deletes a silence with distinct principals against the real server, filters the
+  audit table by `silence.updated` and by silence identifier, asserts the changed fields and
+  retained counts, resets the filters and runs axe with no violations.
+- **Tests and verification.** `npm run verify` passes with typecheck,
+  `lint: 580 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`,
+  `release-gate: 11 packages checked, 0 violations, total tarball 1697751 bytes`, 2503 tests
+  (2502 passed, 1 skipped, 0 failed) and per-file coverage of 255 source files with none below
+  95% and 197 at 100% in every dimension (overall 99.85% statements, 99.39% branches, 99.96%
+  functions, 99.85% lines); `overview-alert-audit.ts`, `overview-alert-receipts.ts`, the Workbench
+  gateway and `workbench-overview-alert-audit.ts` report 100% in all four dimensions and
+  `server.ts` reports lines=99.35%, statements=99.35%, functions=100%, branches=98.02%.
+- **Honest remaining.** Silence audit events are node-local and capped with the same 200-event
+  trail as receiver mutations; alerts still lack an external audit sink, bearer token or SMTP
+  password rotation, cross-node receiver synchronization, alert history aggregation and scheduler
+  leader election plus per-attempt delivery audit events; overview history still lacks range
+  deletion and server-side export; sketch summaries are not persisted or attached to history
+  documents; saved views remain node-local without cross-node synchronization, tenant isolation,
+  export or read auditing; HTML emails, the fixed DeepSeek competitor comparison, E statistical
+  enhancements, the generic download approval interceptor and the final release-gate rerun remain
+  pending, and npm publication stays paused by request. No new npm dependency, linking, API key or
+  evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
