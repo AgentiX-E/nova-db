@@ -17258,6 +17258,50 @@ document faces over committed ontology records, with an `ontology` startup block
   release-gate rerun remain pending, and npm publication stays paused by request. No new npm
   dependency, linking, API key or evaluation logic was introduced.
 
+## D-N14m corrections (download approval notifications)
+
+- **Model.** `packages/extensions/workbench/src/download-approval-notifications.ts` exports the closed
+  event list (`requested`, `approved`, `rejected`, `withdrawn`), the delivery states (`pending`,
+  `delivered`, `dead`), `buildWorkbenchDownloadApprovalNotification` (frozen payload with a copy of the
+  decisions), delivery identifier validation, the listing query parser and the newest-first delivery
+  filter with bounded paging.
+- **Configuration.** `workbenchDownloadApproval.notify` accepts only `url` (required absolute http or
+  https URL, at most 2048 characters, without whitespace), `token` (optional 1..512 visible ASCII
+  characters), `maxAttempts` (1..10, default 5), `baseDelayMs` (10..60000, default 1000) and
+  `timeoutMs` (100..30000, default 5000); unknown keys and invalid values raise `ConfigError` under
+  `workbenchDownloadApproval.notify`. `workbenchDownloadApprovalDeliveryIntervalMs` must be an
+  integer in 10..3600000 and requires `notify`; when `notify` is configured it defaults to 5000.
+- **Outbox and delivery.** `packages/node/src/http/workbench-download-approval-outbox.ts` persists one
+  atomically replaced schema 1 document (`workbench-download-approval-outbox.json`, mode `0600`) with
+  at most 128 entries. Requesting a new approval and pending-to-approved, pending-to-rejected and
+  pending-to-withdrawn transitions enqueue one frozen entry; reused approvals and idempotent repeated
+  decisions do not. Delivery posts the stored body with `content-type: application/json`,
+  `x-nova-download-approval-delivery`, `x-nova-download-approval-event` and an optional
+  `Authorization: Bearer` header, aborts at `timeoutMs`, records `lastStatusCode` and `lastError`,
+  retries with exponential backoff anchored at the attempt time, dead-letters exhausted entries and
+  replays dead entries with a fresh budget. A malformed or inconsistent document loads as an empty
+  outbox; failed writes leave memory intact.
+- **Routes.** `GET /workbench/download-approvals/notifications` (read roles) validates the closed
+  `state`, `approvalId`, `event`, `limit` and `offset` query, awaits a flush and returns the page;
+  without an outbox it answers `null`. `POST
+  /workbench/download-approvals/notifications/:deliveryId/replay` (node approver roles) validates the
+  delivery identifier, answers 404 for unknown identifiers, maps the replay result and is recorded as
+  a data plane write. `server.ts` wires the outbox, the scheduler (stopped on close) and the
+  enqueue-on-transition callbacks.
+- **Honest remaining.** Notifications use one node-level webhook instead of per-kind or per-receiver
+  targets and have no SMTP email transport, no HMAC signature header, no secret rotation, no inbound
+  acknowledgement receipts and no cross-node outbox replication; the derived `expired` state raises no
+  event because expiry is lazy; the listing has no browser UI controls; the approval store stays
+  node-local with no cross-node approval replication. Alerts still lack bearer token and SMTP password
+  rotation, cross-node receiver and silence synchronization, alert history aggregation and scheduler
+  leader election, per-attempt delivery audit events, HTML emails, acknowledgement timeout escalation
+  and multi-sink fan-out with receiver ACKs; cluster history remains read-only and exports carry raw
+  samples without sketch summaries; sketch summaries are not persisted; saved views remain node-local
+  without cross-node synchronization, tenant isolation, export or read auditing; extension-level
+  external call approvals, the fixed DeepSeek competitor comparison, E statistical enhancements and
+  the final release-gate rerun remain pending, and npm publication stays paused by request. No new npm
+  dependency, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
