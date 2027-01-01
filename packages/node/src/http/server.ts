@@ -297,6 +297,12 @@ import {
   WorkbenchOverviewHistoryViewAuditStore,
 } from './workbench-overview-history-view-audit.ts';
 import {
+  WORKBENCH_DOWNLOAD_APPROVAL_FILE,
+  WorkbenchDownloadApprovalStore,
+  parseWorkbenchDownloadApprovalOptions,
+  type WorkbenchDownloadApprovalOptions,
+} from './workbench-download-approvals.ts';
+import {
   WORKBENCH_OVERVIEW_ALERT_RULES_FILE,
   WorkbenchOverviewAlertStore,
 } from './workbench-overview-alerts.ts';
@@ -434,6 +440,8 @@ import {
   summarizeWorkbenchOverview,
   WorkbenchOverviewAlertTracker,
   type WorkbenchAssetLoader,
+  type WorkbenchDownloadApprovalDecision,
+  type WorkbenchDownloadApprovalKind,
   type WorkbenchOverviewAlertAuditAction,
   type WorkbenchOverviewAlertAuditReceiverField,
   type WorkbenchOverviewAlertAuditSinkInput,
@@ -1502,6 +1510,20 @@ export interface NovaServerOptions {
    * caller.
    */
   readonly overviewHistoryRetainRoles?: readonly string[];
+  /**
+   * Optional download approval interceptor for the Workbench download routes
+   * (`GET /workbench/overview/history/export`,
+   * `GET /workbench/extensions/alarm-activity/export` and
+   * `GET /workbench/transcript`). When enabled, a caller without one of
+   * `bypassRoles` receives `202` with a pending approval instead of the file;
+   * a second person approves or rejects it through
+   * `POST /workbench/download-approvals/:approvalId/approve` or `/reject`, and
+   * the approved identifier is presented in `x-novadb-download-approval` to
+   * redeem it exactly once for the same download. Approvals persist under
+   * `dataDir` in `workbench-download-approvals.json`. Omit this option to
+   * disable the interceptor.
+   */
+  readonly workbenchDownloadApproval?: WorkbenchDownloadApprovalOptions;
   /** Optional tuning for the monitor metrics-index snapshot store. */
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
@@ -1776,6 +1798,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const overviewHistoryRetainRoles = parseWorkbenchOverviewAlertRoles(
     options.overviewHistoryRetainRoles,
     'overviewHistoryRetainRoles',
+  );
+  const workbenchDownloadApproval = parseWorkbenchDownloadApprovalOptions(
+    options.workbenchDownloadApproval,
   );
   const rawOverviewAlertSilenceOwnerActions: unknown =
     options.overviewAlertSilenceOwnerActions;
@@ -3668,6 +3693,16 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const overviewHistoryViewAudit = new WorkbenchOverviewHistoryViewAuditStore({
     filePath: join(config.dataDir, WORKBENCH_OVERVIEW_HISTORY_VIEW_AUDIT_FILE),
   });
+  const workbenchDownloadApprovals =
+    workbenchDownloadApproval === null
+      ? null
+      : {
+          settings: workbenchDownloadApproval,
+          store: new WorkbenchDownloadApprovalStore({
+            filePath: join(config.dataDir, WORKBENCH_DOWNLOAD_APPROVAL_FILE),
+            settings: workbenchDownloadApproval,
+          }),
+        };
   const overviewAlertStore = new WorkbenchOverviewAlertStore({
     filePath: join(config.dataDir, WORKBENCH_OVERVIEW_ALERT_RULES_FILE),
   });
@@ -4069,6 +4104,50 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             return removed;
           },
           overviewHistoryViewAudit: (query) => overviewHistoryViewAudit.page(query),
+          ...(workbenchDownloadApprovals === null
+            ? {}
+            : {
+                downloadApproval: {
+                  bypassRoles: workbenchDownloadApprovals.settings.bypassRoles,
+                  approverRoles: workbenchDownloadApprovals.settings.approverRoles,
+                  readRoles: workbenchDownloadApprovals.settings.readRoles,
+                  list: () => workbenchDownloadApprovals.store.list(),
+                  request: (
+                    kind: WorkbenchDownloadApprovalKind,
+                    fingerprint: string,
+                    subject: string,
+                    actor: string,
+                  ) =>
+                    workbenchDownloadApprovals.store.request({
+                      kind,
+                      fingerprint,
+                      subject,
+                      actor,
+                    }),
+                  decide: (
+                    approvalId: string,
+                    decision: WorkbenchDownloadApprovalDecision,
+                    reason: string | null,
+                    actor: string,
+                  ) =>
+                    workbenchDownloadApprovals.store.decide(
+                      approvalId,
+                      decision,
+                      reason,
+                      actor,
+                    ),
+                  authorize: (
+                    approvalId: string,
+                    kind: WorkbenchDownloadApprovalKind,
+                    fingerprint: string,
+                  ) =>
+                    workbenchDownloadApprovals.store.authorize(
+                      approvalId,
+                      kind,
+                      fingerprint,
+                    ),
+                },
+              }),
           evaluateOverviewAlerts,
           overviewAlertSilences: (now) => overviewAlertSilences.list(now),
           addOverviewAlertSilence: (silence, now, actor) => {

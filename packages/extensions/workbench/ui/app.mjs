@@ -30,6 +30,13 @@ const overviewHistoryDeleteEl = document.querySelector('#overview-history-delete
 const overviewHistoryRetentionStatusEl = document.querySelector(
   '#overview-history-retention-status',
 );
+const downloadApprovalRefreshEl = document.querySelector('#download-approval-refresh');
+const downloadApprovalRetryEl = document.querySelector('#download-approval-retry');
+const downloadApprovalClearEl = document.querySelector('#download-approval-clear');
+const downloadApprovalPendingEl = document.querySelector('#download-approval-pending');
+const downloadApprovalStatusEl = document.querySelector('#download-approval-status');
+const downloadApprovalErrorEl = document.querySelector('#download-approval-error');
+const downloadApprovalRowsEl = document.querySelector('#download-approval-rows');
 const overviewHistoryLimitEl = document.querySelector('#overview-history-limit');
 const overviewHistoryScopeEl = document.querySelector('#overview-history-scope');
 const overviewHistoryClusterPanelEl = document.querySelector('#overview-history-cluster-panel');
@@ -233,6 +240,8 @@ const extensionsAlarmFilterActivityEl = document.querySelector('#extensions-alar
 const extensionsAlarmFilterKindEl = document.querySelector('#extensions-alarm-filter-kind');
 const extensionsAlarmLoadOlderEl = document.querySelector('#extensions-alarm-load-older');
 const extensionsAlarmExportEl = document.querySelector('#extensions-alarm-export');
+const extensionsAlarmExportStatusEl = document.querySelector('#extensions-alarm-export-status');
+const extensionsAlarmExportErrorEl = document.querySelector('#extensions-alarm-export-error');
 const MAX_LIVE_ALARM_EVENTS = 12;
 let extensionLiveAlarmEvents = [];
 const extensionsActionFormEl = document.querySelector('#extensions-action-form');
@@ -811,27 +820,56 @@ async function exportTranscript() {
   streamErrorEl.hidden = true;
   streamErrorEl.textContent = '';
   try {
-    const response = await fetch(`/workbench/transcript?viewId=${encodeURIComponent(viewId)}`, {
+    const outcome = await downloadWithApproval({
+      url: `/workbench/transcript?viewId=${encodeURIComponent(viewId)}`,
       headers: { 'x-nova-tenant': tenant },
+      label: 'transcript export',
+      onDownload: async (response) => {
+        await saveResponseAsFile(response, 'workbench-transcript.md');
+      },
     });
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}));
-      throw new Error(`${body.code ?? `HTTP ${response.status}`}: ${body.detail ?? body.title ?? response.statusText}`);
+    if (outcome.pending) {
+      streamStatusEl.dataset.state = 'idle';
+      streamStatusEl.textContent = `Transcript export awaits approval: ${outcome.approval.approvalId}.`;
     }
-    const disposition = response.headers.get('content-disposition') ?? '';
-    const match = /filename="([^"]+)"/.exec(disposition);
-    const filename = match === null ? 'workbench-transcript.md' : match[1];
-    const blobUrl = URL.createObjectURL(await response.blob());
-    const anchor = document.createElement('a');
-    anchor.href = blobUrl;
-    anchor.download = filename;
-    anchor.click();
-    URL.revokeObjectURL(blobUrl);
   } catch (error) {
     streamStatusEl.dataset.state = 'error';
     streamStatusEl.textContent = 'Transcript could not be exported.';
     streamErrorEl.hidden = false;
     streamErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function exportAlarmActivity() {
+  extensionsAlarmExportErrorEl.hidden = true;
+  extensionsAlarmExportErrorEl.textContent = '';
+  extensionsAlarmExportStatusEl.dataset.state = 'loading';
+  extensionsAlarmExportStatusEl.textContent = 'Exporting alarm activity...';
+  const url =
+    extensionsAlarmExportEl.getAttribute('href') ??
+    '/workbench/extensions/alarm-activity/export?format=csv';
+  const format = new URL(url, 'http://localhost').searchParams.get('format') ?? 'csv';
+  try {
+    const outcome = await downloadWithApproval({
+      url,
+      headers: { accept: format === 'ndjson' ? 'application/x-ndjson' : 'text/csv' },
+      label: 'alarm activity export',
+      onDownload: async (response) => {
+        const filename = await saveResponseAsFile(response, `extension-alarm-activity.${format}`);
+        extensionsAlarmExportStatusEl.dataset.state = 'ready';
+        extensionsAlarmExportStatusEl.textContent = `Alarm activity exported: ${filename}.`;
+      },
+    });
+    if (outcome.pending) {
+      extensionsAlarmExportStatusEl.dataset.state = 'idle';
+      extensionsAlarmExportStatusEl.textContent =
+        `Alarm activity export awaits approval: ${outcome.approval.approvalId}.`;
+    }
+  } catch (error) {
+    extensionsAlarmExportStatusEl.dataset.state = 'error';
+    extensionsAlarmExportStatusEl.textContent = 'Alarm activity could not be exported.';
+    extensionsAlarmExportErrorEl.hidden = false;
+    extensionsAlarmExportErrorEl.textContent = error instanceof Error ? error.message : String(error);
   }
 }
 
@@ -4450,6 +4488,243 @@ function historyRetentionRange(forDelete) {
   return forDelete ? { since: 0, until: null } : { since: null, until: null };
 }
 
+let pendingDownload = null;
+let downloadApprovalsCache = [];
+
+function renderDownloadApprovalPending() {
+  downloadApprovalRetryEl.disabled = pendingDownload === null;
+  downloadApprovalClearEl.disabled = pendingDownload === null;
+  downloadApprovalPendingEl.textContent =
+    pendingDownload === null
+      ? 'No download approval pending.'
+      : `Pending download approval ${pendingDownload.approvalId} for ${pendingDownload.label}.`;
+}
+
+function downloadFilename(response, fallback) {
+  const disposition = response.headers.get('content-disposition') ?? '';
+  const match = /filename="([^"]+)"/.exec(disposition);
+  return match === null ? fallback : match[1];
+}
+
+async function saveResponseAsFile(response, fallback) {
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = downloadFilename(response, fallback);
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+  return anchor.download;
+}
+
+async function downloadWithApproval(options) {
+  const attempt = async (approvalId) => {
+    const headers = { ...(options.headers ?? {}) };
+    if (approvalId !== null) headers['x-novadb-download-approval'] = approvalId;
+    const response = await fetch(options.url, { headers });
+    if (response.status === 202) {
+      const body = await readResponseBody(response);
+      const results = body !== null && typeof body === 'object' ? body.results : null;
+      const approval = results !== null && typeof results === 'object' ? results.approval : null;
+      if (
+        approval === null ||
+        typeof approval !== 'object' ||
+        typeof approval.approvalId !== 'string'
+      ) {
+        throw new Error('download approval response did not include an approval identifier');
+      }
+      pendingDownload = {
+        approvalId: approval.approvalId,
+        label:
+          typeof approval.subject === 'string' && approval.subject.length > 0
+            ? approval.subject
+            : options.label,
+        retry: async () => {
+          const outcome = await attempt(approval.approvalId);
+          if (!outcome.pending) {
+            pendingDownload = null;
+            renderDownloadApprovalPending();
+            await loadDownloadApprovals();
+          }
+          return outcome;
+        },
+      };
+      renderDownloadApprovalPending();
+      await loadDownloadApprovals();
+      return { pending: true, approval };
+    }
+    if (!response.ok) {
+      const body = await readResponseBody(response);
+      throw responseError(response, body, `${options.label} failed`);
+    }
+    await options.onDownload(response);
+    return { pending: false, approval: null };
+  };
+  return await attempt(null);
+}
+
+function downloadApprovalTimestamp(value) {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? new Date(value).toISOString()
+    : '\u2014';
+}
+
+function renderDownloadApprovalRows() {
+  if (downloadApprovalsCache.length === 0) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 8;
+    cell.textContent = 'No download approvals recorded.';
+    row.append(cell);
+    downloadApprovalRowsEl.replaceChildren(row);
+    return;
+  }
+  const rows = downloadApprovalsCache.map((approval) => {
+    const row = document.createElement('tr');
+    row.dataset.downloadApproval = String(approval.approvalId);
+    const cells = [
+      String(approval.approvalId),
+      String(approval.state),
+      String(approval.subject ?? approval.kind ?? ''),
+      String(approval.requestedBy ?? ''),
+      downloadApprovalTimestamp(approval.expiresAt),
+      approval.decidedBy ? String(approval.decidedBy) : '\u2014',
+      approval.reason ? String(approval.reason) : '\u2014',
+    ];
+    for (const text of cells) {
+      const cell = document.createElement('td');
+      cell.textContent = text;
+      row.append(cell);
+    }
+    const actions = document.createElement('td');
+    if (approval.state === 'pending') {
+      const approveButton = document.createElement('button');
+      approveButton.type = 'button';
+      approveButton.dataset.downloadApprovalDecision = `approve:${approval.approvalId}`;
+      approveButton.textContent = 'Approve';
+      approveButton.setAttribute('aria-label', `Approve download approval ${approval.approvalId}`);
+      const rejectButton = document.createElement('button');
+      rejectButton.type = 'button';
+      rejectButton.dataset.downloadApprovalDecision = `reject:${approval.approvalId}`;
+      rejectButton.textContent = 'Reject';
+      rejectButton.setAttribute('aria-label', `Reject download approval ${approval.approvalId}`);
+      actions.append(approveButton, ' ', rejectButton);
+    } else {
+      actions.textContent = '\u2014';
+    }
+    row.append(actions);
+    return row;
+  });
+  downloadApprovalRowsEl.replaceChildren(...rows);
+}
+
+async function loadDownloadApprovals() {
+  downloadApprovalErrorEl.hidden = true;
+  downloadApprovalErrorEl.textContent = '';
+  downloadApprovalStatusEl.dataset.state = 'loading';
+  downloadApprovalStatusEl.textContent = 'Loading download approvals...';
+  try {
+    const response = await fetch('/workbench/download-approvals', {
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'download approvals request failed');
+    const results =
+      body !== null && typeof body === 'object' && body.results !== undefined ? body.results : null;
+    if (results === null || typeof results !== 'object') {
+      downloadApprovalsCache = [];
+      renderDownloadApprovalRows();
+      downloadApprovalStatusEl.dataset.state = 'idle';
+      downloadApprovalStatusEl.textContent = 'Download approvals are not enabled on this node.';
+      return;
+    }
+    const approvals = Array.isArray(results.approvals) ? results.approvals : [];
+    downloadApprovalsCache = approvals;
+    renderDownloadApprovalRows();
+    const pendingCount = approvals.filter((entry) => entry.state === 'pending').length;
+    downloadApprovalStatusEl.dataset.state = 'ready';
+    downloadApprovalStatusEl.textContent =
+      `Download approvals loaded: ${approvals.length} record(s), ${pendingCount} pending.`;
+  } catch (error) {
+    downloadApprovalsCache = [];
+    renderDownloadApprovalRows();
+    downloadApprovalStatusEl.dataset.state = 'error';
+    downloadApprovalStatusEl.textContent = 'Download approvals could not be loaded.';
+    downloadApprovalErrorEl.hidden = false;
+    downloadApprovalErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function decideDownloadApproval(approvalId, decision) {
+  downloadApprovalErrorEl.hidden = true;
+  downloadApprovalErrorEl.textContent = '';
+  downloadApprovalStatusEl.dataset.state = 'saving';
+  downloadApprovalStatusEl.textContent =
+    `${decision === 'approve' ? 'Approving' : 'Rejecting'} download approval ${approvalId}...`;
+  try {
+    const response = await fetch(
+      `/workbench/download-approvals/${encodeURIComponent(approvalId)}/${decision}`,
+      {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify({ decision }),
+      },
+    );
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'download approval decision failed');
+    await loadDownloadApprovals();
+    downloadApprovalStatusEl.dataset.state = 'ready';
+    downloadApprovalStatusEl.textContent =
+      `Download approval ${approvalId} ${decision === 'approve' ? 'approved' : 'rejected'}.`;
+  } catch (error) {
+    downloadApprovalStatusEl.dataset.state = 'error';
+    downloadApprovalStatusEl.textContent = 'The download approval could not be decided.';
+    downloadApprovalErrorEl.hidden = false;
+    downloadApprovalErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function retryPendingDownload() {
+  if (pendingDownload === null) return;
+  const entry = pendingDownload;
+  downloadApprovalErrorEl.hidden = true;
+  downloadApprovalErrorEl.textContent = '';
+  downloadApprovalStatusEl.dataset.state = 'saving';
+  downloadApprovalStatusEl.textContent = `Redeeming download approval ${entry.approvalId}...`;
+  try {
+    const outcome = await entry.retry();
+    if (outcome.pending) {
+      downloadApprovalStatusEl.dataset.state = 'idle';
+      downloadApprovalStatusEl.textContent = `The download still awaits approval: ${entry.approvalId}.`;
+      return;
+    }
+    downloadApprovalStatusEl.dataset.state = 'ready';
+    downloadApprovalStatusEl.textContent = `Approved download completed: ${entry.approvalId}.`;
+  } catch (error) {
+    downloadApprovalStatusEl.dataset.state = 'error';
+    downloadApprovalStatusEl.textContent = 'The pending download could not be completed.';
+    downloadApprovalErrorEl.hidden = false;
+    downloadApprovalErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+function handleDownloadApprovalAction(event) {
+  const button =
+    event.target instanceof Element
+      ? event.target.closest('button[data-download-approval-decision]')
+      : null;
+  if (button === null) return;
+  const encoded = button.dataset.downloadApprovalDecision ?? '';
+  const separator = encoded.indexOf(':');
+  if (separator <= 0) return;
+  const decision = encoded.slice(0, separator);
+  const approvalId = encoded.slice(separator + 1);
+  if (decision !== 'approve' && decision !== 'reject') return;
+  void decideDownloadApproval(approvalId, decision);
+}
+
 async function exportOverviewHistory() {
   overviewHistoryErrorEl.hidden = true;
   overviewHistoryErrorEl.textContent = '';
@@ -4461,36 +4736,38 @@ async function exportOverviewHistory() {
     if (range.since !== null) params.set('since', String(range.since));
     if (range.until !== null) params.set('until', String(range.until));
     const query = params.toString();
-    const response = await fetch(
-      `/workbench/overview/history/export${query === '' ? '' : `?${query}`}`,
-      { headers: { accept: 'application/json' } },
-    );
-    if (!response.ok) {
-      const body = await readResponseBody(response);
-      throw responseError(response, body, 'overview history export failed');
+    const outcome = await downloadWithApproval({
+      url: `/workbench/overview/history/export${query === '' ? '' : `?${query}`}`,
+      headers: { accept: 'application/json' },
+      label: 'overview history export',
+      onDownload: async (response) => {
+        const text = await response.text();
+        let count = 0;
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed !== null && typeof parsed === 'object' && Number.isFinite(parsed.count)) {
+            count = parsed.count;
+          }
+        } catch {
+          count = 0;
+        }
+        const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = downloadFilename(response, 'overview-history.json');
+        document.body.append(anchor);
+        anchor.click();
+        anchor.remove();
+        URL.revokeObjectURL(url);
+        overviewHistoryRetentionStatusEl.dataset.state = 'ready';
+        overviewHistoryRetentionStatusEl.textContent = `Overview history exported: ${count} sample(s) downloaded.`;
+      },
+    });
+    if (outcome.pending) {
+      overviewHistoryRetentionStatusEl.dataset.state = 'idle';
+      overviewHistoryRetentionStatusEl.textContent =
+        `Overview history export awaits approval: ${outcome.approval.approvalId}.`;
     }
-    const text = await response.text();
-    let count = 0;
-    try {
-      const parsed = JSON.parse(text);
-      if (parsed !== null && typeof parsed === 'object' && Number.isFinite(parsed.count)) {
-        count = parsed.count;
-      }
-    } catch {
-      count = 0;
-    }
-    const disposition = response.headers.get('content-disposition') ?? '';
-    const filename = /filename="([^"]+)"/.exec(disposition);
-    const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = filename === null ? 'overview-history.json' : filename[1];
-    document.body.append(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(url);
-    overviewHistoryRetentionStatusEl.dataset.state = 'ready';
-    overviewHistoryRetentionStatusEl.textContent = `Overview history exported: ${count} sample(s) downloaded.`;
   } catch (error) {
     overviewHistoryRetentionStatusEl.dataset.state = 'error';
     overviewHistoryRetentionStatusEl.textContent = 'Overview history could not be exported.';
@@ -5928,6 +6205,10 @@ formEl.addEventListener('submit', run);
 streamFormEl.addEventListener('submit', openStream);
 streamResumeEl.addEventListener('click', resumeStream);
 streamExportEl.addEventListener('click', exportTranscript);
+extensionsAlarmExportEl.addEventListener('click', (event) => {
+  event.preventDefault();
+  void exportAlarmActivity();
+});
 compileStreamFormEl.addEventListener('submit', openCompileStream);
 compileStreamResumeEl.addEventListener('click', resumeCompileStream);
 compileStreamRenderEl.addEventListener('click', toggleOpenUiRender);
@@ -5949,6 +6230,19 @@ overviewHistoryExportEl.addEventListener('click', () => {
 overviewHistoryDeleteEl.addEventListener('click', () => {
   void deleteOverviewHistory();
 });
+downloadApprovalRefreshEl.addEventListener('click', () => {
+  void loadDownloadApprovals();
+});
+downloadApprovalRetryEl.addEventListener('click', () => {
+  void retryPendingDownload();
+});
+downloadApprovalClearEl.addEventListener('click', () => {
+  pendingDownload = null;
+  renderDownloadApprovalPending();
+  downloadApprovalStatusEl.dataset.state = 'idle';
+  downloadApprovalStatusEl.textContent = 'Pending download cleared.';
+});
+downloadApprovalRowsEl.addEventListener('click', handleDownloadApprovalAction);
 overviewHistoryOlderEl.addEventListener('click', () => {
   void loadOlderHistory();
 });
@@ -7185,6 +7479,7 @@ loadManifest()
 renderStorageActivity();
 void loadOverview();
 void loadSavedViews();
+void loadDownloadApprovals();
 void loadViewAudit();
 void loadOverviewAlerts();
 void loadReceivers();

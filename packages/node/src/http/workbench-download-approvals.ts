@@ -1,0 +1,422 @@
+/**
+ * Persisted download approvals for the Workbench extension.
+ *
+ * One atomically replaced schema 1 document (`0600`) under `dataDir` holds
+ * the bounded approval table in creation order. A download without a usable
+ * approval opens (or reuses) one pending record bound to the download kind
+ * and canonical query fingerprint; a second person approves or rejects it
+ * inside its lifetime, and the approved record is redeemed exactly once by
+ * the download it was requested for. Expiry is derived from the clock, so a
+ * restart neither revives nor loses an approval. Malformed, unreadable or
+ * inconsistent documents load as an empty table. Persistence is best effort:
+ * a failed write leaves the in-memory table intact.
+ */
+import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import {
+  DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_RECORDS,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
+  MIN_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS,
+  formatWorkbenchDownloadApproval,
+  isWorkbenchDownloadApprovalId,
+  parseWorkbenchDownloadApprovalRecords,
+  resolveWorkbenchDownloadApprovalState,
+  type WorkbenchDownloadApproval,
+  type WorkbenchDownloadApprovalDecision,
+  type WorkbenchDownloadApprovalKind,
+  type WorkbenchDownloadApprovalRecord,
+} from '@agentix-e/novadb-extension-workbench';
+import { isPlainObject } from '../envelope.ts';
+import { ConfigError, NovaError } from '../errors.ts';
+import { parseWorkbenchOverviewAlertRoles } from './workbench-overview-alert-silence-roles.ts';
+
+/** File inside `dataDir` holding the persisted download approvals. */
+export const WORKBENCH_DOWNLOAD_APPROVAL_FILE = 'workbench-download-approvals.json';
+
+/** Schema version written to the approval document. */
+export const WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA = 1;
+
+const OPTION_KEYS: ReadonlySet<string> = new Set([
+  'enabled',
+  'ttlMs',
+  'allowSelfApproval',
+  'bypassRoles',
+  'approverRoles',
+  'readRoles',
+]);
+const DOCUMENT_KEYS: ReadonlySet<string> = new Set(['schema', 'approvals']);
+
+/** Server option enabling the download approval interceptor. */
+export interface WorkbenchDownloadApprovalOptions {
+  /** Set to `false` to disable an otherwise configured interceptor. */
+  readonly enabled?: boolean;
+  /** Approval lifetime in milliseconds (1000..86400000, default 600000). */
+  readonly ttlMs?: number;
+  /** Whether the requester may decide their own approval (default `false`). */
+  readonly allowSelfApproval?: boolean;
+  /** Roles that download without approval; empty bypasses nobody. */
+  readonly bypassRoles?: readonly string[];
+  /** Roles that decide approvals; empty permits any caller. */
+  readonly approverRoles?: readonly string[];
+  /** Roles that list approvals; empty permits any caller. */
+  readonly readRoles?: readonly string[];
+}
+
+/** Validated, frozen download approval settings. */
+export interface WorkbenchDownloadApprovalSettings {
+  readonly ttlMs: number;
+  readonly allowSelfApproval: boolean;
+  readonly bypassRoles: readonly string[];
+  readonly approverRoles: readonly string[];
+  readonly readRoles: readonly string[];
+}
+
+/** One download awaiting or holding an approval. */
+export interface WorkbenchDownloadApprovalRequest {
+  readonly kind: WorkbenchDownloadApprovalKind;
+  readonly fingerprint: string;
+  readonly subject: string;
+  readonly actor: string;
+}
+
+/** Options accepted by {@link WorkbenchDownloadApprovalStore}. */
+export interface WorkbenchDownloadApprovalStoreOptions {
+  /** Optional document path; when set, approvals are loaded and persisted there. */
+  readonly filePath?: string;
+  readonly settings: WorkbenchDownloadApprovalSettings;
+  /** Optional clock returning epoch milliseconds; defaults to `Date.now`. */
+  readonly now?: () => number;
+  /** Optional identifier generator; defaults to eight random bytes. */
+  readonly newId?: () => string;
+  /** Optional table bound (1..500); defaults to {@link MAX_WORKBENCH_DOWNLOAD_APPROVAL_RECORDS}. */
+  readonly maxRecords?: number;
+}
+
+function parseRoleList(value: unknown, path: string): readonly string[] {
+  if (value === undefined) return Object.freeze([]);
+  return parseWorkbenchOverviewAlertRoles(value, path)!;
+}
+
+/**
+ * Validate the optional `workbenchDownloadApproval` server option. Returns
+ * `null` when the option is absent or disabled; invalid values raise
+ * `ConfigError` at startup.
+ */
+export function parseWorkbenchDownloadApprovalOptions(
+  value: unknown,
+): WorkbenchDownloadApprovalSettings | null {
+  if (value === undefined) return null;
+  if (!isPlainObject(value)) {
+    throw new ConfigError('workbenchDownloadApproval', 'must be an object');
+  }
+  for (const key of Object.keys(value)) {
+    if (!OPTION_KEYS.has(key)) {
+      throw new ConfigError(
+        `workbenchDownloadApproval.${key}`,
+        'is not a supported option',
+      );
+    }
+  }
+  const enabled = value['enabled'];
+  if (enabled !== undefined && typeof enabled !== 'boolean') {
+    throw new ConfigError('workbenchDownloadApproval.enabled', 'must be a boolean');
+  }
+  if (enabled === false) return null;
+  const rawTtl = value['ttlMs'];
+  let ttlMs = DEFAULT_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS;
+  if (rawTtl !== undefined) {
+    if (
+      typeof rawTtl !== 'number' ||
+      !Number.isSafeInteger(rawTtl) ||
+      rawTtl < MIN_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS ||
+      rawTtl > MAX_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS
+    ) {
+      throw new ConfigError(
+        'workbenchDownloadApproval.ttlMs',
+        `must be an integer between ${MIN_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS} and ${MAX_WORKBENCH_DOWNLOAD_APPROVAL_TTL_MS}`,
+      );
+    }
+    ttlMs = rawTtl;
+  }
+  const rawSelf = value['allowSelfApproval'];
+  if (rawSelf !== undefined && typeof rawSelf !== 'boolean') {
+    throw new ConfigError('workbenchDownloadApproval.allowSelfApproval', 'must be a boolean');
+  }
+  return Object.freeze({
+    ttlMs,
+    allowSelfApproval: rawSelf ?? false,
+    bypassRoles: parseRoleList(value['bypassRoles'], 'workbenchDownloadApproval.bypassRoles'),
+    approverRoles: parseRoleList(value['approverRoles'], 'workbenchDownloadApproval.approverRoles'),
+    readRoles: parseRoleList(value['readRoles'], 'workbenchDownloadApproval.readRoles'),
+  });
+}
+
+function decodeDocument(value: unknown): readonly WorkbenchDownloadApprovalRecord[] | null {
+  if (!isPlainObject(value)) return null;
+  for (const key of Object.keys(value)) {
+    if (!DOCUMENT_KEYS.has(key)) return null;
+  }
+  if (value['schema'] !== WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA) return null;
+  try {
+    return parseWorkbenchDownloadApprovalRecords(value['approvals']);
+  } catch {
+    return null;
+  }
+}
+
+function randomApprovalId(): string {
+  return `dlv-${randomBytes(8).toString('hex')}`;
+}
+
+/** Bounded, persisted table of Workbench download approvals. */
+export class WorkbenchDownloadApprovalStore {
+  readonly #filePath: string | null;
+  readonly #settings: WorkbenchDownloadApprovalSettings;
+  readonly #now: () => number;
+  readonly #newId: () => string;
+  readonly #maxRecords: number;
+  #records: readonly WorkbenchDownloadApprovalRecord[] = Object.freeze([]);
+
+  constructor(options: WorkbenchDownloadApprovalStoreOptions) {
+    this.#filePath = options.filePath ?? null;
+    this.#settings = options.settings;
+    this.#now = options.now ?? (() => Date.now());
+    this.#newId = options.newId ?? randomApprovalId;
+    const maxRecords = options.maxRecords ?? MAX_WORKBENCH_DOWNLOAD_APPROVAL_RECORDS;
+    if (
+      !Number.isSafeInteger(maxRecords) ||
+      maxRecords < 1 ||
+      maxRecords > MAX_WORKBENCH_DOWNLOAD_APPROVAL_RECORDS
+    ) {
+      throw new RangeError(
+        `maxRecords must be an integer between 1 and ${MAX_WORKBENCH_DOWNLOAD_APPROVAL_RECORDS}`,
+      );
+    }
+    this.#maxRecords = maxRecords;
+    this.#restore();
+  }
+
+  #restore(): void {
+    if (this.#filePath === null) return;
+    let text: string;
+    try {
+      text = readFileSync(this.#filePath, 'utf8');
+    } catch {
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return;
+    }
+    const records = decodeDocument(parsed);
+    if (records === null) return;
+    this.#records = records;
+  }
+
+  #save(): void {
+    if (this.#filePath === null) return;
+    const payload = `${JSON.stringify({
+      schema: WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA,
+      approvals: this.#records,
+    })}\n`;
+    const temporary = `${this.#filePath}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      mkdirSync(dirname(this.#filePath), { recursive: true });
+      writeFileSync(temporary, payload, { encoding: 'utf8', mode: 0o600 });
+      renameSync(temporary, this.#filePath);
+    } catch {
+      try {
+        unlinkSync(temporary);
+      } catch {
+        // A write that failed before creating the temporary file leaves nothing to remove.
+      }
+    }
+  }
+
+  #allocateId(): string {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const candidate = this.#newId();
+      if (!isWorkbenchDownloadApprovalId(candidate)) {
+        throw new RangeError('download approval identifier generator returned a malformed identifier');
+      }
+      if (!this.#records.some((entry) => entry.approvalId === candidate)) return candidate;
+    }
+    throw new Error('download approval identifier generator exhausted unique identifiers');
+  }
+
+  #append(record: WorkbenchDownloadApprovalRecord, now: number): void {
+    const next = [...this.#records, record];
+    while (next.length > this.#maxRecords) {
+      const index = next.findIndex((entry) => {
+        const state = resolveWorkbenchDownloadApprovalState(entry, now);
+        return state === 'rejected' || state === 'consumed' || state === 'expired';
+      });
+      next.splice(index >= 0 ? index : 0, 1);
+    }
+    this.#records = Object.freeze(next);
+    this.#save();
+  }
+
+  /**
+   * Open the approval of one download on behalf of `actor`, or reuse the live
+   * pending or approved approval that actor already holds for the same kind
+   * and fingerprint. Reusing keeps repeated requests (a page reload, for
+   * example) from flooding the table with duplicates.
+   */
+  request(input: WorkbenchDownloadApprovalRequest): WorkbenchDownloadApproval {
+    const now = this.#now();
+    const existing = this.#records.find((entry) => {
+      if (
+        entry.kind !== input.kind ||
+        entry.fingerprint !== input.fingerprint ||
+        entry.requestedBy !== input.actor
+      ) {
+        return false;
+      }
+      const state = resolveWorkbenchDownloadApprovalState(entry, now);
+      return state === 'pending' || state === 'approved';
+    });
+    if (existing !== undefined) return formatWorkbenchDownloadApproval(existing, now);
+    const record: WorkbenchDownloadApprovalRecord = Object.freeze({
+      approvalId: this.#allocateId(),
+      kind: input.kind,
+      fingerprint: input.fingerprint,
+      subject: input.subject,
+      requestedBy: input.actor,
+      requestedAt: now,
+      expiresAt: now + this.#settings.ttlMs,
+      state: 'pending',
+      decidedBy: null,
+      decidedAt: null,
+      reason: null,
+      consumedAt: null,
+    });
+    this.#append(record, now);
+    return formatWorkbenchDownloadApproval(record, now);
+  }
+
+  /**
+   * Approve or reject one approval on behalf of `actor`. Repeating the
+   * recorded decision is an idempotent duplicate; a conflicting decision,
+   * deciding a consumed or expired approval and self-approval raise
+   * `E_VIEW_CONFLICT` or `E_VIEW_FORBIDDEN`. An unknown identifier raises
+   * `E_VIEW_NOT_FOUND`.
+   */
+  decide(
+    approvalId: string,
+    decision: WorkbenchDownloadApprovalDecision,
+    reason: string | null,
+    actor: string,
+  ): WorkbenchDownloadApproval {
+    const index = this.#records.findIndex((entry) => entry.approvalId === approvalId);
+    if (index < 0) {
+      throw new NovaError('E_VIEW_NOT_FOUND', `download approval ${approvalId} was not found`);
+    }
+    const record = this.#records[index]!;
+    const now = this.#now();
+    const state = resolveWorkbenchDownloadApprovalState(record, now);
+    if (state === 'expired') {
+      throw new NovaError('E_VIEW_CONFLICT', `download approval ${approvalId} has expired`);
+    }
+    if (state === 'consumed') {
+      throw new NovaError('E_VIEW_CONFLICT', `download approval ${approvalId} was already used`);
+    }
+    const target = decision === 'approve' ? 'approved' : 'rejected';
+    if (state === target) return formatWorkbenchDownloadApproval(record, now);
+    if (state !== 'pending') {
+      throw new NovaError(
+        'E_VIEW_CONFLICT',
+        `download approval ${approvalId} is already ${state}`,
+      );
+    }
+    if (!this.#settings.allowSelfApproval && actor === record.requestedBy) {
+      throw new NovaError(
+        'E_VIEW_FORBIDDEN',
+        `download approval ${approvalId} cannot be decided by its requester`,
+      );
+    }
+    const updated: WorkbenchDownloadApprovalRecord = Object.freeze({
+      ...record,
+      state: target,
+      decidedBy: actor,
+      decidedAt: now,
+      reason,
+    });
+    this.#records = Object.freeze(
+      this.#records.map((entry, position) => (position === index ? updated : entry)),
+    );
+    this.#save();
+    return formatWorkbenchDownloadApproval(updated, now);
+  }
+
+  /**
+   * Redeem one approved approval for the download it authorizes, consuming it
+   * so it can never authorize a second download. A different kind or
+   * fingerprint, an expired, consumed, pending or rejected approval raises
+   * `E_VIEW_CONFLICT` or `E_VIEW_FORBIDDEN`; an unknown identifier raises
+   * `E_VIEW_NOT_FOUND`.
+   */
+  authorize(
+    approvalId: string,
+    kind: WorkbenchDownloadApprovalKind,
+    fingerprint: string,
+  ): WorkbenchDownloadApproval {
+    const index = this.#records.findIndex((entry) => entry.approvalId === approvalId);
+    if (index < 0) {
+      throw new NovaError('E_VIEW_NOT_FOUND', `download approval ${approvalId} was not found`);
+    }
+    const record = this.#records[index]!;
+    const now = this.#now();
+    if (record.kind !== kind || record.fingerprint !== fingerprint) {
+      throw new NovaError(
+        'E_VIEW_CONFLICT',
+        `download approval ${approvalId} does not authorize this download`,
+      );
+    }
+    const state = resolveWorkbenchDownloadApprovalState(record, now);
+    if (state === 'pending') {
+      throw new NovaError('E_VIEW_FORBIDDEN', `download approval ${approvalId} is still pending`);
+    }
+    if (state === 'rejected') {
+      throw new NovaError('E_VIEW_FORBIDDEN', `download approval ${approvalId} was rejected`);
+    }
+    if (state === 'expired') {
+      throw new NovaError('E_VIEW_CONFLICT', `download approval ${approvalId} has expired`);
+    }
+    if (state === 'consumed') {
+      throw new NovaError('E_VIEW_CONFLICT', `download approval ${approvalId} was already used`);
+    }
+    const updated: WorkbenchDownloadApprovalRecord = Object.freeze({
+      ...record,
+      state: 'consumed',
+      consumedAt: now,
+    });
+    this.#records = Object.freeze(
+      this.#records.map((entry, position) => (position === index ? updated : entry)),
+    );
+    this.#save();
+    return formatWorkbenchDownloadApproval(updated, now);
+  }
+
+  /** Return every retained approval, most recent first. */
+  list(): readonly WorkbenchDownloadApproval[] {
+    const now = this.#now();
+    return Object.freeze(
+      [...this.#records].reverse().map((entry) => formatWorkbenchDownloadApproval(entry, now)),
+    );
+  }
+
+  /** Return the retained approval of one identifier, or `null`. */
+  get(approvalId: string): WorkbenchDownloadApprovalRecord | null {
+    return this.#records.find((entry) => entry.approvalId === approvalId) ?? null;
+  }
+
+  /** Number of approvals currently retained. */
+  get size(): number {
+    return this.#records.length;
+  }
+}

@@ -3,6 +3,16 @@ import { join } from 'node:path';
 import type { TransportRequirements, WorkbenchConfig } from '@agentix-e/novadb-specs';
 import { NovaError } from './errors.ts';
 import { UI_ASSET_PATHS, UI_SECURITY_HEADERS, loadUiAsset } from './assets.ts';
+import {
+  WORKBENCH_DOWNLOAD_APPROVAL_HEADER,
+  isWorkbenchDownloadApprovalId,
+  parseWorkbenchDownloadApprovalDecision,
+  workbenchDownloadApprovalFingerprint,
+  workbenchDownloadApprovalSubject,
+  type WorkbenchDownloadApproval,
+  type WorkbenchDownloadApprovalDecision,
+  type WorkbenchDownloadApprovalKind,
+} from './download-approvals.ts';
 import { formatSseFrame } from './agui.ts';
 import {
   WORKBENCH_EXTENSION_LIFECYCLE_ACTIONS,
@@ -527,6 +537,48 @@ export interface WorkbenchGatewayOptions {
    * Without it `GET /workbench/overview/alerts/receipts` answers `null`.
    */
   readonly overviewAlertReceipts?: () => readonly WorkbenchOverviewAlertReceipt[] | null;
+  /**
+   * Optional download approval interceptor. When present, the overview
+   * history export, the extension alarm activity export and the transcript
+   * export answer `202` with a pending approval instead of the file unless the
+   * caller holds one of `bypassRoles`; a caller retries with the approved
+   * identifier in the `x-novadb-download-approval` header and redeems that
+   * approval exactly once for the download it was requested for. Without this
+   * option the download routes behave as if approvals were disabled.
+   */
+  readonly downloadApproval?: WorkbenchDownloadApprovalGatewayOptions;
+}
+
+/** Host hooks and role gates backing the download approval interceptor. */
+export interface WorkbenchDownloadApprovalGatewayOptions {
+  /** Roles allowed to download without an approval; empty bypasses nobody. */
+  readonly bypassRoles: readonly string[];
+  /** Roles allowed to decide approvals; empty permits any caller. */
+  readonly approverRoles: readonly string[];
+  /** Roles allowed to list approvals; empty permits any caller. */
+  readonly readRoles: readonly string[];
+  /** Pending and recorded approvals, most recent first. */
+  readonly list: () => readonly WorkbenchDownloadApproval[];
+  /** Open (or reuse) the pending approval of one download. */
+  readonly request: (
+    kind: WorkbenchDownloadApprovalKind,
+    fingerprint: string,
+    subject: string,
+    actor: string,
+  ) => WorkbenchDownloadApproval;
+  /** Approve or reject one approval on behalf of `actor`. */
+  readonly decide: (
+    approvalId: string,
+    decision: WorkbenchDownloadApprovalDecision,
+    reason: string | null,
+    actor: string,
+  ) => WorkbenchDownloadApproval;
+  /** Redeem one approved approval for the exact download it authorizes. */
+  readonly authorize: (
+    approvalId: string,
+    kind: WorkbenchDownloadApprovalKind,
+    fingerprint: string,
+  ) => WorkbenchDownloadApproval;
 }
 
 /** Receipt authentication headers forwarded from an inbound request. */
@@ -748,6 +800,66 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       });
       service = workbench;
       const lsn = (): number => host.lsn();
+      const downloadApproval = options.downloadApproval;
+      const guardDownload = (
+        kind: WorkbenchDownloadApprovalKind,
+        ctx: WorkbenchHttpContext,
+      ): WorkbenchHttpReply | null => {
+        if (downloadApproval === undefined) return null;
+        if (
+          downloadApproval.bypassRoles.length > 0 &&
+          hasAllowedRole(ctx.headers, downloadApproval.bypassRoles)
+        ) {
+          return null;
+        }
+        const fingerprint = workbenchDownloadApprovalFingerprint(kind, ctx.url.searchParams);
+        const rawId = headerValue(ctx.headers[WORKBENCH_DOWNLOAD_APPROVAL_HEADER]);
+        if (rawId === undefined) {
+          const subject = workbenchDownloadApprovalSubject(kind, ctx.url.searchParams);
+          const approval = downloadApproval.request(kind, fingerprint, subject, ctx.principal);
+          return { status: 202, results: { approval }, applied: lsn() };
+        }
+        const approvalId = rawId.trim();
+        if (!isWorkbenchDownloadApprovalId(approvalId)) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            `${WORKBENCH_DOWNLOAD_APPROVAL_HEADER} must carry a download approval identifier`,
+          );
+        }
+        downloadApproval.authorize(approvalId, kind, fingerprint);
+        return null;
+      };
+      host.add('GET', '/workbench/download-approvals', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        if (downloadApproval === undefined) {
+          return { status: 200, results: null, applied: lsn() };
+        }
+        requireRoles(ctx.headers, downloadApproval.readRoles, 'reading download approvals');
+        return { status: 200, results: { approvals: downloadApproval.list() }, applied: lsn() };
+      });
+      const decideDownloadApproval = (
+        approvalId: string,
+        decision: WorkbenchDownloadApprovalDecision,
+        ctx: WorkbenchHttpContext,
+      ): WorkbenchHttpReply => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        if (downloadApproval === undefined) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'download approvals are not configured on this node',
+          );
+        }
+        requireRoles(ctx.headers, downloadApproval.approverRoles, 'deciding download approvals');
+        const input = parseWorkbenchDownloadApprovalDecision(ctx.body, decision);
+        const approval = downloadApproval.decide(approvalId, decision, input.reason, ctx.principal);
+        return { status: 200, results: { approval }, applied: lsn() };
+      };
+      host.add('POST', '/workbench/download-approvals/:approvalId/approve', (params, ctx) =>
+        decideDownloadApproval(params.approvalId!, 'approve', ctx),
+      );
+      host.add('POST', '/workbench/download-approvals/:approvalId/reject', (params, ctx) =>
+        decideDownloadApproval(params.approvalId!, 'reject', ctx),
+      );
       for (const pathname of UI_ASSET_PATHS) {
         host.addStaticAsset(pathname, () => {
           const asset = loadUiAsset(pathname)!;
@@ -971,6 +1083,8 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         if (exportOverviewHistory === undefined) {
           return { status: 200, results: null, applied: lsn() };
         }
+        const pending = guardDownload('overview-history-export', ctx);
+        if (pending !== null) return pending;
         const exportedAt = Date.now();
         return {
           status: 200,
@@ -1676,6 +1790,8 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         }
         const format: WorkbenchExtensionAlarmActivityExportFormat = formatRaw;
         const filter = extensionAlarmActivityFilter(ctx.url);
+        const pending = guardDownload('alarm-activity-export', ctx);
+        if (pending !== null) return pending;
         const observation = readExtensionObservation();
         const body = renderWorkbenchExtensionAlarmActivityExport(
           filterExtensionAlarmActivity(observation, filter),
@@ -2391,6 +2507,9 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         if (viewId === null || viewId.length === 0) {
           throw new NovaError('E_VIEW_BAD_INPUT', 'viewId query parameter is required');
         }
+        const body = workbench.transcript(ctx.tenant, viewId, parseRolesHeader(ctx.headers));
+        const pending = guardDownload('transcript-export', ctx);
+        if (pending !== null) return pending;
         const safeId = viewId.replace(/[^A-Za-z0-9._-]/g, '_');
         return {
           status: 200,
@@ -2403,7 +2522,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
               'cache-control': 'no-store',
               'content-disposition': `attachment; filename="workbench-transcript-${safeId}.md"`,
             },
-            body: workbench.transcript(ctx.tenant, viewId, parseRolesHeader(ctx.headers)),
+            body,
           },
         };
       });
@@ -2412,6 +2531,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       if (
         method === 'POST' &&
         (/^\/workbench\/extensions\/approvals\/[^/]+\/(approve|reject)$/.test(pathname) ||
+          /^\/workbench\/download-approvals\/[^/]+\/(approve|reject)$/.test(pathname) ||
           EXTENSION_LIFECYCLE_ACTION_PATH.test(pathname))
       ) {
         return 'novadb.table:write';

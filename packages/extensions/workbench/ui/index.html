@@ -115,6 +115,36 @@
               </table>
             </div>
           </div>
+          <div class="overview-download-approvals" aria-labelledby="download-approval-heading">
+            <h4 id="download-approval-heading">Download approvals</h4>
+            <p class="lede">When download approvals are enabled on this node, exporting a file opens a pending approval instead of downloading it. A second person approves or rejects the pending approval below, and the approved approval is redeemed exactly once by the same download.</p>
+            <div class="overview-controls">
+              <button id="download-approval-refresh" type="button">Refresh download approvals</button>
+              <button id="download-approval-retry" type="button" disabled>Retry pending download</button>
+              <button id="download-approval-clear" type="button" disabled>Clear pending download</button>
+            </div>
+            <p id="download-approval-pending" role="status" aria-live="polite">No download approval pending.</p>
+            <p id="download-approval-status" role="status" aria-live="polite" data-state="idle">Download approvals not loaded.</p>
+            <div id="download-approval-error" role="alert" hidden></div>
+            <div class="table-scroll" tabindex="0">
+              <table>
+                <caption>Workbench download approvals</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Approval</th>
+                    <th scope="col">State</th>
+                    <th scope="col">Download</th>
+                    <th scope="col">Requested by</th>
+                    <th scope="col">Expires</th>
+                    <th scope="col">Decided by</th>
+                    <th scope="col">Reason</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="download-approval-rows"></tbody>
+              </table>
+            </div>
+          </div>
           <div class="overview-history-views" aria-labelledby="overview-history-views-heading">
             <h4 id="overview-history-views-heading">Saved views</h4>
             <p class="lede">Save the current time range, bucket size, statistic and point limit as a named view, then apply or delete it later. Shared views are readable by every caller; private views are visible only to the principal that saved them.</p>
@@ -1349,6 +1379,8 @@
           <button id="extensions-alarm-load-older" type="button" disabled>Load older</button>
           <a id="extensions-alarm-export" href="/workbench/extensions/alarm-activity/export?format=csv" download>Export CSV</a>
         </div>
+        <p id="extensions-alarm-export-status" role="status" aria-live="polite" data-state="idle">Alarm activity export not used.</p>
+        <div id="extensions-alarm-export-error" role="alert" hidden></div>
         <ol id="extensions-alarm-activity" class="extensions-timeline" aria-labelledby="extensions-alarm-activity-heading"></ol>
         <h4 id="extensions-subscribers-heading">Alarm subscribers</h4>
         <p id="extensions-subscriber-summary" class="extensions-summary"></p>

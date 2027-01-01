@@ -6,6 +6,7 @@ export * from './audit.ts';
 export * from './charts.ts';
 export * from './copy.ts';
 export * from './descriptor.ts';
+export * from './download-approvals.ts';
 export * from './errors.ts';
 export * from './extension-lifecycle.ts';
 export * from './gateway.ts';

@@ -3005,3 +3005,238 @@ test('workbench overview alert deliveries panel shows receivers and suppression 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('workbench download approvals gate exports until a second person approves them', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-download-approval-'));
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+    workbench: { overview: { sampleIntervalMs: 0 } },
+  });
+  const server = createNovaServer(config, { workbenchDownloadApproval: { ttlMs: 60_000 } });
+  const { host, port } = await server.listen();
+  const base = `http://${host}:${port}`;
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    const page = await browser.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+    await page.goto(`${base}/workbench/ui/`, { waitUntil: 'load' });
+    await page.waitForSelector('html[data-workbench="ready"]');
+    await page.waitForSelector('#download-approval-status[data-state="ready"]');
+    const runAxe = await attachAxe(page);
+
+    assert.equal(
+      await page.locator('#download-approval-status').textContent(),
+      'Download approvals loaded: 0 record(s), 0 pending.',
+    );
+    assert.equal(
+      await page.locator('#download-approval-pending').textContent(),
+      'No download approval pending.',
+    );
+    assert.equal(await page.locator('#download-approval-retry').isDisabled(), true);
+    assert.equal(await page.locator('#download-approval-clear').isDisabled(), true);
+
+    await page.click('#overview-history-export');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const pending = scope.document.querySelector('#download-approval-pending')?.textContent ?? '';
+      const retention =
+        scope.document.querySelector('#overview-history-retention-status')?.textContent ?? '';
+      return pending.startsWith('Pending download approval dlv-') && retention.includes('awaits approval');
+    });
+    const pendingText = (await page.locator('#download-approval-pending').textContent()) ?? '';
+    const approvalId = /^Pending download approval (dlv-[0-9a-f]{16}) for overview-history-export\.$/.exec(
+      pendingText,
+    )?.[1];
+    assert.ok(approvalId !== undefined, `unexpected pending line: ${pendingText}`);
+    assert.equal(
+      await page.locator('#overview-history-retention-status').textContent(),
+      `Overview history export awaits approval: ${approvalId}.`,
+    );
+    assert.equal(await page.locator('#download-approval-retry').isDisabled(), false);
+    assert.equal(await page.locator('#download-approval-rows tr').count(), 1);
+    const pendingRow = (await page.locator('#download-approval-rows tr').textContent()) ?? '';
+    assert.match(pendingRow, new RegExp(approvalId));
+    assert.match(pendingRow, /pending/);
+    assert.match(pendingRow, /overview-history-export/);
+    assert.match(pendingRow, /root@platform/);
+    assert.match(pendingRow, /Approve/);
+    assert.match(pendingRow, /Reject/);
+
+    // The requester cannot approve its own download from the page.
+    await page.click(
+      `#download-approval-rows button[data-download-approval-decision="approve:${approvalId}"]`,
+    );
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const error = scope.document.querySelector('#download-approval-error');
+      return (
+        error !== null && (error.textContent ?? '').includes('cannot be decided by its requester')
+      );
+    });
+    assert.equal(
+      await page.locator('#download-approval-status').textContent(),
+      'The download approval could not be decided.',
+    );
+    assert.match(
+      (await page.locator('#download-approval-error').textContent()) ?? '',
+      /^E_VIEW_FORBIDDEN: /,
+    );
+
+    const approved = await fetch(`${base}/workbench/download-approvals/${approvalId}/approve`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-novadb-principal': 'reviewer@ops' },
+      body: JSON.stringify({ decision: 'approve', reason: 'audited export' }),
+    });
+    assert.equal(approved.status, 200);
+    await approved.text();
+    await page.click('#download-approval-refresh');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const rows = scope.document.querySelector('#download-approval-rows')?.textContent ?? '';
+      return rows.includes('approved') && rows.includes('reviewer@ops') && rows.includes('audited export');
+    });
+
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.click('#download-approval-retry'),
+    ]);
+    assert.match(
+      download.suggestedFilename(),
+      /^overview-history-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.json$/,
+    );
+    const downloadPath = await download.path();
+    assert.ok(downloadPath !== null);
+    const exported = JSON.parse(readFileSync(downloadPath, 'utf8')) as {
+      schema: number;
+      count: number;
+      samples: unknown[];
+    };
+    assert.equal(exported.schema, 1);
+    assert.equal(exported.samples.length, exported.count);
+    await page.waitForFunction((id: string) => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const status = scope.document.querySelector('#download-approval-status')?.textContent ?? '';
+      const pending = scope.document.querySelector('#download-approval-pending')?.textContent ?? '';
+      return (
+        status === `Approved download completed: ${id}.` &&
+        pending === 'No download approval pending.'
+      );
+    }, approvalId);
+    assert.equal(
+      await page.locator('#overview-history-retention-status').textContent(),
+      `Overview history exported: ${exported.count} sample(s) downloaded.`,
+    );
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const rows = scope.document.querySelector('#download-approval-rows')?.textContent ?? '';
+      return rows.includes('consumed');
+    });
+    assert.equal(await page.locator('#download-approval-retry').isDisabled(), true);
+
+    // A second export opens a fresh approval that a reviewer rejects.
+    await page.click('#overview-history-export');
+    await page.waitForFunction(
+      (previous: string) => {
+        const scope = globalThis as unknown as {
+          document: { querySelector(selector: string): { textContent: string | null } | null };
+        };
+        const pending = scope.document.querySelector('#download-approval-pending')?.textContent ?? '';
+        const match = /^Pending download approval (dlv-[0-9a-f]{16}) for /.exec(pending);
+        return match !== null && match[1] !== previous;
+      },
+      approvalId,
+    );
+    const secondId = /^Pending download approval (dlv-[0-9a-f]{16}) /.exec(
+      (await page.locator('#download-approval-pending').textContent()) ?? '',
+    )?.[1];
+    assert.ok(secondId !== undefined && secondId !== approvalId);
+    const rejected = await fetch(`${base}/workbench/download-approvals/${secondId}/reject`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-novadb-principal': 'reviewer@ops' },
+      body: JSON.stringify({ decision: 'reject', reason: 'share outside the team' }),
+    });
+    assert.equal(rejected.status, 200);
+    await rejected.text();
+    await page.click('#download-approval-retry');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const error = scope.document.querySelector('#download-approval-error');
+      return error !== null && (error.textContent ?? '').includes('was rejected');
+    });
+    assert.equal(
+      await page.locator('#download-approval-pending').textContent(),
+      `Pending download approval ${secondId} for overview-history-export.`,
+    );
+    await page.click('#download-approval-clear');
+    assert.equal(
+      await page.locator('#download-approval-pending').textContent(),
+      'No download approval pending.',
+    );
+    assert.equal(
+      await page.locator('#download-approval-status').textContent(),
+      'Pending download cleared.',
+    );
+    assert.equal(await page.locator('#download-approval-retry').isDisabled(), true);
+    assert.equal(await page.locator('#download-approval-clear').isDisabled(), true);
+
+    // The alarm activity export link goes through the same approval flow.
+    await page.click('#extensions-alarm-export');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const status =
+        scope.document.querySelector('#extensions-alarm-export-status')?.textContent ?? '';
+      return /^Alarm activity export awaits approval: dlv-[0-9a-f]{16}\.$/.test(status);
+    });
+    const alarmId = /^Alarm activity export awaits approval: (dlv-[0-9a-f]{16})\.$/.exec(
+      (await page.locator('#extensions-alarm-export-status').textContent()) ?? '',
+    )?.[1];
+    assert.ok(alarmId !== undefined);
+    const alarmApproved = await fetch(`${base}/workbench/download-approvals/${alarmId}/approve`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-novadb-principal': 'reviewer@ops' },
+      body: JSON.stringify({ decision: 'approve' }),
+    });
+    assert.equal(alarmApproved.status, 200);
+    await alarmApproved.text();
+    const [alarmDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.click('#download-approval-retry'),
+    ]);
+    assert.equal(alarmDownload.suggestedFilename(), 'extension-alarm-activity.csv');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: { querySelector(selector: string): { textContent: string | null } | null };
+      };
+      const status =
+        scope.document.querySelector('#extensions-alarm-export-status')?.textContent ?? '';
+      return status === 'Alarm activity exported: extension-alarm-activity.csv.';
+    });
+    assert.deepEqual(await runAxe(), []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
