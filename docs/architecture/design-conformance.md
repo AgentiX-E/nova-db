@@ -17509,6 +17509,69 @@ document faces over committed ontology records, with an `ontology` startup block
   pending, and npm publication stays paused by request. No new npm dependency, linking, API key or
   evaluation logic was introduced.
 
+## D-N14s corrections (download approval notification signed inbound receipts)
+
+- **Model.** `packages/extensions/workbench/src/download-approval-notifications.ts` exports
+  `WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_STATUSES` (`acknowledged`, `rejected`),
+  `WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER`
+  (`x-nova-download-approval-receipt-timestamp`),
+  `WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SIGNATURE_HEADER`
+  (`x-nova-download-approval-receipt-signature`), the actor, note and skew bounds (128, 200 and
+  300000 ms), `WorkbenchDownloadApprovalNotificationReceiptInput`,
+  `WorkbenchDownloadApprovalNotificationReceipt`,
+  `WorkbenchDownloadApprovalNotificationReceiptResolution`,
+  `isWorkbenchDownloadApprovalNotificationReceiptStatus`,
+  `parseWorkbenchDownloadApprovalNotificationReceiptInput`,
+  `parseWorkbenchDownloadApprovalNotificationReceipt`,
+  `workbenchDownloadApprovalNotificationReceiptSignatureInput`,
+  `workbenchDownloadApprovalNotificationReceiptSignature`,
+  `verifyWorkbenchDownloadApprovalNotificationReceiptSignature`,
+  `parseWorkbenchDownloadApprovalNotificationReceiptTimestamp` and
+  `resolveWorkbenchDownloadApprovalNotificationReceipt`. Receipt signatures cover
+  `receipt.v1`, the epoch millisecond timestamp, the delivery identifier, the status and the actor
+  and note joined with newlines; verification is constant time and a malformed signature header is
+  a non-throwing mismatch. Every delivery entry now carries
+  `receipt: WorkbenchDownloadApprovalNotificationReceipt | null`, and listing search matches the
+  receipt status, actor, note and receive time in addition to the earlier fields.
+- **Outbox.** `packages/node/src/http/workbench-download-approval-outbox.ts` writes schema 4 and
+  still loads schemas 1-3, which gain `receipt: null`. A schema 4 receipt must be valid under
+  `parseWorkbenchDownloadApprovalNotificationReceipt`, name the same delivery identifier and sit
+  only on a delivered entry. `recordReceipt(deliveryId, headers, body)` parses the body (422 on
+  malformed input), requires the body delivery identifier to equal the request path (422), finds
+  the delivery (404), requires the owning target to hold a signing secret (401), validates the
+  timestamp header against the outbox clock (401), verifies the signature against the current
+  secret or a previous secret whose expiry is strictly after the clock (401), requires the entry to
+  be delivered (409), then accepts the first receipt, returns the recorded receipt for a repeated
+  status (200 duplicate) or rejects a different status (409) without rewriting the stored receipt.
+  Accepted receipts persist atomically with the rest of the outbox document.
+- **Gateway and server.** `WorkbenchDownloadApprovalNotificationsGatewayOptions.receipt` backs
+  `POST /workbench/download-approvals/notifications/:deliveryId/receipt`, which rejects unknown
+  query keys, a missing configuration or hook (422) and malformed delivery identifiers (422),
+  forwards the two receipt headers, the body and the path identifier to the host, answers 201 for a
+  new receipt and 200 for a duplicate with `{ receipt, duplicate }`, and maps to the
+  `novadb.view:read` data-plane operation like the alert receipt route because the receiver
+  authenticates with the target secret rather than a principal role. The node server wires
+  `recordReceipt` into the outbox and the Workbench panel adds a Receipt column and receipt status,
+  actor, note and receive time in the delivery details section.
+- **Verification.** Model tests, outbox tests over a real HTTP receiver and virtual clock, gateway
+  tests, real HTTP server tests with signed receipts and a rotation-window previous secret, and a
+  Playwright browser test with axe-core cover the feature; `npm run verify` stays green
+  (2641 tests, 254/254 files at least 95% in every dimension, 207 at 100%).
+- **Honest remaining.** Notifications still have no SMTP email transport, no Slack or PagerDuty
+  payload formats, no cross-node outbox replication and no push updates; outbound signatures still
+  cover the body only with no timestamped replay window and rotation is declared in configuration
+  and applies on restart rather than through a runtime endpoint; receipts are stored on the node
+  that owns the outbox so there is no cross-node receipt replication; the approval store stays
+  node-local. Alerts still lack bearer token and SMTP password rotation, cross-node receiver and
+  silence synchronization, alert history aggregation and scheduler leader election, per-attempt
+  delivery audit events, HTML emails, acknowledgement timeout escalation and multi-sink fan-out with
+  receiver ACKs; cluster history remains read-only and exports carry raw samples without sketch
+  summaries; sketch summaries are not persisted; saved views remain node-local without cross-node
+  synchronization, tenant isolation, export or read auditing; extension-level external call
+  approvals, the fixed DeepSeek competitor comparison, E statistical enhancements and the final
+  release-gate rerun remain pending, and npm publication stays paused by request. No new npm
+  dependency, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
