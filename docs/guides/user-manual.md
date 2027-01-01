@@ -3398,6 +3398,25 @@ The panel can approve or reject pending approvals directly and stream live updat
 available. Observation state stays process-local and is read from the live surfaces on
 every request.
 
+Workbench AWS connector observability (D-N14z) adds a read-only view of the AWS
+connector plane next to the extension panel. The composition root projects the live
+connector registry and push-approval ledger through
+`WorkbenchGatewayOptions.awsConnectorPlane`; the Workbench extension never imports the
+AWS extension package, and stored push payloads stay private (approvals expose
+`itemCount` only). Without a configured AWS gateway both routes answer `available:
+false` with empty collections.
+
+| Route | Behavior |
+|---|---|
+| `GET /workbench/aws/connectors` | No query parameters (any key answers `400 E_VALIDATION_FAILED`). Returns `{available, connectors}` where each connector carries `{id, kind, location, credentialsRef, priority, approval, capabilities}` sorted by kind, priority descending then id |
+| `GET /workbench/aws/push-approvals` | Closed query keys `state` (`pending`, `approved`, `completed`, `failed`, `rejected`), `connectorId` (non-empty, at most 64 characters) and `limit` (`1`-`128`, default `50`); unknown keys answer `400 E_VALIDATION_FAILED` and bad values `422 E_VIEW_BAD_INPUT`. Returns `{available, approvals, counts}` where `approvals` is the newest matching projection (`approvalId`, `connectorId`, `connectorKind`, `state`, `requestedBy`, `requestedAt`, `reason`, `decisionReason`, `itemCount`, `decidedBy`, `decidedAt`, `result`, `error`) and `counts` counts every state plus `total` across the connector scope, ignoring the `state` filter |
+
+The reference page at `/workbench/ui/` adds an **AWS connectors** panel that loads both
+routes when opened and on **Refresh AWS connectors**, lists registered connectors with
+their approval policy and capabilities, renders push approvals with a state filter and
+outcome column, and draws a per-state distribution bar; changing **Approval state**
+reloads the approval list from the server.
+
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
 observation snapshots. The Workbench extension still never imports the node package:

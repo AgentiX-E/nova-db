@@ -1053,7 +1053,10 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   `/aws/push-approvals/{approvalId}/approve` requires a different principal before running
   the driver once and `/aws/push-approvals/{approvalId}/reject` withdraws or refuses the
   request; the node host persists every transition atomically to
-  `aws-connector-approvals.json` in `dataDir`.
+  `aws-connector-approvals.json` in `dataDir`. Since D-N14z the Workbench page observes
+  the connector plane through `GET /workbench/aws/connectors` and
+  `GET /workbench/aws/push-approvals`, which the node composition root projects from the
+  live registry and approval ledger without the Workbench package importing AWS code.
 - **GCP (`packages/extensions/gcp`, `@agentix-e/novadb-extension-gcp`).** Mirrors the AWS
   control-plane shape for `GET`/`POST /admin/gcp/credentials` with its own provider set
   (`default`, `environment`, `service-account`, `metadata`), refuses embedded private keys or

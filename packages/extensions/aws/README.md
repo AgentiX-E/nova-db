@@ -42,6 +42,12 @@ The node host persists approval transitions atomically to `aws-connector-approva
 in the configured `dataDir` (schema 1, mode `0600`); omitted, the gateway keeps approvals
 in memory.
 
+The node host also exposes the connector plane read-only through the Workbench extension:
+`GET /workbench/aws/connectors` and `GET /workbench/aws/push-approvals` list registered
+connectors and projected approvals, and the Workbench page renders them in its AWS
+connectors panel. The Workbench package never imports this package; the node composition
+root projects both surfaces.
+
 ## Connector kinds and locations
 
 | Kind | Location grammar | Read | Write |

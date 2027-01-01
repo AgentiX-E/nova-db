@@ -17961,6 +17961,62 @@ document faces over committed ontology records, with an `ontology` startup block
   extension observation surface does not yet display AWS connectors or their approvals.
   No npm publication, linking, API key or evaluation logic was introduced.
 
+## D-N14z corrections (Workbench AWS connector observation)
+
+- **Scope.** The Workbench page can observe the AWS connector plane without importing any
+  AWS code. The composition root projects the live connector registry and push-approval
+  ledger through `WorkbenchGatewayOptions.awsConnectorPlane`; two read-only Workbench
+  routes serve the snapshot and the reference page renders it in a dedicated panel.
+- **Workbench projection (`packages/extensions/workbench/src/aws-connectors.ts`).** The
+  module owns closed observation types (`WorkbenchAwsConnectorObservation`,
+  `WorkbenchAwsPushApprovalObservation`, `WorkbenchAwsConnectorPlaneObservation`) and the
+  closed query surface: `parseWorkbenchAwsConnectorListQuery` rejects any parameter with
+  `400 E_VALIDATION_FAILED`, and `parseWorkbenchAwsPushApprovalQuery` accepts only `state`
+  in the closed `pending`/`approved`/`completed`/`failed`/`rejected` set, a non-empty
+  `connectorId` of at most 64 characters and a `limit` in `1`-`128` (default `50`).
+  `filterWorkbenchAwsPushApprovals` applies the connector scope first, then the state
+  filter, then the limit; `summarizeWorkbenchAwsPushApprovals` counts every state plus
+  `total` inside the connector scope and deliberately ignores the state filter so the
+  distribution stays stable while a state tab is selected.
+- **Gateway routes (`packages/extensions/workbench/src/gateway.ts`).**
+  `GET /workbench/aws/connectors` answers `{available, connectors}` and
+  `GET /workbench/aws/push-approvals` answers `{available, approvals, counts}`, both with
+  `applied` equal to the host LSN. A missing source or a source answering `null` reports
+  `available: false` with empty collections and zero counts; query validation still runs
+  before the source is read.
+- **Node projection (`packages/node/src/http/workbench-aws-connectors.ts`).**
+  `observeAwsConnectorPlane({registry, approvals})` maps `AwsConnectorListEntry` rows to
+  connector observations and `AwsPushApprovalView` rows (bounded to 128, the ledger
+  capacity) to approval observations, copying `result` and `error` rather than passing
+  references; it answers `null` only when both surfaces are absent. The server constructs
+  the durable `AwsConnectorPushApprovalStore` before the Workbench gateway so both
+  gateways share one ledger instance.
+- **Reference page (`packages/extensions/workbench/ui/`).** The page adds an **AWS
+  connectors** section with refresh and approval-state controls, a status line, a summary
+  line, a five-row state distribution using native `<progress>` elements (the CSP allows
+  only same-origin styles), a connector table (connector, kind, location, credentials,
+  priority, approval, capabilities) and an approvals table (approval, connector, kind,
+  state, items, requested by, requested at, decided by, outcome). The section loads on
+  startup, on refresh and on filter change, and every failure renders in the panel error
+  region without breaking the other sections.
+- **Verification.** `packages/extensions/workbench/test/aws-connectors.test.ts` (4 tests)
+  covers query parsing and every rejection branch, deterministic filtering and summary
+  counts, both routes with and without a source (`null` source included) and `applied`
+  propagation. `packages/node/test/workbench-aws-connectors.test.ts` projects a real
+  ledger through every state (`pending`, `completed` with result, `failed` with error,
+  `rejected` with reason) and drives a live node server: registration, two pending pushes,
+  rejection, both Workbench routes, filter and limit behavior, validation errors and a
+  restart that restores approvals from disk while the in-memory connector registry starts
+  empty. `packages/node/test/workbench-aws-connectors-browser.test.ts` launches Chromium
+  against the real server, asserts rendered rows, summary and distribution, switches the
+  state filter, refreshes after a new push and runs axe with zero violations. `npm run
+  verify` stays green with every source file at or above 95 percent in all four coverage
+  dimensions.
+- **Honest remaining.** The AWS panel is polling-based (no SSE stream, no push frame), it
+  is read-only (approve/reject still happen through the AWS routes or control plane), and
+  it shows no history, per-kind item validation or approval audit trail. No npm
+  publication, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
