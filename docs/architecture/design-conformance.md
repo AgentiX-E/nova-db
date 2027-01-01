@@ -16838,6 +16838,104 @@ document faces over committed ontology records, with an `ontology` startup block
   npm publication stays paused by request. No new npm dependency, linking, API key or
   evaluation logic was introduced.
 
+## D-N14g corrections (generic download approval interceptor)
+
+- **Model.** `packages/extensions/workbench/src/download-approvals.ts` defines
+  `WORKBENCH_DOWNLOAD_APPROVAL_KINDS` (`overview-history-export`,
+  `alarm-activity-export`, `transcript-export`), `WORKBENCH_DOWNLOAD_APPROVAL_STATES`
+  (`pending`, `approved`, `rejected`, `consumed`, plus the derived `expired`),
+  `WORKBENCH_DOWNLOAD_APPROVAL_PERSISTED_STATES`, `WORKBENCH_DOWNLOAD_APPROVAL_HEADER`
+  (`x-novadb-download-approval`), ttl and length bounds, `WorkbenchDownloadApprovalRecord`,
+  `WorkbenchDownloadApproval`, `WorkbenchDownloadApprovalDecisionInput`,
+  `canonicalWorkbenchDownloadQuery`, `workbenchDownloadApprovalFingerprint` (SHA-256 over
+  the JSON pair `[kind, canonical query pairs]`, first 24 hex characters),
+  `workbenchDownloadApprovalSubject` (printable-only, truncated to 160 characters with a
+  trailing `...`), `parseWorkbenchDownloadApprovalDecision`,
+  `parseWorkbenchDownloadApprovalRecord`, `parseWorkbenchDownloadApprovalRecords`,
+  `resolveWorkbenchDownloadApprovalState` and `formatWorkbenchDownloadApproval`. Approval
+  identifiers match `dlv-[0-9a-f]{16}`. Persisted records are validated for state/decision
+  consistency: pending records carry no decision, decided or consumed records carry both
+  `decidedBy` and `decidedAt` inside their lifetime and consumed records carry
+  `consumedAt >= decidedAt` before expiry. The helpers are re-exported from the package
+  index.
+- **Gateway.** `WorkbenchGatewayOptions.downloadApproval` carries `bypassRoles`,
+  `approverRoles`, `readRoles` and `list`/`request`/`decide`/`authorize` hooks. Without it
+  the download routes behave exactly as before. With it, a download request without an
+  approval header opens or reuses a pending approval and answers `202` with
+  `results: { approval }`; a request with the header must carry a well-formed identifier
+  (422 `E_VIEW_BAD_INPUT`) and is released only after `authorize(approvalId, kind,
+  fingerprint)` succeeds, which redeems the approval exactly once. Roles in `bypassRoles`
+  on `x-novadb-roles` skip the interceptor. `GET /workbench/download-approvals` is gated
+  by `readRoles` and answers `results: null` when the interceptor is not configured;
+  `POST /workbench/download-approvals/:approvalId/approve` and `.../reject` are gated by
+  `approverRoles`, parse the closed decision body (`decision`, optional `reason` 1..200
+  printable characters or `null`) and return the decided record. All three routes are
+  classified as `novadb.table:write` data-plane operations where applicable.
+- **Store and wiring.** `packages/node/src/http/workbench-download-approvals.ts` persists
+  the bounded table in `workbench-download-approvals.json` (`0600`, schema 1, atomic
+  temporary file and rename, best-effort writes that keep the in-memory table on failure)
+  with `WorkbenchDownloadApprovalStore` (`request`, `decide`, `authorize`, `list`, `get`,
+  `size`), injectable `now`/`newId`/`maxRecords`, idempotent re-request and re-decision,
+  self-approval denied with 403 `E_VIEW_FORBIDDEN` unless `allowSelfApproval` is set,
+  unknown identifier 404 `E_VIEW_NOT_FOUND`, conflicts and expiry 409 `E_VIEW_CONFLICT`,
+  pending or rejected redemption 403 `E_VIEW_FORBIDDEN`, and terminal-first capacity
+  eviction (rejected, consumed and expired records first, then the oldest). `server.ts`
+  parses `workbenchDownloadApproval` (`enabled`, `ttlMs` 1000..86400000 default 600000,
+  `allowSelfApproval` default false, `bypassRoles`, `approverRoles`, `readRoles`; unknown
+  keys or invalid values raise `ConfigError` with the
+  `workbenchDownloadApproval.` path prefix) and wires the store into the gateway.
+- **UI.** The Workbench page adds a `Download approvals` panel with
+  `#download-approval-pending`, `#download-approval-status`, `#download-approval-error`,
+  `#download-approval-rows` (Approval, State, Download, Requested by, Expires, Decided by,
+  Reason, Actions), and refresh/retry/clear controls. Every export (overview history,
+  extension alarm activity and transcript) goes through `downloadWithApproval`: the page
+  remembers the pending download and its retry closure, shows the approval identifier,
+  retries the same request with the identifier header to save the attachment, and reloads
+  the approvals table. The alarm activity CSV link intercepts its click so it follows the
+  same flow and reports into `#extensions-alarm-export-status` /
+  `#extensions-alarm-export-error`.
+- **Semantics.** Approvals are bound to the download kind and the canonicalized query
+  string, so reordering query parameters still matches while changing any bound parameter
+  does not. An approved approval survives a restart until its lifetime ends, a `pending`
+  or `rejected` approval never authorizes a download, and a `consumed` or `expired` one
+  cannot be redeemed again. Re-requesting the same download while a pending or approved
+  approval exists returns the same record instead of filling the bounded table. Decisions
+  are idempotent for the same outcome and conflict for a different one.
+- **Tests and verification.** Model tests cover the closed sets, canonical query ordering,
+  fingerprint determinism and rejection, subject sanitization and truncation, decision
+  parsing, record consistency, table parsing and state projection. Gateway tests cover
+  every guarded route, the role gates, malformed headers, the 202-to-200 redemption
+  round trip, bypass roles and data-plane classification. Node tests cover option parsing,
+  the persisted store (reuse, idempotent decisions, self-approval, conflicts, expiry,
+  capacity eviction, corrupt documents, failed writes, restart survival) and real HTTP
+  flows across restarts for all three guarded endpoints. The Chromium suite requests an
+  export, observes the `202`, cannot self-approve from the page, approves out of band,
+  retries the real download, asserts the attachment content and filename, rejects a
+  second request and downloads the alarm activity CSV with zero axe violations.
+  `npm run verify` passes with 2559 tests (2558 passed, 1 skipped, 0 failed), coverage
+  gate measured 249 source files with every dimension at or above 95% and 202 files at
+  100% in all four dimensions (overall 99.86% statements, 99.4% branches, 99.96%
+  functions, 99.86% lines), `lint: 592 modules clean`, `layout-gate: 11 documented
+  packages checked, 0 known deviations`, `release-gate: 11 packages checked, 0
+  violations, total tarball 1722495 bytes`; `download-approvals.ts` and
+  `workbench-download-approvals.ts` report 100% in all four dimensions, the Workbench
+  gateway reports 100% in all four dimensions and `server.ts` reports lines=99.36%,
+  statements=99.36%, functions=100%, branches=98.05%.
+- **Honest remaining.** The download approval ledger is node-local: there is no
+  cross-node approval replication, no approver notification (email/webhook), no list
+  pagination or filtering beyond the bounded table, and decisions are not written to the
+  alert audit trail. Overview history deletion still emits no audit event and cluster
+  history remains read-only; exports carry raw samples without sketch summaries. Alerts
+  still lack bearer token and SMTP password rotation, cross-node receiver and silence
+  synchronization, alert history aggregation and scheduler leader election, per-attempt
+  delivery audit events, HTML emails, acknowledgement timeout escalation and multi-sink
+  fan-out with receiver ACKs; sketch summaries are not persisted; saved views remain
+  node-local without cross-node synchronization, tenant isolation, export or read
+  auditing; extension-level external call approvals, the fixed DeepSeek competitor
+  comparison, E statistical enhancements and the final release-gate rerun remain pending,
+  and npm publication stays paused by request. No new npm dependency, linking, API key or
+  evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
