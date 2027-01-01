@@ -17424,6 +17424,44 @@ document faces over committed ontology records, with an `ontology` startup block
   enhancements and the final release-gate rerun remain pending, and npm publication stays paused by
   request. No new npm dependency, linking, API key or evaluation logic was introduced.
 
+## D-N14q corrections (download approval notification HMAC signing and secret rotation)
+
+- **Model.** `packages/extensions/workbench/src/download-approval-notifications.ts` exports
+  `MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_SECRET_LENGTH` (512),
+  `WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER` (`x-nova-download-approval-signature`)
+  and `WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER`
+  (`x-nova-download-approval-signature-previous`).
+- **Configuration.** `workbenchDownloadApproval.notify` accepts `secret`, `previousSecret` and
+  `previousSecretExpiresAt` defaults and each target accepts `secret`, `previousSecret` and
+  `previousSecretExpiresAt`. A target inherits every omitted field; `null` disables an inherited
+  `secret` (the target sends neither signature) and `previousSecret: null` clears an inherited
+  rotation. `previousSecret` must be 1..512 visible ASCII characters and must be paired with a
+  positive safe-integer `previousSecretExpiresAt`; an expiry without a previous secret, a null
+  previous secret with a non-null expiry and a rotation that resolves without a signing secret are
+  rejected at startup with `ConfigError` at the exact field path. Settings stay frozen.
+- **Outbox.** `packages/node/src/http/workbench-download-approval-outbox.ts` signs the exact
+  `entry.body` with `createHmac('sha256', secret)` and sends
+  `sha256=<hex>` in the signature header on every attempt (including retries and replays) whenever
+  the target has a secret, and adds the previous signature while the outbox clock is strictly
+  before `previousSecretExpiresAt`. Secrets never appear in persisted entries, errors, logs or
+  listings, and the outbox schema stays 2.
+- **Honest remaining.** Notifications still have no SMTP email transport, no Slack or PagerDuty
+  payload formats, no inbound acknowledgement receipts, no cross-node outbox replication, no
+  per-target dead-letter administration beyond single-delivery replay, no cancel or purge action,
+  no push updates and no dedicated delivery detail endpoint; signatures cover the body only with no
+  timestamped replay window; rotation is declared in configuration and applies on restart rather
+  than through a runtime endpoint; the derived `expired` state raises no event because expiry is
+  lazy; the approval store stays node-local with no cross-node approval replication. Alerts still
+  lack bearer token and SMTP password rotation, cross-node receiver and silence synchronization,
+  alert history aggregation and scheduler leader election, per-attempt delivery audit events, HTML
+  emails, acknowledgement timeout escalation and multi-sink fan-out with receiver ACKs; cluster
+  history remains read-only and exports carry raw samples without sketch summaries; sketch summaries
+  are not persisted; saved views remain node-local without cross-node synchronization, tenant
+  isolation, export or read auditing; extension-level external call approvals, the fixed DeepSeek
+  competitor comparison, E statistical enhancements and the final release-gate rerun remain
+  pending, and npm publication stays paused by request. No new npm dependency, linking, API key or
+  evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
