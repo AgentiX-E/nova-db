@@ -1046,7 +1046,14 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   (`POST /connectors/{id}/pull`, `POST /connectors/{id}/push`, `GET /connectors/{id}/health`)
   whose nine default drivers call the official AWS SDK v3 clients and the OpenSearch client
   with SigV4 over HTTP/1.1, while `defineAwsExtension({credentials, overrides})` lets a
-  second-party package wrap the credential chain and replace drivers.
+  second-party package wrap the credential chain and replace drivers. Since D-N14y a
+  connector may register `approval: "required"` to gate its write path behind a
+  human-in-the-loop push-approval ledger: `POST /connectors/{id}/push` records a pending
+  approval and answers `202`, `GET /aws/push-approvals` lists the projected ledger,
+  `/aws/push-approvals/{approvalId}/approve` requires a different principal before running
+  the driver once and `/aws/push-approvals/{approvalId}/reject` withdraws or refuses the
+  request; the node host persists every transition atomically to
+  `aws-connector-approvals.json` in `dataDir`.
 - **GCP (`packages/extensions/gcp`, `@agentix-e/novadb-extension-gcp`).** Mirrors the AWS
   control-plane shape for `GET`/`POST /admin/gcp/credentials` with its own provider set
   (`default`, `environment`, `service-account`, `metadata`), refuses embedded private keys or

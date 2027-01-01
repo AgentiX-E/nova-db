@@ -17890,6 +17890,77 @@ document faces over committed ontology records, with an `ontology` startup block
   shape and DVS keeps its own deterministic registry; neither gained drivers here. No npm
   publication, linking, API key or evaluation logic was introduced.
 
+## D-N14y corrections (AWS push approvals)
+
+- **Scope.** The AWS extension gained a human-in-the-loop gate on its write path. Connector
+  registration now carries an `approval` policy (`none` by default, `required` to gate
+  pushes), and a bounded push-approval ledger backs three new routes (`GET
+  /aws/push-approvals`, `POST /aws/push-approvals/:approvalId/approve`, `POST
+  /aws/push-approvals/:approvalId/reject`). The node HTTP server supplies a durable ledger
+  store under `dataDir` and binds it to `createAwsGateway`; the extension context now also
+  carries the request `principal` and `url`.
+- **Registry policy (`src/connectors.ts`).** Registration is a closed six-field schema:
+  `approval` is validated against the closed `none`/`required` set (default `none`) and any
+  other value raises `422 E_AWS_BAD_CONNECTORS`; the projection returned by `GET`/`POST
+  /admin/connectors` exposes `approval` alongside `capabilities`.
+- **Approval ledger (`src/approvals.ts`).** States are `pending`, `approved`, `completed`,
+  `failed` and `rejected`; ids are `awspush-<sequence>` with sequence starting at 1. A
+  request validates the connector id, kind, actor (non-empty, at most 256 characters) and
+  1-100 items, then stamps `requestedAt`; the ledger holds at most 128 records, evicting the
+  oldest decided record when full and answering `409 E_AWS_APPROVAL_LIMIT` when all records
+  are still pending or in flight. `claim` moves `pending` to `approved` only for a different
+  principal (`403 E_AWS_APPROVAL_FORBIDDEN` on self-approval); `reject` does not forbid
+  self-withdrawal; `complete` and `fail` require the `approved` state. All transitions
+  raise `409 E_AWS_APPROVAL_CONFLICT` on the wrong state and `404
+  E_AWS_APPROVAL_NOT_FOUND` for unknown ids, and every mutation publishes a schema-1
+  snapshot through `onChange`. Public views expose `itemCount` rather than the stored items,
+  and `list` filters by `state` and `connectorId` before applying `limit` (default 50,
+  range 1-128) in `requestedAt` descending then sequence descending order. Reasons are
+  trimmed, blank reasons normalise to `null`, and non-strings or text over 512 characters
+  raise `422 E_AWS_BAD_APPROVAL`. Snapshot decoding is tolerant: a malformed document or
+  record is skipped, duplicate ids are dropped, and an approval restored in the transient
+  `approved` state settles as `failed` with `E_AWS_CONNECTOR_FAILED` because the driver
+  call did not finish before the process stopped.
+- **Gateway (`src/gateway.ts`).** `POST /connectors/:id/push` keeps capability checks,
+  `E_AWS_BAD_QUERY` validation (array of 1-100 plain objects) and `reason` normalisation;
+  when the registered policy is `required` it records a pending approval and answers `202
+  {approval}` without calling the driver. `approve` parses an optional `{reason}` body
+  (closed field set), claims the record, re-resolves the connector and capability before
+  executing the stored items once through the kind driver, settles `completed` with
+  `{applied, degraded}` or `failed` with `{error:{code, detail}}`, and rethrows the mapped
+  connector error on failure. `reject` records the decision and answers the projected
+  approval. `GET /aws/push-approvals` validates a closed query set (`state`, `connectorId`,
+  `limit`). Five error codes join both the extension and node catalogues:
+  `E_AWS_BAD_APPROVAL` (422), `E_AWS_APPROVAL_NOT_FOUND` (404), `E_AWS_APPROVAL_CONFLICT`
+  (409), `E_AWS_APPROVAL_FORBIDDEN` (403) and `E_AWS_APPROVAL_LIMIT` (409).
+- **Persistence (`packages/node/src/http/aws-connector-approvals.ts`).**
+  `AwsConnectorPushApprovalStore` decorates the in-memory ledger with a durable schema-1
+  document at `<dataDir>/aws-connector-approvals.json`: each change writes JSON to a
+  process-unique temporary file with mode `0600` and renames it over the target. Unreadable
+  or malformed files restore as empty, a failed write leaves the in-memory ledger intact,
+  and restarted processes continue the id sequence from the restored ledger.
+- **Verification.** `packages/extensions/aws/test/aws-approvals.test.ts` (6 tests) covers
+  ledger validation, every transition and error branch, reason parsing, snapshot tolerance
+  and interrupted-approval settlement, capacity eviction and saturation, and a gateway
+  harness against a protocol-native SigV4 server that proves 202 deferral, self-approval
+  rejection, query and body validation, a real `PUT` with `AWS4-HMAC-SHA256 Credential=`
+  once approved, duplicate decisions, rejection, driver-failure settlement and ordering,
+  plus missing connector and missing capability failures. `aws-connectors.test.ts` and
+  `aws-extension.test.ts` cover the `approval` field (defaults, `required`, malformed
+  values) and route registration. `packages/node/test/aws-connector-approvals.test.ts`
+  covers atomic `0600` writes, restart restoration, corruption and unwritable-path
+  tolerance, and a live HTTP server flow across a restart; `aws-connectors-http.test.ts`
+  asserts the new registration field. `npm run verify` stays green with every source file
+  at or above 95 percent in all four coverage dimensions and both new files at 100 percent
+  line, statement and function coverage.
+- **Honest remaining.** Approvals are single-approver records without expiry, quorum,
+  allowlists or kind-specific pre-validation (kind drivers validate items when the approval
+  executes and a validation failure settles the approval as `failed` with
+  `422 E_AWS_BAD_QUERY`). Connector mutations and approval decisions are not yet routed
+  through the node audit chain or per-connector policy authorization, and the Workbench
+  extension observation surface does not yet display AWS connectors or their approvals.
+  No npm publication, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

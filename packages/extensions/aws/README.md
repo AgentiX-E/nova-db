@@ -19,13 +19,28 @@ npm install @agentix-e/novadb-extension-aws
 - `GET`/`POST /admin/aws/credentials` - describe or update the credential provider
   (`default`, `env`, `ini`, `instance-metadata`, `token-file`) and expiry.
 - `GET`/`POST /admin/connectors` - list or register connectors. Registration is a closed
-  schema: `id`, `kind`, `location`, optional `credentialsRef` (`aws://default`) and
-  `priority` (`100`, range `0`-`1000`), at most 64 connectors.
+  schema: `id`, `kind`, `location`, optional `credentialsRef` (`aws://default`), `priority`
+  (`100`, range `0`-`1000`) and `approval` (`none` by default or `required`), at most 64
+  connectors.
 - `POST /connectors/:id/pull` - read rows with `{query, cursor}` from kinds that declare
   `batch-read`.
-- `POST /connectors/:id/push` - write `{items}` (1-100 objects) to kinds that declare
-  `batch-write`.
+- `POST /connectors/:id/push` - write `{items, reason?}` (1-100 objects) to kinds that
+  declare `batch-write`. With `approval: "none"` it returns `{applied, degraded}`; with
+  `approval: "required"` it records a pending approval for the requesting principal and
+  answers `202 {approval}` without calling the driver.
+- `GET /aws/push-approvals` - list push approvals projected without their items, filtered
+  by `state`, `connectorId` and `limit` (1-128, default 50).
+- `POST /aws/push-approvals/:approvalId/approve` - approve a pending push with a different
+  principal (self-approval answers `403 E_AWS_APPROVAL_FORBIDDEN`), execute its stored
+  items once and return the settled approval. A connector or driver failure settles the
+  approval as `failed` and rethrows the mapped error.
+- `POST /aws/push-approvals/:approvalId/reject` - reject a pending push or withdraw one's
+  own request and return the rejected approval.
 - `GET /connectors/:id/health` - probe the backing service and answer `{ok, message}`.
+
+The node host persists approval transitions atomically to `aws-connector-approvals.json`
+in the configured `dataDir` (schema 1, mode `0600`); omitted, the gateway keeps approvals
+in memory.
 
 ## Connector kinds and locations
 
