@@ -16549,6 +16549,47 @@ document faces over committed ontology records, with an `ontology` startup block
   paused by request. No new npm dependency, linking, API key or evaluation logic was
   introduced.
 
+## D-N14b corrections (DDSketch percentiles and cluster cursor paging)
+
+- **Sketch model.** `packages/extensions/workbench/src/overview-sketch.ts` exports
+  `WorkbenchOverviewDDSketch` (`alpha` default `WORKBENCH_OVERVIEW_SKETCH_ALPHA = 0.01`,
+  accepted `0.0001..0.5`, bucket index bound `±4096`), `WORKBENCH_OVERVIEW_SKETCH_ALPHA`,
+  `MIN_WORKBENCH_OVERVIEW_SKETCH_ALPHA`, `MAX_WORKBENCH_OVERVIEW_SKETCH_ALPHA`,
+  `MAX_WORKBENCH_OVERVIEW_SKETCH_BUCKET_INDEX` and `WorkbenchOverviewSketchDocument`.
+  `add` folds non-negative finite values (zero exact, out-of-range or invalid values raise
+  `RangeError`), `merge` folds an equal-alpha sketch and rejects mismatched alpha, `quantile`
+  uses the exact nearest-rank convention and stays within `alpha` relative error for non-zero
+  results, `toDocument` returns sorted frozen buckets and `fromDocument` validates strictly.
+- **Query, model and parser.** `WorkbenchOverviewHistoryQuery.quantiles` defaults to
+  `exact`; `WORKBENCH_OVERVIEW_HISTORY_QUANTILE_MODES` is `['exact', 'sketch']`;
+  `WorkbenchOverviewHistory.query.quantiles` is projected by both local and cluster
+  summaries (`RangeError` for unknown values); with `sketch`, bucket percentiles use
+  per-gauge DDSketch instances. `parseWorkbenchOverviewHistory` normalizes missing
+  `query.quantiles` to `exact`, preserves `sketch` and rejects unknown values with `null`.
+  Cluster `sourceTruncated` now uses `nextBefore !== null` (or legacy `truncated` when no
+  `before` cursor was applied) so a bounded older-page query is not misreported as truncated.
+- **Routes, collector and UI.** The gateway query parser accepts `quantiles` (400 unknown
+  parameters, 422 malformed values) for both history routes and forwards it; the node store
+  forwards it to the summary. `collectWorkbenchClusterHistory` appends `since`/`until`/`before`
+  to peer `/workbench/overview/history?limit=500` requests and the server also applies them to
+  the local store query, so pages older than the per-node fetch window remain complete. The
+  Workbench UI enables `#overview-history-older` for cluster scope, requests
+  `/workbench/overview/history/cluster` with the cursor, merges `summary.matched` as the
+  maximum across pages, refreshes node accounting and disables the button once `nextBefore`
+  is exhausted.
+- **Tests and verification.** `npm run verify` passes with typecheck, `lint: 575 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`, `release-gate: 11 packages checked, 0 violations, total tarball 1687507 bytes`, 2476 tests (2475 passed, 1 skipped, 0 failed) and per-file coverage of 253 source files with none below 95% and 195 at 100% in every dimension (overall 99.85% statements, 99.39% branches, 99.96% functions, 99.85% lines); `overview-sketch.ts`, `overview.ts`, the Workbench gateway, `workbench-overview-history.ts` and `workbench-cluster-history.ts` report 100% in all four dimensions and `server.ts` reports 99.34/98.06/100/99.34.
+- **Honest remaining.** Overview history still lacks range deletion and server-side export;
+  sketch summaries are not persisted or attached to history documents (the sketch lives in
+  request-time aggregation and its mergeable document round-trips through the model API);
+  alerts still lack inbound delivery acknowledgement, an external audit sink, bearer token
+  or SMTP password rotation, cross-node receiver synchronization, alert history aggregation
+  and scheduler leader election plus per-attempt delivery and silence audit events; saved
+  views remain node-local without cross-node synchronization, tenant isolation, export or
+  read auditing; HTML emails, the fixed DeepSeek competitor comparison, E statistical
+  enhancements, the generic download approval interceptor and the final release-gate rerun
+  remain pending, and npm publication stays paused by request. No new npm dependency,
+  linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
