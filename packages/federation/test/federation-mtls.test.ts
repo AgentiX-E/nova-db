@@ -1029,8 +1029,22 @@ test('cluster nodes federate over mTLS, refuse the HTTP peer bridge and replicat
     assert.equal(peers.length, 2);
     for (const peer of peers) {
       assert.equal(peer['lastError'], null);
-      assert.equal(peer['converged'], true);
     }
+    // `converged` reflects the digest comparison recorded before repairs run,
+    // so a standby that has not received the latest write yet reports false in
+    // the round that repairs it. Re-sync until every peer confirms convergence
+    // instead of asserting on whichever round happened to run first.
+    await waitFor(async () => {
+      const reply = await request(a1.httpPort, 'POST', '/federation/sync', federationHeaders(), {});
+      assert.equal(reply.status, 200);
+      const synced = resultsOf(reply)['peers'] as Array<Record<string, unknown>>;
+      if (synced.length !== 2) return null;
+      for (const peer of synced) {
+        assert.equal(peer['lastError'], null);
+        if (peer['converged'] !== true) return null;
+      }
+      return true;
+    }, 'mTLS federation peers converge');
     const standbySync = await request(a3.httpPort, 'POST', '/federation/sync', federationHeaders(), {});
     assert.equal(standbySync.status, 200);
     assert.deepEqual(resultsOf(standbySync)['peers'], []);
