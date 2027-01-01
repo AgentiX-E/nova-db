@@ -16782,6 +16782,62 @@ document faces over committed ontology records, with an `ontology` startup block
   interceptor and the final release-gate rerun remain pending, and npm publication stays paused
   by request. No new npm dependency, linking, API key or evaluation logic was introduced.
 
+## D-N14f corrections (overview history retention and export)
+
+- **Model.** `packages/extensions/workbench/src/overview-history-retention.ts` adds
+  `WORKBENCH_OVERVIEW_HISTORY_EXPORT_SCHEMA`, `WORKBENCH_OVERVIEW_HISTORY_EXPORT_PREFIX`,
+  `WORKBENCH_OVERVIEW_HISTORY_EXPORT_CONTENT_TYPE`, `WorkbenchOverviewHistoryRange`,
+  `WorkbenchOverviewHistoryRemoval` and `WorkbenchOverviewHistoryExportInput`,
+  `parseWorkbenchOverviewHistoryDeleteRange` (at least one bound required, inverted windows
+  rejected, 422 `E_VIEW_BAD_INPUT`), `parseWorkbenchOverviewHistoryExportRange` (open windows
+  allowed), `validateWorkbenchOverviewHistoryRange` (`RangeError` on invalid bounds),
+  `selectWorkbenchOverviewHistorySamples`, `removeWorkbenchOverviewHistorySamples`,
+  `formatWorkbenchOverviewHistoryExport` (deterministic schema 1 JSON validated for timestamps,
+  counters, ordering and snapshots) and `workbenchOverviewHistoryExportFilename`. The frozen
+  types and helpers are re-exported from the package index.
+- **Store and persistence.** `WorkbenchOverviewHistoryStore` tracks a `removed` counter,
+  persists it in `workbench-overview-history.json`, keeps `dropped + removed + samples.length
+  === total` during validation (documents written before retention load with `removed: 0`, and
+  trimming on restore accounts the cut as dropped), exposes `removed`, removes matching
+  samples in one splice-and-persist step (`removeRange`, a no-op range writes nothing) and
+  renders range exports (`exportRange`).
+- **Gateway and wire-up.** The Workbench gateway gains `overviewHistoryExport(range, exportedAt)`, `overviewHistoryRetain( range )` and `overviewHistoryRetainRoles`;
+  `GET /workbench/overview/history/export` answers a JSON attachment with `content-disposition`
+  and `x-workbench-transport: http` (or `results: null` without a host exporter), and
+  `DELETE /workbench/overview/history` enforces the role gate, validates the closed query keys
+  and answers `{ removed, range }` (422 `E_VIEW_BAD_INPUT` when the host cannot retain).
+  `server.ts` parses `overviewHistoryRetainRoles` and wires both hooks to the history store.
+  The Workbench history panel adds `Export history JSON` and `Delete history range` buttons,
+  the `#overview-history-retention-status` live region and a confirmation dialog; deletion
+  reloads the history panel.
+- **Semantics.** Both bounds are inclusive epoch milliseconds. Deletion requires at least one
+  bound, so clearing the whole ring must be explicit (`since=0`). Exported documents keep the
+  node counters (`total`, `dropped`, `removed`) alongside the exported `count`, and a subset
+  export may account for fewer samples than `total`; the formatter never allows counters that
+  exceed `total` or samples that exceed `total`.
+- **Tests and verification.** New extension tests cover range parsing, validation, inclusive
+  selection and removal, deterministic export formatting and filename derivation; new gateway
+  tests cover the export attachment reply, the delete route, the role gate and every 422/400
+  path; node tests cover store deletion, `removed` accounting, no-op writes, persistence,
+  restore with trimming, legacy documents, malformed `removed` matrices and a real HTTP flow
+  across a restart; the Chromium suite downloads a real export attachment, confirms the
+  delete dialog and re-exports an empty document with zero axe violations. `npm run verify`
+  passes with 2529 tests (2528 passed, 1 skipped, 0 failed), coverage gate measured 247 source files with every dimension at or above 95% and 200 files at 100% in all four dimensions (overall 99.86% statements, 99.4% branches, 99.96% functions, 99.86% lines), `lint: 587 modules clean`, `layout-gate: 11 documented packages checked, 0 known deviations`, `release-gate: 11 packages checked, 0 violations, total tarball 1710377 bytes`; `overview-history-retention.ts` and
+  `workbench-overview-history.ts` report 100% in all four dimensions, the Workbench gateway
+  reports 100% in all four dimensions and `server.ts` reports lines=99.35%,
+  statements=99.35%, functions=100%, branches=98.04%.
+- **Honest remaining.** Overview history deletion and export are node-local: deleting a range
+  emits no audit event, cluster history is read-only and cannot be pruned or exported through
+  the gateway, and exports carry raw samples without sketch summaries. Alerts still lack
+  bearer token and SMTP password rotation, cross-node receiver and silence synchronization,
+  alert history aggregation and scheduler leader election, per-attempt delivery audit events,
+  HTML emails and acknowledgement timeout escalation; sketch summaries are not persisted;
+  saved views remain node-local without cross-node synchronization, tenant isolation, export
+  or read auditing; the fixed DeepSeek competitor comparison, E statistical enhancements, the
+  generic download approval interceptor and the final release-gate rerun remain pending, and
+  npm publication stays paused by request. No new npm dependency, linking, API key or
+  evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
