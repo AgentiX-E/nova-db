@@ -13,9 +13,11 @@
  * before they are delivered. Terminal entries (delivered, dead or cancelled)
  * can be purged, optionally scoped to one target. A delivery whose target is
  * no longer configured becomes a dead letter immediately. Targets with an HMAC
- * signing secret sign the exact body with HMAC-SHA256; a previous secret
- * retained by a rotation still at the outbox clock is co-signed until its
- * expiry. Successful deliveries become delivered and can afterwards carry one
+ * signing secret sign a canonical string of the signed timestamp, delivery
+ * identifier, event and exact body with HMAC-SHA256 so receivers can reject
+ * replays; each attempt carries the attempt instant, a previous secret
+ * retained by a rotation still at the outbox clock co-signs the same string
+ * until its expiry, and unsigned targets receive no signature headers. Successful deliveries become delivered and can afterwards carry one
  * signed inbound receipt (`acknowledged` or `rejected`) posted back by the
  * target: the receipt signature covers its canonical fields and a signed
  * timestamp bounded by an accepted clock skew window, is verified against the
@@ -26,7 +28,7 @@
  * fields existed load with their entries and a `null` receipt, and persistence
  * is best effort: a failed write leaves the in-memory table intact.
  */
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
@@ -41,6 +43,7 @@ import {
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SIGNATURE_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER,
   buildWorkbenchDownloadApprovalNotification,
   filterWorkbenchDownloadApprovalNotifications,
@@ -56,6 +59,7 @@ import {
   resolveWorkbenchDownloadApprovalNotificationReceipt,
   summarizeWorkbenchDownloadApprovalNotifications,
   verifyWorkbenchDownloadApprovalNotificationReceiptSignature,
+  workbenchDownloadApprovalNotificationSignature,
   workbenchOverviewAlertRetryDelayMs,
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalNotificationEntry,
@@ -508,15 +512,23 @@ export class WorkbenchDownloadApprovalOutbox {
       headers['authorization'] = `Bearer ${target.token}`;
     }
     if (target.secret !== null) {
+      const signedAt = this.#now();
+      const signed = { deliveryId: entry.deliveryId, event: entry.event, body: entry.body };
+      headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER] =
+        String(signedAt);
       headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER] =
-        `sha256=${createHmac('sha256', target.secret).update(entry.body).digest('hex')}`;
+        workbenchDownloadApprovalNotificationSignature(target.secret, signed, signedAt);
       if (
         target.previousSecret !== null &&
         target.previousSecretExpiresAt !== null &&
-        target.previousSecretExpiresAt > this.#now()
+        target.previousSecretExpiresAt > signedAt
       ) {
         headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER] =
-          `sha256=${createHmac('sha256', target.previousSecret).update(entry.body).digest('hex')}`;
+          workbenchDownloadApprovalNotificationSignature(
+            target.previousSecret,
+            signed,
+            signedAt,
+          );
       }
     }
     try {

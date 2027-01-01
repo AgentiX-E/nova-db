@@ -1,6 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
 import { createServer } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,8 +12,12 @@ import {
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER,
+  parseWorkbenchDownloadApprovalNotificationSignatureTimestamp,
+  verifyWorkbenchDownloadApprovalNotificationSignature,
   workbenchDownloadApprovalNotificationReceiptSignature,
+  type WorkbenchDownloadApprovalNotificationEvent,
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalNotificationEntry,
   type WorkbenchDownloadApprovalNotificationReceiptInput,
@@ -2859,8 +2862,34 @@ test('real HTTP flow: approval notifications fan out to subscribed targets', asy
   const approverSecret = 'approver-signing-secret';
   const approverPreviousSecret = 'approver-previous-secret';
   const securitySecret = 'security-signing-secret';
-  const signature = (secret: string, body: string): string =>
-    `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
+  interface ReceivedDelivery {
+    readonly headers: Record<string, string | string[] | undefined>;
+    readonly body: string;
+  }
+  const verifySignature = (
+    request: ReceivedDelivery,
+    secret: string,
+    header: string = WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER,
+  ): boolean => {
+    const timestamp = parseWorkbenchDownloadApprovalNotificationSignatureTimestamp(
+      request.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER],
+      Date.now(),
+    );
+    const signature = request.headers[header];
+    if (typeof signature !== 'string') return false;
+    return verifyWorkbenchDownloadApprovalNotificationSignature(
+      secret,
+      {
+        deliveryId: request.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_DELIVERY_HEADER] as string,
+        event: request.headers[
+          WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER
+        ] as WorkbenchDownloadApprovalNotificationEvent,
+        body: request.body,
+      },
+      timestamp,
+      signature,
+    );
+  };
   const notify: WorkbenchDownloadApprovalNotifyOptions = {
     url: `http://127.0.0.1:${approverPort}/approvers`,
     token: 'approver-token',
@@ -2938,25 +2967,29 @@ test('real HTTP flow: approval notifications fan out to subscribed targets', asy
       'approvers',
     );
     assert.equal(approverReceived[0]?.headers['authorization'], 'Bearer approver-token');
-    assert.equal(
-      approverReceived[0]?.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER],
-      signature(approverSecret, approverReceived[0]!.body),
+    assert.match(
+      String(
+        approverReceived[0]?.headers[
+          WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER
+        ],
+      ),
+      /^[1-9][0-9]{0,15}$/,
     );
+    assert.equal(verifySignature(approverReceived[0]!, approverSecret), true);
     assert.equal(
-      approverReceived[0]?.headers[
-        WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER
-      ],
-      signature(approverPreviousSecret, approverReceived[0]!.body),
+      verifySignature(
+        approverReceived[0]!,
+        approverPreviousSecret,
+        WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER,
+      ),
+      true,
     );
     assert.equal(
       securityReceived[0]?.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER],
       'security-team',
     );
     assert.equal(securityReceived[0]?.headers['authorization'], undefined);
-    assert.equal(
-      securityReceived[0]?.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER],
-      signature(securitySecret, securityReceived[0]!.body),
-    );
+    assert.equal(verifySignature(securityReceived[0]!, securitySecret), true);
     assert.equal(
       securityReceived[0]?.headers[
         WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER
@@ -2993,10 +3026,7 @@ test('real HTTP flow: approval notifications fan out to subscribed targets', asy
     assert.equal(afterApprove[0]?.targetId, 'approvers');
     assert.equal(approverReceived.length, 2);
     assert.equal(securityReceived.length, 1);
-    assert.equal(
-      approverReceived[1]?.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER],
-      signature(approverSecret, approverReceived[1]!.body),
-    );
+    assert.equal(verifySignature(approverReceived[1]!, approverSecret), true);
 
     const secondRequest = await http(base, 'GET', '/workbench/overview/history/export?since=1', {
       headers: { 'x-novadb-principal': 'carol@ops' },

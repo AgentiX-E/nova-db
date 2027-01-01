@@ -8,9 +8,12 @@
  * of one payload (pending, delivered, dead or cancelled) and an optional
  * signed inbound receipt (`acknowledged` or `rejected`) posted back by the
  * target, and callers can filter the newest-first delivery listing by delivery
- * state, approval identifier and event and download kind. Persistence, HTTP
- * delivery and retries live in the node package; receipt signatures reuse the
- * same canonical-string and skew-window discipline as the alert receipts.
+ * state, approval identifier and event and download kind. Outbound signatures
+ * cover a canonical string of the signed timestamp, delivery identifier, event
+ * and exact body so receivers can reject replays outside the skew window, and
+ * receipt signatures reuse the same canonical-string and skew-window
+ * discipline as the alert receipts. Persistence, HTTP delivery and retries
+ * live in the node package.
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { NovaError } from './errors.ts';
@@ -132,13 +135,20 @@ export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER =
 export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER =
   'x-nova-download-approval-target';
 
-/** Header carrying the optional HMAC-SHA256 body signature. */
+/** Header carrying the `sha256=<hex>` signature of one outbound delivery. */
 export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER =
   'x-nova-download-approval-signature';
 
-/** Header carrying the previous HMAC-SHA256 body signature during secret rotation. */
+/** Header carrying the previous `sha256=<hex>` signature during secret rotation. */
 export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER =
   'x-nova-download-approval-signature-previous';
+
+/** Header carrying the signed millisecond instant of an outbound delivery. */
+export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER =
+  'x-nova-download-approval-signature-timestamp';
+
+/** Largest accepted difference between an outbound signature timestamp and receiver time. */
+export const MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_SKEW_MS = 300_000;
 
 /** States a receiver can report for one delivered notification. */
 export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_STATUSES = Object.freeze([
@@ -170,8 +180,8 @@ export const WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_SIGNATURE_HEADER =
 const DELIVERY_ID_PATTERN = /^dln-[0-9a-f]{16}$/;
 const TARGET_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const POSITIVE_INTEGER_PATTERN = /^[0-9]+$/;
-const RECEIPT_SIGNATURE_PATTERN = /^sha256=[0-9a-f]{64}$/;
-const RECEIPT_TIMESTAMP_PATTERN = /^[1-9][0-9]{0,15}$/;
+const HMAC_SIGNATURE_PATTERN = /^sha256=[0-9a-f]{64}$/;
+const SIGNED_TIMESTAMP_PATTERN = /^[1-9][0-9]{0,15}$/;
 const ISO_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
 const RECEIPT_INPUT_KEYS: ReadonlySet<string> = new Set([
@@ -247,6 +257,13 @@ export interface WorkbenchDownloadApprovalNotificationReceiptInput {
   readonly status: WorkbenchDownloadApprovalNotificationReceiptStatus;
   readonly actor: string;
   readonly note: string;
+}
+
+/** Fields covered by an outbound delivery signature beside the signed timestamp. */
+export interface WorkbenchDownloadApprovalNotificationSignatureInput {
+  readonly deliveryId: string;
+  readonly event: WorkbenchDownloadApprovalNotificationEvent;
+  readonly body: string;
 }
 
 /** One receipt recorded on a delivered notification entry. */
@@ -515,13 +532,96 @@ export function verifyWorkbenchDownloadApprovalNotificationReceiptSignature(
   timestampMs: number,
   signature: string,
 ): boolean {
-  if (!RECEIPT_SIGNATURE_PATTERN.test(signature)) return false;
+  if (!HMAC_SIGNATURE_PATTERN.test(signature)) return false;
   const expected = Buffer.from(
     workbenchDownloadApprovalNotificationReceiptSignature(secret, input, timestampMs),
     'utf8',
   );
   const provided = Buffer.from(signature, 'utf8');
   return timingSafeEqual(expected, provided);
+}
+
+/**
+ * Canonical string covered by an outbound delivery signature. The signed
+ * timestamp, delivery identifier and event are joined with the exact body
+ * using newlines; binding all four lets a receiver reject a replay of an old
+ * delivery, of another delivery's body or of a body re-labelled under another
+ * event.
+ */
+export function workbenchDownloadApprovalNotificationSignatureInput(
+  input: WorkbenchDownloadApprovalNotificationSignatureInput,
+  timestampMs: number,
+): string {
+  return [
+    'notification.v1',
+    String(timestampMs),
+    input.deliveryId,
+    input.event,
+    input.body,
+  ].join('\n');
+}
+
+/** Compute the `sha256=<hex>` HMAC-SHA256 signature of one outbound delivery. */
+export function workbenchDownloadApprovalNotificationSignature(
+  secret: string,
+  input: WorkbenchDownloadApprovalNotificationSignatureInput,
+  timestampMs: number,
+): string {
+  const digest = createHmac('sha256', secret)
+    .update(workbenchDownloadApprovalNotificationSignatureInput(input, timestampMs))
+    .digest('hex');
+  return `sha256=${digest}`;
+}
+
+/**
+ * Constant-time verification of an outbound delivery signature against one
+ * candidate secret. A malformed signature header returns `false` without
+ * throwing.
+ */
+export function verifyWorkbenchDownloadApprovalNotificationSignature(
+  secret: string,
+  input: WorkbenchDownloadApprovalNotificationSignatureInput,
+  timestampMs: number,
+  signature: string,
+): boolean {
+  if (!HMAC_SIGNATURE_PATTERN.test(signature)) return false;
+  const expected = Buffer.from(
+    workbenchDownloadApprovalNotificationSignature(secret, input, timestampMs),
+    'utf8',
+  );
+  const provided = Buffer.from(signature, 'utf8');
+  return timingSafeEqual(expected, provided);
+}
+
+/**
+ * Validate the outbound signature timestamp header against receiver time. A
+ * missing or malformed header and an instant outside the accepted skew window
+ * raise 401 `E_UNAUTHORIZED`.
+ */
+export function parseWorkbenchDownloadApprovalNotificationSignatureTimestamp(
+  raw: unknown,
+  now: number,
+): number {
+  if (typeof raw !== 'string' || !SIGNED_TIMESTAMP_PATTERN.test(raw)) {
+    throw new NovaError(
+      'E_UNAUTHORIZED',
+      `${WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER} must carry a positive integer millisecond instant`,
+    );
+  }
+  const timestamp = Number(raw);
+  if (!Number.isSafeInteger(timestamp)) {
+    throw new NovaError(
+      'E_UNAUTHORIZED',
+      `${WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER} is outside the supported range`,
+    );
+  }
+  if (Math.abs(now - timestamp) > MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_SKEW_MS) {
+    throw new NovaError(
+      'E_UNAUTHORIZED',
+      `${WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER} is outside the accepted clock skew window`,
+    );
+  }
+  return timestamp;
 }
 
 /**
@@ -533,7 +633,7 @@ export function parseWorkbenchDownloadApprovalNotificationReceiptTimestamp(
   raw: unknown,
   now: number,
 ): number {
-  if (typeof raw !== 'string' || !RECEIPT_TIMESTAMP_PATTERN.test(raw)) {
+  if (typeof raw !== 'string' || !SIGNED_TIMESTAMP_PATTERN.test(raw)) {
     throw new NovaError(
       'E_UNAUTHORIZED',
       `${WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER} must carry a positive integer millisecond instant`,

@@ -18,9 +18,12 @@ import {
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_EVENT_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_HEADER,
   buildWorkbenchDownloadApprovalNotification,
   filterWorkbenchDownloadApprovalNotifications,
+  parseWorkbenchDownloadApprovalNotificationSignatureTimestamp,
+  verifyWorkbenchDownloadApprovalNotificationSignature,
   workbenchDownloadApprovalNotificationReceiptSignature,
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalNotificationReceiptInput,
@@ -1361,8 +1364,10 @@ test('outbox signs notification deliveries with HMAC-SHA256 and co-signs rotated
       targetSettings({ id: 'unsigned', url: unsignedReceiver.url }),
     ]),
   });
-  const signature = (secret: string, body: string): string =>
-    `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
+  const signature = (secret: string, timestamp: string, deliveryId: string, event: string, body: string): string =>
+    `sha256=${createHmac('sha256', secret)
+      .update(['notification.v1', timestamp, deliveryId, event, body].join('\n'))
+      .digest('hex')}`;
   try {
     const outbox = new WorkbenchDownloadApprovalOutbox({
       settings,
@@ -1371,17 +1376,45 @@ test('outbox signs notification deliveries with HMAC-SHA256 and co-signs rotated
     });
     const created = outbox.enqueue(approval(), 'requested', 'alice@ops', null, 1_000);
     assert.equal(created.length, 2);
+    const signedDeliveryId = created[0]!.deliveryId;
     await outbox.flush();
     assert.equal(signedReceiver.requests.length, 1);
     assert.equal(unsignedReceiver.requests.length, 1);
     const first = signedReceiver.requests[0]!;
     assert.equal(
+      first.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER],
+      '1000',
+    );
+    assert.equal(
       first.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER],
-      signature('current-secret', first.body),
+      signature('current-secret', '1000', signedDeliveryId, 'requested', first.body),
     );
     assert.equal(
       first.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER],
-      signature('previous-secret', first.body),
+      signature('previous-secret', '1000', signedDeliveryId, 'requested', first.body),
+    );
+    const firstTimestamp = parseWorkbenchDownloadApprovalNotificationSignatureTimestamp(
+      first.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER],
+      now,
+    );
+    assert.equal(firstTimestamp, 1_000);
+    assert.equal(
+      verifyWorkbenchDownloadApprovalNotificationSignature(
+        'current-secret',
+        { deliveryId: signedDeliveryId, event: 'requested', body: first.body },
+        firstTimestamp,
+        first.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER]!,
+      ),
+      true,
+    );
+    assert.equal(
+      verifyWorkbenchDownloadApprovalNotificationSignature(
+        'current-secret',
+        { deliveryId: signedDeliveryId, event: 'approved', body: first.body },
+        firstTimestamp,
+        first.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER]!,
+      ),
+      false,
     );
     assert.equal(first.headers['authorization'], 'Bearer signed-token');
     const unsigned = unsignedReceiver.requests[0]!;
@@ -1393,6 +1426,10 @@ test('outbox signs notification deliveries with HMAC-SHA256 and co-signs rotated
       unsigned.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER],
       undefined,
     );
+    assert.equal(
+      unsigned.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER],
+      undefined,
+    );
     assert.equal(outbox.list({ ...ALL_QUERY, state: 'pending' }).total, 1);
 
     now = 1_010;
@@ -1401,12 +1438,16 @@ test('outbox signs notification deliveries with HMAC-SHA256 and co-signs rotated
     const retried = signedReceiver.requests[1]!;
     assert.equal(retried.body, first.body);
     assert.equal(
+      retried.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER],
+      '1010',
+    );
+    assert.equal(
       retried.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER],
-      signature('current-secret', retried.body),
+      signature('current-secret', '1010', signedDeliveryId, 'requested', retried.body),
     );
     assert.equal(
       retried.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER],
-      signature('previous-secret', retried.body),
+      signature('previous-secret', '1010', signedDeliveryId, 'requested', retried.body),
     );
     assert.equal(outbox.list({ ...ALL_QUERY, state: 'delivered' }).total, 2);
 
@@ -1417,8 +1458,18 @@ test('outbox signs notification deliveries with HMAC-SHA256 and co-signs rotated
     assert.equal(signedReceiver.requests.length, 3);
     const expired = signedReceiver.requests[2]!;
     assert.equal(
+      expired.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER],
+      '2000',
+    );
+    assert.equal(
       expired.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER],
-      signature('current-secret', expired.body),
+      signature(
+        'current-secret',
+        '2000',
+        second[0]!.deliveryId,
+        'approved',
+        expired.body,
+      ),
     );
     assert.equal(
       expired.headers[WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER],

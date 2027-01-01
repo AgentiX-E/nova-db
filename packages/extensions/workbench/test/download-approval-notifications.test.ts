@@ -22,6 +22,8 @@ import {
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_RECEIPT_TIMESTAMP_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_HEADER,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER,
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER,
+  MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_SKEW_MS,
   buildWorkbenchDownloadApprovalNotification,
   filterWorkbenchDownloadApprovalNotifications,
   isWorkbenchDownloadApprovalNotificationDeliveryId,
@@ -33,11 +35,15 @@ import {
   parseWorkbenchDownloadApprovalNotificationReceipt,
   parseWorkbenchDownloadApprovalNotificationReceiptInput,
   parseWorkbenchDownloadApprovalNotificationReceiptTimestamp,
+  parseWorkbenchDownloadApprovalNotificationSignatureTimestamp,
   resolveWorkbenchDownloadApprovalNotificationReceipt,
   summarizeWorkbenchDownloadApprovalNotifications,
   verifyWorkbenchDownloadApprovalNotificationReceiptSignature,
+  verifyWorkbenchDownloadApprovalNotificationSignature,
   workbenchDownloadApprovalNotificationReceiptSignature,
   workbenchDownloadApprovalNotificationReceiptSignatureInput,
+  workbenchDownloadApprovalNotificationSignature,
+  workbenchDownloadApprovalNotificationSignatureInput,
   type WorkbenchDownloadApprovalNotificationEntry,
   type WorkbenchDownloadApprovalNotificationReceipt,
 } from '../src/download-approval-notifications.ts';
@@ -897,6 +903,145 @@ test('receipt signatures cover the canonical fields and verify in constant time'
       `md5=${'0'.repeat(64)}`,
     ),
     false,
+  );
+});
+
+test('outbound delivery signatures bind the signed timestamp, delivery, event and body', () => {
+  assert.equal(
+    WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_TIMESTAMP_HEADER,
+    'x-nova-download-approval-signature-timestamp',
+  );
+  assert.equal(MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_SKEW_MS, 300_000);
+  const input = {
+    deliveryId: 'dln-0123456789abcdef',
+    event: 'requested' as const,
+    body: '{"event":"requested"}',
+  };
+  const canonical = workbenchDownloadApprovalNotificationSignatureInput(input, 1_700_000_000_000);
+  assert.equal(
+    canonical,
+    'notification.v1\n1700000000000\ndln-0123456789abcdef\nrequested\n{"event":"requested"}',
+  );
+  const signature = workbenchDownloadApprovalNotificationSignature(
+    'top-secret',
+    input,
+    1_700_000_000_000,
+  );
+  const expected = `sha256=${createHmac('sha256', 'top-secret').update(canonical).digest('hex')}`;
+  assert.equal(signature, expected);
+  assert.equal(
+    verifyWorkbenchDownloadApprovalNotificationSignature(
+      'top-secret',
+      input,
+      1_700_000_000_000,
+      signature,
+    ),
+    true,
+  );
+  assert.equal(
+    verifyWorkbenchDownloadApprovalNotificationSignature(
+      'other-secret',
+      input,
+      1_700_000_000_000,
+      signature,
+    ),
+    false,
+  );
+  assert.equal(
+    verifyWorkbenchDownloadApprovalNotificationSignature(
+      'top-secret',
+      input,
+      1_700_000_000_001,
+      signature,
+    ),
+    false,
+  );
+  assert.equal(
+    verifyWorkbenchDownloadApprovalNotificationSignature(
+      'top-secret',
+      { ...input, deliveryId: 'dln-fedcba9876543210' },
+      1_700_000_000_000,
+      signature,
+    ),
+    false,
+  );
+  assert.equal(
+    verifyWorkbenchDownloadApprovalNotificationSignature(
+      'top-secret',
+      { ...input, event: 'approved' },
+      1_700_000_000_000,
+      signature,
+    ),
+    false,
+  );
+  assert.equal(
+    verifyWorkbenchDownloadApprovalNotificationSignature(
+      'top-secret',
+      { ...input, body: '{"event":"approved"}' },
+      1_700_000_000_000,
+      signature,
+    ),
+    false,
+  );
+  assert.equal(
+    verifyWorkbenchDownloadApprovalNotificationSignature(
+      'top-secret',
+      input,
+      1_700_000_000_000,
+      'sha256=abc',
+    ),
+    false,
+  );
+  assert.equal(
+    verifyWorkbenchDownloadApprovalNotificationSignature(
+      'top-secret',
+      input,
+      1_700_000_000_000,
+      `md5=${'0'.repeat(64)}`,
+    ),
+    false,
+  );
+});
+
+test('outbound signature timestamps enforce the accepted clock skew window', () => {
+  const now = 1_700_000_000_000;
+  assert.equal(parseWorkbenchDownloadApprovalNotificationSignatureTimestamp(String(now), now), now);
+  assert.equal(
+    parseWorkbenchDownloadApprovalNotificationSignatureTimestamp(
+      String(now - MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_SKEW_MS),
+      now,
+    ),
+    now - MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_SKEW_MS,
+  );
+  assert.equal(
+    parseWorkbenchDownloadApprovalNotificationSignatureTimestamp(
+      String(now + MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_SKEW_MS),
+      now,
+    ),
+    now + MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_SKEW_MS,
+  );
+  const unauthorized = (value: unknown, pattern: RegExp): void => {
+    assert.throws(
+      () => parseWorkbenchDownloadApprovalNotificationSignatureTimestamp(value, now),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_UNAUTHORIZED' &&
+        error.status === 401 &&
+        pattern.test(error.detail ?? ''),
+    );
+  };
+  unauthorized(undefined, /must carry a positive integer millisecond instant/);
+  unauthorized(now, /must carry a positive integer millisecond instant/);
+  unauthorized('0', /must carry a positive integer millisecond instant/);
+  unauthorized('-5', /must carry a positive integer millisecond instant/);
+  unauthorized('9999999999999999', /is outside the supported range/);
+  unauthorized(
+    String(now - MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_SKEW_MS - 1),
+    /is outside the accepted clock skew window/,
+  );
+  unauthorized(
+    String(now + MAX_WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_SKEW_MS + 1),
+    /is outside the accepted clock skew window/,
   );
 });
 
