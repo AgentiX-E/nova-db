@@ -8,6 +8,12 @@ interface ErrorSpec {
 
 const CATALOG: Readonly<Record<string, ErrorSpec>> = {
   E_AWS_BAD_CREDENTIALS: { status: 422, title: 'AWS credential descriptor is malformed', retryable: false },
+  E_AWS_BAD_CONNECTORS: { status: 422, title: 'AWS connector registration is malformed', retryable: false },
+  E_AWS_CONNECTOR_CONFLICT: { status: 409, title: 'AWS connector is already registered', retryable: false },
+  E_AWS_CONNECTOR_NOT_FOUND: { status: 404, title: 'AWS connector is not registered', retryable: false },
+  E_AWS_CONNECTORS_LIMIT: { status: 409, title: 'AWS connector registry is full', retryable: false },
+  E_AWS_BAD_QUERY: { status: 422, title: 'AWS connector request is malformed', retryable: false },
+  E_AWS_CONNECTOR_FAILED: { status: 502, title: 'AWS connector call failed', retryable: true },
   E_CAPABILITY_UNSUPPORTED: { status: 403, title: 'Connector capability is not supported', retryable: false },
   E_INTERNAL: { status: 500, title: 'Internal error', retryable: true },
 };

@@ -289,6 +289,22 @@ if (existsSync(join(AI_DIR, 'package.json'))) {
 
 // 2c. Remaining extension packages (monitor, aws, gcp, mqs, dvs) own their
 // runtime dependency closures and never import the node package or each other.
+// The AWS extension is the one documented exception: its design mandates the
+// official AWS SDK v3 clients plus the OpenSearch client, so it may declare
+// only that closed allowlist. Every other extension stays dependency free.
+const AWS_SDK_DEPENDENCIES = new Set([
+  '@aws-sdk/client-cloudwatch',
+  '@aws-sdk/client-cloudwatch-logs',
+  '@aws-sdk/client-dynamodb',
+  '@aws-sdk/client-kinesis',
+  '@aws-sdk/client-rds-data',
+  '@aws-sdk/client-s3',
+  '@aws-sdk/client-sns',
+  '@aws-sdk/client-sqs',
+  '@aws-sdk/credential-providers',
+  '@opensearch-project/opensearch',
+  '@smithy/node-http-handler',
+]);
 const EXTRA_EXTENSION_DIRS = [
   'packages/extensions/monitor',
   'packages/extensions/aws',
@@ -314,7 +330,15 @@ for (const dir of EXTRA_EXTENSION_DIRS) {
   if (pkg.bin !== undefined) {
     fail(`${dir} must not declare a bin`);
   }
-  if (Object.keys(pkg.dependencies ?? {}).length !== 0) {
+  const dependencyNames = Object.keys(pkg.dependencies ?? {});
+  const awsException = dir === 'packages/extensions/aws';
+  if (awsException) {
+    for (const dependency of dependencyNames) {
+      if (!AWS_SDK_DEPENDENCIES.has(dependency)) {
+        fail(`${dir} may only depend on the documented AWS SDK allowlist, found ${dependency}`);
+      }
+    }
+  } else if (dependencyNames.length !== 0) {
     fail(`${dir} must declare an empty runtime dependency closure`);
   }
   if (pkg.devDependencies?.['@agentix-e/novadb-specs'] !== 'workspace:*') {
@@ -323,7 +347,10 @@ for (const dir of EXTRA_EXTENSION_DIRS) {
   for (const file of walk(join(ROOT, dir, 'src'))) {
     for (const specifier of runtimeImports(file)) {
       if (!specifier.startsWith('.') && !specifier.startsWith('node:')) {
-        fail(`${dir} runtime import must be relative or node builtin: ${file} imports ${specifier}`);
+        const allowedSdk = awsException && AWS_SDK_DEPENDENCIES.has(specifier);
+        if (!allowedSdk) {
+          fail(`${dir} runtime import must be relative or node builtin: ${file} imports ${specifier}`);
+        }
       }
       if (specifier.startsWith('@agentix-e/')) {
         fail(`${dir} must not import a NovaDB package at runtime: ${file} imports ${specifier}`);

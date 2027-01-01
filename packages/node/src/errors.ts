@@ -251,6 +251,12 @@ export type NovaErrorCode =
   | 'E_MONITOR_UNSUPPORTED_MEDIA'
   | 'E_MONITOR_COLUMNAR_CORRUPT'
   | 'E_AWS_BAD_CREDENTIALS'
+  | 'E_AWS_BAD_CONNECTORS'
+  | 'E_AWS_CONNECTOR_CONFLICT'
+  | 'E_AWS_CONNECTOR_NOT_FOUND'
+  | 'E_AWS_CONNECTORS_LIMIT'
+  | 'E_AWS_BAD_QUERY'
+  | 'E_AWS_CONNECTOR_FAILED'
   | 'E_GCP_BAD_CREDENTIALS'
   | 'E_CAPABILITY_UNSUPPORTED'
   | 'E_MQS_BAD_REQUEST'
@@ -924,6 +930,12 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_MONITOR_UNSUPPORTED_MEDIA: { status: 415, title: 'Prometheus ingestion media type is unsupported', retryable: false },
   E_MONITOR_COLUMNAR_CORRUPT: { status: 500, title: 'Monitor columnar segment is corrupt', retryable: true },
   E_AWS_BAD_CREDENTIALS: { status: 422, title: 'AWS credential descriptor is malformed', retryable: false },
+  E_AWS_BAD_CONNECTORS: { status: 422, title: 'AWS connector registration is malformed', retryable: false },
+  E_AWS_CONNECTOR_CONFLICT: { status: 409, title: 'AWS connector is already registered', retryable: false },
+  E_AWS_CONNECTOR_NOT_FOUND: { status: 404, title: 'AWS connector is not registered', retryable: false },
+  E_AWS_CONNECTORS_LIMIT: { status: 409, title: 'AWS connector registry is full', retryable: false },
+  E_AWS_BAD_QUERY: { status: 422, title: 'AWS connector request is malformed', retryable: false },
+  E_AWS_CONNECTOR_FAILED: { status: 502, title: 'AWS connector call failed', retryable: true },
   E_GCP_BAD_CREDENTIALS: { status: 422, title: 'GCP credential descriptor is malformed', retryable: false },
   E_CAPABILITY_UNSUPPORTED: { status: 403, title: 'Connector capability is not supported', retryable: false },
   E_MQS_BAD_REQUEST: { status: 422, title: 'MQS request is malformed', retryable: false },

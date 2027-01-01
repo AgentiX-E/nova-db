@@ -24,7 +24,19 @@
   "scripts": {
     "build": "tsc -b --pretty false"
   },
-  "dependencies": {},
+  "dependencies": {
+    "@aws-sdk/client-cloudwatch": "3.1195.0",
+    "@aws-sdk/client-cloudwatch-logs": "3.1195.0",
+    "@aws-sdk/client-dynamodb": "3.1195.0",
+    "@aws-sdk/client-kinesis": "3.1195.0",
+    "@aws-sdk/client-rds-data": "3.1195.0",
+    "@aws-sdk/client-s3": "3.1195.0",
+    "@aws-sdk/client-sns": "3.1195.0",
+    "@aws-sdk/client-sqs": "3.1195.0",
+    "@aws-sdk/credential-providers": "3.1195.0",
+    "@opensearch-project/opensearch": "3.10.0",
+    "@smithy/node-http-handler": "4.14.3"
+  },
   "devDependencies": {
     "@agentix-e/novadb-specs": "workspace:*"
   },

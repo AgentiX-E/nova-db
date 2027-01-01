@@ -43,6 +43,7 @@ export type {
 export type {
   AuthConfig,
   AuthMode,
+  AwsConfig,
   ExtensionsConfig,
   LimitsConfig,
   ListenConfig,

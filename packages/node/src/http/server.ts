@@ -4565,7 +4565,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           columnar: options.monitorIndexSnapshots?.columnar,
           columnarDir: join(config.dataDir, MONITOR_COLUMNAR_DIR),
         });
-  const awsGateway = config.extensions.aws ? createAwsGateway() : null;
+  const awsGateway = config.extensions.aws
+    ? createAwsGateway({
+        region: config.aws.region,
+        endpoint: config.aws.endpoint,
+        requestTimeoutMs: config.aws.requestTimeoutMs,
+      })
+    : null;
   const gcpGateway = config.extensions.gcp ? createGcpGateway() : null;
   const mqsGateway = config.extensions.mqs
     ? createMqsGateway(undefined, undefined, {
@@ -4782,9 +4788,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     awsGateway.register({
       lsn,
       add(method, pattern, handler) {
-        router.add(method, pattern, async (_params, ctx) =>
-          handler(ctx as unknown as AwsHttpContext) as unknown as Reply,
-        );
+        router.add(method, pattern, async (params, ctx) => {
+          const reply = await handler({ ...(ctx as unknown as AwsHttpContext), params });
+          return reply as unknown as Reply;
+        });
       },
     });
   }

@@ -1,6 +1,7 @@
 import { X509Certificate, createHash, createPrivateKey, randomBytes } from 'node:crypto';
 import type {
   AiConfig,
+  AwsConfig,
   AiBudgetConfig,
   AiEmbeddingCacheConfig,
   AiPersistenceConfig,
@@ -94,6 +95,7 @@ const TOP_LEVEL_KEYS = new Set([
   'embedding',
   'ai',
   'extensions',
+  'aws',
   'ontology',
 ]);
 const LLM_KEYS = new Set([
@@ -1590,6 +1592,51 @@ function parseWorkbench(value: unknown): WorkbenchConfig {
 }
 
 /** Parse the optional extension capability switches; both default to enabled. */
+const AWS_KEYS = new Set(['region', 'endpoint', 'requestTimeoutMs']);
+const AWS_REGION = /^[a-z]{2}(?:-[a-z0-9]+)+-\d$/;
+const DEFAULT_AWS_REGION_FALLBACK = 'us-east-1';
+const DEFAULT_AWS_REQUEST_TIMEOUT_MS = 5000;
+
+function parseAws(value: unknown): AwsConfig {
+  const raw = value === undefined ? {} : expectObject(value, 'aws', AWS_KEYS);
+  const envRegion = process.env['AWS_REGION'];
+  const fallbackRegion = envRegion !== undefined && AWS_REGION.test(envRegion) ? envRegion : DEFAULT_AWS_REGION_FALLBACK;
+  const region = raw.region === undefined ? fallbackRegion : raw.region;
+  if (typeof region !== 'string' || !AWS_REGION.test(region)) {
+    throw new ConfigError('aws.region', 'must be an AWS region such as us-east-1');
+  }
+  const endpointRaw = raw.endpoint === undefined ? null : raw.endpoint;
+  if (endpointRaw !== null) {
+    if (typeof endpointRaw !== 'string') {
+      throw new ConfigError('aws.endpoint', 'must be an absolute http(s) URL without credentials, query or fragment');
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(endpointRaw);
+    } catch {
+      throw new ConfigError('aws.endpoint', 'must be an absolute http(s) URL without credentials, query or fragment');
+    }
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      parsed.username !== '' ||
+      parsed.password !== '' ||
+      parsed.search !== '' ||
+      parsed.hash !== ''
+    ) {
+      throw new ConfigError('aws.endpoint', 'must be an absolute http(s) URL without credentials, query or fragment');
+    }
+  }
+  const requestTimeoutMs =
+    raw.requestTimeoutMs === undefined
+      ? DEFAULT_AWS_REQUEST_TIMEOUT_MS
+      : expectInteger(raw.requestTimeoutMs, 'aws.requestTimeoutMs', 100, 60000);
+  return Object.freeze({
+    region,
+    endpoint: endpointRaw === null ? null : (endpointRaw as string),
+    requestTimeoutMs,
+  });
+}
+
 function parseExtensions(value: unknown): ExtensionsConfig {
   const raw = value === undefined ? {} : expectObject(value, 'extensions', EXTENSIONS_KEYS);
   const workbench = raw.workbench === undefined ? true : raw.workbench;
@@ -1799,6 +1846,7 @@ export function parseUserConfig(input: unknown): UserConfig {
     throw new ConfigError('profile', "must be one of 'core', 'analytics', 'full'");
   }
   const extensions = parseExtensions(raw.extensions);
+  const aws = parseAws(raw.aws);
   const mqs = parseMqs(raw.mqs);
   if (mqs.kafka.enabled && !extensions.mqs) {
     throw new ConfigError('mqs.kafka.enabled', 'requires extensions.mqs');
@@ -1822,6 +1870,7 @@ export function parseUserConfig(input: unknown): UserConfig {
     embedding: parseEmbedding(raw.embedding),
     ai: parseAi(raw.ai),
     extensions,
+    aws,
     ontology: parseOntology(raw.ontology),
   });
 }

@@ -293,6 +293,13 @@ export interface ExtensionsConfig {
   readonly virtualization: boolean;
 }
 
+/** AWS connector plane settings shared by every AWS SDK client the extension builds. */
+export interface AwsConfig {
+  readonly region: string;
+  readonly endpoint: string | null;
+  readonly requestTimeoutMs: number;
+}
+
 /** Entailment regime selectable for the third projection query face. */
 export type OntologyEntailment = 'none' | 'rdfs' | 'rl';
 
@@ -351,5 +358,6 @@ export interface UserConfig {
   readonly embedding: EmbeddingConfig;
   readonly ai: AiConfig;
   readonly extensions: ExtensionsConfig;
+  readonly aws: AwsConfig;
   readonly ontology: OntologyConfig;
 }

@@ -16,7 +16,19 @@ import type { AwsCredentialsConfig, AwsHttpContext, AwsGatewayHost, AwsHttpReply
 test('aws extension manifest and credential chain defaults', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as Record<string, unknown>;
   assert.equal(manifest['name'], '@agentix-e/novadb-extension-aws');
-  assert.deepEqual(manifest['dependencies'], {});
+  assert.deepEqual(Object.keys(manifest['dependencies'] as Record<string, string>).sort(), [
+    '@aws-sdk/client-cloudwatch',
+    '@aws-sdk/client-cloudwatch-logs',
+    '@aws-sdk/client-dynamodb',
+    '@aws-sdk/client-kinesis',
+    '@aws-sdk/client-rds-data',
+    '@aws-sdk/client-s3',
+    '@aws-sdk/client-sns',
+    '@aws-sdk/client-sqs',
+    '@aws-sdk/credential-providers',
+    '@opensearch-project/opensearch',
+    '@smithy/node-http-handler',
+  ]);
   assert.equal(manifest['bin'], undefined);
   assert.deepEqual(Object.keys(manifest['exports'] as Record<string, unknown>), ['.']);
   assert.equal(isAWSErrorCode('E_AWS_BAD_CREDENTIALS'), true);
@@ -72,7 +84,7 @@ test('aws connector capabilities follow the official direction matrix', () => {
   assert.deepEqual([...connectorCapabilities('s3')], ['batch-read', 'batch-write']);
 });
 
-test('aws error catalogue and gateway credential endpoints', () => {
+test('aws error catalogue and gateway credential endpoints', async () => {
   const problem = new NovaError('E_AWS_BAD_CREDENTIALS').toProblem();
   assert.equal(problem.status, 422);
   assert.equal(problem.code, 'E_AWS_BAD_CREDENTIALS');
@@ -87,7 +99,7 @@ test('aws error catalogue and gateway credential endpoints', () => {
   const gateway = createAwsGateway();
   assert.equal(gateway.capability, 'aws');
   assert.equal(gateway.connectors.length, 9);
-  const routes = new Map<string, (ctx: AwsHttpContext) => AwsHttpReply>();
+  const routes = new Map<string, (ctx: AwsHttpContext) => AwsHttpReply | Promise<AwsHttpReply>>();
   const host: AwsGatewayHost = {
     lsn: () => 9,
     add(method, pattern, handler) {
@@ -95,15 +107,25 @@ test('aws error catalogue and gateway credential endpoints', () => {
     },
   };
   gateway.register(host);
-  assert.deepEqual([...routes.keys()], ['GET /admin/aws/credentials', 'POST /admin/aws/credentials']);
-  const ctx = (body: unknown): AwsHttpContext => ({ tenant: 'acme', body });
-  const initial = routes.get('GET /admin/aws/credentials')!(ctx(undefined));
-  assert.equal(initial.applied, 9);
-  assert.deepEqual(initial.results, awsCredentialDescriptor(DEFAULT_AWS_CREDENTIALS));
-  const updated = routes.get('POST /admin/aws/credentials')!(ctx({ provider: 'env', expireAfterMs: 30000 }));
-  const updatedDescriptor = updated.results as Record<string, unknown>;
-  assert.equal(updatedDescriptor['provider'], 'env');
-  assert.equal(updatedDescriptor['expireAfterMs'], 30000);
-  const after = routes.get('GET /admin/aws/credentials')!(ctx(undefined));
-  assert.equal((after.results as Record<string, unknown>)['source'], 'configured');
+  assert.deepEqual([...routes.keys()], [
+    'GET /admin/aws/credentials',
+    'POST /admin/aws/credentials',
+    'GET /admin/connectors',
+    'POST /admin/connectors',
+    'POST /connectors/:id/pull',
+    'POST /connectors/:id/push',
+    'GET /connectors/:id/health',
+  ]);
+  await (async () => {
+    const ctx = (body: unknown): AwsHttpContext => ({ tenant: 'acme', body, params: {} });
+    const initial = await routes.get('GET /admin/aws/credentials')!(ctx(undefined));
+    assert.equal(initial.applied, 9);
+    assert.deepEqual(initial.results, awsCredentialDescriptor(DEFAULT_AWS_CREDENTIALS));
+    const updated = await routes.get('POST /admin/aws/credentials')!(ctx({ provider: 'env', expireAfterMs: 30000 }));
+    const updatedDescriptor = updated.results as Record<string, unknown>;
+    assert.equal(updatedDescriptor['provider'], 'env');
+    assert.equal(updatedDescriptor['expireAfterMs'], 30000);
+    const after = await routes.get('GET /admin/aws/credentials')!(ctx(undefined));
+    assert.equal((after.results as Record<string, unknown>)['source'], 'configured');
+  })();
 });

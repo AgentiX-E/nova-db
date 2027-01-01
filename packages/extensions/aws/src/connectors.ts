@@ -1,0 +1,244 @@
+import { AWS_CONNECTOR_KINDS, connectorCapabilities, type AwsConnectorKind } from './credentials.ts';
+import { NovaError } from './errors.ts';
+
+export const MAX_AWS_CONNECTORS = 64;
+export const MAX_AWS_CONNECTOR_PRIORITY = 1000;
+export const MIN_AWS_CONNECTOR_PRIORITY = 0;
+export const DEFAULT_AWS_CONNECTOR_PRIORITY = 100;
+export const DEFAULT_AWS_CREDENTIALS_REF = 'aws://default';
+export const AWS_CONNECTOR_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
+export const AWS_CREDENTIALS_REF_PATTERN = /^aws:\/\/[a-z][a-z0-9-]{0,31}$/;
+
+const CONNECTOR_FIELDS: readonly string[] = ['id', 'kind', 'location', 'credentialsRef', 'priority'];
+
+const S3_LOCATION = /^s3:\/\/[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+const SNS_LOCATION = /^arn:aws[a-z-]*:sns:[a-z0-9-]+:\d{12}:[A-Za-z0-9_-]{1,256}(?:\.fifo)?$/;
+const DYNAMODB_LOCATION = /^dynamodb:\/\/[A-Za-z0-9_.-]{3,255}$/;
+const KINESIS_LOCATION = /^kinesis:\/\/[A-Za-z0-9_.-]{1,128}$/;
+const CLOUDWATCH_METRICS_LOCATION = /^cloudwatch:\/\/[A-Za-z0-9_.-]{1,255}$/;
+const CLOUDWATCH_LOGS_LOCATION = /^cloudwatch-logs:\/\/([./#A-Za-z0-9_-]{1,512})(?::([./#A-Za-z0-9_-]{1,512}))?$/;
+const AURORA_LOCATION = /^aurora:\/\/([A-Za-z_][A-Za-z0-9_]{0,63})\/(arn:aws[a-z-]*:rds:[a-z0-9-]+:\d{12}:cluster:[A-Za-z0-9-]+)\/(arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:[A-Za-z0-9/_+=.@-]+)$/;
+const OPENSEARCH_PATH = /^\/([a-z0-9][a-z0-9._-]{0,254})$/;
+
+export interface AwsConnectorRegistration {
+  readonly id: string;
+  readonly kind: AwsConnectorKind;
+  readonly location: string;
+  readonly credentialsRef: string;
+  readonly priority: number;
+}
+
+export interface AwsConnectorListEntry extends AwsConnectorRegistration {
+  readonly capabilities: readonly string[];
+}
+
+export type AwsConnectorTarget =
+  | { readonly kind: 's3'; readonly bucket: string }
+  | { readonly kind: 'sqs'; readonly queueUrl: string }
+  | { readonly kind: 'sns'; readonly topicArn: string }
+  | { readonly kind: 'dynamodb'; readonly tableName: string }
+  | { readonly kind: 'kinesis'; readonly streamName: string }
+  | { readonly kind: 'cloudwatch-metrics'; readonly namespace: string }
+  | { readonly kind: 'cloudwatch-logs'; readonly logGroupName: string; readonly logStreamName: string | null }
+  | { readonly kind: 'aurora'; readonly database: string; readonly resourceArn: string; readonly secretArn: string }
+  | { readonly kind: 'opensearch'; readonly endpoint: string; readonly index: string };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function badLocation(kind: string, expected: string): NovaError {
+  return new NovaError('E_AWS_BAD_CONNECTORS', `${kind} connector location must match ${expected}`, {
+    field: 'location',
+    kind,
+  });
+}
+
+function parseHttpLocation(kind: AwsConnectorKind, location: string, expected: string): URL {
+  let url: URL;
+  try {
+    url = new URL(location);
+  } catch {
+    throw badLocation(kind, expected);
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw badLocation(kind, expected);
+  }
+  if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') {
+    throw badLocation(kind, expected);
+  }
+  return url;
+}
+
+/**
+ * Validate a connector location and decode it into the resource identifiers the
+ * connector driver needs. Each connector kind owns one closed location grammar.
+ */
+export function parseAwsConnectorLocation(kind: AwsConnectorKind, location: string): AwsConnectorTarget {
+  if (typeof location !== 'string' || location.length === 0) {
+    throw badLocation(kind, 'a non-empty location string');
+  }
+  switch (kind) {
+    case 's3': {
+      if (!S3_LOCATION.test(location)) throw badLocation(kind, 's3://<bucket>');
+      return Object.freeze({ kind, bucket: location.slice('s3://'.length) });
+    }
+    case 'sqs': {
+      const url = parseHttpLocation(kind, location, 'an absolute http(s) queue URL');
+      if (url.pathname.length < 2) throw badLocation(kind, 'an absolute http(s) queue URL with a path');
+      return Object.freeze({ kind, queueUrl: location });
+    }
+    case 'sns': {
+      if (!SNS_LOCATION.test(location)) throw badLocation(kind, 'arn:aws:sns:<region>:<account>:<topic>');
+      return Object.freeze({ kind, topicArn: location });
+    }
+    case 'dynamodb': {
+      if (!DYNAMODB_LOCATION.test(location)) throw badLocation(kind, 'dynamodb://<table>');
+      return Object.freeze({ kind, tableName: location.slice('dynamodb://'.length) });
+    }
+    case 'kinesis': {
+      if (!KINESIS_LOCATION.test(location)) throw badLocation(kind, 'kinesis://<stream>');
+      return Object.freeze({ kind, streamName: location.slice('kinesis://'.length) });
+    }
+    case 'cloudwatch-metrics': {
+      if (!CLOUDWATCH_METRICS_LOCATION.test(location)) throw badLocation(kind, 'cloudwatch://<namespace>');
+      return Object.freeze({ kind, namespace: location.slice('cloudwatch://'.length) });
+    }
+    case 'cloudwatch-logs': {
+      const match = CLOUDWATCH_LOGS_LOCATION.exec(location);
+      if (match === null) throw badLocation(kind, 'cloudwatch-logs://<log-group>[:<log-stream>]');
+      return Object.freeze({
+        kind,
+        logGroupName: match[1] as string,
+        logStreamName: match[2] === undefined ? null : (match[2] as string),
+      });
+    }
+    case 'aurora': {
+      const match = AURORA_LOCATION.exec(location);
+      if (match === null) throw badLocation(kind, 'aurora://<database>/<cluster-arn>/<secret-arn>');
+      return Object.freeze({
+        kind,
+        database: match[1] as string,
+        resourceArn: match[2] as string,
+        secretArn: match[3] as string,
+      });
+    }
+    case 'opensearch': {
+      const url = parseHttpLocation(kind, location, 'https://<domain>/<index>');
+      const match = OPENSEARCH_PATH.exec(url.pathname);
+      if (match === null) throw badLocation(kind, 'https://<domain>/<index>');
+      return Object.freeze({ kind, endpoint: url.origin, index: match[1] as string });
+    }
+  }
+}
+
+function requireFieldString(body: Record<string, unknown>, field: string): string {
+  const value = body[field];
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new NovaError('E_AWS_BAD_CONNECTORS', `${field} must be a non-empty string`, { field });
+  }
+  return value;
+}
+
+/** Validate a connector registration body against the closed AWS connector schema. */
+export function parseAwsConnectorRegistration(body: unknown): AwsConnectorRegistration {
+  if (!isRecord(body)) {
+    throw new NovaError('E_AWS_BAD_CONNECTORS', 'connector registration must be an object');
+  }
+  for (const field of Object.keys(body)) {
+    if (!CONNECTOR_FIELDS.includes(field)) {
+      throw new NovaError('E_AWS_BAD_CONNECTORS', `connector field ${field} is not declared`, { field });
+    }
+  }
+  const id = requireFieldString(body, 'id');
+  if (!AWS_CONNECTOR_ID_PATTERN.test(id)) {
+    throw new NovaError('E_AWS_BAD_CONNECTORS', 'id must match a lowercase kebab identifier of at most 64 characters', {
+      field: 'id',
+    });
+  }
+  const kind = requireFieldString(body, 'kind');
+  if (!(AWS_CONNECTOR_KINDS as readonly string[]).includes(kind)) {
+    throw new NovaError('E_AWS_BAD_CONNECTORS', `kind must be one of ${AWS_CONNECTOR_KINDS.join(', ')}`, {
+      field: 'kind',
+    });
+  }
+  const location = requireFieldString(body, 'location');
+  parseAwsConnectorLocation(kind as AwsConnectorKind, location);
+  const credentialsRefRaw = body['credentialsRef'];
+  let credentialsRef = DEFAULT_AWS_CREDENTIALS_REF;
+  if (credentialsRefRaw !== undefined) {
+    if (typeof credentialsRefRaw !== 'string' || !AWS_CREDENTIALS_REF_PATTERN.test(credentialsRefRaw)) {
+      throw new NovaError('E_AWS_BAD_CONNECTORS', 'credentialsRef must match aws://<name>', {
+        field: 'credentialsRef',
+      });
+    }
+    credentialsRef = credentialsRefRaw;
+  }
+  const priorityRaw = body['priority'] === undefined ? DEFAULT_AWS_CONNECTOR_PRIORITY : body['priority'];
+  if (
+    typeof priorityRaw !== 'number' ||
+    !Number.isInteger(priorityRaw) ||
+    priorityRaw < MIN_AWS_CONNECTOR_PRIORITY ||
+    priorityRaw > MAX_AWS_CONNECTOR_PRIORITY
+  ) {
+    throw new NovaError('E_AWS_BAD_CONNECTORS', 'priority must be an integer between 0 and 1000', {
+      field: 'priority',
+    });
+  }
+  return Object.freeze({ id, kind: kind as AwsConnectorKind, location, credentialsRef, priority: priorityRaw });
+}
+
+export interface AwsConnectorRegistry {
+  register(body: unknown): AwsConnectorRegistration;
+  list(): readonly AwsConnectorListEntry[];
+  get(id: string): AwsConnectorListEntry;
+  size(): number;
+}
+
+export function createAwsConnectorRegistry(): AwsConnectorRegistry {
+  const entries = new Map<string, AwsConnectorRegistration>();
+
+  const sorted = (): AwsConnectorRegistration[] => {
+    return [...entries.values()].sort((left, right) => {
+      if (left.kind !== right.kind) return left.kind < right.kind ? -1 : 1;
+      if (left.priority !== right.priority) return right.priority - left.priority;
+      return left.id < right.id ? -1 : 1;
+    });
+  };
+
+  const withCapabilities = (entry: AwsConnectorRegistration): AwsConnectorListEntry => {
+    return Object.freeze({ ...entry, capabilities: connectorCapabilities(entry.kind) });
+  };
+
+  return {
+    register(body) {
+      const registration = parseAwsConnectorRegistration(body);
+      if (entries.has(registration.id)) {
+        throw new NovaError('E_AWS_CONNECTOR_CONFLICT', `AWS connector ${registration.id} is already registered`, {
+          id: registration.id,
+        });
+      }
+      if (entries.size >= MAX_AWS_CONNECTORS) {
+        throw new NovaError(
+          'E_AWS_CONNECTORS_LIMIT',
+          `AWS connector registry holds at most ${MAX_AWS_CONNECTORS} connectors`,
+        );
+      }
+      entries.set(registration.id, registration);
+      return registration;
+    },
+    list() {
+      return Object.freeze(sorted().map(withCapabilities));
+    },
+    get(id) {
+      const entry = entries.get(id);
+      if (entry === undefined) {
+        throw new NovaError('E_AWS_CONNECTOR_NOT_FOUND', `AWS connector ${id} is not registered`, { id });
+      }
+      return withCapabilities(entry);
+    },
+    size() {
+      return entries.size;
+    },
+  };
+}

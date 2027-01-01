@@ -1,0 +1,1095 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import {
+  AWS_CONNECTOR_ID_PATTERN,
+  AWS_CREDENTIALS_REF_PATTERN,
+  DEFAULT_AWS_CONNECTOR_PRIORITY,
+  DEFAULT_AWS_CREDENTIALS_REF,
+  DEFAULT_AWS_REGION,
+  MAX_AWS_CONNECTORS,
+  MAX_AWS_CONNECTOR_ITEMS,
+  NovaError,
+  createAwsConnectorRegistry,
+  createAwsCredentialSource,
+  createAwsDrivers,
+  createAwsGateway,
+  defineAwsExtension,
+  parseAwsConnectorLocation,
+  parseAwsConnectorRegistration,
+} from '../src/index.ts';
+import type {
+  AwsConnectorDriver,
+  AwsConnectorKind,
+  AwsGateway,
+  AwsGatewayHost,
+  AwsHttpContext,
+  AwsHttpReply,
+} from '../src/index.ts';
+
+interface RecordedRequest {
+  readonly method: string;
+  readonly url: string;
+  readonly target: string | null;
+  readonly authorization: string | null;
+  readonly body: string;
+}
+
+interface ProtocolServer {
+  readonly base: string;
+  readonly requests: RecordedRequest[];
+  close(): Promise<void>;
+}
+
+function xmlish(res: ServerResponse, body: string): void {
+  res.writeHead(200, { 'content-type': 'text/xml' });
+  res.end(body);
+}
+
+async function startProtocolServer(): Promise<ProtocolServer> {
+  const requests: RecordedRequest[] = [];
+  const md5 = (value: string): string => createHash('md5').update(value).digest('hex');
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      const target = (req.headers['x-amz-target'] as string | undefined) ?? null;
+      const contentType = String(req.headers['content-type'] ?? '');
+      requests.push({
+        method: req.method ?? '',
+        url: req.url ?? '',
+        target,
+        authorization: (req.headers['authorization'] as string | undefined) ?? null,
+        body,
+      });
+      respond(req, res, body, target, contentType, md5);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as AddressInfo;
+  return {
+    base: `http://127.0.0.1:${address.port}`,
+    requests,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      }),
+  };
+}
+
+function respond(
+  req: IncomingMessage,
+  res: ServerResponse,
+  body: string,
+  target: string | null,
+  contentType: string,
+  md5: (value: string) => string,
+): void {
+  const url = (req.url ?? '/').split('?')[0] ?? '/';
+  if (url === '/Execute') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (body.includes('INSERT')) {
+      res.end(JSON.stringify({ numberOfRecordsUpdated: 1 }));
+      return;
+    }
+    res.end(
+      JSON.stringify({
+        columnMetadata: [
+          { name: 's', typeName: 'VARCHAR' },
+          { name: 'l', typeName: 'BIGINT' },
+          { name: 'd', typeName: 'DOUBLE' },
+          { name: 'b', typeName: 'BOOLEAN' },
+          { name: 'n', typeName: 'VARCHAR' },
+          { name: 'blob', typeName: 'BLOB' },
+          { name: 'empty', typeName: 'VARCHAR' },
+        ],
+        records: [
+          [
+            { stringValue: 'x' },
+            { longValue: 5 },
+            { doubleValue: 1.5 },
+            { booleanValue: true },
+            { isNull: true },
+            { blobValue: Buffer.from('bin').toString('base64') },
+            {},
+          ],
+        ],
+        numberOfRecordsUpdated: 0,
+      }),
+    );
+    return;
+  }
+  if (target !== null) {
+    const jsonType = target.startsWith('Kinesis_') ? 'application/x-amz-json-1.1' : 'application/x-amz-json-1.0';
+    res.writeHead(200, { 'content-type': jsonType, 'x-amzn-requestid': 'probe' });
+    if (target.startsWith('AmazonSQS.')) {
+      if (target.endsWith('SendMessage')) {
+        const parsed = JSON.parse(body) as { MessageBody?: string };
+        res.end(JSON.stringify({ MD5OfMessageBody: md5(parsed.MessageBody ?? ''), MessageId: 'msg-1' }));
+        return;
+      }
+      if (target.endsWith('ReceiveMessage')) {
+        res.end(
+          JSON.stringify({
+            Messages: [
+              { MessageId: 'msg-1', Body: 'hello', MD5OfBody: md5('hello'), ReceiptHandle: 'rh-1' },
+            ],
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ Attributes: { QueueArn: 'arn:aws:sqs:us-east-1:123456789012:orders' } }));
+      return;
+    }
+    if (target.startsWith('DynamoDB_')) {
+      if (target.endsWith('GetItem')) {
+        const missing = body.includes('missing');
+        res.end(JSON.stringify(missing ? {} : { Item: { id: { S: 'o1' } } }));
+        return;
+      }
+      if (target.endsWith('PutItem')) {
+        res.end('{}');
+        return;
+      }
+      res.end(JSON.stringify({ Table: { TableName: 'orders', TableStatus: 'ACTIVE' } }));
+      return;
+    }
+    if (target.startsWith('Kinesis_')) {
+      if (target.endsWith('GetShardIterator')) {
+        res.end(JSON.stringify({ ShardIterator: 'iter-1' }));
+        return;
+      }
+      if (target.endsWith('GetRecords')) {
+        if (body.includes('iter-final')) {
+          res.end(JSON.stringify({ Records: [], MillisBehindLatest: 0 }));
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            Records: [
+              {
+                SequenceNumber: '1',
+                PartitionKey: 'p1',
+                Data: Buffer.from('x').toString('base64'),
+                ApproximateArrivalTimestamp: 1700000000,
+              },
+            ],
+            NextShardIterator: 'iter-2',
+            MillisBehindLatest: 0,
+          }),
+        );
+        return;
+      }
+      if (target.endsWith('PutRecord')) {
+        res.end(JSON.stringify({ ShardId: 'shardId-000000000000', SequenceNumber: '1' }));
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          StreamDescription: { StreamName: 'nova-stream', StreamStatus: 'ACTIVE', Shards: [], HasMoreShards: false },
+        }),
+      );
+      return;
+    }
+    if (target.startsWith('Logs_')) {
+      if (target.endsWith('FilterLogEvents')) {
+        const paged = body.includes('page');
+        res.end(
+          JSON.stringify({
+            events: [
+              { timestamp: 1700000000000, message: 'm', logStreamName: 's1', ingestionTime: 1700000000000 },
+            ],
+            ...(paged ? { nextToken: 'log-next' } : {}),
+          }),
+        );
+        return;
+      }
+      if (target.endsWith('PutLogEvents')) {
+        res.end(JSON.stringify({ nextSequenceToken: '1' }));
+        return;
+      }
+      res.end(JSON.stringify({ logGroups: [{ logGroupName: 'nova' }] }));
+      return;
+    }
+    if (target.startsWith('GraniteServiceVersion') || target.startsWith('Monitor_')) {
+      if (target.endsWith('GetMetricData')) {
+        const paged = body.includes('NextToken');
+        res.end(
+          JSON.stringify({
+            MetricDataResults: [
+              { Id: 'q1', Values: [1, 2], Timestamps: [1700000000, 1700000060], StatusCode: 'Complete' },
+            ],
+            ...(paged ? { NextToken: 'metric-next' } : {}),
+          }),
+        );
+        return;
+      }
+      if (target.endsWith('ListMetrics')) {
+        res.end(JSON.stringify({ Metrics: [] }));
+        return;
+      }
+      res.end('{}');
+      return;
+    }
+    res.end('{}');
+    return;
+  }
+  if (contentType.includes('x-www-form-urlencoded')) {
+    if (body.includes('Action=Publish')) {
+      xmlish(
+        res,
+        '<PublishResponse xmlns="http://sns.amazonaws.com/doc/2010-03-31/"><PublishResult><MessageId>msg-1</MessageId></PublishResult><ResponseMetadata><RequestId>req-1</RequestId></ResponseMetadata></PublishResponse>',
+      );
+      return;
+    }
+    xmlish(
+      res,
+      '<GetTopicAttributesResponse xmlns="http://sns.amazonaws.com/doc/2010-03-31/"><GetTopicAttributesResult><Attributes><entry><key>TopicArn</key><value>arn:aws:sns:us-east-1:123456789012:orders</value></entry></Attributes></GetTopicAttributesResult><ResponseMetadata><RequestId>req-1</RequestId></ResponseMetadata></GetTopicAttributesResponse>',
+    );
+    return;
+  }
+  if (url === '/' || url.includes('/_search') || url.includes('/_doc')) {
+    if (url === '/') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ name: 'probe', cluster_name: 'probe', version: { number: '2.11.0' } }));
+      return;
+    }
+    if (url.includes('/_doc')) {
+      res.writeHead(201, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ _index: 'logs', _id: '1', _version: 1, result: 'created' }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        hits: { total: { value: 1 }, hits: [{ _index: 'logs', _id: '1', _score: 1.0, _source: { a: 1 } }] },
+      }),
+    );
+    return;
+  }
+  if (req.method === 'HEAD') {
+    res.writeHead(200);
+    res.end();
+    return;
+  }
+  if (req.method === 'PUT') {
+    res.writeHead(200, { etag: '"etag-put"' });
+    res.end();
+    return;
+  }
+  if (url.endsWith('/boom')) {
+    res.writeHead(500, { 'content-type': 'application/xml' });
+    res.end('<Error><Code>InternalError</Code><Message>boom</Message></Error>');
+    return;
+  }
+  if (url.endsWith('/nometa')) {
+    res.writeHead(200, { etag: '"etag-bare"' });
+    res.end('bare-body');
+    return;
+  }
+  if (url.endsWith('/noetag')) {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('no-etag');
+    return;
+  }
+  if (url.endsWith('/emptybody')) {
+    res.writeHead(204, { etag: '"etag-empty"' });
+    res.end();
+    return;
+  }
+  res.writeHead(200, { 'content-type': 'text/plain', etag: '"etag-1"' });
+  res.end('s3-body');
+}
+
+interface Harness {
+  readonly gateway: AwsGateway;
+  call(method: string, pattern: string, body?: unknown, params?: Record<string, string>): Promise<AwsHttpReply>;
+}
+
+function harness(options: Parameters<typeof createAwsGateway>[0] = {}): Harness {
+  const gateway = createAwsGateway(options);
+  const routes = new Map<string, (ctx: AwsHttpContext) => AwsHttpReply | Promise<AwsHttpReply>>();
+  const host: AwsGatewayHost = {
+    lsn: () => 42,
+    add(method, pattern, handler) {
+      routes.set(`${method} ${pattern}`, handler);
+    },
+  };
+  gateway.register(host);
+  return {
+    gateway,
+    async call(method, pattern, body, params = {}) {
+      const connectorRoute = /^\/connectors\/([^/]+)\/(pull|push|health)$/.exec(pattern);
+      const routeKey = connectorRoute === null ? pattern : `/connectors/:id/${connectorRoute[2]}`;
+      const handler = routes.get(`${method} ${routeKey}`);
+      assert.ok(handler, `route ${method} ${routeKey} must be registered`);
+      const finalParams =
+        connectorRoute === null ? params : { ...params, id: connectorRoute[1] as string };
+      return await handler({ tenant: 'acme', body, params: finalParams });
+    },
+  };
+}
+
+test('connector locations decode every AWS connector kind into typed targets', () => {
+  assert.deepEqual(parseAwsConnectorLocation('s3', 's3://connector-bucket'), {
+    kind: 's3',
+    bucket: 'connector-bucket',
+  });
+  assert.deepEqual(parseAwsConnectorLocation('sqs', 'https://sqs.us-east-1.amazonaws.com/123456789012/orders'), {
+    kind: 'sqs',
+    queueUrl: 'https://sqs.us-east-1.amazonaws.com/123456789012/orders',
+  });
+  assert.deepEqual(parseAwsConnectorLocation('sns', 'arn:aws:sns:us-east-1:123456789012:orders.fifo'), {
+    kind: 'sns',
+    topicArn: 'arn:aws:sns:us-east-1:123456789012:orders.fifo',
+  });
+  assert.deepEqual(parseAwsConnectorLocation('dynamodb', 'dynamodb://orders'), {
+    kind: 'dynamodb',
+    tableName: 'orders',
+  });
+  assert.deepEqual(parseAwsConnectorLocation('kinesis', 'kinesis://nova-stream'), {
+    kind: 'kinesis',
+    streamName: 'nova-stream',
+  });
+  assert.deepEqual(parseAwsConnectorLocation('cloudwatch-metrics', 'cloudwatch://NovaDB'), {
+    kind: 'cloudwatch-metrics',
+    namespace: 'NovaDB',
+  });
+  assert.deepEqual(parseAwsConnectorLocation('cloudwatch-logs', 'cloudwatch-logs://nova:s1'), {
+    kind: 'cloudwatch-logs',
+    logGroupName: 'nova',
+    logStreamName: 's1',
+  });
+  assert.deepEqual(parseAwsConnectorLocation('cloudwatch-logs', 'cloudwatch-logs://nova'), {
+    kind: 'cloudwatch-logs',
+    logGroupName: 'nova',
+    logStreamName: null,
+  });
+  assert.deepEqual(
+    parseAwsConnectorLocation(
+      'aurora',
+      'aurora://appdb/arn:aws:rds:us-east-1:123456789012:cluster:demo/arn:aws:secretsmanager:us-east-1:123456789012:secret:demo/abc',
+    ),
+    {
+      kind: 'aurora',
+      database: 'appdb',
+      resourceArn: 'arn:aws:rds:us-east-1:123456789012:cluster:demo',
+      secretArn: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:demo/abc',
+    },
+  );
+  assert.deepEqual(parseAwsConnectorLocation('opensearch', 'https://search.example.com/logs'), {
+    kind: 'opensearch',
+    endpoint: 'https://search.example.com',
+    index: 'logs',
+  });
+});
+
+test('connector locations reject every malformed grammar', () => {
+  const cases: Array<[AwsConnectorKind, unknown]> = [
+    ['s3', 'http://bucket'],
+    ['s3', 's3://AB'],
+    ['s3', 's3://bucket/path'],
+    ['s3', ''],
+    ['s3', 7],
+    ['sqs', 'not-a-url'],
+    ['sqs', 'ftp://host/queue'],
+    ['sqs', 'https://user:pass@host/queue'],
+    ['sqs', 'https://host/queue?x=1'],
+    ['sqs', 'https://host/queue#fragment'],
+    ['sqs', 'https://host/'],
+    ['sqs', 'https://host'],
+    ['sns', 'sns://orders'],
+    ['sns', 'arn:aws:sns:us-east-1:12345678901:orders'],
+    ['dynamodb', 'dynamodb://ab'],
+    ['kinesis', 'stream://nova'],
+    ['cloudwatch-metrics', 'metrics://NovaDB'],
+    ['cloudwatch-logs', 'cloudwatch-logs://'],
+    ['aurora', 'aurora://appdb/not-an-arn/not-an-arn'],
+    ['opensearch', 'https://search.example.com/'],
+    ['opensearch', 'https://search.example.com/a/b'],
+    ['opensearch', 'https://search.example.com/logs?x=1'],
+  ];
+  for (const [kind, location] of cases) {
+    assert.throws(
+      () => parseAwsConnectorLocation(kind, location as string),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_CONNECTORS' && error.status === 422,
+      `${kind} must reject ${String(location)}`,
+    );
+  }
+});
+
+test('connector registration validates the closed schema and applies defaults', () => {
+  assert.equal(AWS_CONNECTOR_ID_PATTERN.test('orders-main'), true);
+  assert.equal(AWS_CREDENTIALS_REF_PATTERN.test('aws://default'), true);
+  assert.equal(DEFAULT_AWS_CREDENTIALS_REF, 'aws://default');
+  assert.equal(DEFAULT_AWS_CONNECTOR_PRIORITY, 100);
+  assert.deepEqual(parseAwsConnectorRegistration({ id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders' }), {
+    id: 'orders',
+    kind: 'dynamodb',
+    location: 'dynamodb://orders',
+    credentialsRef: 'aws://default',
+    priority: 100,
+  });
+  assert.deepEqual(
+    parseAwsConnectorRegistration({
+      id: 'orders-2',
+      kind: 'dynamodb',
+      location: 'dynamodb://orders',
+      credentialsRef: 'aws://prod',
+      priority: 1000,
+    }),
+    {
+      id: 'orders-2',
+      kind: 'dynamodb',
+      location: 'dynamodb://orders',
+      credentialsRef: 'aws://prod',
+      priority: 1000,
+    },
+  );
+
+  const invalid: unknown[] = [
+    null,
+    [],
+    'orders',
+    { id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders', extra: true },
+    { kind: 'dynamodb', location: 'dynamodb://orders' },
+    { id: 'Orders', kind: 'dynamodb', location: 'dynamodb://orders' },
+    { id: ' ', kind: 'dynamodb', location: 'dynamodb://orders' },
+    { id: 'a'.repeat(65), kind: 'dynamodb', location: 'dynamodb://orders' },
+    { id: 'orders', kind: 'oracle', location: 'dynamodb://orders' },
+    { id: 'orders', kind: 'dynamodb' },
+    { id: 'orders', kind: 'dynamodb', location: 'dynamodb://x' },
+    { id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders', credentialsRef: 'gcp://default' },
+    { id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders', credentialsRef: 7 },
+    { id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders', priority: '100' },
+    { id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders', priority: 1.5 },
+    { id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders', priority: -1 },
+    { id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders', priority: 1001 },
+  ];
+  for (const body of invalid) {
+    assert.throws(
+      () => parseAwsConnectorRegistration(body),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_CONNECTORS' && error.status === 422,
+      `must reject ${JSON.stringify(body)}`,
+    );
+  }
+});
+
+test('connector registry orders by kind, priority and id within its capacity', () => {
+  const registry = createAwsConnectorRegistry();
+  assert.equal(registry.size(), 0);
+  assert.deepEqual([...registry.list()], []);
+  registry.register({
+    id: 'aurora-z',
+    kind: 'aurora',
+    location:
+      'aurora://appdb/arn:aws:rds:us-east-1:123456789012:cluster:demo/arn:aws:secretsmanager:us-east-1:123456789012:secret:demo/abc',
+  });
+  const low = registry.register({ id: 'b-low', kind: 's3', location: 's3://bucket-low', priority: 10 });
+  assert.equal(low.id, 'b-low');
+  registry.register({ id: 'a-high', kind: 's3', location: 's3://bucket-high', priority: 200 });
+  registry.register({ id: 'z-high', kind: 's3', location: 's3://bucket-high', priority: 200 });
+  registry.register({ id: 'dyn', kind: 'dynamodb', location: 'dynamodb://orders' });
+  registry.register({ id: 'z-low', kind: 's3', location: 's3://bucket-low', priority: 10 });
+  registry.register({ id: 'a-low', kind: 's3', location: 's3://bucket-low', priority: 10 });
+  assert.equal(registry.size(), 7);
+  const list = registry.list();
+  assert.deepEqual(
+    list.map((entry) => entry.id),
+    ['aurora-z', 'dyn', 'a-high', 'z-high', 'a-low', 'b-low', 'z-low'],
+  );
+  assert.deepEqual([...list[1]!.capabilities], ['batch-read', 'batch-write', 'cdc']);
+  const entry = registry.get('b-low');
+  assert.equal(entry.priority, 10);
+  assert.deepEqual([...entry.capabilities], ['batch-read', 'batch-write']);
+  assert.throws(
+    () => registry.get('missing'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_CONNECTOR_NOT_FOUND' && error.status === 404,
+  );
+  assert.throws(
+    () => registry.register({ id: 'b-low', kind: 's3', location: 's3://bucket-other' }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_CONNECTOR_CONFLICT' && error.status === 409,
+  );
+  const full = createAwsConnectorRegistry();
+  for (let index = 0; index < MAX_AWS_CONNECTORS; index += 1) {
+    full.register({ id: `conn-${index}`, kind: 's3', location: `s3://bucket-${index}` });
+  }
+  assert.equal(full.size(), MAX_AWS_CONNECTORS);
+  assert.throws(
+    () => full.register({ id: 'conn-overflow', kind: 's3', location: 's3://bucket-overflow' }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_CONNECTORS_LIMIT' && error.status === 409,
+  );
+});
+
+test('credential sources follow the provider selection and honour second-party hooks', async () => {
+  const saved = {
+    id: process.env['AWS_ACCESS_KEY_ID'],
+    secret: process.env['AWS_SECRET_ACCESS_KEY'],
+  };
+  process.env['AWS_ACCESS_KEY_ID'] = 'AKIAENVPROBE';
+  process.env['AWS_SECRET_ACCESS_KEY'] = 'env-probe-secret';
+  try {
+    for (const provider of ['default', 'env', 'ini', 'instance-metadata', 'token-file'] as const) {
+      const source = createAwsCredentialSource({ provider, expireAfterMs: 60000 });
+      assert.equal(typeof source, 'function');
+    }
+    const envSource = createAwsCredentialSource({ provider: 'env', expireAfterMs: 60000 });
+    const identity = await envSource();
+    assert.equal(identity.accessKeyId, 'AKIAENVPROBE');
+    assert.equal(identity.secretAccessKey, 'env-probe-secret');
+    const defaultSource = createAwsCredentialSource({ provider: 'default', expireAfterMs: 60000 });
+    assert.equal((await defaultSource()).accessKeyId, 'AKIAENVPROBE');
+
+    const hooked = createAwsCredentialSource({ provider: 'env', expireAfterMs: 60000 }, (base) => {
+      return async () => {
+        const inner = await base();
+        return { accessKeyId: 'AKIAWRAPPED', secretAccessKey: inner.secretAccessKey };
+      };
+    });
+    assert.equal((await hooked()).accessKeyId, 'AKIAWRAPPED');
+
+    const extension = defineAwsExtension({ overrides: {} });
+    assert.equal(Object.isFrozen(extension), true);
+    assert.deepEqual(extension.overrides, {});
+  } finally {
+    if (saved.id === undefined) delete process.env['AWS_ACCESS_KEY_ID'];
+    else process.env['AWS_ACCESS_KEY_ID'] = saved.id;
+    if (saved.secret === undefined) delete process.env['AWS_SECRET_ACCESS_KEY'];
+    else process.env['AWS_SECRET_ACCESS_KEY'] = saved.secret;
+  }
+});
+
+test('aws gateway rejects malformed connector plane requests before any network call', async () => {
+  const gateway = harness({ endpoint: 'http://127.0.0.1:1' });
+  const { call } = gateway;
+  assert.equal(DEFAULT_AWS_REGION, 'us-east-1');
+  const registered = await call('POST', '/admin/connectors', { id: 's3-main', kind: 's3', location: 's3://connector-bucket' });
+  assert.equal(registered.status, 200);
+  const listed = await call('GET', '/admin/connectors');
+  assert.deepEqual((listed.results as { connectors: unknown[] }).connectors.length, 1);
+  await assert.rejects(
+    () => call('POST', '/admin/connectors', { id: 'bad', kind: 's3', location: 'nope' }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_CONNECTORS',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/missing/pull', {}),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_CONNECTOR_NOT_FOUND',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/missing/push', { items: [] }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_CONNECTOR_NOT_FOUND',
+  );
+  await assert.rejects(
+    () => call('GET', '/connectors/missing/health'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_CONNECTOR_NOT_FOUND',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/s3-main/pull', null),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/s3-main/pull', { query: { key: 'k' }, cursor: 5 }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/s3-main/pull', { query: { key: 'k' }, cursor: '' }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/s3-main/push', []),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/s3-main/push', { items: [] }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/s3-main/push', { items: ['x'] }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/s3-main/push', { items: new Array(MAX_AWS_CONNECTOR_ITEMS + 1).fill({ key: 'k', body: 'b' }) }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+});
+
+test('aws gateway maps SDK failures to a retryable 502 and health to a soft failure', async () => {
+  const server = await startProtocolServer();
+  try {
+    const gateway = harness({ endpoint: server.base, requestTimeoutMs: 2000 });
+    await gateway.call('POST', '/admin/connectors', { id: 's3-main', kind: 's3', location: 's3://connector-bucket' });
+    await assert.rejects(
+      () => gateway.call('POST', '/connectors/s3-main/pull', { query: { key: 'boom' } }),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_AWS_CONNECTOR_FAILED' && error.status === 502 && error.retryable,
+    );
+    await gateway.call('POST', '/admin/connectors', {
+      id: 'sqs-dead',
+      kind: 'sqs',
+      location: 'http://127.0.0.1:1/123456789012/dead',
+    });
+    const dead = await gateway.call('GET', '/connectors/sqs-dead/health');
+    const health = dead.results as { ok: boolean; message: string };
+    assert.equal(health.ok, false);
+    assert.equal(typeof health.message, 'string');
+  } finally {
+    await server.close();
+  }
+});
+
+test('aws gateway dispatches every default connector driver over real SigV4 HTTP', async () => {
+  const saved = {
+    id: process.env['AWS_ACCESS_KEY_ID'],
+    secret: process.env['AWS_SECRET_ACCESS_KEY'],
+  };
+  process.env['AWS_ACCESS_KEY_ID'] = 'AKIAPROBE';
+  process.env['AWS_SECRET_ACCESS_KEY'] = 'probe-secret';
+  const server = await startProtocolServer();
+  try {
+    const gateway = harness({ endpoint: server.base, requestTimeoutMs: 3000 });
+    const register = (body: unknown): Promise<void> =>
+      gateway.call('POST', '/admin/connectors', body).then(() => undefined);
+
+    await register({ id: 's3-main', kind: 's3', location: 's3://connector-bucket' });
+    const s3Pull = await gateway.call('POST', '/connectors/s3-main/pull', { query: { key: 'kv/k1' } });
+    assert.deepEqual((s3Pull.results as { rows: unknown[]; nextCursor: null; degraded: boolean }).rows, [
+      { key: 'kv/k1', body: 's3-body', contentType: 'text/plain', etag: '"etag-1"' },
+    ]);
+    assert.equal((s3Pull.results as { nextCursor: null }).nextCursor, null);
+    assert.equal((s3Pull.results as { degraded: boolean }).degraded, false);
+    const s3Bare = await gateway.call('POST', '/connectors/s3-main/pull', { query: { key: 'kv/nometa' } });
+    assert.deepEqual((s3Bare.results as { rows: unknown[] }).rows, [
+      { key: 'kv/nometa', body: 'bare-body', contentType: null, etag: '"etag-bare"' },
+    ]);
+    const s3NoEtag = await gateway.call('POST', '/connectors/s3-main/pull', { query: { key: 'kv/noetag' } });
+    assert.deepEqual((s3NoEtag.results as { rows: unknown[] }).rows, [
+      { key: 'kv/noetag', body: 'no-etag', contentType: 'text/plain', etag: null },
+    ]);
+    const s3Empty = await gateway.call('POST', '/connectors/s3-main/pull', { query: { key: 'kv/emptybody' } });
+    assert.equal((s3Empty.results as { rows: unknown[] }).rows.length, 1);
+    const s3Push = await gateway.call('POST', '/connectors/s3-main/push', {
+      items: [
+        { key: 'kv/k2', body: 'payload' },
+        { key: 'kv/k3', body: 'payload-2', contentType: 'application/json' },
+      ],
+    });
+    assert.deepEqual(s3Push.results, { applied: 2, degraded: false });
+    assert.equal(s3Push.applied, 42);
+    const s3Health = await gateway.call('GET', '/connectors/s3-main/health');
+    assert.deepEqual(s3Health.results, { ok: true, message: null });
+    const s3Write = server.requests.find((request) => request.method === 'PUT' && request.url.startsWith('/connector-bucket/kv/k2'));
+    assert.ok(s3Write);
+    assert.equal(s3Write.authorization?.startsWith('AWS4-HMAC-SHA256'), true);
+    assert.match(s3Write.body, /payload/);
+
+    await register({ id: 'sqs-main', kind: 'sqs', location: `${server.base}/123456789012/orders` });
+    const sqsPull = await gateway.call('POST', '/connectors/sqs-main/pull', {
+      query: { maxMessages: 5, waitTimeSeconds: 0 },
+    });
+    assert.deepEqual((sqsPull.results as { rows: unknown[] }).rows, [
+      { messageId: 'msg-1', body: 'hello', receiptHandle: 'rh-1' },
+    ]);
+    const sqsPullDefault = await gateway.call('POST', '/connectors/sqs-main/pull', {});
+    assert.equal((sqsPullDefault.results as { rows: unknown[] }).rows.length, 1);
+    const sqsPush = await gateway.call('POST', '/connectors/sqs-main/push', {
+      items: [{ body: 'hello', delaySeconds: 0 }, { body: 'world' }],
+    });
+    assert.equal((sqsPush.results as { applied: number }).applied, 2);
+    const sqsHealth = await gateway.call('GET', '/connectors/sqs-main/health');
+    assert.deepEqual(sqsHealth.results, { ok: true, message: null });
+
+    await register({ id: 'sns-main', kind: 'sns', location: 'arn:aws:sns:us-east-1:123456789012:orders' });
+    await assert.rejects(
+      () => gateway.call('POST', '/connectors/sns-main/pull', {}),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_CAPABILITY_UNSUPPORTED' && error.status === 403,
+    );
+    const snsPush = await gateway.call('POST', '/connectors/sns-main/push', {
+      items: [{ message: 'hello' }, { message: 'with-subject', subject: 'subject' }],
+    });
+    assert.equal((snsPush.results as { applied: number }).applied, 2);
+    const snsHealth = await gateway.call('GET', '/connectors/sns-main/health');
+    assert.deepEqual(snsHealth.results, { ok: true, message: null });
+    assert.equal(
+      server.requests.some((request) => request.body.includes('Action=Publish')),
+      true,
+    );
+
+    await register({ id: 'ddb-main', kind: 'dynamodb', location: 'dynamodb://orders' });
+    const ddbPull = await gateway.call('POST', '/connectors/ddb-main/pull', { query: { key: { id: { S: 'o1' } } } });
+    assert.deepEqual((ddbPull.results as { rows: unknown[] }).rows, [{ id: { S: 'o1' } }]);
+    const ddbMiss = await gateway.call('POST', '/connectors/ddb-main/pull', { query: { key: { id: { S: 'missing' } } } });
+    assert.deepEqual((ddbMiss.results as { rows: unknown[] }).rows, []);
+    const ddbPush = await gateway.call('POST', '/connectors/ddb-main/push', {
+      items: [{ item: { id: { S: 'o2' } } }],
+    });
+    assert.equal((ddbPush.results as { applied: number }).applied, 1);
+    const ddbHealth = await gateway.call('GET', '/connectors/ddb-main/health');
+    assert.deepEqual(ddbHealth.results, { ok: true, message: null });
+
+    await register({ id: 'kinesis-main', kind: 'kinesis', location: 'kinesis://nova-stream' });
+    const kinesisPull = await gateway.call('POST', '/connectors/kinesis-main/pull', {
+      query: { shardId: 'shardId-000000000000', iteratorType: 'TRIM_HORIZON', limit: 10 },
+    });
+    assert.deepEqual(kinesisPull.results, {
+      rows: [
+        {
+          sequenceNumber: '1',
+          partitionKey: 'p1',
+          data: 'x',
+          approximateArrivalTimestamp: new Date(1700000000 * 1000).toISOString(),
+        },
+      ],
+      nextCursor: 'iter-2',
+      degraded: false,
+    });
+    const kinesisNext = await gateway.call('POST', '/connectors/kinesis-main/pull', {
+      query: {},
+      cursor: 'iter-2',
+    });
+    assert.equal((kinesisNext.results as { nextCursor: string }).nextCursor, 'iter-2');
+    const kinesisTail = await gateway.call('POST', '/connectors/kinesis-main/pull', {
+      query: {},
+      cursor: 'iter-final',
+    });
+    assert.deepEqual(kinesisTail.results, { rows: [], nextCursor: null, degraded: false });
+    const kinesisDefault = await gateway.call('POST', '/connectors/kinesis-main/pull', {
+      query: { shardId: 'shardId-000000000000' },
+    });
+    assert.equal((kinesisDefault.results as { rows: unknown[] }).rows.length, 1);
+    const kinesisPush = await gateway.call('POST', '/connectors/kinesis-main/push', {
+      items: [{ partitionKey: 'p1', data: 'payload' }],
+    });
+    assert.equal((kinesisPush.results as { applied: number }).applied, 1);
+    const kinesisHealth = await gateway.call('GET', '/connectors/kinesis-main/health');
+    assert.deepEqual(kinesisHealth.results, { ok: true, message: null });
+
+    await register({ id: 'cwm-main', kind: 'cloudwatch-metrics', location: 'cloudwatch://NovaDB' });
+    const cwmPull = await gateway.call('POST', '/connectors/cwm-main/pull', {
+      query: { queries: [{ Id: 'q1', Expression: 'm1' }], startTime: 0, endTime: 60000 },
+    });
+    assert.deepEqual(cwmPull.results, {
+      rows: [
+        { id: 'q1', value: 1, timestamp: new Date(1700000000 * 1000).toISOString() },
+        { id: 'q1', value: 2, timestamp: new Date(1700000060 * 1000).toISOString() },
+      ],
+      nextCursor: null,
+      degraded: false,
+    });
+    const cwmPaged = await gateway.call('POST', '/connectors/cwm-main/pull', {
+      query: { queries: [{ Id: 'q1', Expression: 'm1' }], startTime: 0, endTime: 60000, nextToken: 'tok' },
+    });
+    assert.equal((cwmPaged.results as { nextCursor: string }).nextCursor, 'metric-next');
+    const cwmPush = await gateway.call('POST', '/connectors/cwm-main/push', {
+      items: [
+        { metricName: 'latency', value: 1.5 },
+        { metricName: 'latency', value: 2, unit: 'Count', timestamp: 1700000000000 },
+      ],
+    });
+    assert.equal((cwmPush.results as { applied: number }).applied, 2);
+    const cwmHealth = await gateway.call('GET', '/connectors/cwm-main/health');
+    assert.deepEqual(cwmHealth.results, { ok: true, message: null });
+
+    await register({ id: 'cwl-main', kind: 'cloudwatch-logs', location: 'cloudwatch-logs://nova:s1' });
+    const cwlPull = await gateway.call('POST', '/connectors/cwl-main/pull', { query: { filterPattern: 'm' } });
+    assert.deepEqual(cwlPull.results, {
+      rows: [{ timestamp: 1700000000000, message: 'm', logStreamName: 's1', ingestionTime: 1700000000000 }],
+      nextCursor: null,
+      degraded: false,
+    });
+    const cwlPaged = await gateway.call('POST', '/connectors/cwl-main/pull', { query: { filterPattern: 'page' } });
+    assert.equal((cwlPaged.results as { nextCursor: string }).nextCursor, 'log-next');
+    const cwlBare = await gateway.call('POST', '/connectors/cwl-main/pull', {});
+    assert.equal((cwlBare.results as { rows: unknown[] }).rows.length, 1);
+    const cwlNext = await gateway.call('POST', '/connectors/cwl-main/pull', { query: { nextToken: 'log-next' } });
+    assert.equal((cwlNext.results as { rows: unknown[] }).rows.length, 1);
+    const cwlPush = await gateway.call('POST', '/connectors/cwl-main/push', {
+      items: [{ message: 'm', timestamp: 1700000000000 }, { message: 'n' }],
+    });
+    assert.equal((cwlPush.results as { applied: number }).applied, 2);
+    await register({ id: 'cwl-group', kind: 'cloudwatch-logs', location: 'cloudwatch-logs://nova' });
+    const cwlGroupPull = await gateway.call('POST', '/connectors/cwl-group/pull', {});
+    assert.equal((cwlGroupPull.results as { rows: unknown[] }).rows.length, 1);
+    await assert.rejects(
+      () => gateway.call('POST', '/connectors/cwl-group/push', { items: [{ message: 'm' }] }),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+    );
+    const cwlHealth = await gateway.call('GET', '/connectors/cwl-main/health');
+    assert.deepEqual(cwlHealth.results, { ok: true, message: null });
+
+    const auroraLocation =
+      'aurora://appdb/arn:aws:rds:us-east-1:123456789012:cluster:demo/arn:aws:secretsmanager:us-east-1:123456789012:secret:demo/abc';
+    await register({ id: 'aurora-main', kind: 'aurora', location: auroraLocation });
+    const auroraPull = await gateway.call('POST', '/connectors/aurora-main/pull', {
+      query: { sql: 'SELECT * FROM t' },
+    });
+    assert.deepEqual((auroraPull.results as { rows: unknown[] }).rows, [
+      { s: 'x', l: 5, d: 1.5, b: true, n: null, blob: Buffer.from('bin').toString('base64'), empty: null },
+    ]);
+    const auroraParam = await gateway.call('POST', '/connectors/aurora-main/pull', {
+      query: { sql: 'SELECT * FROM t WHERE id = :id', parameters: [{ name: 'id', value: { longValue: 1 } }] },
+    });
+    assert.equal((auroraParam.results as { rows: unknown[] }).rows.length, 1);
+    const auroraPush = await gateway.call('POST', '/connectors/aurora-main/push', {
+      items: [
+        { sql: 'INSERT INTO t VALUES (1)' },
+        { sql: 'INSERT INTO t VALUES (:v)', parameters: [{ name: 'v', value: { longValue: 2 } }] },
+      ],
+    });
+    assert.equal((auroraPush.results as { applied: number }).applied, 2);
+    const auroraHealth = await gateway.call('GET', '/connectors/aurora-main/health');
+    assert.deepEqual(auroraHealth.results, { ok: true, message: null });
+
+    await register({ id: 'os-main', kind: 'opensearch', location: `${server.base}/logs` });
+    const osPull = await gateway.call('POST', '/connectors/os-main/pull', {});
+    assert.deepEqual(osPull.results, {
+      rows: [{ index: 'logs', id: '1', score: 1, source: { a: 1 } }],
+      nextCursor: null,
+      degraded: false,
+    });
+    const osSized = await gateway.call('POST', '/connectors/os-main/pull', {
+      query: { query: { match_all: {} }, size: 3 },
+    });
+    assert.equal((osSized.results as { rows: unknown[] }).rows.length, 1);
+    const osPush = await gateway.call('POST', '/connectors/os-main/push', {
+      items: [{ document: { a: 1 }, id: 'doc-1' }, { document: { a: 2 } }],
+    });
+    assert.equal((osPush.results as { applied: number }).applied, 2);
+    const osHealth = await gateway.call('GET', '/connectors/os-main/health');
+    assert.deepEqual(osHealth.results, { ok: true, message: null });
+  } finally {
+    await server.close();
+    if (saved.id === undefined) delete process.env['AWS_ACCESS_KEY_ID'];
+    else process.env['AWS_ACCESS_KEY_ID'] = saved.id;
+    if (saved.secret === undefined) delete process.env['AWS_SECRET_ACCESS_KEY'];
+    else process.env['AWS_SECRET_ACCESS_KEY'] = saved.secret;
+  }
+});
+
+test('aws gateway validates driver level query and item fields across kinds', async () => {
+  const gateway = harness({ endpoint: 'http://127.0.0.1:1' });
+  const { call } = gateway;
+  await call('POST', '/admin/connectors', { id: 's3-main', kind: 's3', location: 's3://connector-bucket' });
+  await call('POST', '/admin/connectors', { id: 'sqs-main', kind: 'sqs', location: 'http://127.0.0.1:1/q' });
+  await call('POST', '/admin/connectors', { id: 'ddb-main', kind: 'dynamodb', location: 'dynamodb://orders' });
+  await call('POST', '/admin/connectors', { id: 'cwm-main', kind: 'cloudwatch-metrics', location: 'cloudwatch://NovaDB' });
+  await call('POST', '/admin/connectors', { id: 'cwl-main', kind: 'cloudwatch-logs', location: 'cloudwatch-logs://nova:s1' });
+  await call('POST', '/admin/connectors', {
+    id: 'aurora-main',
+    kind: 'aurora',
+    location:
+      'aurora://appdb/arn:aws:rds:us-east-1:123456789012:cluster:demo/arn:aws:secretsmanager:us-east-1:123456789012:secret:demo/abc',
+  });
+  await call('POST', '/admin/connectors', { id: 'os-main', kind: 'opensearch', location: 'http://127.0.0.1:1/logs' });
+  await call('POST', '/admin/connectors', { id: 'sns-main', kind: 'sns', location: 'arn:aws:sns:us-east-1:123456789012:orders' });
+  const badQueries: Array<[string, Record<string, unknown>]> = [
+    ['s3-main', { query: { key: 5 } }],
+    ['s3-main', { query: { key: '' } }],
+    ['sqs-main', { query: { maxMessages: 11 } }],
+    ['sqs-main', { query: { maxMessages: 1.5 } }],
+    ['sqs-main', { query: { waitTimeSeconds: 21 } }],
+    ['ddb-main', { query: { key: 'id' } }],
+    ['ddb-main', { query: { key: [] } }],
+    ['cwm-main', { query: { queries: [], startTime: 0, endTime: 1 } }],
+    ['cwm-main', { query: { queries: 'q1', startTime: 0, endTime: 1 } }],
+    ['cwm-main', { query: { queries: [{ Id: 'q1' }], startTime: 'now', endTime: 1 } }],
+    ['cwm-main', { query: { queries: [{ Id: 'q1' }], startTime: Infinity, endTime: 1 } }],
+    ['cwl-main', { query: { filterPattern: 7 } }],
+    ['aurora-main', { query: { sql: '' } }],
+    ['cwl-main', { query: { nextToken: '' } }],
+  ];
+  for (const [id, body] of badQueries) {
+    await assert.rejects(
+      () => call('POST', `/connectors/${id}/pull`, body),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+      `${id} must reject pull ${JSON.stringify(body)}`,
+    );
+  }
+  await assert.rejects(
+    () => call('POST', '/connectors/s3-main/pull', { query: null }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/cwl-main/pull', { query: [] }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/s3-main/push', { items: [{ key: 'k' }] }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/s3-main/push', { items: [{ key: 'k', body: 'b', contentType: 7 }] }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/sqs-main/push', { items: [{ body: 'b', delaySeconds: 901 }] }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/ddb-main/push', { items: [{ item: 'x' }] }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/cwm-main/push', { items: [{ metricName: 'm', value: 'x' }] }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/cwm-main/push', { items: [{ metricName: 'm', value: 1, timestamp: 'x' }] }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/cwl-main/push', { items: [{ message: 5 }] }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/aurora-main/push', { items: [{ sql: 5 }] }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/os-main/push', { items: [{ document: 'x' }] }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/os-main/pull', { query: { size: 0 } }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+  await assert.rejects(
+    () => call('POST', '/connectors/sns-main/push', { items: [{ message: 'm', subject: 7 }] }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+  );
+});
+
+test('aws extension overrides replace drivers, gate missing capabilities and wrap credentials', async () => {
+  const saved = {
+    id: process.env['AWS_ACCESS_KEY_ID'],
+    secret: process.env['AWS_SECRET_ACCESS_KEY'],
+  };
+  process.env['AWS_ACCESS_KEY_ID'] = 'AKIAENVPROBE';
+  process.env['AWS_SECRET_ACCESS_KEY'] = 'env-probe-secret';
+  const server = await startProtocolServer();
+  try {
+    const customDriver: AwsConnectorDriver = {
+      kind: 's3',
+      async pull(query, cursor, context) {
+        const see = context.target as { readonly kind: string; readonly bucket: string };
+        return {
+          rows: [{ custom: true, query, cursor, bucket: see.bucket, region: context.region, endpoint: context.endpoint, timeout: context.requestTimeoutMs }],
+          nextCursor: 'custom-next',
+          degraded: true,
+        };
+      },
+      async push(items) {
+        return { applied: Array.isArray(items) ? items.length : 0, degraded: true };
+      },
+      async health() {
+        return { ok: false, message: 'custom-health' };
+      },
+    };
+    const gateway = harness({
+      endpoint: null,
+      region: 'eu-west-1',
+      requestTimeoutMs: 1234,
+      extension: defineAwsExtension({ overrides: { s3: customDriver } }),
+    });
+    await gateway.call('POST', '/admin/connectors', { id: 's3-custom', kind: 's3', location: 's3://connector-bucket' });
+    const pulled = await gateway.call('POST', '/connectors/s3-custom/pull', { query: { key: 'k' }, cursor: 'c1' });
+    assert.deepEqual(pulled.results, {
+      rows: [
+        {
+          custom: true,
+          query: { key: 'k' },
+          cursor: 'c1',
+          bucket: 'connector-bucket',
+          region: 'eu-west-1',
+          endpoint: null,
+          timeout: 1234,
+        },
+      ],
+      nextCursor: 'custom-next',
+      degraded: true,
+    });
+    const pushed = await gateway.call('POST', '/connectors/s3-custom/push', { items: [{ key: 'k', body: 'b' }] });
+    assert.deepEqual(pushed.results, { applied: 1, degraded: true });
+    const health = await gateway.call('GET', '/connectors/s3-custom/health');
+    assert.deepEqual(health.results, { ok: false, message: 'custom-health' });
+
+    const noRead = harness({
+      extension: defineAwsExtension({
+        overrides: {
+          s3: {
+            kind: 's3',
+            async push() {
+              return { applied: 0, degraded: false };
+            },
+            async health() {
+              throw 'raw-health-failure';
+            },
+          },
+        },
+      }),
+    });
+    await noRead.call('POST', '/admin/connectors', { id: 's3-write-only', kind: 's3', location: 's3://connector-bucket' });
+    await assert.rejects(
+      () => noRead.call('POST', '/connectors/s3-write-only/pull', {}),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_CAPABILITY_UNSUPPORTED',
+    );
+    const softFailure = await noRead.call('GET', '/connectors/s3-write-only/health');
+    assert.deepEqual(softFailure.results, { ok: false, message: 'raw-health-failure' });
+
+    const noWrite = harness({
+      extension: defineAwsExtension({
+        overrides: {
+          s3: {
+            kind: 's3',
+            async pull() {
+              return { rows: [], nextCursor: null, degraded: false };
+            },
+            async health() {
+              return { ok: true, message: null };
+            },
+          },
+        },
+      }),
+    });
+    await noWrite.call('POST', '/admin/connectors', { id: 's3-read-only', kind: 's3', location: 's3://connector-bucket' });
+    await assert.rejects(
+      () => noWrite.call('POST', '/connectors/s3-read-only/push', { items: [{ key: 'k', body: 'b' }] }),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_CAPABILITY_UNSUPPORTED',
+    );
+
+    const wrapped = harness({
+      endpoint: server.base,
+      requestTimeoutMs: 3000,
+      extension: defineAwsExtension({
+        credentials: (base) => async () => {
+          const inner = await base();
+          return { accessKeyId: 'AKIAWRAPPED', secretAccessKey: inner.secretAccessKey };
+        },
+      }),
+    });
+    await wrapped.call('POST', '/admin/connectors', { id: 's3-wrapped', kind: 's3', location: 's3://connector-bucket' });
+    await wrapped.call('POST', '/connectors/s3-wrapped/push', { items: [{ key: 'kv/w', body: 'wrapped' }] });
+    const wrappedRequest = server.requests.find((request) => request.url.startsWith('/connector-bucket/kv/w'));
+    assert.ok(wrappedRequest?.authorization?.includes('AKIAWRAPPED'));
+    await wrapped.call('POST', '/admin/aws/credentials', { provider: 'env', expireAfterMs: 60000 });
+    await wrapped.call('POST', '/connectors/s3-wrapped/push', { items: [{ key: 'kv/w2', body: 'wrapped-2' }] });
+    const rotated = server.requests.find((request) => request.url.startsWith('/connector-bucket/kv/w2'));
+    assert.ok(rotated?.authorization?.includes('AKIAWRAPPED'));
+
+    assert.equal(createAwsDrivers().size, 9);
+    const merged = createAwsDrivers({ s3: customDriver });
+    assert.equal(merged.size, 9);
+    assert.equal(merged.get('s3'), customDriver);
+  } finally {
+    await server.close();
+    if (saved.id === undefined) delete process.env['AWS_ACCESS_KEY_ID'];
+    else process.env['AWS_ACCESS_KEY_ID'] = saved.id;
+    if (saved.secret === undefined) delete process.env['AWS_SECRET_ACCESS_KEY'];
+    else process.env['AWS_SECRET_ACCESS_KEY'] = saved.secret;
+  }
+});
