@@ -383,6 +383,10 @@ test('WorkbenchOverviewHistoryStore ignores malformed persisted documents and to
     { schema: 1, total: 1, dropped: 0, samples: 'not-array' },
     { schema: 1, total: 1, dropped: 0, samples: [{ at: 1000, overview: validOverview }, { at: 2000, overview: validOverview }] },
     { schema: 1, total: 5, dropped: 0, samples: [{ at: 1000, overview: validOverview }] },
+    { ...base, removed: -1 },
+    { ...base, removed: 0.5 },
+    { ...base, removed: '0' },
+    { ...base, removed: 1 },
     { ...base, samples: [null] },
     { ...base, samples: [{ at: -1, overview: validOverview }] },
     { ...base, samples: [{ at: 1.5, overview: validOverview }] },
@@ -559,5 +563,247 @@ test('WorkbenchOverviewHistoryStore pages samples with before and validates the 
       () => store.query({ before }),
       (error: unknown) => error instanceof RangeError,
     );
+  }
+});
+
+test('WorkbenchOverviewHistoryStore deletes ranges, tracks removed counts and exports documents', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-overview-retention-'));
+  const filePath = join(dir, WORKBENCH_OVERVIEW_HISTORY_FILE);
+  let clock = 1000;
+  try {
+    const store = new WorkbenchOverviewHistoryStore({ maxSamples: 5, now: () => clock, filePath });
+    for (let index = 1; index <= 5; index += 1) {
+      clock = index * 1000;
+      store.record(overview(index, index));
+    }
+    assert.equal(store.removed, 0);
+    assert.equal(store.removeRange({ since: 2000, until: 4000 }), 3);
+    assert.equal(store.size, 2);
+    assert.equal(store.removed, 3);
+    assert.equal(store.dropped, 0);
+    assert.deepEqual(store.query().points.map((point) => point.at), [1000, 5000]);
+    assert.equal(store.query().total, 5);
+
+    // A range that matches nothing leaves the ring and the persisted document untouched.
+    const before = readFileSync(filePath, 'utf8');
+    assert.equal(store.removeRange({ since: 9000, until: null }), 0);
+    assert.equal(readFileSync(filePath, 'utf8'), before);
+    assert.equal(store.removed, 3);
+    assert.throws(() => store.removeRange({ since: 9, until: 1 }), (error: unknown) => error instanceof RangeError);
+
+    const persisted = JSON.parse(before) as { removed: number; samples: { at: number }[] };
+    assert.equal(persisted.removed, 3);
+    assert.deepEqual(persisted.samples.map((sample) => sample.at), [1000, 5000]);
+
+    const exportedAt = 1_700_000_000_000;
+    const all = JSON.parse(store.exportRange({ since: null, until: null }, exportedAt)) as {
+      schema: number;
+      exportedAt: string;
+      range: { since: number | null; until: number | null };
+      total: number;
+      dropped: number;
+      removed: number;
+      count: number;
+      samples: { at: number }[];
+    };
+    assert.equal(all.schema, 1);
+    assert.equal(all.exportedAt, '2023-11-14T22:13:20.000Z');
+    assert.deepEqual(all.range, { since: null, until: null });
+    assert.equal(all.total, 5);
+    assert.equal(all.dropped, 0);
+    assert.equal(all.removed, 3);
+    assert.equal(all.count, 2);
+    assert.deepEqual(all.samples.map((sample) => sample.at), [1000, 5000]);
+    const windowed = JSON.parse(store.exportRange({ since: 4000, until: null }, exportedAt)) as {
+      range: { since: number | null; until: number | null };
+      count: number;
+      samples: { at: number }[];
+    };
+    assert.deepEqual(windowed.range, { since: 4000, until: null });
+    assert.equal(windowed.count, 1);
+    assert.deepEqual(windowed.samples.map((sample) => sample.at), [5000]);
+
+    const restored = new WorkbenchOverviewHistoryStore({ maxSamples: 5, filePath });
+    assert.equal(restored.removed, 3);
+    assert.equal(restored.size, 2);
+    assert.equal(restored.query().total, 5);
+    const restoredExport = JSON.parse(
+      restored.exportRange({ since: null, until: null }, exportedAt),
+    ) as { removed: number; count: number };
+    assert.equal(restoredExport.removed, 3);
+    assert.equal(restoredExport.count, 2);
+
+    // Trimming on restore keeps the newest samples and accounts the cut as dropped.
+    const trimmed = new WorkbenchOverviewHistoryStore({ maxSamples: 1, filePath });
+    assert.equal(trimmed.size, 1);
+    assert.equal(trimmed.removed, 3);
+    assert.equal(trimmed.dropped, 1);
+    assert.equal(trimmed.query().total, 5);
+    assert.deepEqual(trimmed.query().points.map((point) => point.at), [5000]);
+
+    // Documents written before retention existed load with zero removed samples.
+    const legacyFile = join(dir, 'legacy.json');
+    writeFileSync(
+      legacyFile,
+      JSON.stringify({ schema: 1, total: 1, dropped: 0, samples: [{ at: 1000, overview: overview(1) }] }),
+    );
+    const legacy = new WorkbenchOverviewHistoryStore({ filePath: legacyFile });
+    assert.equal(legacy.removed, 0);
+    assert.equal(legacy.size, 1);
+    const countedFile = join(dir, 'counted.json');
+    writeFileSync(
+      countedFile,
+      JSON.stringify({
+        schema: 1,
+        total: 2,
+        dropped: 0,
+        removed: 1,
+        samples: [{ at: 1000, overview: overview(1) }],
+      }),
+    );
+    const counted = new WorkbenchOverviewHistoryStore({ filePath: countedFile });
+    assert.equal(counted.removed, 1);
+    assert.equal(counted.size, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workbench overview history export and range deletion flow through real HTTP', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'novadb-overview-retention-http-'));
+  const config = parseUserConfig({
+    dataDir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+  });
+  const options = { overviewHistoryRetainRoles: ['history-admin'] };
+  const server = createNovaServer(config, options);
+  const listen = await server.listen();
+  const base = `http://${listen.host}:${listen.port}`;
+  try {
+    for (let index = 0; index < 3; index += 1) {
+      const response = await fetch(`${base}/workbench/overview`);
+      assert.equal(response.status, 200);
+      await response.text();
+      await delay(3);
+    }
+    const historyBody = (await (await fetch(`${base}/workbench/overview/history`)).json()) as {
+      results: { total: number; points: { at: number }[] };
+    };
+    assert.equal(historyBody.results.total, 3);
+    const times = historyBody.results.points.map((point) => point.at);
+    assert.equal(times.length, 3);
+    assert.equal(times[0]! < times[1]! && times[1]! < times[2]!, true);
+
+    const exported = await fetch(`${base}/workbench/overview/history/export`);
+    assert.equal(exported.status, 200);
+    assert.equal(exported.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.equal(exported.headers.get('x-workbench-transport'), 'http');
+    assert.match(
+      exported.headers.get('content-disposition') ?? '',
+      /^attachment; filename="overview-history-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.json"$/,
+    );
+    const exportedText = await exported.text();
+    const exportedBody = JSON.parse(exportedText) as {
+      schema: number;
+      range: { since: number | null; until: number | null };
+      total: number;
+      dropped: number;
+      removed: number;
+      count: number;
+      samples: { at: number }[];
+    };
+    assert.equal(exportedBody.schema, 1);
+    assert.deepEqual(exportedBody.range, { since: null, until: null });
+    assert.equal(exportedBody.total, 3);
+    assert.equal(exportedBody.dropped, 0);
+    assert.equal(exportedBody.removed, 0);
+    assert.equal(exportedBody.count, 3);
+    assert.deepEqual(exportedBody.samples.map((sample) => sample.at), times);
+
+    const windowed = await fetch(
+      `${base}/workbench/overview/history/export?since=${times[1]}&until=${times[1]}`,
+    );
+    assert.equal(windowed.status, 200);
+    const windowedBody = JSON.parse(await windowed.text()) as {
+      range: { since: number | null; until: number | null };
+      count: number;
+      samples: { at: number }[];
+    };
+    assert.deepEqual(windowedBody.range, { since: times[1], until: times[1] });
+    assert.equal(windowedBody.count, 1);
+    assert.deepEqual(windowedBody.samples.map((sample) => sample.at), [times[1]]);
+
+    for (const [path, status, code] of [
+      ['/workbench/overview/history/export?since=abc', 422, 'E_VIEW_BAD_INPUT'],
+      [`/workbench/overview/history/export?since=${times[2]}&until=${times[0]}`, 422, 'E_VIEW_BAD_INPUT'],
+      ['/workbench/overview/history/export?limit=1', 400, 'E_VALIDATION_FAILED'],
+    ] as const) {
+      const response = await fetch(`${base}${path}`);
+      assert.equal(response.status, status, path);
+      const body = (await response.json()) as { code?: string };
+      assert.equal(body.code, code, path);
+    }
+
+    const forbidden = await fetch(`${base}/workbench/overview/history?since=${times[0]}`, {
+      method: 'DELETE',
+    });
+    assert.equal(forbidden.status, 403);
+    assert.equal(((await forbidden.json()) as { code?: string }).code, 'E_VIEW_FORBIDDEN');
+    const adminHeaders = { 'x-novadb-roles': 'history-admin' };
+    const unbounded = await fetch(`${base}/workbench/overview/history`, {
+      method: 'DELETE',
+      headers: adminHeaders,
+    });
+    assert.equal(unbounded.status, 422);
+    assert.equal(((await unbounded.json()) as { code?: string }).code, 'E_VIEW_BAD_INPUT');
+    const unknownKey = await fetch(`${base}/workbench/overview/history?since=0&extra=1`, {
+      method: 'DELETE',
+      headers: adminHeaders,
+    });
+    assert.equal(unknownKey.status, 400);
+    assert.equal(((await unknownKey.json()) as { code?: string }).code, 'E_VALIDATION_FAILED');
+
+    const deleted = await fetch(
+      `${base}/workbench/overview/history?since=${times[0]}&until=${times[0]}`,
+      { method: 'DELETE', headers: adminHeaders },
+    );
+    assert.equal(deleted.status, 200);
+    assert.deepEqual(((await deleted.json()) as { results: unknown }).results, {
+      removed: 1,
+      range: { since: times[0], until: times[0] },
+    });
+
+    const remaining = (await (await fetch(`${base}/workbench/overview/history`)).json()) as {
+      results: { total: number; points: { at: number }[] };
+    };
+    assert.equal(remaining.results.total, 3);
+    assert.deepEqual(remaining.results.points.map((point) => point.at), [times[1], times[2]]);
+    const afterDelete = JSON.parse(
+      await (await fetch(`${base}/workbench/overview/history/export`)).text(),
+    ) as { removed: number; count: number; samples: { at: number }[] };
+    assert.equal(afterDelete.removed, 1);
+    assert.equal(afterDelete.count, 2);
+    assert.deepEqual(afterDelete.samples.map((sample) => sample.at), [times[1], times[2]]);
+  } finally {
+    await server.close();
+  }
+
+  const restarted = createNovaServer(config, options);
+  const restartedListen = await restarted.listen();
+  try {
+    const body = JSON.parse(
+      await (
+        await fetch(
+          `http://${restartedListen.host}:${restartedListen.port}/workbench/overview/history/export`,
+        )
+      ).text(),
+    ) as { removed: number; count: number; total: number };
+    assert.equal(body.removed, 1);
+    assert.equal(body.count, 2);
+    assert.equal(body.total, 3);
+  } finally {
+    await restarted.close();
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });

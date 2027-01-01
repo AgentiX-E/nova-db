@@ -17,11 +17,15 @@ import {
   MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT,
   MAX_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
   MIN_WORKBENCH_OVERVIEW_HISTORY_STEP_MS,
+  formatWorkbenchOverviewHistoryExport,
   parseWorkbenchOverview,
+  removeWorkbenchOverviewHistorySamples,
+  selectWorkbenchOverviewHistorySamples,
   summarizeWorkbenchOverviewHistory,
   type WorkbenchOverview,
   type WorkbenchOverviewHistory,
   type WorkbenchOverviewHistoryQuery,
+  type WorkbenchOverviewHistoryRange,
   type WorkbenchOverviewSample,
 } from '@agentix-e/novadb-extension-workbench';
 import { isPlainObject } from '../envelope.ts';
@@ -61,6 +65,7 @@ interface StoredHistoryDocument {
   readonly samples: readonly WorkbenchOverviewSample[];
   readonly total: number;
   readonly dropped: number;
+  readonly removed: number;
 }
 
 function validateStoredHistory(value: unknown, maxSamples: number): StoredHistoryDocument | null {
@@ -69,6 +74,8 @@ function validateStoredHistory(value: unknown, maxSamples: number): StoredHistor
   }
   const total = value['total'];
   const dropped = value['dropped'];
+  // Documents written before range deletion existed carry no `removed` count.
+  const removed = value['removed'] ?? 0;
   const rawSamples = value['samples'];
   if (
     typeof total !== 'number' ||
@@ -77,11 +84,14 @@ function validateStoredHistory(value: unknown, maxSamples: number): StoredHistor
     typeof dropped !== 'number' ||
     !Number.isSafeInteger(dropped) ||
     dropped < 0 ||
+    typeof removed !== 'number' ||
+    !Number.isSafeInteger(removed) ||
+    removed < 0 ||
     !Array.isArray(rawSamples)
   ) {
     return null;
   }
-  if (rawSamples.length > total || dropped + rawSamples.length !== total) return null;
+  if (rawSamples.length > total || dropped + removed + rawSamples.length !== total) return null;
   const samples: WorkbenchOverviewSample[] = [];
   let previousAt = -1;
   for (const entry of rawSamples) {
@@ -99,7 +109,8 @@ function validateStoredHistory(value: unknown, maxSamples: number): StoredHistor
   return {
     samples: Object.freeze(kept),
     total,
-    dropped: total - kept.length,
+    dropped: total - removed - kept.length,
+    removed,
   };
 }
 
@@ -111,6 +122,7 @@ export class WorkbenchOverviewHistoryStore {
   readonly #samples: WorkbenchOverviewSample[];
   #total = 0;
   #dropped = 0;
+  #removed = 0;
 
   constructor(options: WorkbenchOverviewHistoryStoreOptions = {}) {
     const maxSamples = options.maxSamples ?? DEFAULT_WORKBENCH_OVERVIEW_HISTORY_SAMPLES;
@@ -143,6 +155,11 @@ export class WorkbenchOverviewHistoryStore {
   /** Samples evicted by the ring since construction. */
   get dropped(): number {
     return this.#dropped;
+  }
+
+  /** Samples deleted through retention ranges since construction. */
+  get removed(): number {
+    return this.#removed;
   }
 
   /** Record one overview observation, evicting the oldest sample when full. */
@@ -199,6 +216,35 @@ export class WorkbenchOverviewHistoryStore {
     });
   }
 
+  /**
+   * Delete the retained samples inside an inclusive range and return how many
+   * were removed. The ring, the `removed` counter and the persisted document
+   * change together; a range that matches nothing neither mutates nor writes.
+   */
+  removeRange(range: WorkbenchOverviewHistoryRange): number {
+    const outcome = removeWorkbenchOverviewHistorySamples(this.#samples, range);
+    if (outcome.removed === 0) return 0;
+    this.#samples.splice(0, this.#samples.length, ...outcome.kept);
+    this.#removed += outcome.removed;
+    this.#persist();
+    return outcome.removed;
+  }
+
+  /**
+   * Render the retained samples inside an inclusive range as a deterministic
+   * schema 1 JSON export document stamped with `exportedAt`.
+   */
+  exportRange(range: WorkbenchOverviewHistoryRange, exportedAt: number): string {
+    return formatWorkbenchOverviewHistoryExport({
+      samples: selectWorkbenchOverviewHistorySamples(this.#samples, range),
+      total: this.#total,
+      dropped: this.#dropped,
+      removed: this.#removed,
+      range,
+      exportedAt,
+    });
+  }
+
   #restore(): void {
     if (this.#filePath === null) return;
     let text: string;
@@ -218,6 +264,7 @@ export class WorkbenchOverviewHistoryStore {
     this.#samples.push(...document.samples);
     this.#total = document.total;
     this.#dropped = document.dropped;
+    this.#removed = document.removed;
   }
 
   #persist(): void {
@@ -227,6 +274,7 @@ export class WorkbenchOverviewHistoryStore {
       schema: WORKBENCH_OVERVIEW_HISTORY_SCHEMA,
       total: this.#total,
       dropped: this.#dropped,
+      removed: this.#removed,
       samples: this.#samples,
     })}\n`;
     try {

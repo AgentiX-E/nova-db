@@ -2011,6 +2011,90 @@ test('workbench replication panel triggers peer sync and exposes sync health', a
       await page.locator('#overview-deliveries-status').textContent(),
       'Alert notifications are not configured on this node.',
     );
+
+    // D-N14f: overview history export downloads schema 1 JSON and range deletion
+    // removes local samples after confirmation.
+    await page.selectOption('#overview-history-range', 'all');
+    await page.selectOption('#overview-history-scope', 'local');
+    const [historyDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.click('#overview-history-export'),
+    ]);
+    assert.match(
+      historyDownload.suggestedFilename(),
+      /^overview-history-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.json$/,
+    );
+    const historyDownloadPath = await historyDownload.path();
+    assert.ok(historyDownloadPath !== null);
+    const exportedHistory = JSON.parse(readFileSync(historyDownloadPath, 'utf8')) as {
+      schema: number;
+      range: { since: number | null; until: number | null };
+      count: number;
+      total: number;
+      removed: number;
+      samples: { at: number }[];
+    };
+    assert.equal(exportedHistory.schema, 1);
+    assert.deepEqual(exportedHistory.range, { since: null, until: null });
+    assert.ok(exportedHistory.count > 0);
+    assert.equal(exportedHistory.removed, 0);
+    assert.equal(exportedHistory.samples.length, exportedHistory.count);
+    assert.equal(exportedHistory.total, exportedHistory.count);
+    await page.waitForFunction(
+      (count: number) => {
+        const node = (
+          globalThis as unknown as {
+            document: { querySelector: (query: string) => { textContent: string | null } | null };
+          }
+        ).document.querySelector('#overview-history-retention-status');
+        return (
+          node !== null &&
+          (node.textContent ?? '') ===
+            `Overview history exported: ${count} sample(s) downloaded.`
+        );
+      },
+      exportedHistory.count,
+    );
+
+    await page.selectOption('#overview-history-range', '5m');
+    page.once('dialog', (dialog) => {
+      void dialog.accept();
+    });
+    await page.click('#overview-history-delete');
+    await page.waitForFunction(
+      (count: number) => {
+        const node = (
+          globalThis as unknown as {
+            document: { querySelector: (query: string) => { textContent: string | null } | null };
+          }
+        ).document.querySelector('#overview-history-status');
+        return (
+          node !== null &&
+          (node.textContent ?? '') ===
+            `Overview history loaded: 0 of ${count} recorded sample(s) shown, 0 evicted.`
+        );
+      },
+      exportedHistory.count,
+    );
+    assert.equal(
+      await page.locator('#overview-history-retention-status').textContent(),
+      `Overview history deletion: ${exportedHistory.count} sample(s) removed.`,
+    );
+    assert.equal(await page.locator('#overview-history-rows tr').count(), 0);
+    const [postDeleteDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.click('#overview-history-export'),
+    ]);
+    const postDeletePath = await postDeleteDownload.path();
+    assert.ok(postDeletePath !== null);
+    const postDeleteExport = JSON.parse(readFileSync(postDeletePath, 'utf8')) as {
+      count: number;
+      removed: number;
+      samples: unknown[];
+    };
+    assert.equal(postDeleteExport.count, 0);
+    assert.equal(postDeleteExport.removed, exportedHistory.count);
+    assert.deepEqual(postDeleteExport.samples, []);
     assert.deepEqual(await runAxe(), []);
     assert.deepEqual(pageErrors, []);
   } finally {

@@ -1495,6 +1495,13 @@ export interface NovaServerOptions {
    * to their owner. Absent leaves shared view mutations open to any caller.
    */
   readonly overviewHistoryViewRoles?: readonly string[];
+  /**
+   * Optional roles permitted to delete retained overview history samples
+   * through `DELETE /workbench/overview/history`, read from the
+   * `x-novadb-roles` request header. Absent leaves range deletion open to any
+   * caller.
+   */
+  readonly overviewHistoryRetainRoles?: readonly string[];
   /** Optional tuning for the monitor metrics-index snapshot store. */
   readonly monitorIndexSnapshots?: {
     readonly debounceMs?: number | undefined;
@@ -1765,6 +1772,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const overviewHistoryViewRoles = parseWorkbenchOverviewAlertRoles(
     options.overviewHistoryViewRoles,
     'overviewHistoryViewRoles',
+  );
+  const overviewHistoryRetainRoles = parseWorkbenchOverviewAlertRoles(
+    options.overviewHistoryRetainRoles,
+    'overviewHistoryRetainRoles',
   );
   const rawOverviewAlertSilenceOwnerActions: unknown =
     options.overviewAlertSilenceOwnerActions;
@@ -4020,6 +4031,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           dataDir: config.dataDir,
           overview: recordOverviewRead,
           overviewHistory: (query) => overviewHistory.query(query),
+          overviewHistoryExport: (range, exportedAt) =>
+            overviewHistory.exportRange(range, exportedAt),
+          overviewHistoryRetain: (range) => overviewHistory.removeRange(range),
+          ...(overviewHistoryRetainRoles === null ? {} : { overviewHistoryRetainRoles }),
           overviewHistoryViews: () => overviewHistoryViews.list(),
           ...(overviewHistoryViewRoles === null ? {} : { overviewHistoryViewRoles }),
           saveOverviewHistoryView: (name, body, actor) => {

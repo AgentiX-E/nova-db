@@ -25,6 +25,11 @@ const overviewHistoryErrorEl = document.querySelector('#overview-history-error')
 const overviewHistoryChartEl = document.querySelector('#overview-history-chart');
 const overviewHistoryInspectorEl = document.querySelector('#overview-history-inspector');
 const overviewHistoryRowsEl = document.querySelector('#overview-history-rows');
+const overviewHistoryExportEl = document.querySelector('#overview-history-export');
+const overviewHistoryDeleteEl = document.querySelector('#overview-history-delete');
+const overviewHistoryRetentionStatusEl = document.querySelector(
+  '#overview-history-retention-status',
+);
 const overviewHistoryLimitEl = document.querySelector('#overview-history-limit');
 const overviewHistoryScopeEl = document.querySelector('#overview-history-scope');
 const overviewHistoryClusterPanelEl = document.querySelector('#overview-history-cluster-panel');
@@ -4429,6 +4434,111 @@ async function loadOverviewHistory() {
   }
 }
 
+function historyRetentionRange(forDelete) {
+  if (historyWindow !== null) return { since: historyWindow.since, until: historyWindow.until };
+  const rangeMs = historyRangeMs(overviewHistoryRangeEl.value);
+  const points =
+    historyCache !== null &&
+    typeof historyCache === 'object' &&
+    Array.isArray(historyCache.points)
+      ? historyCache.points
+      : [];
+  const anchor = points.length === 0 ? null : points[points.length - 1].at;
+  if (rangeMs !== null && typeof anchor === 'number') {
+    return { since: anchor - rangeMs, until: anchor };
+  }
+  return forDelete ? { since: 0, until: null } : { since: null, until: null };
+}
+
+async function exportOverviewHistory() {
+  overviewHistoryErrorEl.hidden = true;
+  overviewHistoryErrorEl.textContent = '';
+  overviewHistoryRetentionStatusEl.dataset.state = 'loading';
+  overviewHistoryRetentionStatusEl.textContent = 'Exporting overview history...';
+  try {
+    const range = historyRetentionRange(false);
+    const params = new URLSearchParams();
+    if (range.since !== null) params.set('since', String(range.since));
+    if (range.until !== null) params.set('until', String(range.until));
+    const query = params.toString();
+    const response = await fetch(
+      `/workbench/overview/history/export${query === '' ? '' : `?${query}`}`,
+      { headers: { accept: 'application/json' } },
+    );
+    if (!response.ok) {
+      const body = await readResponseBody(response);
+      throw responseError(response, body, 'overview history export failed');
+    }
+    const text = await response.text();
+    let count = 0;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed !== null && typeof parsed === 'object' && Number.isFinite(parsed.count)) {
+        count = parsed.count;
+      }
+    } catch {
+      count = 0;
+    }
+    const disposition = response.headers.get('content-disposition') ?? '';
+    const filename = /filename="([^"]+)"/.exec(disposition);
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = filename === null ? 'overview-history.json' : filename[1];
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(url);
+    overviewHistoryRetentionStatusEl.dataset.state = 'ready';
+    overviewHistoryRetentionStatusEl.textContent = `Overview history exported: ${count} sample(s) downloaded.`;
+  } catch (error) {
+    overviewHistoryRetentionStatusEl.dataset.state = 'error';
+    overviewHistoryRetentionStatusEl.textContent = 'Overview history could not be exported.';
+    overviewHistoryErrorEl.hidden = false;
+    overviewHistoryErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function deleteOverviewHistory() {
+  const range = historyRetentionRange(true);
+  const windowText =
+    range.since === 0 && range.until === null
+      ? 'all retained samples'
+      : `${String(range.since)}..${range.until === null ? 'now' : String(range.until)}`;
+  if (!window.confirm(`Delete overview history samples (${windowText})? This cannot be undone.`)) {
+    return;
+  }
+  overviewHistoryErrorEl.hidden = true;
+  overviewHistoryErrorEl.textContent = '';
+  overviewHistoryRetentionStatusEl.dataset.state = 'loading';
+  overviewHistoryRetentionStatusEl.textContent = 'Deleting overview history samples...';
+  try {
+    const params = new URLSearchParams();
+    if (range.since !== null) params.set('since', String(range.since));
+    if (range.until !== null) params.set('until', String(range.until));
+    const response = await fetch(`/workbench/overview/history?${params.toString()}`, {
+      method: 'DELETE',
+      headers: { accept: 'application/json' },
+    });
+    const body = await readResponseBody(response);
+    if (!response.ok) throw responseError(response, body, 'overview history deletion failed');
+    const removed =
+      body.results !== null &&
+      typeof body.results === 'object' &&
+      Number.isFinite(body.results.removed)
+        ? body.results.removed
+        : 0;
+    overviewHistoryRetentionStatusEl.dataset.state = 'ready';
+    overviewHistoryRetentionStatusEl.textContent = `Overview history deletion: ${removed} sample(s) removed.`;
+    await loadOverviewHistory();
+  } catch (error) {
+    overviewHistoryRetentionStatusEl.dataset.state = 'error';
+    overviewHistoryRetentionStatusEl.textContent = 'Overview history could not be deleted.';
+    overviewHistoryErrorEl.hidden = false;
+    overviewHistoryErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
 async function loadOlderHistory() {
   if (historyCache === null || typeof historyCache !== 'object') return;
   const nextBefore = historyNextBefore(historyCache);
@@ -5832,6 +5942,12 @@ overviewClusterRefreshEl.addEventListener('click', () => {
 });
 overviewHistoryRefreshEl.addEventListener('click', () => {
   void loadOverviewHistory();
+});
+overviewHistoryExportEl.addEventListener('click', () => {
+  void exportOverviewHistory();
+});
+overviewHistoryDeleteEl.addEventListener('click', () => {
+  void deleteOverviewHistory();
 });
 overviewHistoryOlderEl.addEventListener('click', () => {
   void loadOlderHistory();

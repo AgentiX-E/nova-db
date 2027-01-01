@@ -13,6 +13,7 @@ export * from './layout.ts';
 export * from './link.ts';
 export * from './observability.ts';
 export * from './overview.ts';
+export * from './overview-history-retention.ts';
 export * from './overview-sketch.ts';
 export * from './overview-alerts.ts';
 export * from './overview-chart.ts';

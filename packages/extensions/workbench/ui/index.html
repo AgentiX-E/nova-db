@@ -33,7 +33,7 @@
         <ul id="overview-cards" class="overview-grid" aria-label="System metrics summary"></ul>
         <div class="overview-history" aria-labelledby="overview-history-heading">
           <h3 id="overview-history-heading">Overview history</h3>
-          <p class="lede">Timestamped samples of this node, recorded when the overview is read or by the background sampler. Deltas show how fast requests, queries and rows grow between samples; aggregation folds nearby samples into fixed buckets. Switch Scope to Cluster to merge retained samples from configured replication peers.</p>
+          <p class="lede">Timestamped samples of this node, recorded when the overview is read or by the background sampler. Deltas show how fast requests, queries and rows grow between samples; aggregation folds nearby samples into fixed buckets. Switch Scope to Cluster to merge retained samples from configured replication peers. Export downloads the local samples inside the selected window as schema 1 JSON; Delete history range removes local samples inside that window after confirmation.</p>
           <div class="overview-controls">
             <label for="overview-history-range">Time range</label>
             <select id="overview-history-range">
@@ -70,9 +70,12 @@
             <button id="overview-history-refresh" type="button">Refresh overview history</button>
             <button id="overview-history-older" type="button" disabled>Load older samples</button>
             <button id="overview-history-reset-zoom" type="button" disabled>Reset zoom</button>
+            <button id="overview-history-export" type="button">Export history JSON</button>
+            <button id="overview-history-delete" type="button">Delete history range</button>
           </div>
           <p id="overview-history-status" role="status" aria-live="polite" data-state="idle">Overview history not loaded.</p>
           <div id="overview-history-error" role="alert" hidden></div>
+          <p id="overview-history-retention-status" role="status" aria-live="polite" data-state="idle">History export and range deletion not used.</p>
           <div id="overview-history-chart" class="overview-history-chart"></div>
           <p id="overview-history-inspector" role="status" aria-live="polite">Hover or click the chart to inspect a point; drag across the chart to zoom into a time window.</p>
           <div class="table-scroll" tabindex="0">

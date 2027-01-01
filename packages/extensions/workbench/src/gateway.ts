@@ -26,6 +26,13 @@ import {
   type WorkbenchOverviewMetrics,
 } from './overview.ts';
 import {
+  WORKBENCH_OVERVIEW_HISTORY_EXPORT_CONTENT_TYPE,
+  parseWorkbenchOverviewHistoryDeleteRange,
+  parseWorkbenchOverviewHistoryExportRange,
+  workbenchOverviewHistoryExportFilename,
+  type WorkbenchOverviewHistoryRange,
+} from './overview-history-retention.ts';
+import {
   evaluateWorkbenchOverviewAlerts,
   parseWorkbenchOverviewAlertRules,
   type WorkbenchOverviewAlertReport,
@@ -271,6 +278,28 @@ export interface WorkbenchGatewayOptions {
    * history route answers `null`.
    */
   readonly overviewHistory?: (query: WorkbenchOverviewHistoryQuery) => WorkbenchOverviewHistory;
+  /**
+   * Optional host renderer for the portable overview history export. It
+   * receives the validated inclusive range and the export timestamp and answers
+   * the schema 1 JSON document; without it
+   * `GET /workbench/overview/history/export` answers `null`.
+   */
+  readonly overviewHistoryExport?: (
+    range: WorkbenchOverviewHistoryRange,
+    exportedAt: number,
+  ) => string;
+  /**
+   * Optional host retention hook deleting retained samples inside an inclusive
+   * range and answering how many were removed. Without it
+   * `DELETE /workbench/overview/history` answers 422 `E_VIEW_BAD_INPUT`.
+   */
+  readonly overviewHistoryRetain?: (range: WorkbenchOverviewHistoryRange) => number;
+  /**
+   * Roles allowed to delete overview history samples. An empty or absent list
+   * permits any caller; otherwise the caller must present one of these roles
+   * in `x-novadb-roles`.
+   */
+  readonly overviewHistoryRetainRoles?: readonly string[];
   /**
    * Optional host reader for saved overview history views. Without it
    * `GET /workbench/overview/history/views` answers `null`.
@@ -932,6 +961,50 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         return {
           status: 200,
           results: readOverviewHistory === undefined ? null : readOverviewHistory(query),
+          applied: lsn(),
+        };
+      });
+      const exportOverviewHistory = options.overviewHistoryExport;
+      host.add('GET', '/workbench/overview/history/export', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['since', 'until']));
+        const range = parseWorkbenchOverviewHistoryExportRange(ctx.url);
+        if (exportOverviewHistory === undefined) {
+          return { status: 200, results: null, applied: lsn() };
+        }
+        const exportedAt = Date.now();
+        return {
+          status: 200,
+          results: null,
+          applied: lsn(),
+          raw: {
+            status: 200,
+            contentType: WORKBENCH_OVERVIEW_HISTORY_EXPORT_CONTENT_TYPE,
+            headers: {
+              'content-disposition': `attachment; filename="${workbenchOverviewHistoryExportFilename(exportedAt)}"`,
+              'x-workbench-transport': 'http',
+            },
+            body: exportOverviewHistory(range, exportedAt),
+          },
+        };
+      });
+      const retainOverviewHistory = options.overviewHistoryRetain;
+      host.add('DELETE', '/workbench/overview/history', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['since', 'until']));
+        requireRoles(
+          ctx.headers,
+          options.overviewHistoryRetainRoles ?? [],
+          'deleting overview history samples',
+        );
+        const range = parseWorkbenchOverviewHistoryDeleteRange(ctx.url);
+        if (retainOverviewHistory === undefined) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'overview history is not removable on this node',
+          );
+        }
+        return {
+          status: 200,
+          results: { removed: retainOverviewHistory(range), range },
           applied: lsn(),
         };
       });
