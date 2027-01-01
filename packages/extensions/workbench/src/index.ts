@@ -9,6 +9,7 @@ export * from './descriptor.ts';
 export * from './download-approvals.ts';
 export * from './download-approval-ledger.ts';
 export * from './download-approval-notifications.ts';
+export * from './download-approval-notify-audit.ts';
 export * from './errors.ts';
 export * from './extension-lifecycle.ts';
 export * from './gateway.ts';

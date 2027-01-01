@@ -991,6 +991,10 @@ test('download approval decision routes are data plane writes', () => {
     ),
     'novadb.table:write',
   );
+  assert.equal(
+    gateway.dataPlaneOperation('GET', '/workbench/download-approvals/notifications/rotations'),
+    'novadb.view:read',
+  );
 });
 
 function notificationEntry(
@@ -1990,7 +1994,7 @@ test('notification rotate-secret route validates target, hooks and host results'
     /download approval notification secrets are not rotatable on this node/,
   );
 
-  const calls: Array<{ target: string; body: unknown }> = [];
+  const calls: Array<{ target: string; body: unknown; actor: string }> = [];
   const rotation = {
     target: 'ops',
     secret: 'dlsec_next',
@@ -2004,8 +2008,8 @@ test('notification rotate-secret route validates target, hooks and host results'
       cancel: () => null,
       purge: () => 0,
       replayDead: () => 0,
-      rotateSecret: (target, body) => {
-        calls.push({ target, body });
+      rotateSecret: (target, body, actor) => {
+        calls.push({ target, body, actor });
         return target === 'ops' ? rotation : null;
       },
     },
@@ -2015,10 +2019,12 @@ test('notification rotate-secret route validates target, hooks and host results'
     'POST',
     `${basePath}?target=ops`,
     { windowMs: 120_000 },
-    { headers: approveHeaders },
+    { headers: approveHeaders, principal: 'dave@ops' },
   );
   assert.deepEqual(rotated, { status: 200, results: rotation, applied: 9 });
-  assert.deepEqual(calls, [{ target: 'ops', body: { windowMs: 120_000 } }]);
+  assert.deepEqual(calls, [
+    { target: 'ops', body: { windowMs: 120_000 }, actor: 'dave@ops' },
+  ]);
   await expectRouteError(
     callRoute({ downloadApproval: rotatable.hooks }, 'POST', `${basePath}?target=missing`, undefined, {
       headers: approveHeaders,
@@ -2027,4 +2033,146 @@ test('notification rotate-secret route validates target, hooks and host results'
     404,
     /download approval notification target missing is not configured/,
   );
+});
+
+test('notification rotation audit route validates roles, query and hooks', async () => {
+  const basePath = '/workbench/download-approvals/notifications/rotations';
+  const { hooks: configured } = hooks({
+    readRoles: ['workbench-reader'],
+    approverRoles: ['workbench-approver'],
+    notifications: {
+      list: () => ({ notifications: [], total: 0, limit: 50, offset: 0 }),
+      replay: () => null,
+      cancel: () => null,
+      purge: () => 0,
+      replayDead: () => 0,
+    },
+  });
+  const readerHeaders = { 'x-novadb-roles': 'workbench-reader' };
+  const replies = await callRoute(
+    { downloadApproval: configured },
+    'GET',
+    basePath,
+    undefined,
+    { headers: readerHeaders },
+  );
+  assert.deepEqual(replies, { status: 200, results: null, applied: 9 });
+
+  const { hooks: withoutNotifications } = hooks({ readRoles: [] });
+  assert.deepEqual(
+    await callRoute({ downloadApproval: withoutNotifications }, 'GET', basePath),
+    { status: 200, results: null, applied: 9 },
+  );
+
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured },
+      'GET',
+      basePath,
+      undefined,
+      { headers: { 'x-novadb-roles': 'someone-else' } },
+    ),
+    'E_VIEW_FORBIDDEN',
+    403,
+    /reading download approval notifications requires one of the roles: workbench-reader/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured },
+      'GET',
+      `${basePath}?limit=0`,
+      undefined,
+      { headers: readerHeaders },
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /limit must be an integer between 1 and 200/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured },
+      'GET',
+      `${basePath}?source=imported`,
+      undefined,
+      { headers: readerHeaders },
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /source must be one of generated, operator/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured },
+      'GET',
+      `${basePath}?target=Ops`,
+      undefined,
+      { headers: readerHeaders },
+    ),
+    'E_VIEW_BAD_INPUT',
+    422,
+    /target must be a lower-case notification target identifier/,
+  );
+  await expectRouteError(
+    callRoute(
+      { downloadApproval: configured },
+      'GET',
+      `${basePath}?unknown=1`,
+      undefined,
+      { headers: readerHeaders },
+    ),
+    'E_VALIDATION_FAILED',
+    400,
+    /query parameter unknown is not supported here/,
+  );
+
+  const page = {
+    events: [],
+    matched: 0,
+    total: 0,
+    nextBefore: null,
+  };
+  const queries: unknown[] = [];
+  const { hooks: audited } = hooks({
+    readRoles: [],
+    notifications: {
+      list: () => ({ notifications: [], total: 0, limit: 50, offset: 0 }),
+      replay: () => null,
+      cancel: () => null,
+      purge: () => 0,
+      replayDead: () => 0,
+      rotationAudit: (query) => {
+        queries.push(query);
+        return page;
+      },
+    },
+  });
+  const reply = await callRoute(
+    { downloadApproval: audited },
+    'GET',
+    `${basePath}?limit=5&before=9&target=ops&actor=alice%40ops&source=operator`,
+  );
+  assert.deepEqual(reply, { status: 200, results: page, applied: 9 });
+  assert.deepEqual(queries, [
+    { limit: 5, before: 9, target: 'ops', actor: 'alice@ops', source: 'operator' },
+  ]);
+  const { hooks: missingAudit } = hooks({
+    readRoles: [],
+    notifications: {
+      list: () => ({ notifications: [], total: 0, limit: 50, offset: 0 }),
+      replay: () => null,
+      cancel: () => null,
+      purge: () => 0,
+      replayDead: () => 0,
+    },
+  });
+  assert.deepEqual(await callRoute({ downloadApproval: missingAudit }, 'GET', basePath), {
+    status: 200,
+    results: null,
+    applied: 9,
+  });
+  assert.deepEqual(await callRoute({}, 'GET', basePath), {
+    status: 200,
+    results: null,
+    applied: 9,
+  });
 });

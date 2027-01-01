@@ -17,6 +17,7 @@ import {
   parseWorkbenchDownloadApprovalNotificationSignatureTimestamp,
   verifyWorkbenchDownloadApprovalNotificationSignature,
   workbenchDownloadApprovalNotificationReceiptSignature,
+  workbenchDownloadApprovalNotificationSecretFingerprint,
   type WorkbenchDownloadApprovalNotificationEvent,
   type WorkbenchDownloadApproval,
   type WorkbenchDownloadApprovalNotificationEntry,
@@ -33,6 +34,7 @@ import {
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_ROTATIONS_FILE,
   WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_ROTATIONS_SCHEMA,
 } from '../src/http/workbench-download-approval-notify-rotations.ts';
+import { WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_AUDIT_FILE } from '../src/http/workbench-download-approval-notify-audit.ts';
 import {
   WORKBENCH_DOWNLOAD_APPROVAL_FILE,
   WORKBENCH_DOWNLOAD_APPROVAL_STORE_SCHEMA,
@@ -3827,12 +3829,22 @@ test('real HTTP flow: rotates download approval notification signing secrets at 
       String(badWindow.json?.['detail']),
       /windowMs must be an integer between 60000 and 604800000/,
     );
+    const badSecret = await http(base, 'POST', `${rotatePath}?target=approvers`, {
+      headers: approveHeaders,
+      body: { secret: 'too-short' },
+    });
+    assert.equal(badSecret.status, 422);
+    assert.match(
+      String(badSecret.json?.['detail']),
+      /secret must be a visible ASCII string of 32 to 512 characters/,
+    );
     assert.equal(received.length, 1);
 
     // Rotate with an explicit window and sign the next delivery with the new secret.
     const rotateAt = Date.now();
+    const rotateHeaders = { ...approveHeaders, 'x-novadb-principal': 'rotator@ops' };
     const rotated = await http(base, 'POST', `${rotatePath}?target=approvers`, {
-      headers: approveHeaders,
+      headers: rotateHeaders,
       body: { windowMs: 120_000 },
     });
     assert.equal(rotated.status, 200);
@@ -3846,6 +3858,54 @@ test('real HTTP flow: rotates download approval notification signing secrets at 
     const firstExpiry = Date.parse(firstRotation.expiresAt);
     assert.ok(firstExpiry >= rotateAt + 120_000);
     assert.ok(firstExpiry <= Date.now() + 120_000);
+
+    // The rotation audit records the acting principal and secret fingerprints, never secrets.
+    const rotationsPath = '/workbench/download-approvals/notifications/rotations';
+    const deniedAudit = await http(base, 'GET', rotationsPath, { headers: {} });
+    assert.equal(deniedAudit.status, 403);
+    const firstAudit = await http(base, 'GET', rotationsPath, { headers: readHeaders });
+    assert.equal(firstAudit.status, 200);
+    const firstAuditPage = firstAudit.json?.['results'] as {
+      events: Array<Record<string, unknown>>;
+      matched: number;
+      total: number;
+      nextBefore: number | null;
+    };
+    assert.equal(firstAuditPage.matched, 1);
+    assert.equal(firstAuditPage.total, 1);
+    assert.equal(firstAuditPage.nextBefore, null);
+    assert.equal(firstAuditPage.events.length, 1);
+    const firstEvent = firstAuditPage.events[0]!;
+    assert.match(String(firstEvent['at']), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    assert.deepEqual(
+      {
+        sequence: firstEvent['sequence'],
+        action: firstEvent['action'],
+        target: firstEvent['target'],
+        actor: firstEvent['actor'],
+        source: firstEvent['source'],
+        windowMs: firstEvent['windowMs'],
+        fingerprint: firstEvent['fingerprint'],
+        previousFingerprint: firstEvent['previousFingerprint'],
+        expiresAt: firstEvent['expiresAt'],
+      },
+      {
+        sequence: 1,
+        action: 'secret.rotated',
+        target: 'approvers',
+        actor: 'rotator@ops',
+        source: 'generated',
+        windowMs: 120_000,
+        fingerprint: workbenchDownloadApprovalNotificationSecretFingerprint(
+          firstRotation.secret,
+        ),
+        previousFingerprint: workbenchDownloadApprovalNotificationSecretFingerprint(
+          'configured-secret',
+        ),
+        expiresAt: firstRotation.expiresAt,
+      },
+    );
+    assert.equal(JSON.stringify(firstAudit.json).includes(firstRotation.secret), false);
 
     const approved = await http(
       base,
@@ -3901,7 +3961,7 @@ test('real HTTP flow: rotates download approval notification signing secrets at 
 
     // A second rotation with the default window replaces the current secret again.
     const secondRotated = await http(base, 'POST', `${rotatePath}?target=approvers`, {
-      headers: approveHeaders,
+      headers: rotateHeaders,
     });
     assert.equal(secondRotated.status, 200);
     const secondRotation = secondRotated.json?.['results'] as {
@@ -3914,6 +3974,15 @@ test('real HTTP flow: rotates download approval notification signing secrets at 
     const secondExpiry = Date.parse(secondRotation.expiresAt);
     assert.ok(secondExpiry > Date.now() + 86_000_000);
     assert.ok(secondExpiry <= Date.now() + 86_400_000);
+    const sameSecret = await http(base, 'POST', `${rotatePath}?target=approvers`, {
+      headers: rotateHeaders,
+      body: { secret: secondRotation.secret },
+    });
+    assert.equal(sameSecret.status, 422);
+    assert.match(
+      String(sameSecret.json?.['detail']),
+      /secret must differ from the current signing secret/,
+    );
 
     const secondRequested = await http(base, 'GET', '/workbench/overview/history/export?since=1', {
       headers: { 'x-novadb-principal': 'carol@ops' },
@@ -4017,6 +4086,125 @@ test('real HTTP flow: rotates download approval notification signing secrets at 
       verify(received[5]!, firstRotation.secret, WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER),
       true,
     );
+
+    // An operator can supply its own secret; the audit records the operator source and
+    // still exposes only fingerprints.
+    const operatorSecret = 'operator-supplied-signing-secret-0123456789abcdef';
+    const operatorRotated = await http(base, 'POST', `${rotatePath}?target=approvers`, {
+      headers: { ...approveHeaders, 'x-novadb-principal': 'grace@ops' },
+      body: { secret: operatorSecret, windowMs: 60_000 },
+    });
+    assert.equal(operatorRotated.status, 200);
+    const thirdRotation = operatorRotated.json?.['results'] as {
+      target: string;
+      secret: string;
+      expiresAt: string;
+    };
+    assert.equal(thirdRotation.secret, operatorSecret);
+    const fourthRequested = await http(base, 'GET', '/workbench/overview/history/export?since=3', {
+      headers: { 'x-novadb-principal': 'henry@ops' },
+    });
+    assert.equal(fourthRequested.status, 202);
+    await http(base, 'GET', '/workbench/download-approvals/notifications', {
+      headers: readHeaders,
+    });
+    assert.equal(received.length, 7);
+    assert.equal(verify(received[6]!, operatorSecret), true);
+    assert.equal(
+      verify(received[6]!, secondRotation.secret, WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SIGNATURE_PREVIOUS_HEADER),
+      true,
+    );
+
+    const allAudit = await http(base, 'GET', `${rotationsPath}?limit=10`, { headers: readHeaders });
+    assert.equal(allAudit.status, 200);
+    const allAuditPage = allAudit.json?.['results'] as {
+      events: Array<Record<string, unknown>>;
+      matched: number;
+      total: number;
+      nextBefore: number | null;
+    };
+    assert.equal(allAuditPage.total, 3);
+    assert.equal(allAuditPage.matched, 3);
+    assert.equal(allAuditPage.nextBefore, null);
+    assert.deepEqual(
+      allAuditPage.events.map((entry) => entry['sequence']),
+      [3, 2, 1],
+    );
+    assert.equal(allAuditPage.events[0]!['source'], 'operator');
+    assert.equal(allAuditPage.events[0]!['actor'], 'grace@ops');
+    assert.equal(
+      allAuditPage.events[0]!['fingerprint'],
+      workbenchDownloadApprovalNotificationSecretFingerprint(operatorSecret),
+    );
+    assert.equal(
+      allAuditPage.events[0]!['previousFingerprint'],
+      workbenchDownloadApprovalNotificationSecretFingerprint(secondRotation.secret),
+    );
+    assert.equal(allAuditPage.events[0]!['expiresAt'], thirdRotation.expiresAt);
+
+    const firstPage = await http(base, 'GET', `${rotationsPath}?limit=1`, { headers: readHeaders });
+    const firstPageResults = firstPage.json?.['results'] as {
+      events: Array<Record<string, unknown>>;
+      matched: number;
+      total: number;
+      nextBefore: number | null;
+    };
+    assert.deepEqual(
+      firstPageResults.events.map((entry) => entry['sequence']),
+      [3],
+    );
+    assert.equal(firstPageResults.nextBefore, 3);
+    assert.equal(firstPageResults.matched, 3);
+    const nextPage = await http(
+      base,
+      'GET',
+      `${rotationsPath}?limit=1&before=${firstPageResults.nextBefore}`,
+      { headers: readHeaders },
+    );
+    const nextPageResults = nextPage.json?.['results'] as {
+      events: Array<Record<string, unknown>>;
+      nextBefore: number | null;
+    };
+    assert.deepEqual(
+      nextPageResults.events.map((entry) => entry['sequence']),
+      [2],
+    );
+    assert.equal(nextPageResults.nextBefore, 2);
+    const bySource = await http(base, 'GET', `${rotationsPath}?source=operator`, {
+      headers: readHeaders,
+    });
+    const bySourceResults = bySource.json?.['results'] as {
+      events: Array<Record<string, unknown>>;
+      matched: number;
+      total: number;
+    };
+    assert.deepEqual(
+      bySourceResults.events.map((entry) => entry['sequence']),
+      [3],
+    );
+    assert.equal(bySourceResults.matched, 1);
+    assert.equal(bySourceResults.total, 3);
+    const byActor = await http(
+      base,
+      'GET',
+      `${rotationsPath}?actor=rotator%40ops&source=generated&target=approvers`,
+      { headers: readHeaders },
+    );
+    const byActorResults = byActor.json?.['results'] as {
+      events: Array<Record<string, unknown>>;
+    };
+    assert.deepEqual(
+      byActorResults.events.map((entry) => entry['sequence']),
+      [2, 1],
+    );
+    const auditText = readFileSync(
+      join(dir, WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_AUDIT_FILE),
+      'utf8',
+    );
+    assert.equal(auditText.includes(operatorSecret), false);
+    assert.equal(auditText.includes(firstRotation.secret), false);
+    assert.equal(auditText.includes(secondRotation.secret), false);
+    assert.equal(auditText.includes('configured-secret'), false);
   } finally {
     await server.close();
     receiver.closeAllConnections();

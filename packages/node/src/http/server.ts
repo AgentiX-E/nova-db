@@ -317,6 +317,10 @@ import {
   applyWorkbenchDownloadApprovalNotifySecretRotations,
 } from './workbench-download-approval-notify-rotations.ts';
 import {
+  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_AUDIT_FILE,
+  WorkbenchDownloadApprovalNotifyAuditStore,
+} from './workbench-download-approval-notify-audit.ts';
+import {
   WORKBENCH_OVERVIEW_ALERT_RULES_FILE,
   WorkbenchOverviewAlertStore,
 } from './workbench-overview-alerts.ts';
@@ -438,7 +442,9 @@ import {
   MAX_WORKBENCH_OVERVIEW_HISTORY_LIMIT,
   buildWorkbenchOverviewAlertManagementView,
   buildWorkbenchOverviewAlertNotification,
-  WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_PREFIX,
+  generateWorkbenchDownloadApprovalNotificationSecret,
+  parseWorkbenchDownloadApprovalNotificationOperatorSecret,
+  workbenchDownloadApprovalNotificationSecretFingerprint,
   workbenchOverviewAlertReceiptAuditInput,
   workbenchOverviewAlertReplayAuditInput,
   workbenchOverviewAlertSilenceMutationAuditInput,
@@ -3729,6 +3735,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const downloadApprovalNotifyRotations = new WorkbenchDownloadApprovalNotifySecretRotationStore({
     filePath: join(config.dataDir, WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_ROTATIONS_FILE),
   });
+  const downloadApprovalNotifyRotationsAudit = new WorkbenchDownloadApprovalNotifyAuditStore({
+    filePath: join(config.dataDir, WORKBENCH_DOWNLOAD_APPROVAL_NOTIFY_AUDIT_FILE),
+  });
   const downloadApprovalNotifyRuntime =
     workbenchDownloadApproval === null || workbenchDownloadApproval.notify === null
       ? null
@@ -3747,6 +3756,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           const rotate = (
             targetId: string,
             body: unknown,
+            actor: string,
           ): {
             readonly target: string;
             readonly secret: string;
@@ -3766,12 +3776,15 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
               throw new NovaError('E_VIEW_BAD_INPUT', 'body must be a JSON object');
             }
             for (const key of Object.keys(request)) {
-              if (key !== 'windowMs') {
+              if (key !== 'windowMs' && key !== 'secret') {
                 throw new NovaError('E_VIEW_BAD_INPUT', `body.${key} is not a supported field`);
               }
             }
             const windowMs = parseWorkbenchDownloadApprovalNotificationSecretRotationWindowMs(
               request['windowMs'],
+            );
+            const operatorSecret = parseWorkbenchDownloadApprovalNotificationOperatorSecret(
+              request['secret'],
             );
             const now = Date.now();
             const existing = downloadApprovalNotifyRotations
@@ -3781,8 +3794,17 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                   entry.target === targetId && entry.configuredSecret === target.secret,
               );
             const previousSecret = existing === undefined ? target.secret : existing.secret;
-            const secret = `${WORKBENCH_DOWNLOAD_APPROVAL_NOTIFICATION_SECRET_PREFIX}${randomBytes(24).toString('hex')}`;
+            const secret = operatorSecret ?? generateWorkbenchDownloadApprovalNotificationSecret();
+            if (secret === previousSecret) {
+              throw new NovaError(
+                'E_VIEW_BAD_INPUT',
+                'secret must differ from the current signing secret',
+                { target: targetId },
+              );
+            }
+            const source = operatorSecret === null ? 'generated' : 'operator';
             const expiresAtMs = now + windowMs;
+            const expiresAt = new Date(expiresAtMs).toISOString();
             downloadApprovalNotifyRotations.set(
               {
                 target: targetId,
@@ -3799,10 +3821,23 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                 downloadApprovalNotifyRotations.list(now),
               ),
             );
+            downloadApprovalNotifyRotationsAudit.record(
+              {
+                target: targetId,
+                actor,
+                source,
+                windowMs,
+                fingerprint: workbenchDownloadApprovalNotificationSecretFingerprint(secret),
+                previousFingerprint:
+                  workbenchDownloadApprovalNotificationSecretFingerprint(previousSecret),
+                expiresAt,
+              },
+              now,
+            );
             return Object.freeze({
               target: targetId,
               secret,
-              expiresAt: new Date(expiresAtMs).toISOString(),
+              expiresAt,
             });
           };
           return { outbox, rotate };
@@ -4273,8 +4308,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                               headers,
                               body,
                             ),
-                          rotateSecret: (target, body) =>
-                            downloadApprovalNotifyRuntime!.rotate(target, body),
+                          rotateSecret: (target, body, actor) =>
+                            downloadApprovalNotifyRuntime!.rotate(target, body, actor),
+                          rotationAudit: (query) => downloadApprovalNotifyRotationsAudit.page(query),
                         },
                       }),
                   list: () => workbenchDownloadApprovals.store.list(),

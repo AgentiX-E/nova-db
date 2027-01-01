@@ -31,6 +31,11 @@ import {
   type WorkbenchDownloadApprovalNotificationReceipt,
 } from './download-approval-notifications.ts';
 import {
+  parseWorkbenchDownloadApprovalNotifyAuditQuery,
+  type WorkbenchDownloadApprovalNotifyAuditPage,
+  type WorkbenchDownloadApprovalNotifyAuditQuery,
+} from './download-approval-notify-audit.ts';
+import {
   WORKBENCH_DOWNLOAD_APPROVAL_LEDGER_EXPORT_CONTENT_TYPE,
   buildWorkbenchDownloadApprovalLedger,
   buildWorkbenchDownloadApprovalLedgerExport,
@@ -643,20 +648,31 @@ export interface WorkbenchDownloadApprovalNotificationsGatewayOptions {
   ) => WorkbenchDownloadApprovalReceiptOutcome;
   /**
    * Rotate the HMAC signing secret of the notification target named in the
-   * `target` query, returning the new secret exactly once with the ISO end of
-   * the window in which the replaced secret is still co-signed and accepted,
-   * or `null` when the target is not configured. Without it
-   * `POST /workbench/download-approvals/notifications/rotate-secret` answers
-   * 422 `E_VIEW_BAD_INPUT`.
+   * `target` query on behalf of `actor`, returning the new secret exactly
+   * once with the ISO end of the window in which the replaced secret is still
+   * co-signed and accepted, or `null` when the target is not configured. The
+   * body optionally carries `windowMs` and an operator-supplied `secret`.
+   * Without it `POST /workbench/download-approvals/notifications/rotate-secret`
+   * answers 422 `E_VIEW_BAD_INPUT`.
    */
   readonly rotateSecret?: (
     target: string,
     body: unknown,
+    actor: string,
   ) => {
     readonly target: string;
     readonly secret: string;
     readonly expiresAt: string;
   } | null;
+  /**
+   * Optional host reader for the signing-secret rotation audit trail, most
+   * recent first, filtered and cursor-paginated by the validated query.
+   * Without it `GET /workbench/download-approvals/notifications/rotations`
+   * answers `null`.
+   */
+  readonly rotationAudit?: (
+    query: WorkbenchDownloadApprovalNotifyAuditQuery,
+  ) => WorkbenchDownloadApprovalNotifyAuditPage | null;
 }
 
 /** Receipt authentication headers forwarded from an inbound notification receipt. */
@@ -809,6 +825,13 @@ const DOWNLOAD_APPROVAL_NOTIFICATION_QUERY_KEYS: ReadonlySet<string> = new Set([
   'offset',
 ]);
 const DOWNLOAD_APPROVAL_NOTIFICATION_TARGET_QUERY_KEYS: ReadonlySet<string> = new Set(['target']);
+const DOWNLOAD_APPROVAL_NOTIFICATION_ROTATION_QUERY_KEYS: ReadonlySet<string> = new Set([
+  'limit',
+  'before',
+  'target',
+  'actor',
+  'source',
+]);
 
 const OVERVIEW_ALERT_OUTBOX_FILTERS: ReadonlySet<string> = new Set([
   'all',
@@ -1080,6 +1103,34 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           applied: lsn(),
         };
       });
+      host.add('GET', '/workbench/download-approvals/notifications/rotations', (_params, ctx) => {
+        checkQueryKeys(ctx.url, DOWNLOAD_APPROVAL_NOTIFICATION_ROTATION_QUERY_KEYS);
+        if (downloadApproval === undefined) {
+          return { status: 200, results: null, applied: lsn() };
+        }
+        requireRoles(
+          ctx.headers,
+          downloadApproval.readRoles,
+          'reading download approval notifications',
+        );
+        const notifications = downloadApproval.notifications;
+        if (notifications === undefined) {
+          return { status: 200, results: null, applied: lsn() };
+        }
+        const query = parseWorkbenchDownloadApprovalNotifyAuditQuery({
+          limit: ctx.url.searchParams.get('limit'),
+          before: ctx.url.searchParams.get('before'),
+          target: ctx.url.searchParams.get('target'),
+          actor: ctx.url.searchParams.get('actor'),
+          source: ctx.url.searchParams.get('source'),
+        });
+        const rotationAudit = notifications.rotationAudit;
+        return {
+          status: 200,
+          results: rotationAudit === undefined ? null : rotationAudit(query),
+          applied: lsn(),
+        };
+      });
       host.add(
         'POST',
         '/workbench/download-approvals/notifications/:deliveryId/replay',
@@ -1213,7 +1264,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             'download approval notification secrets are not rotatable on this node',
           );
         }
-        const rotated = rotateSecret(target, ctx.body);
+        const rotated = rotateSecret(target, ctx.body, ctx.principal);
         if (rotated === null) {
           throw new NovaError(
             'E_VIEW_NOT_FOUND',
