@@ -1269,6 +1269,15 @@ pages the retained hash-chained mutation entries by `action`, `connectorId`, `af
 seconds. There is no GCP push stream, health probe or connector mutation control in the
 Workbench yet.
 
+Workbench AWS and DVS connector change history (D-N15r) brings the D-N15q GCP change
+history view to the other two connector panels: `aws-connectors.ts` and
+`dvs-connectors.ts` add the closed audit query parsers and deterministic paging filters,
+`gateway.ts` exposes `GET /workbench/aws/connector-audit` and
+`GET /workbench/dvs/connector-audit` plus the AWS connector audit summary, and the node
+composition root projects retained mutation entries from the durable connector registry
+snapshots with the chain `prev` link stripped. The reference page reuses one shared
+change-history table renderer across the AWS, DVS and GCP panels.
+
 Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
 `E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node
 `NovaError` catalogue and `config.extensions` parser include the matching codes and switches.

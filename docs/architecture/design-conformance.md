@@ -19289,6 +19289,74 @@ document faces over committed ontology records, with an `ontology` startup block
   audit summaries, without change history entries; GCP is the first panel with a
   paged change history.
 
+## D-N15r corrections (Workbench AWS and DVS connector change history)
+
+- **Scope.** D-N15q closed the Workbench GCP connector panel and change history but left
+  the AWS and DVS panels with audit summaries only, so operators could not inspect the
+  connector mutation trail of those two planes even though D-N15m and D-N15n already
+  shipped hash-chained GCP and AWS connector audit logs. D-N15r adds the same closed, deterministic
+  connector audit history to both panels without any extension-to-extension or
+  node-to-extension import, keeps the Workbench read-only toward connector mutations,
+  and unifies the change-history table renderer across all three panels.
+- **Observation model and parsers** (`packages/extensions/workbench/src/aws-connectors.ts`,
+  `dvs-connectors.ts`). Both modules export `WORKBENCH_*_CONNECTOR_ACTIONS` (`register`,
+  `update`, `remove`), `isWorkbench*ConnectorAction`,
+  `DEFAULT_WORKBENCH_*_CONNECTOR_AUDIT_LIMIT` (50), `MAX_WORKBENCH_*_CONNECTOR_AUDIT_LIMIT`
+  (128), `parseWorkbench*ConnectorAuditQuery` and `filterWorkbench*ConnectorAudit`. The
+  audit query accepts closed keys `action`, `connectorId` (non-empty, bounded by the
+  existing 64-character connector id limit), `after` (non-negative integer cursor) and
+  `limit` (`1`-`128`, default 50); unknown keys answer `400 E_VALIDATION_FAILED`, bad
+  values `422 E_VIEW_BAD_INPUT`, and paging keeps entries in ascending sequence order
+  answering `{entries, matched, nextAfter}`. The AWS plane observation gains
+  `connectorAudit` (`{entries, head, anchor, valid}` with `{seq, hash}` links, distinct
+  from the existing push-approval `audit` summary) and `connectorEntries`; the DVS plane
+  observation gains `connectorEntries` beside its existing `connectorAudit` summary.
+- **Gateway routes** (`packages/extensions/workbench/src/gateway.ts`).
+  `GET /workbench/aws/connector-audit` and `GET /workbench/dvs/connector-audit` answer
+  `{available, entries, matched, nextAfter}`, with `available: false` and an empty page
+  when the host source is absent; `GET /workbench/aws/connectors` now also returns
+  `connectorAudit` next to the existing `audit` summary. No mutation or health route was
+  added: both panels stay read-only.
+- **Node projection and wiring** (`packages/node/src/http/workbench-aws-connectors.ts`,
+  `workbench-dvs-connectors.ts`). `observeAwsConnectorPlane` and
+  `observeAwsConnectorPlaneFiles` project the connector audit summary and retained entries
+  from the live or durable registry, and `observeDvsConnectorPlaneFiles` projects the DVS
+  retained entries from `dvs-connectors.json`; entries strip the chain `prev` link,
+  missing or malformed files still read as an empty plane, and legacy schema 1 or
+  logs without usable audit data keep reporting `valid: false`. `server.ts` needed no
+  change because the plane observations already flow through the existing sources.
+- **Reference page** (`packages/extensions/workbench/ui/index.html`, `style.css`,
+  `app.mjs`). The AWS and DVS panels gain an **Audit action** select, an AWS
+  `Connector audit: ...` summary and a six-column **Connector change history** table
+  rendered newest first by the shared `renderConnectorAuditRows` helper now used by all
+  three connector panels. The AWS loader fetches its audit route alongside connectors
+  and push approvals and re-renders on filter changes and live stream frames; the DVS
+  loader does the same on filter changes and its five-second poll.
+- **Verification.** `packages/extensions/workbench/test/aws-connectors.test.ts` and
+  `dvs-connectors.test.ts` extend their fixtures and add closed query parser, filter
+  paging and route assertions for the new audit routes; `packages/node/test/
+  workbench-aws-connectors.test.ts` checks the live and durable connector audit
+  projections including a trimmed-prefix anchor and the real HTTP audit history route
+  (`after`, `limit`, `action`, `connectorId`, bad query codes); `packages/node/test/
+  workbench-dvs-connectors.test.ts` checks durable entries and the real HTTP route across
+  a restart; the two real Chromium browser suites assert the new table headers, rows,
+  digest prefix, chain summary and action filter. `npm run verify` is green: 2849 Node
+  tests (2848 pass, 1 `psql`-dependent skip, 0 failures), coverage gate measured 284
+  source files with every dimension at or above 95% and 235 files at 100% in all four
+  dimensions (overall 99.87% statements, 99.45% branches, 99.96% functions, 99.87% lines,
+  lowest branch 96.15%), `aws-connectors.ts`, `dvs-connectors.ts`,
+  `workbench-aws-connectors.ts` and `workbench-dvs-connectors.ts` at 100/100/100/100,
+  lint 667 modules clean, layout-gate 11 documented packages 0 known deviations,
+  release-gate 11 packages checked, 0 violations, total tarball 1886855 bytes.
+- **Honest remaining.** The connector change history routes have no push stream, export
+  or standalone verification route; the Workbench still cannot register, update, remove
+  or approve connector changes (no connector mutation HITL gate); connector health
+  probes and credential descriptor views remain control-plane-only; audit chains are not
+  signed WORM evidence and query authorization relies on the existing host role gates
+  rather than per-tenant audit filtering. AWS keeps its existing connector location
+  visibility (unlike the redacted DVS and GCP projections) to match the AWS control
+  plane listing, which is a documented asymmetry.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

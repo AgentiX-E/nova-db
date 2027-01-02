@@ -3827,6 +3827,31 @@ and shows the connector audit chain summary (`Connector audit: ...`). The panel 
 push stream, health probe or connector mutation control; connector changes still go
 through `POST`, `PUT` and `DELETE /admin/gcp/connectors*`.
 
+Workbench AWS and DVS connector change history (D-N15r) closes the D-N15q gap where only
+the GCP panel had connector change history entries: the AWS and DVS panels now page the
+same hash-chained connector mutation history through two analogous routes. Both routes
+share GCP's closed query surface and answer `{available, entries, matched, nextAfter}`
+with ascending `{seq, at, action, connectorId, connectorKind, digest, hash}` records that
+drop the chain `prev` link; the AWS connector listing additionally exposes
+`connectorAudit` (`{entries, head, anchor, valid}` with `{seq, hash}` links) beside its
+existing push-approval `audit` summary, and the DVS connector listing keeps its existing
+`connectorAudit` summary. Without the matching extension both routes answer
+`available: false` with an empty page.
+
+| Route | Behavior |
+|---|---|
+| `GET /workbench/aws/connector-audit` | Closed query keys `action` (`register`, `update`, `remove`), `connectorId` (non-empty, at most 64 characters), `after` (non-negative integer cursor; only entries strictly newer than it) and `limit` (`1`-`128`, default `50`); unknown keys answer `400 E_VALIDATION_FAILED` and bad values `422 E_VIEW_BAD_INPUT`. Returns `{available, entries, matched, nextAfter}` where `matched` counts matches past the cursor and `nextAfter` is the last returned sequence while more matches remain |
+| `GET /workbench/dvs/connector-audit` | Identical closed query surface and response shape for the DVS connector registry audit chain; entries are the retained `register`, `update` and `remove` mutations in ascending sequence order without the chain `prev` link |
+
+The reference page at `/workbench/ui/` now renders connector change history on all three
+connector panels: the **AWS connectors** and **DVS connectors** panels gain an **Audit
+action** select, a `Connector audit: ...` chain summary on the AWS panel, and a
+newest-first **Connector change history** table with six columns (Sequence, Recorded at,
+Action, Connector, Kind, Digest prefix) through the shared `renderConnectorAuditRows`
+helper also used by the GCP panel. The AWS panel refreshes through its live stream and
+the DVS panel every five seconds; the change history routes have no push stream, audit
+export or verification route, and connector mutations still happen outside the Workbench.
+
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
 observation snapshots. The Workbench extension still never imports the node package:
