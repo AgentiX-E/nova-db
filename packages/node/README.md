@@ -14,7 +14,7 @@ npm install @agentix-e/novadb-node
 
 ## Hosted bins
 
-- `novadb` - start a NovaDB node
+- `novadb` - start a NovaDB node or verify audit archives (`verify-audit --data-dir <path>`)
 - `ontology-worker` - stdio worker for the ontology capability
 - `federated-worker` - stdio worker for the federated service capability
 

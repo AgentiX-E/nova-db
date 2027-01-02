@@ -1,12 +1,46 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 import { parseUserConfig } from '../src/config.ts';
+import { verifyAuditArchives } from '../src/http/audit-archive-verify.ts';
 import { createNovaServer } from '../src/http/server.ts';
+
+const USAGE =
+  'usage: novadb --data-dir <path> [--host 127.0.0.1] [--port 8080] [--config <file>]\n' +
+  '       novadb verify-audit --data-dir <path>\n';
 
 function flagValue(argv: readonly string[], flag: string): string | undefined {
   const index = argv.indexOf(flag);
   if (index === -1) return undefined;
   return argv[index + 1];
+}
+
+function verifyAuditCommand(argv: readonly string[]): void {
+  const rest = argv.slice(1);
+  let dataDir: string | undefined = process.env.NOVADB_DATA_DIR;
+  for (let index = 0; index < rest.length; index += 1) {
+    const arg = rest[index]!;
+    if (arg !== '--data-dir') {
+      process.stderr.write(`verify-audit: unknown argument ${arg}\n`);
+      process.exitCode = 2;
+      return;
+    }
+    const value = rest[index + 1];
+    if (value === undefined || value.length === 0) {
+      process.stderr.write('usage: novadb verify-audit --data-dir <path>\n');
+      process.exitCode = 2;
+      return;
+    }
+    dataDir = value;
+    index += 1;
+  }
+  if (dataDir === undefined || dataDir.length === 0) {
+    process.stderr.write('usage: novadb verify-audit --data-dir <path>\n');
+    process.exitCode = 2;
+    return;
+  }
+  const report = verifyAuditArchives(dataDir);
+  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  process.exitCode = report.ok ? 0 : 1;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -26,6 +60,10 @@ function mergeSection(
 
 function main(): void {
   const argv = process.argv.slice(2);
+  if (argv[0] === 'verify-audit') {
+    verifyAuditCommand(argv);
+    return;
+  }
   const configPath = flagValue(argv, '--config') ?? process.env.NOVADB_CONFIG;
   let base: Record<string, unknown> = {};
   if (configPath !== undefined) {
@@ -52,9 +90,7 @@ function main(): void {
   }
   const dataDir = flagValue(argv, '--data-dir') ?? process.env.NOVADB_DATA_DIR ?? (typeof base['dataDir'] === 'string' ? base['dataDir'] : undefined);
   if (dataDir === undefined) {
-    process.stderr.write(
-      'usage: novadb --data-dir <path> [--host 127.0.0.1] [--port 8080] [--config <file>]\n',
-    );
+    process.stderr.write(USAGE);
     process.exitCode = 2;
     return;
   }

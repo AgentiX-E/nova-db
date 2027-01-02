@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import {
   createDvsPullApprovals,
   type DvsPullApproval,
+  type DvsPullApprovalAuditEntry,
   type DvsPullApprovalAuditPage,
   type DvsPullApprovalAuditQuery,
   type DvsPullApprovalAuditVerification,
@@ -42,7 +43,7 @@ export interface DvsPullApprovalStoreOptions {
  */
 export class DvsPullApprovalStore implements DvsPullApprovalLedger {
   readonly #filePath: string | null;
-  readonly #archive: ConnectorAuditArchive | null;
+  readonly #archive: ConnectorAuditArchive<DvsPullApprovalAuditEntry> | null;
   readonly #ledger: DvsPullApprovalLedger;
 
   constructor(options: DvsPullApprovalStoreOptions = {}) {
@@ -55,9 +56,10 @@ export class DvsPullApprovalStore implements DvsPullApprovalLedger {
       this.#archive = null;
     } else {
       const directory = dirname(this.#filePath);
-      this.#archive = new ConnectorAuditArchive({
+      this.#archive = new ConnectorAuditArchive<DvsPullApprovalAuditEntry>({
         filePath: options.archiveFilePath ?? join(directory, DVS_PULL_APPROVAL_AUDIT_ARCHIVE_FILE),
         anchorPath: options.anchorFilePath ?? join(directory, DVS_PULL_APPROVAL_AUDIT_ANCHOR_FILE),
+        digestOf: (entry) => entry.hash,
       });
     }
     this.#ledger = createDvsPullApprovals({

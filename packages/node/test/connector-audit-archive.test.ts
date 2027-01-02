@@ -15,8 +15,16 @@ import { join } from 'node:path';
 import {
   CONNECTOR_AUDIT_ANCHOR_SCHEMA,
   ConnectorAuditArchive,
+  parseConnectorAuditArchiveAnchor,
   type ConnectorAuditArchiveEntry,
+  type ConnectorAuditArchiveOptions,
 } from '../src/http/connector-audit-archive.ts';
+
+function archiveAt(
+  options: Omit<ConnectorAuditArchiveOptions<ConnectorAuditArchiveEntry>, 'digestOf'>,
+): ConnectorAuditArchive<ConnectorAuditArchiveEntry> {
+  return new ConnectorAuditArchive({ ...options, digestOf: (item) => item.hash });
+}
 
 function entry(seq: number, char: string): ConnectorAuditArchiveEntry {
   return { seq, hash: char.repeat(64) };
@@ -34,7 +42,7 @@ test('connector audit archive appends only newer entries and anchors the head', 
   try {
     const filePath = join(dir, 'nested', 'audit.jsonl');
     const anchorPath = join(dir, 'nested', 'audit.anchor.json');
-    const archive = new ConnectorAuditArchive({ filePath, anchorPath });
+    const archive = archiveAt({ filePath, anchorPath });
     assert.equal(archive.lastSeq, 0);
     assert.equal(archive.sync([entry(1, 'a'), entry(2, 'b')], entry(2, 'b')), 2);
     assert.equal(archive.lastSeq, 2);
@@ -55,12 +63,12 @@ test('connector audit archive appends only newer entries and anchors the head', 
     );
     assert.equal(archive.lastSeq, 3);
 
-    const reopened = new ConnectorAuditArchive({ filePath, anchorPath });
+    const reopened = archiveAt({ filePath, anchorPath });
     assert.equal(reopened.lastSeq, 3);
     assert.equal(reopened.sync([entry(4, 'd')], entry(4, 'd')), 1);
     assert.equal(reopened.lastSeq, 4);
 
-    const anchorOnly = new ConnectorAuditArchive({
+    const anchorOnly = archiveAt({
       filePath: join(dir, 'anchor-only.jsonl'),
       anchorPath: join(dir, 'anchor-only.anchor.json'),
     });
@@ -97,23 +105,23 @@ test('connector audit archive recovers its watermark from the archive tail', () 
       ].join('\n'),
       'utf8',
     );
-    const archive = new ConnectorAuditArchive({ filePath, anchorPath });
+    const archive = archiveAt({ filePath, anchorPath });
     assert.equal(archive.lastSeq, 3);
     assert.equal(archive.sync([entry(4, 'd')], entry(4, 'd')), 1);
 
     writeFileSync(anchorPath, '{broken', 'utf8');
-    assert.equal(new ConnectorAuditArchive({ filePath, anchorPath }).lastSeq, 4);
+    assert.equal(archiveAt({ filePath, anchorPath }).lastSeq, 4);
     writeFileSync(anchorPath, JSON.stringify({ schema: 2, seq: 9, hash: 'f'.repeat(64) }), 'utf8');
-    assert.equal(new ConnectorAuditArchive({ filePath, anchorPath }).lastSeq, 4);
+    assert.equal(archiveAt({ filePath, anchorPath }).lastSeq, 4);
     writeFileSync(anchorPath, JSON.stringify({ schema: 1, seq: 0, hash: 'f'.repeat(64) }), 'utf8');
-    assert.equal(new ConnectorAuditArchive({ filePath, anchorPath }).lastSeq, 4);
+    assert.equal(archiveAt({ filePath, anchorPath }).lastSeq, 4);
 
     writeFileSync(anchorPath, JSON.stringify({ schema: 1, seq: 4, hash: 'd'.repeat(64) }), 'utf8');
     unlinkSync(filePath);
-    const missing = new ConnectorAuditArchive({ filePath, anchorPath });
+    const missing = archiveAt({ filePath, anchorPath });
     assert.equal(missing.lastSeq, 4);
     unlinkSync(anchorPath);
-    assert.equal(new ConnectorAuditArchive({ filePath, anchorPath }).lastSeq, 0);
+    assert.equal(archiveAt({ filePath, anchorPath }).lastSeq, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -124,7 +132,7 @@ test('connector audit archive ignores malformed entries and survives write failu
   try {
     const filePath = join(dir, 'audit.jsonl');
     const anchorPath = join(dir, 'audit.anchor.json');
-    const archive = new ConnectorAuditArchive({ filePath, anchorPath });
+    const archive = archiveAt({ filePath, anchorPath });
     const malformed = [
       { seq: 0, hash: 'a'.repeat(64) },
       { seq: 1.5, hash: 'a'.repeat(64) },
@@ -136,7 +144,7 @@ test('connector audit archive ignores malformed entries and survives write failu
 
     const blocker = join(dir, 'blocker');
     writeFileSync(blocker, 'file', 'utf8');
-    const blocked = new ConnectorAuditArchive({
+    const blocked = archiveAt({
       filePath: join(blocker, 'audit.jsonl'),
       anchorPath: join(dir, 'blocked.anchor.json'),
     });
@@ -145,7 +153,7 @@ test('connector audit archive ignores malformed entries and survives write failu
 
     const directoryAnchor = join(dir, 'anchor-dir');
     mkdirSync(directoryAnchor, { recursive: true });
-    const anchorFailing = new ConnectorAuditArchive({
+    const anchorFailing = archiveAt({
       filePath: join(dir, 'ok.jsonl'),
       anchorPath: directoryAnchor,
     });
@@ -159,13 +167,62 @@ test('connector audit archive ignores malformed entries and survives write failu
 
     const fileParent = join(dir, 'file-parent');
     writeFileSync(fileParent, 'file', 'utf8');
-    const unwritableParent = new ConnectorAuditArchive({
+    const unwritableParent = archiveAt({
       filePath: join(dir, 'unwritable.jsonl'),
       anchorPath: join(fileParent, 'anchor.json'),
     });
     assert.equal(unwritableParent.sync([entry(2, 'b')], entry(2, 'b')), 1);
     assert.equal(unwritableParent.lastSeq, 2);
     assert.deepEqual(readJsonl(join(dir, 'unwritable.jsonl')).length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('connector audit archive parses anchors strictly and records a custom digest field', () => {
+  assert.equal(parseConnectorAuditArchiveAnchor(null), null);
+  assert.equal(parseConnectorAuditArchiveAnchor([]), null);
+  assert.equal(parseConnectorAuditArchiveAnchor({ schema: 2, seq: 1, hash: 'a'.repeat(64) }), null);
+  assert.equal(parseConnectorAuditArchiveAnchor({ schema: 1, seq: 0, hash: 'a'.repeat(64) }), null);
+  assert.equal(parseConnectorAuditArchiveAnchor({ schema: 1, seq: 1.5, hash: 'a'.repeat(64) }), null);
+  assert.equal(parseConnectorAuditArchiveAnchor({ schema: 1, seq: '1', hash: 'a'.repeat(64) }), null);
+  assert.equal(parseConnectorAuditArchiveAnchor({ schema: 1, seq: 1, hash: 'a'.repeat(63) }), null);
+  assert.equal(parseConnectorAuditArchiveAnchor({ schema: 1, seq: 1, hash: 'z'.repeat(64) }), null);
+  assert.deepEqual(parseConnectorAuditArchiveAnchor({ schema: 1, seq: 2, hash: 'b'.repeat(64) }), {
+    seq: 2,
+    hash: 'b'.repeat(64),
+  });
+
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-audit-digest-field-'));
+  try {
+    interface DigestEntry {
+      readonly seq: number;
+      readonly digest: string;
+    }
+    const filePath = join(dir, 'digest.jsonl');
+    const anchorPath = join(dir, 'digest.anchor.json');
+    const archive = new ConnectorAuditArchive<DigestEntry>({
+      filePath,
+      anchorPath,
+      digestOf: (item) => item.digest,
+    });
+    const first: DigestEntry = { seq: 1, digest: 'c'.repeat(64) };
+    const second: DigestEntry = { seq: 2, digest: 'd'.repeat(64) };
+    assert.equal(archive.sync([first, second], { seq: 2, hash: 'd'.repeat(64) }), 2);
+    assert.deepEqual(JSON.parse(readFileSync(anchorPath, 'utf8')), {
+      schema: CONNECTOR_AUDIT_ANCHOR_SCHEMA,
+      seq: 2,
+      hash: 'd'.repeat(64),
+    });
+    assert.deepEqual(readJsonl(filePath), [first, second]);
+    const reopened = new ConnectorAuditArchive<DigestEntry>({
+      filePath,
+      anchorPath,
+      digestOf: (item) => item.digest,
+    });
+    assert.equal(reopened.lastSeq, 2);
+    assert.equal(reopened.sync([second, { seq: 3, digest: 'e'.repeat(64) }], { seq: 3, hash: 'e'.repeat(64) }), 1);
+    assert.equal(reopened.lastSeq, 3);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

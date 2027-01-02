@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type {
+  GcpConnectorAuditEntry,
   GcpConnectorPersistence,
   GcpConnectorSnapshot,
   GcpCredentialsConfig,
@@ -29,7 +30,7 @@ export interface GcpConnectorRegistryStoreOptions {
  */
 export class GcpConnectorRegistryStore implements GcpConnectorPersistence {
   readonly #filePath: string | null;
-  readonly #archive: ConnectorAuditArchive | null;
+  readonly #archive: ConnectorAuditArchive<GcpConnectorAuditEntry> | null;
 
   constructor(options: GcpConnectorRegistryStoreOptions = {}) {
     this.#filePath = options.filePath ?? null;
@@ -38,9 +39,10 @@ export class GcpConnectorRegistryStore implements GcpConnectorPersistence {
       return;
     }
     const directory = dirname(this.#filePath);
-    this.#archive = new ConnectorAuditArchive({
+    this.#archive = new ConnectorAuditArchive<GcpConnectorAuditEntry>({
       filePath: options.archiveFilePath ?? join(directory, GCP_CONNECTOR_AUDIT_ARCHIVE_FILE),
       anchorPath: options.anchorFilePath ?? join(directory, GCP_CONNECTOR_AUDIT_ANCHOR_FILE),
+      digestOf: (entry) => entry.hash,
     });
   }
 

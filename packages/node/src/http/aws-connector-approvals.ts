@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   createAwsPushApprovals,
+  type AwsPushApprovalAuditEntry,
   type AwsPushApprovalAuditPage,
   type AwsPushApprovalAuditQuery,
   type AwsPushApprovalAuditVerification,
@@ -15,11 +16,18 @@ import {
   type AwsPushApprovalSnapshot,
   type AwsPushApprovalView,
 } from '@agentix-e/novadb-extension-aws';
+import { ConnectorAuditArchive } from './connector-audit-archive.ts';
 
 export const AWS_CONNECTOR_APPROVAL_FILE = 'aws-connector-approvals.json';
+export const AWS_PUSH_APPROVAL_AUDIT_ARCHIVE_FILE = 'aws-push-approval-audit.jsonl';
+export const AWS_PUSH_APPROVAL_AUDIT_ANCHOR_FILE = 'aws-push-approval-audit.anchor.json';
 
 export interface AwsConnectorPushApprovalStoreOptions {
   readonly filePath?: string | null;
+  /** Append-only audit archive path; defaults next to `filePath`. */
+  readonly archiveFilePath?: string | null;
+  /** Chain-head anchor path; defaults next to `filePath`. */
+  readonly anchorFilePath?: string | null;
   readonly now?: () => number;
   /** Lifetime of one pending approval before it expires; defaults to 24 hours. */
   readonly ttlMs?: number;
@@ -31,15 +39,31 @@ export interface AwsConnectorPushApprovalStoreOptions {
 
 /**
  * File-backed AWS push approval ledger. The state machine lives in the AWS
- * extension; this store only persists every transition and tolerates a
- * malformed or unreadable file by starting empty.
+ * extension; this store persists every transition atomically, appends new
+ * audit entries to an immutable JSONL archive and never advances the archive
+ * watermark for a snapshot that could not be written.
  */
 export class AwsConnectorPushApprovalStore implements AwsPushApprovalLedger {
   readonly #filePath: string | null;
+  readonly #archive: ConnectorAuditArchive<AwsPushApprovalAuditEntry> | null;
   readonly #ledger: AwsPushApprovalLedger;
 
   constructor(options: AwsConnectorPushApprovalStoreOptions = {}) {
     this.#filePath = options.filePath ?? null;
+    if (
+      this.#filePath === null ||
+      options.archiveFilePath === null ||
+      options.anchorFilePath === null
+    ) {
+      this.#archive = null;
+    } else {
+      const directory = dirname(this.#filePath);
+      this.#archive = new ConnectorAuditArchive<AwsPushApprovalAuditEntry>({
+        filePath: options.archiveFilePath ?? join(directory, AWS_PUSH_APPROVAL_AUDIT_ARCHIVE_FILE),
+        anchorPath: options.anchorFilePath ?? join(directory, AWS_PUSH_APPROVAL_AUDIT_ANCHOR_FILE),
+        digestOf: (entry) => entry.digest,
+      });
+    }
     this.#ledger = createAwsPushApprovals({
       ...(options.now === undefined ? {} : { now: options.now }),
       ...(options.ttlMs === undefined ? {} : { ttlMs: options.ttlMs }),
@@ -81,7 +105,10 @@ export class AwsConnectorPushApprovalStore implements AwsPushApprovalLedger {
       } catch {
         // A write that failed before creating the temporary file leaves nothing to remove.
       }
+      return;
     }
+    const last = snapshot.audit.entries[snapshot.audit.entries.length - 1]!;
+    this.#archive?.sync(snapshot.audit.entries, { seq: last.seq, hash: last.digest });
   }
 
   request(input: AwsPushApprovalCreateInput): AwsPushApprovalRecord {

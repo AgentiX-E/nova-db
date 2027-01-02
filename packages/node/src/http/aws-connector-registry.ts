@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { AwsConnectorPersistence, AwsConnectorSnapshot } from '@agentix-e/novadb-extension-aws';
+import type {
+  AwsConnectorAuditEntry,
+  AwsConnectorPersistence,
+  AwsConnectorSnapshot,
+} from '@agentix-e/novadb-extension-aws';
 import { ConnectorAuditArchive } from './connector-audit-archive.ts';
 
 export const AWS_CONNECTOR_REGISTRY_FILE = 'aws-connectors.json';
@@ -23,7 +27,7 @@ export interface AwsConnectorRegistryStoreOptions {
  */
 export class AwsConnectorRegistryStore implements AwsConnectorPersistence {
   readonly #filePath: string | null;
-  readonly #archive: ConnectorAuditArchive | null;
+  readonly #archive: ConnectorAuditArchive<AwsConnectorAuditEntry> | null;
 
   constructor(options: AwsConnectorRegistryStoreOptions = {}) {
     this.#filePath = options.filePath ?? null;
@@ -32,9 +36,10 @@ export class AwsConnectorRegistryStore implements AwsConnectorPersistence {
       return;
     }
     const directory = dirname(this.#filePath);
-    this.#archive = new ConnectorAuditArchive({
+    this.#archive = new ConnectorAuditArchive<AwsConnectorAuditEntry>({
       filePath: options.archiveFilePath ?? join(directory, AWS_CONNECTOR_AUDIT_ARCHIVE_FILE),
       anchorPath: options.anchorFilePath ?? join(directory, AWS_CONNECTOR_AUDIT_ANCHOR_FILE),
+      digestOf: (entry) => entry.hash,
     });
   }
 

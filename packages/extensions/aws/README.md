@@ -103,8 +103,10 @@ entry chains to.
 
 The node host persists approval transitions atomically to `aws-connector-approvals.json`
 in the configured `dataDir` (schema 5:
-`{schema, nextSeq, approvals, audit: {anchor, entries, intact}}`, mode `0600`); omitted,
-the gateway keeps approvals in memory. Each schema 5 record carries an `approvers`
+`{schema, nextSeq, approvals, audit: {anchor, entries, intact}}`, mode `0600`) and appends
+every new audit entry to the immutable `aws-push-approval-audit.jsonl` archive with an
+`aws-push-approval-audit.anchor.json` head anchor; omitted, the gateway keeps approvals in
+memory. Each schema 5 record carries an `approvers`
 override that is `null` when the node allowlist applies; loading a schema 1 snapshot
 derives `expiresAt` from `requestedAt + 24 hours` and rebuilds the history from the
 stored fields; schema 1 and 2 snapshots load with `quorum: 1`, grants derived from

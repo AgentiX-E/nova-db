@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -9,6 +10,8 @@ import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
 import {
   AWS_CONNECTOR_APPROVAL_FILE,
+  AWS_PUSH_APPROVAL_AUDIT_ANCHOR_FILE,
+  AWS_PUSH_APPROVAL_AUDIT_ARCHIVE_FILE,
   AwsConnectorPushApprovalStore,
 } from '../src/http/aws-connector-approvals.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
@@ -323,6 +326,132 @@ test('aws connector push approval store persists transitions and tolerates bad f
   }
 });
 
+test('aws connector push approval store appends an immutable audit archive anchored at the head', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-aws-approval-archive-'));
+  try {
+    const filePath = join(dir, 'nested', AWS_CONNECTOR_APPROVAL_FILE);
+    let now = 1000;
+    const store = new AwsConnectorPushApprovalStore({ filePath, now: () => now });
+    const first = store.request({
+      connectorId: 'bucket',
+      connectorKind: 's3',
+      requestedBy: 'alice@platform',
+      reason: 'sync',
+      items: [{ key: 'k1', body: 'v1' }],
+    });
+    const archivePath = join(dir, 'nested', AWS_PUSH_APPROVAL_AUDIT_ARCHIVE_FILE);
+    const anchorPath = join(dir, 'nested', AWS_PUSH_APPROVAL_AUDIT_ANCHOR_FILE);
+    assert.equal(statSync(archivePath).mode & 0o777, 0o600);
+    assert.equal(statSync(anchorPath).mode & 0o777, 0o600);
+    const firstLines = readFileSync(archivePath, 'utf8').trimEnd().split('\n');
+    assert.equal(firstLines.length, 1);
+    const firstSnapshot = store.snapshot();
+    assert.deepEqual(JSON.parse(firstLines[0]!), firstSnapshot.audit.entries[0]);
+    assert.deepEqual(JSON.parse(readFileSync(anchorPath, 'utf8')), {
+      schema: 1,
+      seq: 1,
+      hash: firstSnapshot.audit.entries[0]!.digest,
+    });
+
+    now = 2000;
+    store.claim(first.approvalId, 'bob@platform', 'ok');
+    const second = store.request({
+      connectorId: 'bucket',
+      connectorKind: 's3',
+      requestedBy: 'carol@platform',
+      reason: null,
+      items: [{ key: 'k2', body: 'v2' }],
+    });
+    store.reject(second.approvalId, 'carol@platform', 'no');
+    const snapshot = store.snapshot();
+    const lines = readFileSync(archivePath, 'utf8').trimEnd().split('\n');
+    assert.equal(lines.length, 4);
+    assert.equal(lines.length, snapshot.audit.entries.length);
+    assert.deepEqual(JSON.parse(lines[3]!), snapshot.audit.entries[3]);
+    assert.deepEqual(JSON.parse(readFileSync(anchorPath, 'utf8')), {
+      schema: 1,
+      seq: 4,
+      hash: snapshot.audit.entries[3]!.digest,
+    });
+
+    now = 3000;
+    const restarted = new AwsConnectorPushApprovalStore({ filePath, now: () => now });
+    restarted.request({
+      connectorId: 'bucket',
+      connectorKind: 's3',
+      requestedBy: 'dave@platform',
+      reason: null,
+      items: [{ key: 'k3', body: 'v3' }],
+    });
+    const grown = readFileSync(archivePath, 'utf8').trimEnd().split('\n');
+    assert.equal(grown.length, 5);
+    assert.equal(new Set(grown).size, 5);
+    assert.deepEqual(JSON.parse(readFileSync(anchorPath, 'utf8')), {
+      schema: 1,
+      seq: 5,
+      hash: restarted.snapshot().audit.entries[4]!.digest,
+    });
+
+    const custom = new AwsConnectorPushApprovalStore({
+      filePath: join(dir, 'custom', AWS_CONNECTOR_APPROVAL_FILE),
+      archiveFilePath: join(dir, 'archive', 'custom.jsonl'),
+      anchorFilePath: join(dir, 'archive', 'custom.anchor.json'),
+    });
+    custom.request({
+      connectorId: 'bucket',
+      connectorKind: 's3',
+      requestedBy: 'alice@platform',
+      reason: null,
+      items: [{ key: 'k', body: 'v' }],
+    });
+    assert.equal(existsSync(join(dir, 'archive', 'custom.jsonl')), true);
+    assert.equal(existsSync(join(dir, 'archive', 'custom.anchor.json')), true);
+    assert.equal(existsSync(join(dir, 'custom', AWS_PUSH_APPROVAL_AUDIT_ARCHIVE_FILE)), false);
+
+    const plain = new AwsConnectorPushApprovalStore({
+      filePath: join(dir, 'plain.json'),
+      archiveFilePath: null,
+    });
+    plain.request({
+      connectorId: 'bucket',
+      connectorKind: 's3',
+      requestedBy: 'alice@platform',
+      reason: null,
+      items: [{ key: 'k', body: 'v' }],
+    });
+    assert.equal(existsSync(join(dir, AWS_PUSH_APPROVAL_AUDIT_ARCHIVE_FILE)), false);
+
+    const noAnchor = new AwsConnectorPushApprovalStore({
+      filePath: join(dir, 'no-anchor.json'),
+      anchorFilePath: null,
+    });
+    noAnchor.request({
+      connectorId: 'bucket',
+      connectorKind: 's3',
+      requestedBy: 'alice@platform',
+      reason: null,
+      items: [{ key: 'k', body: 'v' }],
+    });
+    assert.equal(existsSync(join(dir, AWS_PUSH_APPROVAL_AUDIT_ARCHIVE_FILE)), false);
+
+    const blocker = join(dir, 'blocker');
+    writeFileSync(blocker, 'file', 'utf8');
+    const failing = new AwsConnectorPushApprovalStore({
+      filePath: join(blocker, AWS_CONNECTOR_APPROVAL_FILE),
+    });
+    failing.request({
+      connectorId: 'bucket',
+      connectorKind: 's3',
+      requestedBy: 'alice@platform',
+      reason: null,
+      items: [{ key: 'k', body: 'v' }],
+    });
+    assert.equal(existsSync(join(blocker, AWS_PUSH_APPROVAL_AUDIT_ARCHIVE_FILE)), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('aws connector push approvals gate real HTTP pushes and survive a restart', async () => {
   const savedId = process.env['AWS_ACCESS_KEY_ID'];
   const savedSecret = process.env['AWS_SECRET_ACCESS_KEY'];
@@ -514,6 +643,28 @@ test('aws connector push approvals gate real HTTP pushes and survive a restart',
       { 'x-novadb-principal': 'bob@platform' },
     );
     assert.equal(missingConnector.status, 404);
+
+    const cli = spawnSync(
+      process.execPath,
+      ['packages/node/bin/novadb.ts', 'verify-audit', '--data-dir', dir],
+      { cwd: new URL('../../..', import.meta.url).pathname, encoding: 'utf8' },
+    );
+    assert.equal(cli.status, 0, cli.stderr);
+    const report = JSON.parse(cli.stdout) as {
+      ok: boolean;
+      verified: number;
+      invalid: number;
+      archives: Array<{ chain: string; valid: boolean; checked: number; reason: string | null }>;
+    };
+    assert.equal(report.ok, true);
+    assert.equal(report.invalid, 0);
+    assert.equal(report.verified, 2);
+    const pushAudit = report.archives.find((item) => item.chain === 'aws-push-approval-audit');
+    assert.equal(pushAudit?.valid, true, String(pushAudit?.reason));
+    assert.equal(pushAudit?.checked, 6);
+    const connectorAudit = report.archives.find((item) => item.chain === 'aws-connector-audit');
+    assert.equal(connectorAudit?.valid, true, String(connectorAudit?.reason));
+    assert.equal(connectorAudit?.checked, 1);
   } finally {
     await app.close();
     await protocol.close();

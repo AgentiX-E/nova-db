@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { ConnectorSnapshot, DvsConnectorPersistence } from '@agentix-e/novadb-extension-dvs';
+import type {
+  ConnectorSnapshot,
+  DvsConnectorAuditEntry,
+  DvsConnectorPersistence,
+} from '@agentix-e/novadb-extension-dvs';
 import { ConnectorAuditArchive } from './connector-audit-archive.ts';
 
 export const DVS_CONNECTOR_REGISTRY_FILE = 'dvs-connectors.json';
@@ -24,7 +28,7 @@ export interface DvsConnectorRegistryStoreOptions {
  */
 export class DvsConnectorRegistryStore implements DvsConnectorPersistence {
   readonly #filePath: string | null;
-  readonly #archive: ConnectorAuditArchive | null;
+  readonly #archive: ConnectorAuditArchive<DvsConnectorAuditEntry> | null;
 
   constructor(options: DvsConnectorRegistryStoreOptions = {}) {
     this.#filePath = options.filePath ?? null;
@@ -33,9 +37,10 @@ export class DvsConnectorRegistryStore implements DvsConnectorPersistence {
       return;
     }
     const directory = dirname(this.#filePath);
-    this.#archive = new ConnectorAuditArchive({
+    this.#archive = new ConnectorAuditArchive<DvsConnectorAuditEntry>({
       filePath: options.archiveFilePath ?? join(directory, DVS_CONNECTOR_AUDIT_ARCHIVE_FILE),
       anchorPath: options.anchorFilePath ?? join(directory, DVS_CONNECTOR_AUDIT_ANCHOR_FILE),
+      digestOf: (entry) => entry.hash,
     });
   }
 
