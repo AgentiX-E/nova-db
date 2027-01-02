@@ -686,6 +686,35 @@ test('connector registry orders by kind, priority and id within its capacity', (
     () => registry.register({ id: 'b-low', kind: 's3', location: 's3://bucket-other' }),
     (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_CONNECTOR_CONFLICT' && error.status === 409,
   );
+  const updated = registry.update('b-low', {
+    id: 'b-low',
+    kind: 's3',
+    location: 's3://bucket-updated',
+    priority: 150,
+  });
+  assert.equal(updated.location, 's3://bucket-updated');
+  assert.equal(updated.priority, 150);
+  assert.equal(registry.get('b-low').priority, 150);
+  assert.throws(
+    () => registry.update('missing', { kind: 's3', location: 's3://bucket-missing' }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_CONNECTOR_NOT_FOUND',
+  );
+  assert.throws(
+    () => registry.update('b-low', { id: 'other', kind: 's3', location: 's3://bucket-other' }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_CONNECTORS',
+  );
+  assert.throws(
+    () => registry.update('b-low', 7),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_CONNECTORS',
+  );
+  const removed = registry.remove('a-low');
+  assert.equal(removed.id, 'a-low');
+  assert.equal(registry.size(), 6);
+  assert.equal(registry.get('b-low').id, 'b-low');
+  assert.throws(
+    () => registry.remove('a-low'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_CONNECTOR_NOT_FOUND',
+  );
   const full = createAwsConnectorRegistry();
   for (let index = 0; index < MAX_AWS_CONNECTORS; index += 1) {
     full.register({ id: `conn-${index}`, kind: 's3', location: `s3://bucket-${index}` });
@@ -848,6 +877,25 @@ test('aws gateway restores and persists connector registrations through host per
   assert.equal(plain.status, 200);
   assert.equal(secondSaves.length, 1);
   assert.deepEqual(secondSaves[0]!.connectors.map((entry) => entry.id), ['s3-restored', 's3-second']);
+  const updated = await second.call(
+    'PUT',
+    '/admin/connectors/:id',
+    { kind: 's3', location: 's3://updated-bucket', priority: 250 },
+    { id: 's3-second' },
+  );
+  assert.equal(updated.status, 200);
+  assert.equal((updated.results as { connector: Record<string, unknown> }).connector['location'], 's3://updated-bucket');
+  assert.equal(secondSaves.length, 2);
+  assert.deepEqual(secondSaves[1]!.connectors.map((entry) => entry.id), ['s3-second', 's3-restored']);
+  const removed = await second.call('DELETE', '/admin/connectors/:id', undefined, { id: 's3-restored' });
+  assert.equal(removed.status, 200);
+  assert.deepEqual(removed.results, { id: 's3-restored', removed: true });
+  assert.equal(secondSaves.length, 3);
+  assert.deepEqual(secondSaves[2]!.connectors.map((entry) => entry.id), ['s3-second']);
+  await assert.rejects(
+    () => second.call('DELETE', '/admin/connectors/:id', undefined, { id: 's3-restored' }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_CONNECTOR_NOT_FOUND',
+  );
 });
 
 test('credential sources follow the provider selection and honour second-party hooks', async () => {

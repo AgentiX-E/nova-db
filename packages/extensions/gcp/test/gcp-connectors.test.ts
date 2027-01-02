@@ -207,6 +207,38 @@ test('gcp connector registry registers, lists, resolves and enforces limits', ()
     () => registry.get('missing'),
     (error: unknown) => error instanceof NovaError && error.code === 'E_GCP_CONNECTOR_NOT_FOUND',
   );
+  const updated = registry.update('gcs-b', {
+    id: 'gcs-b',
+    kind: 'gcs',
+    location: 'gs://acme-lake/next/',
+    priority: 300,
+  });
+  assert.equal(updated.location, 'gs://acme-lake/next/');
+  assert.equal(updated.priority, 300);
+  assert.equal(registry.get('gcs-b').priority, 300);
+  assert.equal(changes.length, 6);
+  assert.deepEqual(changes[5]!.connectors.find((entry) => entry.id === 'gcs-b'), updated);
+  assert.throws(
+    () => registry.update('missing', { kind: 'gcs', location: 'gs://acme-lake' }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_GCP_CONNECTOR_NOT_FOUND',
+  );
+  assert.throws(
+    () => registry.update('gcs-b', { id: 'other', kind: 'gcs', location: 'gs://acme-lake' }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_GCP_BAD_CONNECTORS',
+  );
+  assert.throws(
+    () => registry.update('gcs-b', 'nope'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_GCP_BAD_CONNECTORS',
+  );
+  const removed = registry.remove('gcs-c');
+  assert.equal(removed.id, 'gcs-c');
+  assert.equal(registry.size(), 4);
+  assert.equal(changes.length, 7);
+  assert.deepEqual(changes[6]!.connectors.map((entry) => entry.id), ['bq-main', 'gcs-b', 'gcs-a', 'ps']);
+  assert.throws(
+    () => registry.remove('gcs-c'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_GCP_CONNECTOR_NOT_FOUND',
+  );
 
   const full = createGcpConnectorRegistry();
   for (let index = 0; index < MAX_GCP_CONNECTORS; index += 1) {

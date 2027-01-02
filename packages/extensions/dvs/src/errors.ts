@@ -10,6 +10,8 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
   E_VIRTUALIZATION_BAD_REQUEST: { status: 422, title: 'Virtualization request is malformed', retryable: false },
   E_CONNECTOR_KIND_UNKNOWN: { status: 404, title: 'Connector kind is unknown', retryable: false },
   E_CONNECTOR_CONFLICT: { status: 409, title: 'Connector id is already registered', retryable: false },
+  E_TIE_BROKEN: { status: 409, title: 'Connector priority is tied', retryable: false },
+  E_REGISTRY_FROZEN: { status: 409, title: 'Connector registry is frozen', retryable: false },
   E_CONNECTOR_UNKNOWN: { status: 404, title: 'Connector is not registered', retryable: false },
   E_CAPABILITY_UNSUPPORTED: { status: 409, title: 'Connector capability is not supported', retryable: false },
   E_CONNECTOR_UNREACHABLE: { status: 502, title: 'Connector backend is unreachable', retryable: true },

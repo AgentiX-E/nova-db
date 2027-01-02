@@ -109,6 +109,16 @@ export function createVirtualizationGateway(options: VirtualizationGatewayOption
         const registration = registry.register(ctx.body);
         return { status: 200, results: { connector: registration }, applied: host.lsn() };
       });
+      host.add('PUT', '/control/connectors/:id', (ctx) => {
+        const id = String(ctx.params['id']);
+        const connector = registry.update(id, ctx.body);
+        return { status: 200, results: { connector }, applied: host.lsn() };
+      });
+      host.add('DELETE', '/control/connectors/:id', (ctx) => {
+        const id = String(ctx.params['id']);
+        registry.remove(id);
+        return { status: 200, results: { id, removed: true }, applied: host.lsn() };
+      });
       host.add('POST', '/control/connectors/resolve', (ctx) => {
         const body = ctx.body as { kind?: unknown } | null;
         const kind = typeof body === 'object' && body !== null ? body.kind : undefined;

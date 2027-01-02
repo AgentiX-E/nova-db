@@ -39,6 +39,8 @@ test('virtualization manifest, catalogue and error problem statuses', () => {
     'E_PEER_REFUSED',
     'E_PEER_PROTOCOL',
     'E_DECISION_UNKNOWN',
+    'E_TIE_BROKEN',
+    'E_REGISTRY_FROZEN',
   ]) {
     assert.equal(isVirtualizationErrorCode(code), true, code);
   }
@@ -63,6 +65,8 @@ test('virtualization manifest, catalogue and error problem statuses', () => {
   assert.equal(new NovaError('E_CONNECTOR_UNKNOWN').toProblem().status, 404);
   assert.equal(new NovaError('E_CAPABILITY_UNSUPPORTED').toProblem().status, 409);
   assert.equal(new NovaError('E_DECISION_UNKNOWN').toProblem().status, 404);
+  assert.equal(new NovaError('E_TIE_BROKEN').toProblem().status, 409);
+  assert.equal(new NovaError('E_REGISTRY_FROZEN').toProblem().status, 409);
   const fallback = new NovaError('E_UNDECLARED');
   assert.equal(fallback.status, 500);
   assert.equal(fallback.retryable, true);
@@ -138,7 +142,7 @@ test('novadb connector locations accept only novadb://host[:port]', () => {
   );
 });
 
-test('connector registry resolves candidates by priority then id', () => {
+test('connector registry resolves by priority, rejects ties and freezes after resolve', () => {
   const registry = createConnectorRegistry();
   assert.deepEqual([...registry.list(undefined)], []);
   assert.equal(registry.get('missing'), undefined);
@@ -152,21 +156,68 @@ test('connector registry resolves candidates by priority then id', () => {
   assert.deepEqual(all.map((entry) => entry.id), ['s3', 'top-pg', 'a-pg', 'b-pg', 'x1']);
   assert.deepEqual(registry.list('postgres').map((entry) => entry.id), ['top-pg', 'a-pg', 'b-pg']);
   assert.equal(all.find((entry) => entry.id === 's3')?.capabilities.length, 2);
+  assert.throws(
+    () => registry.register({ id: 's3', kind: 'aws-s3', location: 's3://again' }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_CONNECTOR_CONFLICT',
+  );
+  assert.throws(
+    () => registry.update('missing', { kind: 'postgres', location: 'pg://missing' }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_CONNECTOR_UNKNOWN',
+  );
+  assert.throws(
+    () => registry.update('b-pg', 'nope'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_VIRTUALIZATION_BAD_REQUEST',
+  );
+  assert.throws(
+    () => registry.update('b-pg', { id: 'other', kind: 'postgres', location: 'pg://x' }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_VIRTUALIZATION_BAD_REQUEST',
+  );
+  assert.throws(
+    () => registry.remove('missing'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_CONNECTOR_UNKNOWN',
+  );
+  assert.throws(
+    () => registry.resolve(''),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_VIRTUALIZATION_BAD_REQUEST',
+  );
+  assert.throws(
+    () => registry.resolve('mysql'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_CONNECTOR_KIND_UNKNOWN',
+  );
   assert.deepEqual(registry.resolve('postgres'), {
     selected: 'top-pg',
     reason: 'priority=200',
     candidates: ['top-pg', 'a-pg', 'b-pg'],
   });
+  for (const attempt of [
+    () => registry.register({ id: 'late', kind: 'postgres', location: 'pg://late' }),
+    () => registry.update('b-pg', { kind: 'postgres', location: 'pg://b', priority: 300 }),
+    () => registry.remove('b-pg'),
+  ]) {
+    assert.throws(
+      attempt,
+      (error: unknown) => error instanceof NovaError && error.code === 'E_REGISTRY_FROZEN' && error.status === 409,
+    );
+  }
   const tied = createConnectorRegistry();
   tied.register({ id: 'b', kind: 'trino', location: 'trino://b' });
   tied.register({ id: 'a', kind: 'trino', location: 'trino://a' });
   tied.register({ id: 'z', kind: 'trino', location: 'trino://z' });
   tied.register({ id: 'm', kind: 'trino', location: 'trino://m' });
   assert.deepEqual(tied.list('trino').map((entry) => entry.id), ['a', 'b', 'm', 'z']);
+  assert.throws(
+    () => tied.resolve('trino'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_TIE_BROKEN' && error.status === 409,
+  );
+  const removed = tied.remove('z');
+  assert.equal(removed.id, 'z');
+  const updated = tied.update('a', { id: 'a', kind: 'trino', location: 'trino://a', priority: 300 });
+  assert.equal(updated.priority, 300);
   assert.equal(tied.resolve('trino').selected, 'a');
-  assert.throws(() => registry.register({ id: 's3', kind: 'aws-s3', location: 's3://again' }), NovaError);
-  assert.throws(() => registry.resolve('mysql'), NovaError);
-  assert.throws(() => registry.resolve(''), NovaError);
+  assert.throws(
+    () => tied.remove('m'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_REGISTRY_FROZEN',
+  );
 });
 
 test('virtualization gateway lists redacted connectors, registers and resolves', async () => {
@@ -186,6 +237,8 @@ test('virtualization gateway lists redacted connectors, registers and resolves',
   assert.deepEqual([...routes.keys()], [
     'GET /control/connectors',
     'POST /control/connectors',
+    'PUT /control/connectors/:id',
+    'DELETE /control/connectors/:id',
     'POST /control/connectors/resolve',
     'POST /control/connectors/:id/health',
     'POST /control/connectors/:id/pull',
@@ -242,6 +295,20 @@ test('virtualization gateway lists redacted connectors, registers and resolves',
   const filteredEntries = (filtered.results as { connectors: Record<string, unknown>[] }).connectors;
   assert.equal(filteredEntries.length, 1);
   assert.equal(filteredEntries[0]!.id, 'pg-1');
+  const updated = await routes.get('PUT /control/connectors/:id')!(
+    ctx(
+      { kind: 'postgres', location: 'postgres://db1', priority: 180 },
+      'http://localhost/control/connectors/pg-1',
+      { id: 'pg-1' },
+    ),
+  );
+  assert.equal(updated.applied, 21);
+  assert.equal((updated.results as { connector: { priority: number } }).connector.priority, 180);
+  const deleted = await routes.get('DELETE /control/connectors/:id')!(
+    ctx(undefined, 'http://localhost/control/connectors/s3-1', { id: 's3-1' }),
+  );
+  assert.equal(deleted.applied, 21);
+  assert.deepEqual(deleted.results, { id: 's3-1', removed: true });
   const resolved = await routes.get('POST /control/connectors/resolve')!(
     ctx({ kind: 'postgres' }, 'http://localhost/control/connectors/resolve'),
   );
@@ -262,5 +329,14 @@ test('virtualization gateway lists redacted connectors, registers and resolves',
         ctx({ kind: 'mysql' }, 'http://localhost/control/connectors/resolve'),
       ),
     NovaError,
+  );
+  await assert.rejects(
+    async () =>
+      routes.get('PUT /control/connectors/:id')!(
+        ctx({ kind: 'postgres', location: 'postgres://db1' }, 'http://localhost/control/connectors/pg-1', {
+          id: 'pg-1',
+        }),
+      ),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_REGISTRY_FROZEN',
   );
 });

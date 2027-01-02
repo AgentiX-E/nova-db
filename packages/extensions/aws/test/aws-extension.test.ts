@@ -112,6 +112,8 @@ test('aws error catalogue and gateway credential endpoints', async () => {
     'POST /admin/aws/credentials',
     'GET /admin/connectors',
     'POST /admin/connectors',
+    'PUT /admin/connectors/:id',
+    'DELETE /admin/connectors/:id',
     'POST /connectors/:id/pull',
     'POST /connectors/:id/push',
     'GET /aws/push-approvals',

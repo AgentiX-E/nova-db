@@ -357,6 +357,26 @@ test('gcp connectors register, resolve and serve data plane over real HTTP', asy
     assert.equal(upstreamFailure.status, 502);
     assert.equal(upstreamFailure.json?.['code'], 'E_GCP_CONNECTOR_FAILED');
     assert.equal(upstreamFailure.json?.['retryable'], true);
+
+    const updated = await call(server.base, 'PUT', '/admin/gcp/connectors/lake', {
+      id: 'lake',
+      kind: 'gcs',
+      location: 'gs://acme-lake/events/',
+      priority: 250,
+    });
+    assert.equal(updated.status, 200);
+    const updatedConnector = (updated.json?.['results'] as { connector: { priority: number; location: string } }).connector;
+    assert.equal(updatedConnector.priority, 250);
+    assert.equal(updatedConnector.location, 'gs://acme-lake/events/');
+    const removed = await call(server.base, 'DELETE', '/admin/gcp/connectors/fail-lake');
+    assert.equal(removed.status, 200);
+    assert.deepEqual(removed.json?.['results'], { id: 'fail-lake', removed: true });
+    const missingDelete = await call(server.base, 'DELETE', '/admin/gcp/connectors/fail-lake');
+    assert.equal(missingDelete.status, 404);
+    assert.equal(missingDelete.json?.['code'], 'E_GCP_CONNECTOR_NOT_FOUND');
+    const listedAfter = await call(server.base, 'GET', '/admin/gcp/connectors');
+    const afterRemoval = (listedAfter.json?.['results'] as { connectors: Array<{ id: string }> }).connectors;
+    assert.deepEqual(afterRemoval.map((entry) => entry.id), ['orders', 'lake', 'events']);
   } finally {
     await fake.close();
     await server.close();

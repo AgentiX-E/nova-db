@@ -340,6 +340,26 @@ test('aws connector plane serves admin, pull, push and health routes over real H
     });
     assert.equal(afterRotate.status, 200);
     assert.deepEqual(afterRotate.json?.['results'], { applied: 1, degraded: false });
+
+    const updated = await call(app.base, 'PUT', '/admin/connectors/sqs-main', {
+      kind: 'sqs',
+      location: `${protocol.base}/123456789012/orders`,
+      priority: 250,
+    });
+    assert.equal(updated.status, 200);
+    assert.equal(
+      (updated.json?.['results'] as { connector: { priority: number } }).connector.priority,
+      250,
+    );
+    const removed = await call(app.base, 'DELETE', '/admin/connectors/sns-main');
+    assert.equal(removed.status, 200);
+    assert.deepEqual(removed.json?.['results'], { id: 'sns-main', removed: true });
+    const missingDelete = await call(app.base, 'DELETE', '/admin/connectors/sns-main');
+    assert.equal(missingDelete.status, 404);
+    assert.equal(missingDelete.json?.['code'], 'E_AWS_CONNECTOR_NOT_FOUND');
+    const listedAfter = await call(app.base, 'GET', '/admin/connectors');
+    const afterRemoval = (listedAfter.json?.['results'] as { connectors: Array<{ id: string }> }).connectors;
+    assert.deepEqual(afterRemoval.map((entry) => entry.id), ['s3-main', 'sqs-main']);
   } finally {
     await app.close();
     await protocol.close();

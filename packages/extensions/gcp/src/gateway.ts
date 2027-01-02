@@ -167,6 +167,16 @@ export function createGcpGateway(options: GcpGatewayOptions = {}): GcpGateway {
         const connector = registry.register(ctx.body);
         return { status: 200, results: { connector }, applied: host.lsn() };
       });
+      host.add('PUT', '/admin/gcp/connectors/:id', (ctx) => {
+        const id = String(ctx.params['id']);
+        const connector = registry.update(id, ctx.body);
+        return { status: 200, results: { connector }, applied: host.lsn() };
+      });
+      host.add('DELETE', '/admin/gcp/connectors/:id', (ctx) => {
+        const id = String(ctx.params['id']);
+        registry.remove(id);
+        return { status: 200, results: { id, removed: true }, applied: host.lsn() };
+      });
       host.add('POST', '/admin/gcp/connectors/resolve', (ctx) => {
         const kind = parseGcpConnectorResolve(ctx.body);
         return { status: 200, results: registry.resolve(kind), applied: host.lsn() };

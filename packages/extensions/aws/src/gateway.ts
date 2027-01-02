@@ -428,6 +428,16 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
         const connector = registry.register(ctx.body);
         return { status: 200, results: { connector }, applied: host.lsn() };
       });
+      host.add('PUT', '/admin/connectors/:id', (ctx) => {
+        const id = String(ctx.params['id']);
+        const connector = registry.update(id, ctx.body);
+        return { status: 200, results: { connector }, applied: host.lsn() };
+      });
+      host.add('DELETE', '/admin/connectors/:id', (ctx) => {
+        const id = String(ctx.params['id']);
+        registry.remove(id);
+        return { status: 200, results: { id, removed: true }, applied: host.lsn() };
+      });
       host.add('POST', '/connectors/:id/pull', async (ctx) => {
         const entry = registry.get(String(ctx.params['id']));
         const driver = drivers.get(entry.kind)!;

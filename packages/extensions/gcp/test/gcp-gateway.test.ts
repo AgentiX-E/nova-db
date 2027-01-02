@@ -177,6 +177,28 @@ test('gateway registers, lists, resolves and persists connectors', async () => {
     () => host.call('POST /admin/gcp/connectors/resolve', { kind: '' }),
     (error: unknown) => error instanceof NovaError && error.code === 'E_GCP_BAD_CONNECTORS',
   );
+  const updated = await host.call(
+    'PUT /admin/gcp/connectors/:id',
+    { kind: 'gcs', location: 'gs://acme-lake/next/', priority: 250 },
+    { id: 'lake' },
+  );
+  assert.equal(updated.status, 200);
+  assert.equal(updated.applied, 31);
+  const updatedConnector = (updated.results as { connector: Record<string, unknown> }).connector;
+  assert.equal(updatedConnector['location'], 'gs://acme-lake/next/');
+  assert.equal(updatedConnector['priority'], 250);
+  assert.equal(saved.length, 2);
+  assert.deepEqual(saved[1]!.connectors.map((entry) => entry.id), ['orders', 'lake']);
+  const removed = await host.call('DELETE /admin/gcp/connectors/:id', undefined, { id: 'orders' });
+  assert.equal(removed.status, 200);
+  assert.equal(removed.applied, 31);
+  assert.deepEqual(removed.results, { id: 'orders', removed: true });
+  assert.equal(saved.length, 3);
+  assert.deepEqual(saved[2]!.connectors.map((entry) => entry.id), ['lake']);
+  await assert.rejects(
+    () => host.call('DELETE /admin/gcp/connectors/:id', undefined, { id: 'orders' }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_GCP_CONNECTOR_NOT_FOUND',
+  );
 
   const memoryOnly = createGcpGateway();
   assert.equal(memoryOnly.registry.size(), 0);

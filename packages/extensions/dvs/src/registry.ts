@@ -35,6 +35,8 @@ export interface ConnectorResolution {
 
 export interface ConnectorRegistry {
   register(body: unknown): ConnectorRegistration;
+  update(id: string, body: unknown): ConnectorRegistration;
+  remove(id: string): ConnectorRegistration;
   get(id: string): ConnectorRegistration | undefined;
   list(kind: string | undefined): readonly ConnectorListEntry[];
   resolve(kind: string): ConnectorResolution;
@@ -117,6 +119,13 @@ export function parseConnectorRegistration(body: unknown): ConnectorRegistration
 
 export function createConnectorRegistry(): ConnectorRegistry {
   const registry = new Map<string, ConnectorRegistration>();
+  let frozen = false;
+
+  const ensureMutable = (): void => {
+    if (frozen) {
+      throw new NovaError('E_REGISTRY_FROZEN', 'connector registry is frozen after first resolve');
+    }
+  };
 
   const sorted = (entries: readonly ConnectorRegistration[]): ConnectorRegistration[] => {
     return [...entries].sort((left, right) => {
@@ -128,6 +137,7 @@ export function createConnectorRegistry(): ConnectorRegistry {
 
   return {
     register(body) {
+      ensureMutable();
       const registration = parseConnectorRegistration(body);
       if (registry.has(registration.id)) {
         throw new NovaError('E_CONNECTOR_CONFLICT', `connector ${registration.id} is already registered`, {
@@ -136,6 +146,34 @@ export function createConnectorRegistry(): ConnectorRegistry {
       }
       registry.set(registration.id, registration);
       return registration;
+    },
+    update(id, body) {
+      ensureMutable();
+      if (!registry.has(id)) {
+        throw new NovaError('E_CONNECTOR_UNKNOWN', `connector ${id} is not registered`, { id });
+      }
+      if (!isRecord(body)) {
+        throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', 'connector registration must be an object');
+      }
+      if (body['id'] !== undefined && body['id'] !== id) {
+        throw new NovaError(
+          'E_VIRTUALIZATION_BAD_REQUEST',
+          'connector id in the body must match the path id',
+          { id },
+        );
+      }
+      const registration = parseConnectorRegistration({ ...body, id });
+      registry.set(id, registration);
+      return registration;
+    },
+    remove(id) {
+      ensureMutable();
+      const entry = registry.get(id);
+      if (entry === undefined) {
+        throw new NovaError('E_CONNECTOR_UNKNOWN', `connector ${id} is not registered`, { id });
+      }
+      registry.delete(id);
+      return entry;
     },
     get(id) {
       return registry.get(id);
@@ -155,6 +193,15 @@ export function createConnectorRegistry(): ConnectorRegistry {
           kind: requested,
         });
       }
+      const tied = candidates.filter((entry) => entry.priority === selected.priority);
+      if (tied.length > 1) {
+        throw new NovaError(
+          'E_TIE_BROKEN',
+          `connectors ${tied.map((entry) => entry.id).join(', ')} share priority ${selected.priority} for kind ${requested}`,
+          { kind: requested, priority: selected.priority },
+        );
+      }
+      frozen = true;
       return Object.freeze({
         selected: selected.id,
         reason: `priority=${selected.priority}`,

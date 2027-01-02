@@ -250,6 +250,31 @@ test('two real nodes expose the DVS connector data plane over HTTP', async () =>
       502,
       'E_CONNECTOR_UNREACHABLE',
     );
+
+    const updated = await call(local.base, 'PUT', '/control/connectors/peer-orders', {
+      id: 'peer-orders',
+      kind: 'novadb',
+      location: `novadb://127.0.0.1:${peerPort}`,
+      priority: 220,
+    });
+    assert.equal(updated.status, 200);
+    assert.equal((resultsOf(updated)['connector'] as Record<string, unknown>)['priority'], 220);
+    assertProblem(
+      await call(local.base, 'PUT', '/control/connectors/missing', {
+        kind: 'novadb',
+        location: `novadb://127.0.0.1:${peerPort}`,
+      }),
+      404,
+      'E_CONNECTOR_UNKNOWN',
+    );
+    const removed = await call(local.base, 'DELETE', '/control/connectors/peer-orders');
+    assert.equal(removed.status, 200);
+    assert.deepEqual(resultsOf(removed), { id: 'peer-orders', removed: true });
+    assertProblem(
+      await call(local.base, 'DELETE', '/control/connectors/peer-orders'),
+      404,
+      'E_CONNECTOR_UNKNOWN',
+    );
   } finally {
     await local.close();
     try {

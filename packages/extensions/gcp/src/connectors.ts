@@ -60,6 +60,8 @@ export interface GcpConnectorRegistryOptions {
 
 export interface GcpConnectorRegistry {
   register(body: unknown): GcpConnectorRegistration;
+  update(id: string, body: unknown): GcpConnectorRegistration;
+  remove(id: string): GcpConnectorRegistration;
   list(): readonly GcpConnectorListEntry[];
   get(id: string): GcpConnectorListEntry;
   resolve(kind: string): GcpConnectorResolution;
@@ -302,6 +304,42 @@ export function createGcpConnectorRegistry(
       entries.set(registration.id, registration);
       if (onChange !== undefined) onChange(takeSnapshot());
       return registration;
+    },
+    update(id, body) {
+      if (!entries.has(id)) {
+        throw new NovaError(
+          'E_GCP_CONNECTOR_NOT_FOUND',
+          `GCP connector ${id} is not registered`,
+          { id },
+        );
+      }
+      if (!isRecord(body)) {
+        throw new NovaError('E_GCP_BAD_CONNECTORS', 'connector registration must be an object');
+      }
+      if (body['id'] !== undefined && body['id'] !== id) {
+        throw new NovaError(
+          'E_GCP_BAD_CONNECTORS',
+          'connector id in the body must match the path id',
+          { id },
+        );
+      }
+      const registration = parseGcpConnectorRegistration({ ...body, id });
+      entries.set(id, registration);
+      if (onChange !== undefined) onChange(takeSnapshot());
+      return registration;
+    },
+    remove(id) {
+      const entry = entries.get(id);
+      if (entry === undefined) {
+        throw new NovaError(
+          'E_GCP_CONNECTOR_NOT_FOUND',
+          `GCP connector ${id} is not registered`,
+          { id },
+        );
+      }
+      entries.delete(id);
+      if (onChange !== undefined) onChange(takeSnapshot());
+      return entry;
     },
     list() {
       return Object.freeze(sorted([...entries.values()]).map(withCapabilities));

@@ -104,6 +104,8 @@ test('gcp error catalogue and gateway credential endpoints', async () => {
     'POST /admin/gcp/credentials',
     'GET /admin/gcp/connectors',
     'POST /admin/gcp/connectors',
+    'PUT /admin/gcp/connectors/:id',
+    'DELETE /admin/gcp/connectors/:id',
     'POST /admin/gcp/connectors/resolve',
     'POST /gcp/connectors/:id/pull',
     'POST /gcp/connectors/:id/push',
