@@ -2608,7 +2608,7 @@ through the control plane).
 | AI semantic cache | `ai.semanticCache.enabled`, `ai.semanticCache.scope`, `ai.semanticCache.threshold`, `ai.semanticCache.maxEntries` | startup | `false`, `tenant`, `0.92` (`(0, 1]`), `256` (`1`–`100000`); embedding-backed LRU cache of streaming and non-streaming chat completions bucketed by model/sampling/format/reasoning and matched by cosine similarity |
 | AI state persistence | `ai.persistence.enabled` | startup | `true`; atomically writes ledger, embedding cache, semantic cache and runtime providers to `ai-state.json` in `dataDir` (mode `0600`), appends delta records to `ai-state.json.journal` and compacts at `journalCompactBytes` (64 KiB; D-N9u), merging concurrent processes' pending deltas under an exclusive `.lock` file (409 `E_AI_STATE_LOCKED` on timeout), reloading changed state on reads (D-N9t) and restoring them on restart |
 | Extension switches | `extensions.workbench`, `extensions.ai`, `extensions.monitor`, `extensions.aws`, `extensions.gcp`, `extensions.mqs`, `extensions.virtualization` | startup | all `true`; each value must be a boolean; disabling a capability removes its routes, static assets, OpenAI facade and `/capabilities` entry (requests answer `404 E_NOT_FOUND`) |
-| AWS connector plane | `aws.region`, `aws.endpoint`, `aws.requestTimeoutMs`, `aws.pushApprovalTtlMs` | startup | region `AWS_REGION` when it matches the region grammar else `us-east-1`; endpoint `null` (official AWS endpoints), otherwise an absolute http(s) URL without credentials, query or fragment; request timeout `5000` (`100`-`60000` ms) applied to every SDK client the AWS extension builds (connection and request timeout); pending push-approval lifetime `86400000` (24 h, `1000`-`2592000000` ms) after which an undecided approval expires |
+| AWS connector plane | `aws.region`, `aws.endpoint`, `aws.requestTimeoutMs`, `aws.pushApprovalTtlMs`, `aws.pushApprovalQuorum`, `aws.pushApprovers` | startup | region `AWS_REGION` when it matches the region grammar else `us-east-1`; endpoint `null` (official AWS endpoints), otherwise an absolute http(s) URL without credentials, query or fragment; request timeout `5000` (`100`-`60000` ms) applied to every SDK client the AWS extension builds (connection and request timeout); pending push-approval lifetime `86400000` (24 h, `1000`-`2592000000` ms) after which an undecided approval expires; push-approval quorum `1` (`1`-`5` distinct approvers per approval) and approver allowlist `[]` (at most 64 unique principals of at most 256 characters; empty accepts any principal) |
 | Ontology learning | `ontology.learning.enabled`, `ontology.learning.stopwords`, `ontology.learning.minCount`, `ontology.learning.maxWords`, `ontology.learning.minCohesion`, `ontology.learning.maxRepair` | startup | disabled, `[]`, `1` (`1`–`1000000`), `3` (`1`–`8`), `0.5` (`0`–`1`), `0` (`0`–`16`) |
 | Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled`, `workbench.actionForwarding` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false`, `true` |
 | Workbench session persistence | `workbench.persistence.enabled` | startup | `true`; atomically writes link buses, audit chains, stored views and cached result sets to `workbench-state.json` in `dataDir` (mode `0600`, schema version 2 with version 1 migration), appends delta records to `workbench-state.json.journal` and compacts at `journalCompactBytes` (64 KiB; D-N9u), merges concurrent processes' pending changes under the lock file instead of replacing the file, reloads changed state on tenant-scoped reads (D-N9t), and restores them on restart |
@@ -3469,6 +3469,31 @@ table adds **Expires at** and **History** columns (history renders each step as
 an `expired` row. Manual refresh and filter changes still report their own status.
 When AWS is disabled the badge shows `Live unavailable` and manual loading reports that
 the connector plane is not configured.
+
+Push approval quorum and approver allowlists (D-N15c) let operators require several
+distinct approvers and constrain who may decide. `aws.pushApprovalQuorum` (`1`-`5`,
+default `1`) is captured on each request as its `quorum`; `aws.pushApprovers` (at most
+64 unique principals of at most 256 characters, default `[]`) restricts approvals and
+rejections to listed principals, who answer `403 E_AWS_APPROVAL_FORBIDDEN` otherwise.
+With a quorum above one, a grant from a different principal records
+`{actor, at, reason}` in the approval's `approvals` list and appends an `approved`
+history step while the approval stays `pending`; the grant that brings the number of
+distinct grants to `quorum` sets `decidedBy` to that principal, makes the last
+`approved` step decisive and lets the gateway execute the stored items once. A repeated
+grant from the same principal answers `409 E_AWS_APPROVAL_CONFLICT`; an allowed
+rejection settles the approval as `rejected` even after partial grants, and expiry
+preserves partial grants for audit. The persisted snapshot moves to schema 3 with
+strict `quorum` and `approvals` validation; schema 1 and 2 snapshots load with
+`quorum: 1` and grants derived from `decidedBy`, `decidedAt` and `decisionReason`.
+Every approval projection adds `quorum` and `approvals`; the Workbench **Push
+approvals** table gains an **Approvals** column rendered as
+`n/quorum: actor (reason), ...` (or `0/quorum` before the first grant).
+
+| Route | Behavior |
+|---|---|
+| `POST /aws/push-approvals/{approvalId}/approve` | Approvers outside `aws.pushApprovers` answer `403 E_AWS_APPROVAL_FORBIDDEN`; a grant below the quorum answers `200` with a still-`pending` approval whose `approvals` lists the grants and does not call the driver; the grant that reaches the quorum executes the push once and returns the settled approval |
+| `POST /aws/push-approvals/{approvalId}/reject` | Approvers outside the allowlist answer `403 E_AWS_APPROVAL_FORBIDDEN`; an allowed rejection settles the approval as `rejected` |
+| `POST /workbench/aws/push-approvals/{approvalId}/approve` / `/reject` | Same quorum and allowlist behavior through the Workbench decision routes |
 
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed

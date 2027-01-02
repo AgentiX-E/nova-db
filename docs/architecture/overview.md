@@ -1067,6 +1067,13 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   schema 1 snapshots; the Workbench panel subscribes to
   `GET /workbench/aws/connectors/stream` (digest-gated SSE push of connector-plane changes)
   and shows expiry, history and the six-state distribution.
+  Since D-N15c `aws.pushApprovalQuorum` (`1`-`5`, default `1`) and `aws.pushApprovers`
+  (optional allowlist) govern decisions: grants below the quorum keep an approval
+  `pending` with recorded `approvals`, the grant that reaches the quorum executes the
+  push once, allowlisted decisions answer `403 E_AWS_APPROVAL_FORBIDDEN` outside the
+  list, a repeated grant answers `409 E_AWS_APPROVAL_CONFLICT`, snapshots persist
+  schema 3 (upgrading schema 1 and 2 with `quorum: 1`), and the Workbench table shows
+  an `Approvals` column rendered as `n/quorum`.
 - **GCP (`packages/extensions/gcp`, `@agentix-e/novadb-extension-gcp`).** Mirrors the AWS
   control-plane shape for `GET`/`POST /admin/gcp/credentials` with its own provider set
   (`default`, `environment`, `service-account`, `metadata`), refuses embedded private keys or

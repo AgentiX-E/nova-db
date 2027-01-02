@@ -18135,6 +18135,69 @@ document faces over committed ontology records, with an `ontology` startup block
   `Last-Event-ID` resume), connector registry persistence and approval audit export
   remain open. No npm publication, linking, API key or evaluation logic was introduced.
 
+## D-N15c corrections (AWS push approval quorum and approver allowlists)
+
+- **Scope.** Close the D-N15b honest-remaining gap "quorum and approver allowlists":
+  operators can require several distinct approvers per push approval and restrict who
+  may approve or reject.
+- **Ledger policy (`packages/extensions/aws/src/approvals.ts`).**
+  `MIN_AWS_PUSH_APPROVAL_QUORUM` is 1, `MAX_AWS_PUSH_APPROVAL_QUORUM` is 5 and
+  `MAX_AWS_PUSH_APPROVERS` is 64. `createAwsPushApprovals` accepts `quorum` (integer
+  1-5, default 1) and `approvers` (up to 64 unique non-empty principals of at most 256
+  characters; empty or omitted accepts any principal), rejecting malformed values with
+  `422 E_AWS_BAD_APPROVAL`. Each record captures its `quorum` at request time and starts
+  with an empty `approvals` list of `{actor, at, reason}` grants. A decision by a
+  principal outside a configured allowlist raises `403 E_AWS_APPROVAL_FORBIDDEN` for
+  both approvals and rejections. An approval grant from a different principal appends a
+  grant and an `approved` history step; while the number of distinct grants is below
+  `quorum` the approval stays `pending` with `decidedBy`, `decidedAt` and
+  `decisionReason` null. The grant that reaches the quorum sets the approval to
+  `approved` with that principal as `decidedBy` and lets the gateway execute the stored
+  items once. A repeated grant from the same principal answers
+  `409 E_AWS_APPROVAL_CONFLICT`. Rejections settle as `rejected` even after partial
+  grants, and expiry preserves the partial grants while still requiring fewer grants
+  than `quorum`.
+- **Gateway (`gateway.ts`).** `approvePush` returns the projected approval without
+  touching the registry or driver while `claim` leaves the record `pending`; the
+  quorum-reaching grant runs the single driver call and settles as before.
+- **Snapshot schema 3 (`approvals.ts`).** `AwsPushApprovalSnapshot.schema` is `3` with
+  strict `quorum` (integer 1-5) and `approvals` validation: at most `quorum` unique
+  grants of valid `{actor, at, reason}`, exactly `quorum` grants for
+  `approved`/`completed`/`failed` with `decidedBy` among them, and fewer than `quorum`
+  for `pending`/`rejected`/`expired`. Schema 1 and 2 snapshots load with `quorum: 1`
+  and grants derived from `decidedBy`, `decidedAt` and `decisionReason` (empty for
+  pending, rejected and expired); interrupted `approved` records still settle as
+  `failed` and append the matching history step.
+- **Configuration and projection (`packages/specs/src/core/config.ts`,
+  `packages/node/src/config.ts`, `packages/node/src/http/aws-connector-approvals.ts`,
+  `server.ts`, `workbench-aws-connectors.ts`, `workbench/src/aws-connectors.ts`).**
+  `AwsConfig.pushApprovalQuorum` parses `aws.pushApprovalQuorum` (1-5, default 1) and
+  `AwsConfig.pushApprovers` parses `aws.pushApprovers` (array of at most 64 unique
+  non-empty principals of at most 256 characters, default empty). The store and server
+  forward both policies to the ledger; the Workbench projection adds `quorum` and
+  `approvals`.
+- **Reference page (`packages/extensions/workbench/ui/`).** The **Push approvals** table
+  adds an **Approvals** column rendered as `n/quorum: actor (reason), ...` (or
+  `0/quorum`), with 13 columns in total and wrapped grant text.
+- **Verification.** `packages/extensions/aws/test/aws-approvals.test.ts` covers quorum
+  and allowlist option validation, allowlist denials for approve and reject, self
+  approval, partial grants staying pending, duplicate grants, quorum-reaching approval,
+  rejection after partial grants, expiry with partial grants, and schema 3 strictness
+  with schema 1/2 migration. `packages/node/test/aws-connector-approvals.test.ts` drives
+  a real server and SigV4 S3 protocol server with `aws.pushApprovalQuorum: 2` and
+  `aws.pushApprovers`, proving an outsider answers 403, the first allowlisted grant
+  stays pending and executes nothing, a duplicate grant answers 409, the partial state
+  survives a restart, the second grant executes exactly one `PUT`, and the stored file
+  is schema 3. `packages/node/test/workbench-aws-connectors.test.ts` proves the same
+  flow through the Workbench decision routes, including projection counts;
+  `packages/node/test/aws-connectors-http.test.ts` covers configuration parsing and
+  bounds; `packages/node/test/workbench-aws-connectors-browser.test.ts` asserts the
+  13-column header and the rendered `Approvals` cells.
+- **Honest remaining.** Per-kind write pre-validation, cross-process SSE push with
+  `Last-Event-ID` resume, approval audit export and tamper-evident chain, connector
+  registry persistence and per-connector approval policies remain open. No npm
+  publication, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

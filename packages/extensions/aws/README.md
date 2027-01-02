@@ -33,32 +33,43 @@ npm install @agentix-e/novadb-extension-aws
   `connectorId` and `limit` (1-128, default 50). Reads settle due pending approvals as
   `expired` before answering.
 - `POST /aws/push-approvals/:approvalId/approve` - approve a pending push with a different
-  principal (self-approval answers `403 E_AWS_APPROVAL_FORBIDDEN`), execute its stored
-  items once and return the settled approval. An expired approval answers
-  `410 E_AWS_APPROVAL_EXPIRED`; a connector or driver failure settles the approval as
-  `failed` and rethrows the mapped error.
+  principal from the approver allowlist (self-approval or an unlisted principal answers
+  `403 E_AWS_APPROVAL_FORBIDDEN`), record a grant towards the approval's `quorum` and
+  execute its stored items once when the quorum is reached. A grant below the quorum
+  answers `200` with a still-`pending` approval and does not call the driver; a repeated
+  grant from the same principal answers `409 E_AWS_APPROVAL_CONFLICT`. An expired
+  approval answers `410 E_AWS_APPROVAL_EXPIRED`; a connector or driver failure settles
+  the approval as `failed` and rethrows the mapped error.
 - `POST /aws/push-approvals/:approvalId/reject` - reject a pending push or withdraw one's
-  own request and return the rejected approval; expired approvals answer
+  own request and return the rejected approval; unlisted principals answer
+  `403 E_AWS_APPROVAL_FORBIDDEN` and expired approvals answer
   `410 E_AWS_APPROVAL_EXPIRED`.
 
 Pending approvals expire after `ttlMs` (ledger option, default 24 hours; configured from
 `aws.pushApprovalTtlMs`, 1000-2592000000 ms). Every approval projection includes
 `expiresAt` and a bounded `history` timeline of `{event, at, actor, reason}` steps
-(`requested`, `approved`, `rejected`, `completed`, `failed`, `expired`).
+(`requested`, `approved`, `rejected`, `completed`, `failed`, `expired`). `quorum`
+(ledger option, default 1, range 1-5; configured from `aws.pushApprovalQuorum`) sets how
+many distinct grants an approval needs, and `approvers` (ledger option, default empty;
+configured from `aws.pushApprovers`, at most 64 unique principals) restricts approvals
+and rejections to listed principals. Every approval projection also carries `quorum`
+and `approvals` (one `{actor, at, reason}` entry per grant).
 - `GET /connectors/:id/health` - probe the backing service and answer `{ok, message}`.
 
 The node host persists approval transitions atomically to `aws-connector-approvals.json`
-in the configured `dataDir` (schema 2, mode `0600`); omitted, the gateway keeps approvals
+in the configured `dataDir` (schema 3, mode `0600`); omitted, the gateway keeps approvals
 in memory. Loading a schema 1 snapshot derives `expiresAt` from `requestedAt + 24 hours`
-and rebuilds the history from the stored fields.
+and rebuilds the history from the stored fields; schema 1 and 2 snapshots load with
+`quorum: 1` and grants derived from `decidedBy`, `decidedAt` and `decisionReason`.
 
 The node host also exposes the connector plane through the Workbench extension:
 `GET /workbench/aws/connectors` and `GET /workbench/aws/push-approvals` list registered
 connectors and projected approvals, while `POST /workbench/aws/push-approvals/:approvalId/approve`
 and `/reject` apply decisions through `AwsGateway.approvePush` and `rejectPush`. The
-Workbench page renders the tables and inline Approve/Reject buttons in its AWS connectors
-panel and follows changes through `GET /workbench/aws/connectors/stream`, an SSE stream
-that emits a `ready` frame and digest-gated `change` frames. The Workbench package never
+Workbench page renders the tables (including the `Approvals` column shown as
+`n/quorum`) and inline Approve/Reject buttons in its AWS connectors panel and follows
+changes through `GET /workbench/aws/connectors/stream`, an SSE stream that emits a
+`ready` frame and digest-gated `change` frames. The Workbench package never
 imports this package; the node composition root wires both observation and decisions.
 
 ## Connector kinds and locations
