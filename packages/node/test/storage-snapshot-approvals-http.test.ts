@@ -2215,7 +2215,10 @@ test('snapshot approval webhook delivery stays off the approval lock and enforce
         maxAttempts: 3,
         retryBaseMs: 100,
         retryMaxDelayMs: 500,
-        autoFlushMs: 50,
+        // The timer interval is kept far above the test lifetime: delivery
+        // attempts are driven explicitly below so no wall-clock tick can land
+        // between a failed attempt and a simulated clock advance.
+        autoFlushMs: 3_600_000,
         retryJitterPercent: 0,
       },
       now: clock,
@@ -2261,11 +2264,10 @@ test('snapshot approval webhook delivery stays off the approval lock and enforce
     });
     assert.equal(hook.count(), 1);
 
-    // Scheduled ticks skip the claimed delivery and the saturated endpoint.
-    await waitFor(async () => {
-      const polled = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
-      return (resultsOf(polled)['runs'] as number) >= 1;
-    });
+    // A flush skips the claimed delivery and the saturated endpoint.
+    const skipped = await call(started.base, 'POST', '/snapshots/approvals/outbox/flush', {});
+    assertOk(skipped);
+    assert.deepEqual(resultsOf(skipped), { attempted: 0, delivered: 0, retried: 0, dead: 0 });
     const saturated = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
     assertOk(saturated);
     assert.equal(resultsOf(saturated)['running'], false);
@@ -2306,23 +2308,29 @@ test('snapshot approval webhook delivery stays off the approval lock and enforce
     assertOk(retried);
     assert.equal(outboxDeliveriesOf(retried)[0]!.nextAttemptAt, new Date(BASE_MS + 100).toISOString());
 
-    // Once the slot frees up the scheduled flush delivers d1, d2 and d3 in
-    // delivery order, one gated attempt at a time.
+    // Once the slot frees up one flush delivers d1, d2 and d3 in delivery
+    // order, one gated attempt at a time.
     clockMs = BASE_MS + 100;
+    const flushPromise = call(started.base, 'POST', '/snapshots/approvals/outbox/flush', {});
     for (let index = 0; index < 3; index += 1) {
       await waitFor(() => hook.count() === 2 + index);
       if (index === 0) {
-        const running = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
-        assertOk(running);
-        assert.equal(resultsOf(running)['running'], true);
-        assert.deepEqual(resultsOf(running)['inFlight'], ['d1']);
+        const draining = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
+        assertOk(draining);
+        assert.deepEqual(resultsOf(draining)['inFlight'], ['d1']);
+        assert.deepEqual(resultsOf(draining)['concurrency'], [
+          { endpointId: 'ops', maxConcurrent: 1, inFlight: 1 },
+        ]);
       }
       hook.respond(200);
     }
+    const flushed = await flushPromise;
+    assertOk(flushed);
+    assert.deepEqual(resultsOf(flushed), { attempted: 3, delivered: 3, retried: 0, dead: 0 });
     await waitFor(async () => {
       const polled = await call(started.base, 'GET', '/snapshots/approvals/outbox/scheduler');
       const state = resultsOf(polled);
-      return state['running'] === false && Array.isArray(state['inFlight']) && state['inFlight'].length === 0;
+      return Array.isArray(state['inFlight']) && state['inFlight'].length === 0;
     });
     const settled = await call(started.base, 'GET', '/snapshots/approvals/outbox');
     assertOk(settled);
