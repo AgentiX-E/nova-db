@@ -19736,6 +19736,68 @@ credential bindings without disclosing reference names.
   approval gate, the AWS location visibility asymmetry remains open, and GCP still has no
   dedicated push stream.
 
+## D-N15x corrections (Workbench audit archive verification views)
+
+**Scope.** D-N15u added `novadb verify-audit --data-dir <path>` so an operator could verify
+the five append-only audit archives and their head anchors, but the report was only
+available from a node shell. D-N15x projects the same verification result into a read-only
+Workbench route and an **Audit archives** panel without changing any archive or exposing
+the absolute data directory.
+
+- **Extension observation** (`packages/extensions/workbench/src/audit-archives.ts`).
+  `WORKBENCH_AUDIT_ARCHIVE_CHAINS` lists the five chains in verification order;
+  `WorkbenchAuditArchiveObservation {chain, archiveFile, anchorFile, present, valid,
+  checked, head, anchor, brokenAt, reason}` mirrors one verified archive;
+  `WorkbenchAuditArchivePlaneObservation {ok, verified, invalid, archives}` is the host
+  plane answer; `parseWorkbenchAuditArchiveQuery` rejects every query key with
+  `400 E_VALIDATION_FAILED`; `summarizeWorkbenchAuditArchives` derives `verified` from
+  present archives, `invalid` from `!valid` archives and `ok` from zero invalid archives.
+- **Node projection** (`packages/node/src/http/workbench-audit-archives.ts`,
+  `packages/node/src/http/server.ts`). `observeWorkbenchAuditArchives(dataDir)` calls
+  `verifyAuditArchives` on every read and maps each verification row to the neutral shape;
+  the absolute data directory stays hidden. `createNovaServer` always wires
+  `auditArchivePlane` for the Workbench gateway.
+- **Workbench gateway** (`packages/extensions/workbench/src/gateway.ts`,
+  `packages/extensions/workbench/src/index.ts`). `WorkbenchGatewayOptions.auditArchivePlane`;
+  new `GET /workbench/audit-archives` answers `{available, ok, verified, invalid,
+  archives}` and answers `{available: false, ok: false, verified: 0, invalid: 0,
+  archives: []}` when the reader is absent or returns null.
+- **Reference page** (`packages/extensions/workbench/ui/index.html`,
+  `packages/extensions/workbench/ui/app.mjs`, `packages/extensions/workbench/ui/style.css`).
+  New **Audit archives** navigation entry and section with a **Refresh audit archives**
+  button, refresh state chip, status, summary, eight-column table (**Chain**, **Archive**,
+  **State**, **Checked**, **Head**, **Anchor**, **Broken at**, **Reason**),
+  `Verified`/`Absent`/`Invalid` states, `seq @ 12-hex` anchor labels, a ten-second
+  background poll, request coalescing and an axe-verified layout.
+- **Reference documentation** (`docs/guides/user-manual.md`,
+  `docs/architecture/overview.md`). The user manual documents the route contract,
+  redaction, absent states, table columns and polling; the overview records the
+  extension/node split.
+- **Verification.** New cases: `workbench/test/audit-archives.test.ts` (three tests:
+  chain list, closed query parser and summary matrix; unavailable and null-reader route
+  answers; projection of five archive rows with recomputed summary),
+  `node/test/workbench-audit-archives.test.ts` (three tests: absent and seeded
+  projections with per-chain counts and anchor equality; stray anchor without archive
+  entry; real HTTP verification across a restart, tamper detection without touching the
+  files, missing anchor and strict query rejection),
+  `node/test/workbench-audit-archives-browser.test.ts` (real Chromium+axe: navigation,
+  headers, five rows matching the HTTP answer, summary and status text, tampered refresh
+  showing `Invalid` / broken at 1 / digest mismatch, zero page errors and 0 axe
+  violations), and `node/test/workbench-browser.test.ts` (navigation link count 13 to
+  14). `npm run verify` is green: 2891 Node tests (2890 pass, 1 `psql`-dependent skip, 0
+  failures), coverage gate measured 289 source files with every dimension at or above 95%
+  and 241 files at 100% in all four dimensions (overall 99.87% statements, 99.45%
+  branches, 99.96% functions, 99.87% lines; lowest branches 96.15%), `audit-archives.ts`
+  and `workbench-audit-archives.ts` at 100/100/100/100, lint 677 modules clean,
+  layout-gate 11 documented packages 0 known deviations, release-gate 11 packages checked
+  0 violations, total tarball 1906187 bytes.
+- **Honest remaining.** The view reads node-local files only and does not aggregate peers,
+  does not retain a history or timeline of previous verification runs, does not schedule
+  or alert on a failed verification, cannot export or download the report, exposes only
+  the first broken position and reason per chain rather than drill-down entries, pays
+  verification cost linear in archive size on every poll, and cannot compare against an
+  operator-supplied external anchor from the browser.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

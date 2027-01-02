@@ -4047,6 +4047,23 @@ poll.
 | `GET /workbench/gcp/credentials` | Adds `bindings` (redacted `default` / `named-<n>` groups with provider and source) to the credential descriptor answer |
 | `GET /workbench/gcp/connector-health-history` | Closed query keys `connectorId` and `limit` (`1`-`128`, default `20`); answers `{available, probes, matched}` newest first, or `{available: false, probes: [], matched: 0}` without the GCP extension |
 
+Audit archive verification views (D-N15x) make the offline `novadb verify-audit` report
+available to Workbench operators without node-shell access. `GET /workbench/audit-archives`
+re-runs the same verification on every request over the node data directory and answers
+`{available, ok, verified, invalid, archives}`; each archive entry carries `{chain,
+archiveFile, anchorFile, present, valid, checked, head, anchor, brokenAt, reason}`. The
+absolute data directory path is never returned, the route accepts no query parameters (any
+query key answers `400 E_VALIDATION_FAILED`), and without a host reader the route answers
+`{available: false, ok: false, verified: 0, invalid: 0, archives: []}`. The reference page
+adds an **Audit archives** section with a **Refresh audit archives** button, an eight-column
+table (**Chain**, **Archive**, **State**, **Checked**, **Head**, **Anchor**, **Broken at**,
+**Reason**) whose state reads `Verified`, `Absent` or `Invalid`, and a ten-second background
+poll; nothing in the view modifies archive files.
+
+| Route | Behavior |
+|---|---|
+| `GET /workbench/audit-archives` | Accepts no query parameters (`400 E_VALIDATION_FAILED`); verifies all five audit archives on each read and answers `{available, ok, verified, invalid, archives}` with `head`/`anchor` as `{seq, hash}` and `brokenAt`/`reason` for the first failing entry |
+
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
 observation snapshots. The Workbench extension still never imports the node package:

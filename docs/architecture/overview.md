@@ -1332,6 +1332,15 @@ The gateway records every probe from `probeHealth`, exposes
 to the GCP plane with `GET /workbench/gcp/connector-health-history`, rendered as
 **Credential bindings** and **Health probe history** tables.
 
+Audit archive verification views (D-N15x) expose the offline archive verifier through the
+Workbench. `packages/extensions/workbench/src/audit-archives.ts` defines the closed
+observation shape, the no-query parser and the verified/invalid summary;
+`packages/node/src/http/workbench-audit-archives.ts` re-runs `verifyAuditArchives` on each
+read and projects the five chains without the absolute data directory;
+`GET /workbench/audit-archives` answers availability plus summary and per-chain rows, and
+the reference page renders them in an **Audit archives** section that refreshes on demand
+and every ten seconds.
+
 Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
 `E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node
 `NovaError` catalogue and `config.extensions` parser include the matching codes and switches.
