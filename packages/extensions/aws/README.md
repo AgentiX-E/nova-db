@@ -96,6 +96,17 @@ snapshots load with an audit chain synthesized from their approval histories (sc
 and 5 keep their stored log, and a missing or malformed log marks verification
 `valid: false`); schema 4 snapshots load with `approvers: null`.
 
+Connector registrations persist through `AwsGatewayOptions.connectorPersistence`
+(`load(): unknown` and `save(snapshot: AwsConnectorSnapshot)`); the node host supplies a
+`AwsConnectorRegistryStore` that writes the snapshot `{schema: 1, connectors}` atomically
+to `aws-connectors.json` in the configured `dataDir` (mode `0600`). `createAwsConnectorRegistry`
+accepts `{snapshot?, onChange?}`, `snapshot()` returns the registry sorted as listed and
+`parseAwsConnectorSnapshot` restores registrations while skipping malformed entries,
+duplicate ids, entries beyond 64 connectors and snapshot containers that are not
+`{schema: 1, connectors: [...]}`. A missing, unreadable or corrupt file restores an empty
+registry; an id already restored answers `409 E_AWS_CONNECTOR_CONFLICT`. Without a
+`connectorPersistence` option the registry stays in memory.
+
 The node host also exposes the connector plane through the Workbench extension:
 `GET /workbench/aws/connectors` and `GET /workbench/aws/push-approvals` list registered
 connectors and projected approvals, while `POST /workbench/aws/push-approvals/:approvalId/approve`

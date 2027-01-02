@@ -18360,6 +18360,56 @@ document faces over committed ontology records, with an `ontology` startup block
   per-kind node-level policy matrices remain open. No npm publication, linking, API key
   or evaluation logic was introduced.
 
+## D-N15f corrections (durable connector registry)
+
+- **Scope.** Close the D-N15d and D-N15e honest-remaining gap "connector registry
+  persistence": registered AWS connectors and their per-connector approval policies
+  survive a node restart, and pending push approvals can be approved after the restart
+  against the restored connector.
+- **Snapshot and restore (`packages/extensions/aws/src/connectors.ts`).**
+  `AWS_CONNECTOR_SNAPSHOT_SCHEMA` is `1`; `AwsConnectorSnapshot` is
+  `{schema: 1, connectors: readonly AwsConnectorRegistration[]}`.
+  `parseAwsConnectorSnapshot` accepts only that container shape (anything else restores
+  nothing), normalises `null` policy fields back to absent before validating each stored
+  entry with `parseAwsConnectorRegistration`, and skips malformed entries, duplicate ids
+  and entries beyond `MAX_AWS_CONNECTORS` (64). `createAwsConnectorRegistry` accepts
+  `{snapshot?, onChange?}`: the snapshot is restored on construction, `snapshot()`
+  returns the sorted registration list, and every accepted `register` invokes `onChange`
+  with the full snapshot.
+- **Gateway (`packages/extensions/aws/src/gateway.ts`).** `AwsGatewayOptions` adds
+  `connectorPersistence?: AwsConnectorPersistence` (`load(): unknown`,
+  `save(snapshot: AwsConnectorSnapshot): void`). When present, the gateway restores the
+  snapshot and saves after every accepted registration; omitted, the registry stays in
+  memory.
+- **Node host (`packages/node/src/http/aws-connector-registry.ts`,
+  `server.ts`).** `AwsConnectorRegistryStore` reads and atomically replaces
+  `<dataDir>/aws-connectors.json` (mode `0600`, temporary file plus rename) and treats a
+  missing, unreadable or malformed file as `null`; write failures are swallowed after
+  removing the temporary file. `createNovaServer` passes the store to `createAwsGateway`
+  whenever the AWS extension is enabled.
+- **Verification.** `packages/extensions/aws/test/aws-connectors.test.ts` covers empty
+  and garbage snapshot containers, the persisted shape of policy overrides, sorted
+  snapshots, restore fidelity, conflict after restore, onChange snapshots, polluted
+  snapshots (nulls, non-objects, bad kind, duplicate id, invalid policy), the 64
+  connector cap and the gateway `connectorPersistence` load/save cycle.
+  `packages/node/test/aws-connector-registry.test.ts` covers store memory mode, nested
+  directory creation, `0600` mode, atomic content, corrupt file, blocked parent path and
+  directory target. Its real HTTP test registers two connectors, asserts the persisted
+  schema 1 file, requests a gated push before the restart, restarts the server, asserts
+  the restored connector listing and 409 conflict, approves the pre-restart approval
+  (403 for the non-allowlisted principal, then one SigV4 `PUT /persisted-bucket/kv/before-restart`
+  for the allowlisted one), requests and approves a post-restart push, pulls through the
+  restored unguarded connector, verifies the audit chain, and finally restarts over a
+  corrupt registry file and a partially malformed snapshot (empty registry and 404 for
+  pushes, rewrite after re-registration, malformed entries skipped).
+  `packages/node/test/aws-connector-approvals.test.ts` and
+  `packages/node/test/workbench-aws-connectors.test.ts` now assert restored connectors
+  and approvals across restarts instead of re-registering connectors.
+- **Honest remaining.** Per-kind write pre-validation, cross-process SSE push with
+  `Last-Event-ID` resume, connector removal/deregistration, approver groups/roles and
+  per-kind node-level policy matrices remain open. No npm publication, linking, API key
+  or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

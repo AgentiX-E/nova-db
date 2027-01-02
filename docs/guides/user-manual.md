@@ -3552,6 +3552,19 @@ The Workbench connector projection adds `approvalQuorum`, `approvalApprovers` an
 for `required` without overrides, or `quorum N, approvers N, ttl Nms` for the fields
 that are set.
 
+Connector registry persistence (D-N15f) moves the AWS connector registry out of process
+memory on the node host. `POST /admin/connectors` now writes the full registry snapshot
+`{schema: 1, connectors: [...]}` atomically to `<dataDir>/aws-connectors.json` (mode
+`0600`), and the server restores that snapshot before it serves requests, so registered
+connectors, their per-connector approval policies and gated push approvals requested
+before a restart keep working after the restart. Registering an id that is already
+restored answers `409 E_AWS_CONNECTOR_CONFLICT` just as it does within one process. The
+snapshot parser skips malformed entries, duplicate ids and entries beyond the 64
+connector capacity; a snapshot whose container is not `{schema: 1, connectors: [...]}`
+or a file that is missing or unreadable restores an empty registry and is overwritten by
+the next registration. A gateway used without host persistence (for example an
+in-process test gateway) still keeps its registry in memory.
+
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
 observation snapshots. The Workbench extension still never imports the node package:

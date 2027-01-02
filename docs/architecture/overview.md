@@ -1089,6 +1089,12 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   overrides as its record `quorum`, `approvers` and `expiresAt`, snapshots persist
   schema 5 (schema 1-4 load with `approvers: null`), and the Workbench connector
   projection and panel expose the policy in a `Policy` column.
+  Since D-N15f connector registrations persist to `<dataDir>/aws-connectors.json`
+  (schema 1 `{schema, connectors}`, mode `0600`, atomic replace) through the node
+  composition root and `AwsGatewayOptions.connectorPersistence`; the registry is
+  restored before serving requests (malformed entries, duplicate ids and overflow
+  beyond 64 connectors are skipped), so connectors and pending push approvals survive
+  restarts.
 - **GCP (`packages/extensions/gcp`, `@agentix-e/novadb-extension-gcp`).** Mirrors the AWS
   control-plane shape for `GET`/`POST /admin/gcp/credentials` with its own provider set
   (`default`, `environment`, `service-account`, `metadata`), refuses embedded private keys or
