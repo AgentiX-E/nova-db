@@ -40,6 +40,9 @@ function projectConnector(entry: AwsConnectorListEntry): WorkbenchAwsConnectorOb
     credentialsRef: entry.credentialsRef,
     priority: entry.priority,
     approval: entry.approval,
+    approvalQuorum: entry.approvalQuorum,
+    approvalApprovers: entry.approvalApprovers === null ? null : [...entry.approvalApprovers],
+    approvalTtlMs: entry.approvalTtlMs,
     capabilities: [...entry.capabilities],
   };
 }

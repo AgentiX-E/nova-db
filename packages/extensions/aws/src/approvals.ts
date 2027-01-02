@@ -102,7 +102,7 @@ export interface AwsPushApprovalAuditEntry {
 export interface AwsPushApprovalAuditLog {
   readonly anchor: AwsPushApprovalAuditAnchor | null;
   readonly entries: readonly AwsPushApprovalAuditEntry[];
-  /** False when a schema 4 snapshot carried no usable audit log. */
+  /** False when a schema 4 or 5 snapshot carried no usable audit log. */
   readonly intact: boolean;
 }
 
@@ -143,6 +143,8 @@ export interface AwsPushApprovalRecord {
   readonly requestedAt: number;
   readonly expiresAt: number;
   readonly quorum: number;
+  /** Per-approval approver allowlist override; null inherits the ledger allowlist. */
+  readonly approvers: readonly string[] | null;
   readonly reason: string | null;
   readonly decisionReason: string | null;
   readonly items: readonly unknown[];
@@ -181,6 +183,12 @@ export interface AwsPushApprovalCreateInput {
   readonly requestedBy: string;
   readonly reason: string | null;
   readonly items: readonly unknown[];
+  /** Per-approval quorum override (1-5); defaults to the ledger quorum. */
+  readonly quorum?: number;
+  /** Per-approval approver allowlist override; omitted inherits the ledger allowlist. */
+  readonly approvers?: readonly string[];
+  /** Per-approval lifetime override in milliseconds; defaults to the ledger TTL. */
+  readonly ttlMs?: number;
 }
 
 export interface AwsPushApprovalQuery {
@@ -190,7 +198,7 @@ export interface AwsPushApprovalQuery {
 }
 
 export interface AwsPushApprovalSnapshot {
-  readonly schema: 4;
+  readonly schema: 5;
   readonly nextSeq: number;
   readonly approvals: readonly AwsPushApprovalRecord[];
   readonly audit: AwsPushApprovalAuditLog;
@@ -376,7 +384,25 @@ function legacyHistory(fields: LegacyFields): readonly AwsPushApprovalHistoryEnt
   return Object.freeze(history);
 }
 
-function parseStoredRecord(value: unknown, schema: 1 | 2 | 3 | 4): AwsPushApprovalRecord | null {
+function parseStoredApprovers(value: unknown): readonly string[] | null | undefined {
+  if (value === null) return null;
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_AWS_PUSH_APPROVERS) return undefined;
+  const approvers: string[] = [];
+  for (const raw of value) {
+    if (
+      typeof raw !== 'string' ||
+      raw.trim().length === 0 ||
+      raw.length > MAX_AWS_PUSH_APPROVAL_ACTOR
+    ) {
+      return undefined;
+    }
+    if (approvers.includes(raw)) return undefined;
+    approvers.push(raw);
+  }
+  return Object.freeze(approvers);
+}
+
+function parseStoredRecord(value: unknown, schema: 1 | 2 | 3 | 4 | 5): AwsPushApprovalRecord | null {
   if (!isRecord(value)) return null;
   const approvalId = value['approvalId'];
   if (typeof approvalId !== 'string' || !AWS_PUSH_APPROVAL_ID_PATTERN.test(approvalId)) return null;
@@ -423,6 +449,7 @@ function parseStoredRecord(value: unknown, schema: 1 | 2 | 3 | 4): AwsPushApprov
   let expiresAt: number;
   let history: readonly AwsPushApprovalHistoryEntry[];
   let quorum = 1;
+  let recordApprovers: readonly string[] | null = null;
   let approvals: readonly AwsPushApprovalGrant[] | undefined;
   if (schema === 1) {
     expiresAt = requestedAt + DEFAULT_AWS_PUSH_APPROVAL_TTL_MS;
@@ -442,13 +469,18 @@ function parseStoredRecord(value: unknown, schema: 1 | 2 | 3 | 4): AwsPushApprov
     if (storedHistory === null) return null;
     expiresAt = storedExpiresAt;
     history = storedHistory;
-    if (schema === 3 || schema === 4) {
+    if (schema >= 3) {
       const storedQuorum = value['quorum'];
       if (!isQuorum(storedQuorum)) return null;
       const storedGrants = parseStoredGrants(value['approvals'], storedQuorum);
       if (storedGrants === null) return null;
       quorum = storedQuorum;
       approvals = storedGrants;
+    }
+    if (schema === 5) {
+      const storedApprovers = parseStoredApprovers(value['approvers']);
+      if (storedApprovers === undefined) return null;
+      recordApprovers = storedApprovers;
     }
   }
   if (approvals === undefined) {
@@ -467,6 +499,10 @@ function parseStoredRecord(value: unknown, schema: 1 | 2 | 3 | 4): AwsPushApprov
   } else if (approvals.length >= quorum) {
     return null;
   }
+  if (recordApprovers !== null) {
+    if (quorum > recordApprovers.length) return null;
+    if (approvals.some((grant) => !recordApprovers.includes(grant.actor))) return null;
+  }
   const normalizedState = state === 'approved' ? 'failed' : state;
   const normalizedError = state === 'approved' ? APPROVED_INTERRUPTED : error;
   if (state === 'approved' && schema !== 1) {
@@ -481,6 +517,7 @@ function parseStoredRecord(value: unknown, schema: 1 | 2 | 3 | 4): AwsPushApprov
     requestedAt,
     expiresAt,
     quorum,
+    approvers: recordApprovers,
     reason,
     decisionReason,
     items: Object.freeze([...items]),
@@ -785,9 +822,10 @@ function emptyAuditLog(): AwsPushApprovalAuditLog {
 /**
  * Decode a persisted snapshot tolerantly: schema 1 snapshots are upgraded with
  * a default expiry and a rebuilt history, schema 1 to 3 snapshots gain an
- * audit chain synthesized from their histories, schema 4 keeps its stored
- * audit log, malformed records are skipped and an approval interrupted between
- * claim and completion settles as failed.
+ * audit chain synthesized from their histories, schema 4 and 5 keep their
+ * stored audit log, malformed records are skipped and an approval interrupted
+ * between claim and completion settles as failed. Schema 5 adds the per-approval
+ * approver allowlist override, which older schemas load as null.
  */
 export function parseAwsPushApprovalSnapshot(snapshot: unknown): AwsPushApprovalSnapshot {
   if (
@@ -795,10 +833,11 @@ export function parseAwsPushApprovalSnapshot(snapshot: unknown): AwsPushApproval
     (snapshot['schema'] !== 1 &&
       snapshot['schema'] !== 2 &&
       snapshot['schema'] !== 3 &&
-      snapshot['schema'] !== 4)
+      snapshot['schema'] !== 4 &&
+      snapshot['schema'] !== 5)
   ) {
     return Object.freeze({
-      schema: 4,
+      schema: 5,
       nextSeq: 1,
       approvals: Object.freeze([]),
       audit: emptyAuditLog(),
@@ -820,10 +859,10 @@ export function parseAwsPushApprovalSnapshot(snapshot: unknown): AwsPushApproval
   const nextSeq =
     isTimestamp(storedNext) && storedNext > highest ? Math.max(storedNext, 1) : highest + 1;
   const audit =
-    schema === 4
+    schema >= 4
       ? parseStoredAuditLog(snapshot['audit'])
       : synthesizeAuditLog(approvals);
-  return Object.freeze({ schema: 4, nextSeq, approvals: Object.freeze(approvals), audit });
+  return Object.freeze({ schema: 5, nextSeq, approvals: Object.freeze(approvals), audit });
 }
 
 /** Normalise an optional reason field, rejecting non-strings and overlong text. */
@@ -898,6 +937,47 @@ function normalizeApprovers(value: unknown): readonly string[] {
   return Object.freeze(approvers);
 }
 
+function normalizeApproverOverride(value: unknown): readonly string[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new NovaError(
+      'E_AWS_BAD_APPROVAL',
+      `approvers must be an array of between 1 and ${MAX_AWS_PUSH_APPROVERS} principals`,
+      { field: 'approvers' },
+    );
+  }
+  return normalizeApprovers(value);
+}
+
+function validateQuorum(value: unknown): number {
+  if (
+    !Number.isSafeInteger(value) ||
+    (value as number) < MIN_AWS_PUSH_APPROVAL_QUORUM ||
+    (value as number) > MAX_AWS_PUSH_APPROVAL_QUORUM
+  ) {
+    throw new NovaError(
+      'E_AWS_BAD_APPROVAL',
+      `quorum must be an integer between ${MIN_AWS_PUSH_APPROVAL_QUORUM} and ${MAX_AWS_PUSH_APPROVAL_QUORUM}`,
+      { field: 'quorum' },
+    );
+  }
+  return value as number;
+}
+
+function validateTtlMs(value: unknown): number {
+  if (
+    !Number.isSafeInteger(value) ||
+    (value as number) < MIN_AWS_PUSH_APPROVAL_TTL_MS ||
+    (value as number) > MAX_AWS_PUSH_APPROVAL_TTL_MS
+  ) {
+    throw new NovaError(
+      'E_AWS_BAD_APPROVAL',
+      `ttlMs must be an integer between ${MIN_AWS_PUSH_APPROVAL_TTL_MS} and ${MAX_AWS_PUSH_APPROVAL_TTL_MS}`,
+      { field: 'ttlMs' },
+    );
+  }
+  return value as number;
+}
+
 /**
  * Bounded push-approval ledger: requested pushes wait as pending until enough
  * distinct principals approve them, expire after the configured TTL, then
@@ -906,30 +986,8 @@ function normalizeApprovers(value: unknown): readonly string[] {
 export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = {}): AwsPushApprovalLedger {
   const now = options.now ?? (() => Date.now());
   const onChange = options.onChange;
-  const ttlMs = options.ttlMs ?? DEFAULT_AWS_PUSH_APPROVAL_TTL_MS;
-  if (
-    !Number.isSafeInteger(ttlMs) ||
-    ttlMs < MIN_AWS_PUSH_APPROVAL_TTL_MS ||
-    ttlMs > MAX_AWS_PUSH_APPROVAL_TTL_MS
-  ) {
-    throw new NovaError(
-      'E_AWS_BAD_APPROVAL',
-      `ttlMs must be an integer between ${MIN_AWS_PUSH_APPROVAL_TTL_MS} and ${MAX_AWS_PUSH_APPROVAL_TTL_MS}`,
-      { field: 'ttlMs' },
-    );
-  }
-  const quorum = options.quorum ?? MIN_AWS_PUSH_APPROVAL_QUORUM;
-  if (
-    !Number.isSafeInteger(quorum) ||
-    quorum < MIN_AWS_PUSH_APPROVAL_QUORUM ||
-    quorum > MAX_AWS_PUSH_APPROVAL_QUORUM
-  ) {
-    throw new NovaError(
-      'E_AWS_BAD_APPROVAL',
-      `quorum must be an integer between ${MIN_AWS_PUSH_APPROVAL_QUORUM} and ${MAX_AWS_PUSH_APPROVAL_QUORUM}`,
-      { field: 'quorum' },
-    );
-  }
+  const ttlMs = validateTtlMs(options.ttlMs ?? DEFAULT_AWS_PUSH_APPROVAL_TTL_MS);
+  const quorum = validateQuorum(options.quorum ?? MIN_AWS_PUSH_APPROVAL_QUORUM);
   const approvers = normalizeApprovers(options.approvers);
   const restored = parseAwsPushApprovalSnapshot(options.snapshot);
   let nextSeq = restored.nextSeq;
@@ -952,7 +1010,7 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
 
   const snapshot = (): AwsPushApprovalSnapshot => {
     return Object.freeze({
-      schema: 4,
+      schema: 5,
       nextSeq,
       approvals: Object.freeze([...records]),
       audit: auditLog(),
@@ -1079,7 +1137,8 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
       });
     }
     const checkedActor = validateActor(actor);
-    if (approvers.length > 0 && !approvers.includes(checkedActor)) {
+    const allowlist = record.approvers ?? approvers;
+    if (allowlist.length > 0 && !allowlist.includes(checkedActor)) {
       throw new NovaError(
         'E_AWS_APPROVAL_FORBIDDEN',
         `AWS push approval ${approvalId} requires an approver from the allowlist`,
@@ -1216,6 +1275,20 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
           { field: 'items' },
         );
       }
+      const requestedQuorum =
+        input.quorum === undefined ? quorum : validateQuorum(input.quorum);
+      const requestedApprovers =
+        input.approvers === undefined ? null : normalizeApproverOverride(input.approvers);
+      const effectiveApprovers = requestedApprovers ?? approvers;
+      if (effectiveApprovers.length > 0 && requestedQuorum > effectiveApprovers.length) {
+        throw new NovaError(
+          'E_AWS_BAD_APPROVAL',
+          'quorum cannot exceed the number of allowed approvers',
+          { field: 'quorum' },
+        );
+      }
+      const requestedTtlMs =
+        input.ttlMs === undefined ? ttlMs : validateTtlMs(input.ttlMs);
       const current = now();
       if (expireDue(current)) publish();
       if (records.length >= MAX_AWS_PUSH_APPROVALS) {
@@ -1237,8 +1310,9 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
         state: 'pending',
         requestedBy,
         requestedAt: current,
-        expiresAt: current + ttlMs,
-        quorum,
+        expiresAt: current + requestedTtlMs,
+        quorum: requestedQuorum,
+        approvers: requestedApprovers,
         reason: input.reason,
         decisionReason: null,
         items: Object.freeze([...input.items]),

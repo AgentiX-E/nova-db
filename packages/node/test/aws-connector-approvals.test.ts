@@ -427,7 +427,7 @@ test('aws connector push approvals gate real HTTP pushes and survive a restart',
       schema: number;
       approvals: Array<Record<string, unknown>>;
     };
-    assert.equal(stored.schema, 4);
+    assert.equal(stored.schema, 5);
     assert.equal(stored.approvals.length, 2);
     assert.equal(stored.approvals[1]?.['state'], 'pending');
 
@@ -678,7 +678,7 @@ test('aws connector push approvals enforce quorum and approver allowlists over H
       schema: number;
       approvals: Array<{ quorum: number; approvals: unknown[] }>;
     };
-    assert.equal(stored.schema, 4);
+    assert.equal(stored.schema, 5);
     assert.equal(stored.approvals[0]?.quorum, 2);
     assert.equal(stored.approvals[0]?.approvals.length, 2);
   } finally {
@@ -861,7 +861,7 @@ test('aws connector push approval audit exports and detects persisted tampering 
       schema: number;
       audit: { anchor: unknown; entries: Array<Record<string, unknown>>; intact: boolean };
     };
-    assert.equal(stored.schema, 4);
+    assert.equal(stored.schema, 5);
     assert.equal(stored.audit.intact, true);
     assert.equal(stored.audit.entries.length, 5);
 
@@ -909,6 +909,257 @@ test('aws connector push approval audit exports and detects persisted tampering 
     const missingCsv = await fetch(`${app.base}/aws/push-approvals/audit?format=csv`);
     assert.equal(missingCsv.status, 200);
     assert.equal((await missingCsv.text()).trimEnd().split('\n').length, 1);
+  } finally {
+    await app.close();
+    await protocol.close();
+    rmSync(dir, { recursive: true, force: true });
+    if (savedId === undefined) delete process.env['AWS_ACCESS_KEY_ID'];
+    else process.env['AWS_ACCESS_KEY_ID'] = savedId;
+    if (savedSecret === undefined) delete process.env['AWS_SECRET_ACCESS_KEY'];
+    else process.env['AWS_SECRET_ACCESS_KEY'] = savedSecret;
+  }
+});
+
+test('aws connector push approval policies override node quorum, allowlist and TTL over HTTP', async () => {
+  const savedId = process.env['AWS_ACCESS_KEY_ID'];
+  const savedSecret = process.env['AWS_SECRET_ACCESS_KEY'];
+  process.env['AWS_ACCESS_KEY_ID'] = 'AKIAPOLICY';
+  process.env['AWS_SECRET_ACCESS_KEY'] = 'policy-secret';
+  const protocol = await startProtocolServer();
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-aws-policy-http-'));
+  const config = {
+    aws: {
+      region: 'us-east-1',
+      endpoint: protocol.base,
+      requestTimeoutMs: 3000,
+      pushApprovalTtlMs: 120000,
+      pushApprovalQuorum: 1,
+      pushApprovers: ['node-ops@platform'],
+    },
+  };
+  let app = await startServerAt(dir, config);
+  try {
+    for (const connector of [
+      {
+        id: 's3-policy',
+        kind: 's3',
+        location: 's3://policy-bucket',
+        approval: 'required',
+        approvalQuorum: 2,
+        approvalApprovers: ['ops@platform', 'sre@platform'],
+        approvalTtlMs: 30000,
+      },
+      {
+        id: 's3-default',
+        kind: 's3',
+        location: 's3://default-bucket',
+        approval: 'required',
+      },
+      {
+        id: 's3-wide',
+        kind: 's3',
+        location: 's3://wide-bucket',
+        approval: 'required',
+        approvalQuorum: 2,
+      },
+    ]) {
+      const registered = await call(app.base, 'POST', '/admin/connectors', connector);
+      assert.equal(registered.status, 200, registered.text);
+    }
+    const badPolicy = await call(app.base, 'POST', '/admin/connectors', {
+      id: 's3-bad',
+      kind: 's3',
+      location: 's3://bad-bucket',
+      approvalQuorum: 2,
+    });
+    assert.equal(badPolicy.status, 422, badPolicy.text);
+    assert.equal(badPolicy.json?.['code'], 'E_AWS_BAD_CONNECTORS');
+
+    const requested = await call(
+      app.base,
+      'POST',
+      '/connectors/s3-policy/push',
+      { items: [{ key: 'kv/policy', body: 'policy-body' }], reason: 'policy change' },
+      { 'x-novadb-principal': 'alice@platform' },
+    );
+    assert.equal(requested.status, 202, requested.text);
+    const policyApproval = (
+      requested.json?.['results'] as {
+        approval: { approvalId: string; quorum: number; expiresAt: number; requestedAt: number };
+      }
+    ).approval;
+    assert.equal(policyApproval.quorum, 2);
+    assert.equal(policyApproval.expiresAt - policyApproval.requestedAt, 30000);
+
+    for (const outsider of ['node-ops@platform', 'bob@platform']) {
+      const denied = await call(
+        app.base,
+        'POST',
+        `/aws/push-approvals/${policyApproval.approvalId}/approve`,
+        { reason: 'not allowed' },
+        { 'x-novadb-principal': outsider },
+      );
+      assert.equal(denied.status, 403, denied.text);
+      assert.equal(denied.json?.['code'], 'E_AWS_APPROVAL_FORBIDDEN');
+    }
+    const firstGrant = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${policyApproval.approvalId}/approve`,
+      { reason: 'first grant' },
+      { 'x-novadb-principal': 'ops@platform' },
+    );
+    assert.equal(firstGrant.status, 200, firstGrant.text);
+    const pendingView = (
+      firstGrant.json?.['results'] as {
+        approval: { state: string; approvals: Array<{ actor: string }> };
+      }
+    ).approval;
+    assert.equal(pendingView.state, 'pending');
+    assert.deepEqual(
+      pendingView.approvals.map((grant) => grant.actor),
+      ['ops@platform'],
+    );
+    assert.equal(protocol.requests.length, 0);
+    const secondGrant = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${policyApproval.approvalId}/approve`,
+      { reason: 'second grant' },
+      { 'x-novadb-principal': 'sre@platform' },
+    );
+    assert.equal(secondGrant.status, 200, secondGrant.text);
+    const completedView = (
+      secondGrant.json?.['results'] as {
+        approval: { state: string; result: { applied: number; degraded: boolean } };
+      }
+    ).approval;
+    assert.equal(completedView.state, 'completed');
+    assert.equal(completedView.result.applied, 1);
+    assert.equal(protocol.requests.length, 1);
+    assert.equal(protocol.requests[0]?.method, 'PUT');
+    assert.equal(protocol.requests[0]?.url, '/policy-bucket/kv/policy');
+    assert.equal(protocol.requests[0]?.body, 'policy-body');
+    assert.match(protocol.requests[0]?.authorization ?? '', /^AWS4-HMAC-SHA256/);
+
+    const rejectedRequest = await call(
+      app.base,
+      'POST',
+      '/connectors/s3-policy/push',
+      { items: [{ key: 'kv/reject', body: 'no' }] },
+      { 'x-novadb-principal': 'alice@platform' },
+    );
+    assert.equal(rejectedRequest.status, 202, rejectedRequest.text);
+    const rejectedId = (
+      rejectedRequest.json?.['results'] as { approval: { approvalId: string } }
+    ).approval.approvalId;
+    const rejectedByNodeOps = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${rejectedId}/reject`,
+      { reason: 'node ops cannot decide here' },
+      { 'x-novadb-principal': 'node-ops@platform' },
+    );
+    assert.equal(rejectedByNodeOps.status, 403, rejectedByNodeOps.text);
+    const rejectedBySre = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${rejectedId}/reject`,
+      { reason: 'not now' },
+      { 'x-novadb-principal': 'sre@platform' },
+    );
+    assert.equal(rejectedBySre.status, 200, rejectedBySre.text);
+    assert.equal(
+      (rejectedBySre.json?.['results'] as { approval: { state: string } }).approval.state,
+      'rejected',
+    );
+    assert.equal(protocol.requests.length, 1);
+
+    const defaultRequest = await call(
+      app.base,
+      'POST',
+      '/connectors/s3-default/push',
+      { items: [{ key: 'kv/default', body: 'default-body' }] },
+      { 'x-novadb-principal': 'alice@platform' },
+    );
+    assert.equal(defaultRequest.status, 202, defaultRequest.text);
+    const defaultApproval = (
+      defaultRequest.json?.['results'] as {
+        approval: { approvalId: string; quorum: number; expiresAt: number; requestedAt: number };
+      }
+    ).approval;
+    assert.equal(defaultApproval.quorum, 1);
+    assert.equal(defaultApproval.expiresAt - defaultApproval.requestedAt, 120000);
+    const defaultDenied = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${defaultApproval.approvalId}/approve`,
+      {},
+      { 'x-novadb-principal': 'bob@platform' },
+    );
+    assert.equal(defaultDenied.status, 403, defaultDenied.text);
+    const defaultApproved = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${defaultApproval.approvalId}/approve`,
+      { reason: 'node ops approves' },
+      { 'x-novadb-principal': 'node-ops@platform' },
+    );
+    assert.equal(defaultApproved.status, 200, defaultApproved.text);
+    assert.equal(
+      (defaultApproved.json?.['results'] as { approval: { state: string } }).approval.state,
+      'completed',
+    );
+    assert.equal(protocol.requests.length, 2);
+    assert.equal(protocol.requests[1]?.url, '/default-bucket/kv/default');
+
+    const widePush = await call(
+      app.base,
+      'POST',
+      '/connectors/s3-wide/push',
+      { items: [{ key: 'kv/wide', body: 'wide' }] },
+      { 'x-novadb-principal': 'alice@platform' },
+    );
+    assert.equal(widePush.status, 422, widePush.text);
+    assert.equal(widePush.json?.['code'], 'E_AWS_BAD_APPROVAL');
+
+    const stored = JSON.parse(readFileSync(join(dir, AWS_CONNECTOR_APPROVAL_FILE), 'utf8')) as {
+      schema: number;
+      approvals: Array<{ connectorId: string; approvers: string[] | null }>;
+    };
+    assert.equal(stored.schema, 5);
+    assert.deepEqual(
+      stored.approvals.map((entry) => [entry.connectorId, entry.approvers]),
+      [
+        ['s3-policy', ['ops@platform', 'sre@platform']],
+        ['s3-policy', ['ops@platform', 'sre@platform']],
+        ['s3-default', null],
+      ],
+    );
+
+    await app.close();
+    app = await startServerAt(dir, config);
+    const restarted = await call(app.base, 'GET', '/aws/push-approvals?limit=10');
+    assert.equal(restarted.status, 200, restarted.text);
+    const approvals = (
+      restarted.json?.['results'] as {
+        approvals: Array<{ approvalId: string; connectorId: string; state: string }>;
+      }
+    ).approvals;
+    assert.deepEqual(
+      approvals.map((entry) => [entry.approvalId, entry.connectorId, entry.state]),
+      [
+        ['awspush-3', 's3-default', 'completed'],
+        ['awspush-2', 's3-policy', 'rejected'],
+        ['awspush-1', 's3-policy', 'completed'],
+      ],
+    );
+    const verify = await call(app.base, 'GET', '/aws/push-approvals/audit/verify');
+    assert.equal(verify.status, 200, verify.text);
+    assert.equal(
+      (verify.json?.['results'] as { verification: { valid: boolean } }).verification.valid,
+      true,
+    );
   } finally {
     await app.close();
     await protocol.close();

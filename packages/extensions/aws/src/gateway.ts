@@ -436,6 +436,11 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
             requestedBy: ctx.principal,
             reason: body.reason,
             items,
+            ...(entry.approvalQuorum === null ? {} : { quorum: entry.approvalQuorum }),
+            ...(entry.approvalApprovers === null
+              ? {}
+              : { approvers: entry.approvalApprovers }),
+            ...(entry.approvalTtlMs === null ? {} : { ttlMs: entry.approvalTtlMs }),
           });
           return {
             status: 202,

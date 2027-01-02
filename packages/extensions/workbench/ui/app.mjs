@@ -7019,6 +7019,21 @@ function awsAuditText(audit) {
   return `Audit: ${entries} entries | ${headText} | ${verdict}`;
 }
 
+function awsConnectorPolicyText(connector) {
+  if (connector.approval !== 'required') return '-';
+  const parts = [];
+  if (typeof connector.approvalQuorum === 'number') {
+    parts.push(`quorum ${connector.approvalQuorum}`);
+  }
+  if (Array.isArray(connector.approvalApprovers) && connector.approvalApprovers.length > 0) {
+    parts.push(`approvers ${connector.approvalApprovers.length}`);
+  }
+  if (typeof connector.approvalTtlMs === 'number') {
+    parts.push(`ttl ${connector.approvalTtlMs}ms`);
+  }
+  return parts.length === 0 ? 'node defaults' : parts.join(', ');
+}
+
 function awsApprovalOutcome(approval) {
   if (approval.result !== null && approval.result !== undefined) {
     const suffix = approval.result.degraded === true ? ' (degraded)' : '';
@@ -7220,12 +7235,13 @@ async function loadAwsConnectors(silent = false) {
         connector.credentialsRef,
         String(connector.priority),
         connector.approval,
+        awsConnectorPolicyText(connector),
         Array.isArray(connector.capabilities) && connector.capabilities.length > 0
           ? connector.capabilities.join(', ')
           : '-',
       ]),
       'No AWS connectors registered.',
-      7,
+      8,
     );
     renderAwsApprovalRows(approvals);
     if (available) {

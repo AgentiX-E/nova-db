@@ -11,8 +11,24 @@ export const AWS_CREDENTIALS_REF_PATTERN = /^aws:\/\/[a-z][a-z0-9-]{0,31}$/;
 export const AWS_CONNECTOR_APPROVAL_POLICIES = ['none', 'required'] as const;
 export type AwsConnectorApprovalPolicy = (typeof AWS_CONNECTOR_APPROVAL_POLICIES)[number];
 export const DEFAULT_AWS_CONNECTOR_APPROVAL: AwsConnectorApprovalPolicy = 'none';
+export const MIN_AWS_CONNECTOR_APPROVAL_QUORUM = 1;
+export const MAX_AWS_CONNECTOR_APPROVAL_QUORUM = 5;
+export const MAX_AWS_CONNECTOR_APPROVAL_APPROVERS = 64;
+export const MAX_AWS_CONNECTOR_APPROVAL_APPROVER_LENGTH = 256;
+export const MIN_AWS_CONNECTOR_APPROVAL_TTL_MS = 1000;
+export const MAX_AWS_CONNECTOR_APPROVAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
-const CONNECTOR_FIELDS: readonly string[] = ['id', 'kind', 'location', 'credentialsRef', 'priority', 'approval'];
+const CONNECTOR_FIELDS: readonly string[] = [
+  'id',
+  'kind',
+  'location',
+  'credentialsRef',
+  'priority',
+  'approval',
+  'approvalQuorum',
+  'approvalApprovers',
+  'approvalTtlMs',
+];
 
 const S3_LOCATION = /^s3:\/\/[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 const SNS_LOCATION = /^arn:aws[a-z-]*:sns:[a-z0-9-]+:\d{12}:[A-Za-z0-9_-]{1,256}(?:\.fifo)?$/;
@@ -30,6 +46,12 @@ export interface AwsConnectorRegistration {
   readonly credentialsRef: string;
   readonly priority: number;
   readonly approval: AwsConnectorApprovalPolicy;
+  /** Per-connector push approval quorum override; null uses the node setting. */
+  readonly approvalQuorum: number | null;
+  /** Per-connector push approval allowlist override; null uses the node allowlist. */
+  readonly approvalApprovers: readonly string[] | null;
+  /** Per-connector push approval lifetime override; null uses the node TTL. */
+  readonly approvalTtlMs: number | null;
 }
 
 export interface AwsConnectorListEntry extends AwsConnectorRegistration {
@@ -144,6 +166,57 @@ function requireFieldString(body: Record<string, unknown>, field: string): strin
   return value;
 }
 
+function parseConnectorApprovers(value: unknown): readonly string[] {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > MAX_AWS_CONNECTOR_APPROVAL_APPROVERS
+  ) {
+    throw new NovaError(
+      'E_AWS_BAD_CONNECTORS',
+      `approvalApprovers must be an array of between 1 and ${MAX_AWS_CONNECTOR_APPROVAL_APPROVERS} principals`,
+      { field: 'approvalApprovers' },
+    );
+  }
+  const approvers: string[] = [];
+  for (const raw of value) {
+    if (
+      typeof raw !== 'string' ||
+      raw.trim().length === 0 ||
+      raw.length > MAX_AWS_CONNECTOR_APPROVAL_APPROVER_LENGTH
+    ) {
+      throw new NovaError(
+        'E_AWS_BAD_CONNECTORS',
+        `approvalApprovers must contain non-empty strings of at most ${MAX_AWS_CONNECTOR_APPROVAL_APPROVER_LENGTH} characters`,
+        { field: 'approvalApprovers' },
+      );
+    }
+    if (approvers.includes(raw)) {
+      throw new NovaError('E_AWS_BAD_CONNECTORS', 'approvalApprovers must not contain duplicates', {
+        field: 'approvalApprovers',
+      });
+    }
+    approvers.push(raw);
+  }
+  return Object.freeze(approvers);
+}
+
+function readConnectorPolicyField(
+  body: Record<string, unknown>,
+  field: string,
+  approval: AwsConnectorApprovalPolicy,
+): unknown {
+  const raw = body[field];
+  if (raw !== undefined && approval !== 'required') {
+    throw new NovaError(
+      'E_AWS_BAD_CONNECTORS',
+      `${field} is only allowed when approval is required`,
+      { field },
+    );
+  }
+  return raw;
+}
+
 /** Validate a connector registration body against the closed AWS connector schema. */
 export function parseAwsConnectorRegistration(body: unknown): AwsConnectorRegistration {
   if (!isRecord(body)) {
@@ -200,13 +273,65 @@ export function parseAwsConnectorRegistration(body: unknown): AwsConnectorRegist
       { field: 'approval' },
     );
   }
+  const approval = approvalRaw as AwsConnectorApprovalPolicy;
+  const quorumRaw = readConnectorPolicyField(body, 'approvalQuorum', approval);
+  let approvalQuorum: number | null = null;
+  if (quorumRaw !== undefined) {
+    if (
+      typeof quorumRaw !== 'number' ||
+      !Number.isInteger(quorumRaw) ||
+      quorumRaw < MIN_AWS_CONNECTOR_APPROVAL_QUORUM ||
+      quorumRaw > MAX_AWS_CONNECTOR_APPROVAL_QUORUM
+    ) {
+      throw new NovaError(
+        'E_AWS_BAD_CONNECTORS',
+        `approvalQuorum must be an integer between ${MIN_AWS_CONNECTOR_APPROVAL_QUORUM} and ${MAX_AWS_CONNECTOR_APPROVAL_QUORUM}`,
+        { field: 'approvalQuorum' },
+      );
+    }
+    approvalQuorum = quorumRaw;
+  }
+  const approversRaw = readConnectorPolicyField(body, 'approvalApprovers', approval);
+  const approvalApprovers =
+    approversRaw === undefined ? null : parseConnectorApprovers(approversRaw);
+  const ttlRaw = readConnectorPolicyField(body, 'approvalTtlMs', approval);
+  let approvalTtlMs: number | null = null;
+  if (ttlRaw !== undefined) {
+    if (
+      typeof ttlRaw !== 'number' ||
+      !Number.isInteger(ttlRaw) ||
+      ttlRaw < MIN_AWS_CONNECTOR_APPROVAL_TTL_MS ||
+      ttlRaw > MAX_AWS_CONNECTOR_APPROVAL_TTL_MS
+    ) {
+      throw new NovaError(
+        'E_AWS_BAD_CONNECTORS',
+        `approvalTtlMs must be an integer between ${MIN_AWS_CONNECTOR_APPROVAL_TTL_MS} and ${MAX_AWS_CONNECTOR_APPROVAL_TTL_MS}`,
+        { field: 'approvalTtlMs' },
+      );
+    }
+    approvalTtlMs = ttlRaw;
+  }
+  if (
+    approvalQuorum !== null &&
+    approvalApprovers !== null &&
+    approvalQuorum > approvalApprovers.length
+  ) {
+    throw new NovaError(
+      'E_AWS_BAD_CONNECTORS',
+      'approvalQuorum cannot exceed the number of approvalApprovers',
+      { field: 'approvalQuorum' },
+    );
+  }
   return Object.freeze({
     id,
     kind: kind as AwsConnectorKind,
     location,
     credentialsRef,
     priority: priorityRaw,
-    approval: approvalRaw as AwsConnectorApprovalPolicy,
+    approval,
+    approvalQuorum,
+    approvalApprovers,
+    approvalTtlMs,
   });
 }
 

@@ -441,6 +441,9 @@ test('connector registration validates the closed schema and applies defaults', 
     credentialsRef: 'aws://default',
     priority: 100,
     approval: 'none',
+    approvalQuorum: null,
+    approvalApprovers: null,
+    approvalTtlMs: null,
   });
   assert.deepEqual(
     parseAwsConnectorRegistration({
@@ -457,6 +460,9 @@ test('connector registration validates the closed schema and applies defaults', 
       credentialsRef: 'aws://prod',
       priority: 1000,
       approval: 'none',
+      approvalQuorum: null,
+      approvalApprovers: null,
+      approvalTtlMs: null,
     },
   );
   assert.deepEqual(
@@ -473,6 +479,9 @@ test('connector registration validates the closed schema and applies defaults', 
       credentialsRef: 'aws://default',
       priority: 100,
       approval: 'required',
+      approvalQuorum: null,
+      approvalApprovers: null,
+      approvalTtlMs: null,
     },
   );
 
@@ -504,6 +513,138 @@ test('connector registration validates the closed schema and applies defaults', 
       `must reject ${JSON.stringify(body)}`,
     );
   }
+});
+
+test('connector registration accepts per-connector approval policy overrides', () => {
+  const full = parseAwsConnectorRegistration({
+    id: 'orders-guarded',
+    kind: 'dynamodb',
+    location: 'dynamodb://orders',
+    approval: 'required',
+    approvalQuorum: 2,
+    approvalApprovers: ['ops@platform', 'sre@platform'],
+    approvalTtlMs: 60000,
+  });
+  assert.deepEqual(full, {
+    id: 'orders-guarded',
+    kind: 'dynamodb',
+    location: 'dynamodb://orders',
+    credentialsRef: 'aws://default',
+    priority: 100,
+    approval: 'required',
+    approvalQuorum: 2,
+    approvalApprovers: ['ops@platform', 'sre@platform'],
+    approvalTtlMs: 60000,
+  });
+  assert.equal(Object.isFrozen(full.approvalApprovers), true);
+  const quorumOnly = parseAwsConnectorRegistration({
+    id: 'quorum-only',
+    kind: 's3',
+    location: 's3://bucket',
+    approval: 'required',
+    approvalQuorum: 5,
+  });
+  assert.equal(quorumOnly.approvalQuorum, 5);
+  assert.equal(quorumOnly.approvalApprovers, null);
+  assert.equal(quorumOnly.approvalTtlMs, null);
+  const approversOnly = parseAwsConnectorRegistration({
+    id: 'approvers-only',
+    kind: 's3',
+    location: 's3://bucket',
+    approval: 'required',
+    approvalApprovers: ['ops@platform'],
+  });
+  assert.equal(approversOnly.approvalQuorum, null);
+  assert.equal(approversOnly.approvalTtlMs, null);
+  const ttlOnly = parseAwsConnectorRegistration({
+    id: 'ttl-only',
+    kind: 's3',
+    location: 's3://bucket',
+    approval: 'required',
+    approvalTtlMs: 1000,
+  });
+  assert.equal(ttlOnly.approvalTtlMs, 1000);
+  const matched = parseAwsConnectorRegistration({
+    id: 'matched',
+    kind: 's3',
+    location: 's3://bucket',
+    approval: 'required',
+    approvalQuorum: 2,
+    approvalApprovers: ['a', 'b'],
+  });
+  assert.equal(matched.approvalQuorum, 2);
+
+  const invalid: unknown[] = [
+    { id: 'p1', kind: 's3', location: 's3://bucket', approvalQuorum: 1 },
+    { id: 'p2', kind: 's3', location: 's3://bucket', approval: 'none', approvalQuorum: 1 },
+    { id: 'p3', kind: 's3', location: 's3://bucket', approvalApprovers: ['a'] },
+    { id: 'p4', kind: 's3', location: 's3://bucket', approval: 'none', approvalApprovers: ['a'] },
+    { id: 'p5', kind: 's3', location: 's3://bucket', approvalTtlMs: 1000 },
+    { id: 'p6', kind: 's3', location: 's3://bucket', approval: 'none', approvalTtlMs: 1000 },
+    { id: 'p7', kind: 's3', location: 's3://bucket', approval: 'required', approvalQuorum: 0 },
+    { id: 'p8', kind: 's3', location: 's3://bucket', approval: 'required', approvalQuorum: 6 },
+    { id: 'p9', kind: 's3', location: 's3://bucket', approval: 'required', approvalQuorum: 1.5 },
+    { id: 'p10', kind: 's3', location: 's3://bucket', approval: 'required', approvalQuorum: '2' },
+    { id: 'p11', kind: 's3', location: 's3://bucket', approval: 'required', approvalApprovers: 'ops' },
+    { id: 'p12', kind: 's3', location: 's3://bucket', approval: 'required', approvalApprovers: [] },
+    {
+      id: 'p13',
+      kind: 's3',
+      location: 's3://bucket',
+      approval: 'required',
+      approvalApprovers: Array.from({ length: 65 }, (_, index) => `p${index}`),
+    },
+    { id: 'p14', kind: 's3', location: 's3://bucket', approval: 'required', approvalApprovers: [7] },
+    { id: 'p15', kind: 's3', location: 's3://bucket', approval: 'required', approvalApprovers: [' '] },
+    {
+      id: 'p16',
+      kind: 's3',
+      location: 's3://bucket',
+      approval: 'required',
+      approvalApprovers: ['a'.repeat(257)],
+    },
+    { id: 'p17', kind: 's3', location: 's3://bucket', approval: 'required', approvalApprovers: ['a', 'a'] },
+    { id: 'p18', kind: 's3', location: 's3://bucket', approval: 'required', approvalTtlMs: 999 },
+    {
+      id: 'p19',
+      kind: 's3',
+      location: 's3://bucket',
+      approval: 'required',
+      approvalTtlMs: 2592000001,
+    },
+    { id: 'p20', kind: 's3', location: 's3://bucket', approval: 'required', approvalTtlMs: 1.5 },
+    { id: 'p21', kind: 's3', location: 's3://bucket', approval: 'required', approvalTtlMs: '1000' },
+    {
+      id: 'p22',
+      kind: 's3',
+      location: 's3://bucket',
+      approval: 'required',
+      approvalQuorum: 3,
+      approvalApprovers: ['a', 'b'],
+    },
+  ];
+  for (const body of invalid) {
+    assert.throws(
+      () => parseAwsConnectorRegistration(body),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_CONNECTORS' && error.status === 422,
+      `must reject ${JSON.stringify(body)}`,
+    );
+  }
+
+  const registry = createAwsConnectorRegistry();
+  const registered = registry.register({
+    id: 'guarded',
+    kind: 's3',
+    location: 's3://guarded',
+    approval: 'required',
+    approvalQuorum: 2,
+    approvalApprovers: ['ops', 'sre'],
+    approvalTtlMs: 60000,
+  });
+  assert.equal(registered.approvalQuorum, 2);
+  const listed = registry.list()[0]!;
+  assert.deepEqual(listed.approvalApprovers, ['ops', 'sre']);
+  assert.equal(listed.approvalTtlMs, 60000);
 });
 
 test('connector registry orders by kind, priority and id within its capacity', () => {

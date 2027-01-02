@@ -244,6 +244,9 @@ test('aws connector plane serves admin, pull, push and health routes over real H
         credentialsRef: 'aws://default',
         priority: 100,
         approval: 'none',
+        approvalQuorum: null,
+        approvalApprovers: null,
+        approvalTtlMs: null,
       },
     });
     const duplicate = await call(app.base, 'POST', '/admin/connectors', {

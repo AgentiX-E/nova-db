@@ -115,6 +115,9 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
     credentialsRef: 'aws://default',
     priority: 100,
     approval: 'required',
+    approvalQuorum: 2,
+    approvalApprovers: ['ops@platform', 'sre@platform'],
+    approvalTtlMs: 60000,
   });
   const registryOnly = observeAwsConnectorPlane({ registry, approvals: null });
   assert.ok(registryOnly !== null);
@@ -126,6 +129,9 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       credentialsRef: 'aws://default',
       priority: 100,
       approval: 'required',
+      approvalQuorum: 2,
+      approvalApprovers: ['ops@platform', 'sre@platform'],
+      approvalTtlMs: 60000,
       capabilities: ['batch-read', 'batch-write'],
     },
   ]);

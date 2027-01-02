@@ -151,6 +151,9 @@ test('workbench aws connector panel renders connectors, approvals, filters and d
         kind: 's3',
         location: 's3://orders-bucket',
         approval: 'required',
+        approvalQuorum: 1,
+        approvalApprovers: ['root@platform', 'bob@platform'],
+        approvalTtlMs: 600000,
       }),
     });
     assert.equal(register.status, 200, await register.text());
@@ -198,6 +201,7 @@ test('workbench aws connector panel renders connectors, approvals, filters and d
         'Credentials',
         'Priority',
         'Approval',
+        'Policy',
         'Capabilities',
       ],
     );
@@ -229,6 +233,7 @@ test('workbench aws connector panel renders connectors, approvals, filters and d
         'aws://default',
         '100',
         'required',
+        'quorum 1, approvers 2, ttl 600000ms',
         'batch-read, batch-write',
       ],
     );

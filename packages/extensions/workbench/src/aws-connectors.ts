@@ -62,6 +62,12 @@ export interface WorkbenchAwsConnectorObservation {
   readonly credentialsRef: string;
   readonly priority: number;
   readonly approval: WorkbenchAwsConnectorApprovalPolicy;
+  /** Connector-level push approval quorum override; null uses the node setting. */
+  readonly approvalQuorum: number | null;
+  /** Connector-level push approval allowlist override; null uses the node allowlist. */
+  readonly approvalApprovers: readonly string[] | null;
+  /** Connector-level push approval lifetime override; null uses the node TTL. */
+  readonly approvalTtlMs: number | null;
   readonly capabilities: readonly string[];
 }
 
