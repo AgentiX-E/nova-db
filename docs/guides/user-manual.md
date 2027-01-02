@@ -3457,7 +3457,7 @@ matching timeline steps. History is bounded to the latest 8 steps.
 | `GET /aws/push-approvals` | `state` accepts the six states including `expired`; reads expire due approvals and persist the transition before answering |
 | `POST /aws/push-approvals/{approvalId}/approve` / `/reject` | An expired target answers `410 E_AWS_APPROVAL_EXPIRED`; pending targets keep every D-N14y/D-N15a rule |
 | `GET /workbench/aws/push-approvals` | Projects `expiresAt`, `history` and a six-key `counts` object (including `expired`); `state=expired` filters expired approvals |
-| `GET /workbench/aws/connectors/stream` | Closed query keys `intervalMs` `[50, 60000]` (default 1000), `timeoutMs` `[1, 120000]` (default 30000), `maxEvents` `[1, 100]` (default 10) and `heartbeatMs` `[50, 60000]` (default 15000); unknown keys answer `400 E_VALIDATION_FAILED`, out-of-range values `422 E_VIEW_BAD_INPUT`, and a node without AWS observation answers `503 E_VIEW_BACKEND_UNAVAILABLE`. SSE: the first frame is `id: <digest>` with `event: ready` and `data: {digest}`; every poll (`intervalMs`, server-side observation read) whose 16-hex SHA-256 digest of the connector-plane projection differs emits `event: change` with the new digest as id and in `data`; idle heartbeats are `: heartbeat` comments every `heartbeatMs`; the stream ends with `event: closed` and `{reason}` in `max_events`, `timeout` or `source_error` |
+| `GET /workbench/aws/connectors/stream` | Closed query keys `intervalMs` `[50, 60000]` (default 1000), `timeoutMs` `[1, 120000]` (default 30000), `maxEvents` `[1, 100]` (default 10) and `heartbeatMs` `[50, 60000]` (default 15000); unknown keys answer `400 E_VALIDATION_FAILED`, out-of-range values `422 E_VIEW_BAD_INPUT`, and a node without AWS observation answers `503 E_VIEW_BACKEND_UNAVAILABLE`. SSE: the first frame is `id: <digest>` with `event: ready` and `data: {digest}`; every poll (`intervalMs`, server-side observation read) whose 16-hex SHA-256 digest of the connector-plane projection differs emits `event: change` with the new digest as id and in `data`; idle heartbeats are `: heartbeat` comments every `heartbeatMs`; the stream ends with `event: closed` and `{reason}` in `max_events`, `timeout` or `source_error`. A request header `last-event-id` that is not a 16-hex snapshot digest answers `409 E_RESUME_UNAVAILABLE`; a valid marker resumes from the host journal (see D-N15g): missed frames replay as `event: replay` with `data: {event, digest, at}`, then a fresh `event: ready` carries `{digest, replayed}`; an unknown or evicted marker answers `event: resync` with `data: {digest, reason}` in `unknown_event` or `journal_unavailable` |
 | `POST /workbench/aws/push-approvals/{approvalId}/approve` / `/reject` | Same body, query and role rules as D-N15a; an expired target answers `410 E_AWS_APPROVAL_EXPIRED` |
 
 The Workbench **AWS connectors** panel opens the live stream on load and shows a
@@ -3564,6 +3564,36 @@ connector capacity; a snapshot whose container is not `{schema: 1, connectors: [
 or a file that is missing or unreadable restores an empty registry and is overwritten by
 the next registration. A gateway used without host persistence (for example an
 in-process test gateway) still keeps its registry in memory.
+
+Connector stream replay journal and `Last-Event-ID` resume (D-N15g) let a reconnecting
+Workbench client pick up the AWS connector stream where it left off, across
+reconnects, node restarts and processes sharing one data directory. The Workbench
+extension still never writes files: `WorkbenchGatewayOptions.awsStreamJournal` is a
+structural port (`append(event, digest)`, `replayAfter(digest)`) that the node
+composition root implements with `WorkbenchAwsStreamJournalStore`
+(`packages/node/src/http/workbench-aws-stream.ts`) over
+`<dataDir>/workbench-aws-stream.json`. The journal stores
+`{schema: 1, entries: [{event, digest, at}]}` for the closed event set `ready`,
+`change` and `resync`, keeps the newest `1`-`256` entries (default `64`), writes
+atomically with mode `0600`, re-reads the file on every operation so frames appended by
+another process are visible, skips an append whose digest equals the journal head, and
+treats a missing, unreadable, malformed or wrongly shaped file as empty. Every
+operation on the port is best-effort: a journal failure never breaks the stream.
+
+| Request state | Frames written |
+|---|---|
+| No `last-event-id` header | `event: ready` (`id: <digest>`, `data: {digest}`); the frame is appended to the journal |
+| `last-event-id` matches a retained frame | One `event: replay` per missed frame (`id: <frame digest>`, `data: {event, digest, at}`), then `event: ready` with `data: {digest, replayed}` |
+| `last-event-id` is unknown or was evicted | `event: resync` (`id: <digest>`, `data: {digest, reason: "unknown_event"}`); appended to the journal |
+| Valid `last-event-id` without a configured journal | `event: resync` with `reason: "journal_unavailable"` |
+| Header is not a 16-hex digest | `409 E_RESUME_UNAVAILABLE` before the stream starts |
+
+Each live `event: change` frame is appended to the journal as it is written. Replayed
+and resynchronised frames respect `maxEvents` exactly like `ready` and `change`; a
+resume that exhausts `maxEvents` during replay ends with `event: closed` and
+`{reason: "max_events"}`. The Workbench browser panel remembers the `id` of the last
+frame it received and sends it as `last-event-id` on every reconnect, and reloads its
+connector and approval lists on `change`, `replay` and `resync` frames.
 
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed

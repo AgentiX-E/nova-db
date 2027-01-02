@@ -18410,6 +18410,68 @@ document faces over committed ontology records, with an `ontology` startup block
   per-kind node-level policy matrices remain open. No npm publication, linking, API key
   or evaluation logic was introduced.
 
+## D-N15g corrections (AWS connector stream replay journal and Last-Event-ID resume)
+
+- **Scope.** Close the D-N15d-D-N15f honest-remaining gap "cross-process SSE push with
+  `Last-Event-ID` resume": the Workbench AWS connector observation stream journals its
+  frames and answers a reconnecting client's `Last-Event-ID` digest with the frames it
+  missed, across reconnects, restarts and processes sharing the node data directory.
+- **Extension port and gateway (`packages/extensions/workbench/src/aws-connectors.ts`,
+  `gateway.ts`).** `WORKBENCH_AWS_STREAM_JOURNAL_EVENTS` is the closed set `ready`,
+  `change`, `resync`; `WorkbenchAwsStreamJournalEntry` is `{event, digest, at}`;
+  `WorkbenchAwsStreamReplay` is `{kind: 'replayed' | 'unknown', entries}`;
+  `WorkbenchAwsStreamJournal` is the structural port `append(event, digest)` and
+  `replayAfter(digest)`;
+  `WORKBENCH_AWS_STREAM_EVENT_ID_PATTERN` is `/^[0-9a-f]{16}$/` with
+  `isWorkbenchAwsStreamEventId`. `WorkbenchGatewayOptions.awsStreamJournal` injects the
+  port. The stream route reads `last-event-id` from the request headers and answers
+  `409 E_RESUME_UNAVAILABLE` when it is not a valid digest. Without a marker it appends
+  and writes `ready` (`{digest}`); with a marker it replays each entry after the last
+  retained occurrence of the digest as `event: replay` (`{event, digest, at}`) followed
+  by `event: ready` (`{digest, replayed}`), or appends and writes `event: resync`
+  (`{digest, reason}`) with `unknown_event`, or `journal_unavailable` when no port is
+  configured. Every live `change` frame is appended before it is written. Replay and
+  resync frames count toward `maxEvents` and end with `closed`/`max_events`.
+- **Node store (`packages/node/src/http/workbench-aws-stream.ts`, `server.ts`).**
+  `WORKBENCH_AWS_STREAM_JOURNAL_FILE` is `workbench-aws-stream.json`,
+  `WORKBENCH_AWS_STREAM_JOURNAL_SCHEMA` is `1`, capacities are `1`-`256` (default `64`).
+  `parseWorkbenchAwsStreamJournal` accepts only `{schema: 1, entries: [...]}`, inspects
+  at most 1024 raw entries, skips entries whose `event` is outside the closed set,
+  whose `digest` is not a 16-hex lowercase digest or whose `at` is not a `1`-`64`
+  character string, and keeps the newest `capacity` entries. `WorkbenchAwsStreamJournalStore`
+  implements the port over the file: every operation re-reads the file (so another
+  process's appends are visible), `append` ignores invalid digests and duplicate heads,
+  writes atomically (temporary file + rename, mode `0600`) and swallows write failures
+  after removing the temporary file; a missing, unreadable or malformed file reads as
+  empty. `createNovaServer` passes a store rooted at the node data directory to
+  `createWorkbenchGateway` whenever the Workbench extension is enabled.
+- **Browser panel (`packages/extensions/workbench/ui/app.mjs`).** The AWS live stream
+  tracks the `id` of the last received frame and sends it as `last-event-id` on every
+  reconnect, and refreshes the connector and approval lists on `change`, `replay` and
+  `resync` frames.
+- **Verification.** `packages/extensions/workbench/test/aws-connectors.test.ts` covers
+  invalid resume markers (uppercase, overlong, non-hex) answering
+  `E_RESUME_UNAVAILABLE`, journaled `ready`/`change` frames, replay of a missed frame
+  followed by `ready` with `replayed: 1`, `ready` with `replayed: 0` for an up-to-date
+  marker, `resync` with `unknown_event` and its journal append, `maxEvents` truncation
+  during replay, and `resync` with `journal_unavailable` without a journal.
+  `packages/node/test/workbench-aws-stream.test.ts` covers snapshot parsing and
+  capacity fallbacks (including the 1024 raw-entry cap and the 256 entry window), a
+  disabled store, missing/malformed files, blocked paths, `0600` mode, duplicate-head
+  suppression, trimming, invalid digest handling, `replayAfter` of the latest
+  occurrence, cross-instance visibility, real HTTP resume over a server (invalid marker
+  409, replay + ready, up-to-date marker, unknown marker resync), and a cross-process
+  run where a spawned second node serves the stream from the shared data directory and
+  replays the frame journaled by the first process. The browser test
+  `packages/node/test/workbench-aws-connectors-browser.test.ts` observes a Chromium
+  reconnect carrying `last-event-id` equal to the last frame id the page saw.
+- **Honest remaining.** The AWS stream still polls the connector plane on the serving
+  process instead of receiving push notifications from other processes; per-kind write
+  pre-validation, connector removal/deregistration, approver groups/roles and per-kind
+  node-level policy matrices remain open; journal retention is count-bounded (no
+  time-based expiry) and concurrent same-process writers are serialized only by atomic
+  replacement. No npm publication, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

@@ -1095,6 +1095,13 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   restored before serving requests (malformed entries, duplicate ids and overflow
   beyond 64 connectors are skipped), so connectors and pending push approvals survive
   restarts.
+  Since D-N15g the Workbench AWS connector stream journals its `ready`, `change` and
+  `resync` frames to `<dataDir>/workbench-aws-stream.json` through the structural
+  `WorkbenchGatewayOptions.awsStreamJournal` port backed by
+  `WorkbenchAwsStreamJournalStore`, and a reconnecting client's `Last-Event-ID` digest
+  replays missed frames (`event: replay`) or answers `event: resync` when the marker is
+  unknown or the journal is absent; the browser panel sends the last frame id on
+  reconnect.
 - **GCP (`packages/extensions/gcp`, `@agentix-e/novadb-extension-gcp`).** Mirrors the AWS
   control-plane shape for `GET`/`POST /admin/gcp/credentials` with its own provider set
   (`default`, `environment`, `service-account`, `metadata`), refuses embedded private keys or
