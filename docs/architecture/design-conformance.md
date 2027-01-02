@@ -18525,6 +18525,88 @@ document faces over committed ontology records, with an `ontology` startup block
   time; approval records keep the raw submitted items rather than the normalized form.
   No npm publication, linking, API key or evaluation logic was introduced.
 
+## D-N15i corrections (cross-process stream push, coalescing signal hub and read-through plane)
+
+- **Scope.** Close the D-N15g-D-N15h honest-remaining gap "the AWS stream still polls the
+  connector plane on the serving process instead of receiving push notifications from
+  other processes": a change committed by any process sharing the node data directory wakes
+  the Workbench AWS connector stream immediately through a coalescing signal hub, and the
+  stream observation reads the durable connector plane so the wake observes that change.
+- **Signal hub (`packages/extensions/workbench/src/aws-stream-signals.ts`).**
+  `WorkbenchAwsStreamSignal` is `{coalesced, release()}`;
+  `WorkbenchAwsStreamSignalSource` is the structural port `subscribe(listener) => detach`;
+  `WorkbenchAwsStreamSignalHub` implements it with one pending slot per subscriber.
+  `publish()` wakes every subscriber that released its previous signal and coalesces into
+  the pending signal of every subscriber that did not (incrementing `coalesced`), returns
+  the number woken, is reentrancy-safe (a listener that publishes coalesces into its own
+  pending slot) and skips subscribers detached mid-publish. `release()` is idempotent and a
+  late release of an older signal never clears a newer pending slot; `subscriberCount`
+  exposes attached streams.
+- **Gateway (`packages/extensions/workbench/src/gateway.ts`).**
+  `WorkbenchGatewayOptions.awsStreamSignals` injects the port. `GET
+  /workbench/aws/connectors/stream` subscribes after its initial ready/resync/replay frames
+  and re-arms the same `maxEvents`/`timeout`/`heartbeat` loop: a signal refreshes the plane
+  digest immediately (emitting `change` and appending the journal only when the digest
+  moved) and resets the `intervalMs` poll fallback; the poll interval still runs when no
+  signal arrives. A subscriber that throws during `subscribe`, a refresh whose plane read
+  throws, a signal delivered after the stream closed and a detach that throws all stay
+  isolated (`source_error` close frame or ignored), and every stream exit path (client
+  close, `max_events`, `timeout`, `source_error`) detaches from the port.
+- **Cross-process watcher (`packages/node/src/http/workbench-aws-signals.ts`,
+  `server.ts`).** `WORKBENCH_AWS_SIGNAL_FILES` lists `aws-connectors.json` and
+  `aws-connector-approvals.json`; `WorkbenchAwsStreamSignalWatcher` creates the data
+  directory when missing, watches it with `fs.watch` (non-persistent), publishes on events
+  naming one of those files (including atomic temporary-file renames) and ignores other
+  files, exposes `watching`, `subscriberCount`, `publish()` and idempotent `close()`, and
+  degrades to an inert hub when the path cannot be watched (poller stays as fallback). A
+  watcher error closes the watcher through `close`. `createNovaServer` passes the watcher
+  as `awsStreamSignals` whenever the Workbench extension is enabled and closes it on
+  `close()`.
+- **Read-through observation (`packages/node/src/http/workbench-aws-connectors.ts`,
+  `server.ts`).** `observeAwsConnectorPlaneFiles({registryFile, approvalFile, now?})`
+  projects the durable files instead of one process's in-memory copies, so every process
+  sharing the data directory observes connectors, approvals and audit chain committed by
+  any other process; missing, unreadable or malformed files read as empty surfaces.
+- **Read-only snapshot projection (`packages/extensions/aws/src/approvals.ts`).**
+  `parseAwsPushApprovalSnapshot` accepts `{settleInterrupted?}` (default `true`, unchanged
+  restore semantics) and `observeAwsPushApprovalSnapshot(snapshot, {now?})` projects a
+  snapshot without mutating or settling it: an approval stored as claimed-but-unfinished
+  stays `approved` (a restore settles it `failed` as interrupted), a pending approval
+  whose lifetime elapsed is reported `expired` at its stored expiry time with the appended
+  `expired` history entry, views are ordered newest first by request time then sequence,
+  and the stored audit chain is verified against its anchor with a malformed stored log
+  reported as `valid: false` and the documented reason.
+- **Verification.** `packages/extensions/workbench/test/aws-stream-signals.test.ts`
+  covers hub broadcast, coalescing counters, idempotent and stale release, detach,
+  reentrant publish and mid-publish detach.
+  `packages/extensions/workbench/test/aws-connectors.test.ts` adds four tests: a pushed
+  signal emits `change` far below a 60 s poll interval while unchanged signals stay
+  silent, `maxEvents` reached by a push detaches the stream; a `subscribe` failure and a
+  plane read failure during a push answer `source_error`; client close, a late signal
+  after close and a detach that throws stay isolated; a synchronous wake on subscribe
+  still polls normally; a client that disconnects synchronously during a frame write
+  leaves the stream closed without a trailing closed frame. `packages/node/test/workbench-aws-signals.test.ts` covers the
+  real watcher creating its directory, ignoring noise, publishing on atomic registry and
+  ledger replaces, detach, blocked paths and custom file filters.
+  `packages/node/test/workbench-aws-connectors.test.ts` adds the file-backed observation
+  test (empty and malformed files, cross-writer visibility, read-only `approved`
+  projection, expiry at read clock, restart settlement after the next transition, queue
+  ordering). `packages/node/test/workbench-aws-stream.test.ts` adds a real cross-process
+  test: a spawned peer node registers a connector and the parent's SSE stream with a
+  60 s poll interval receives the `change` frame in seconds.
+  `packages/extensions/aws/test/aws-approvals.test.ts` adds the read-only snapshot
+  observation test (unsettled `approved`, expiry, ordering by request time and sequence,
+  malformed audit log, default clock and null snapshot, and a ledger `list()` settling a
+  due approval publishing its settlement).
+- **Honest remaining.** Connector registry and approval ledger writes remain
+  single-process last-writer-wins: concurrent writers on one data directory can still
+  overwrite each other's snapshot, and a process does not merge another process's
+  in-memory ledger into its own mutation state. The watcher uses the platform directory
+  watcher (no cross-node forwarding) and the stream keeps its poll interval as fallback.
+  Connector removal/deregistration, approver groups/roles and per-kind node-level policy
+  matrices remain open. No npm publication, linking, API key or evaluation logic was
+  introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

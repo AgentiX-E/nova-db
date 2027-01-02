@@ -1108,6 +1108,14 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   before recording a push approval or calling the driver, so a malformed batch
   answers `422 E_AWS_BAD_QUERY` without consuming an approval, appending an audit
   entry or writing earlier items of the batch.
+  Since D-N15i the node also watches the shared connector files and publishes change
+  signals through `WorkbenchAwsStreamSignalHub` into the stream's
+  `awsStreamSignals` port, so a write committed by another process wakes a live
+  Workbench AWS stream before the poll interval, with one pending slot per
+  subscriber that coalesces bursts instead of queueing; the Workbench observation
+  itself reads the durable connector and approval files read-only, keeping a
+  claimed-but-unfinished approval `approved` and reporting due pending approvals
+  as `expired`.
 - **GCP (`packages/extensions/gcp`, `@agentix-e/novadb-extension-gcp`).** Mirrors the AWS
   control-plane shape for `GET`/`POST /admin/gcp/credentials` with its own provider set
   (`default`, `environment`, `service-account`, `metadata`), refuses embedded private keys or

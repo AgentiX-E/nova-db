@@ -3457,7 +3457,7 @@ matching timeline steps. History is bounded to the latest 8 steps.
 | `GET /aws/push-approvals` | `state` accepts the six states including `expired`; reads expire due approvals and persist the transition before answering |
 | `POST /aws/push-approvals/{approvalId}/approve` / `/reject` | An expired target answers `410 E_AWS_APPROVAL_EXPIRED`; pending targets keep every D-N14y/D-N15a rule |
 | `GET /workbench/aws/push-approvals` | Projects `expiresAt`, `history` and a six-key `counts` object (including `expired`); `state=expired` filters expired approvals |
-| `GET /workbench/aws/connectors/stream` | Closed query keys `intervalMs` `[50, 60000]` (default 1000), `timeoutMs` `[1, 120000]` (default 30000), `maxEvents` `[1, 100]` (default 10) and `heartbeatMs` `[50, 60000]` (default 15000); unknown keys answer `400 E_VALIDATION_FAILED`, out-of-range values `422 E_VIEW_BAD_INPUT`, and a node without AWS observation answers `503 E_VIEW_BACKEND_UNAVAILABLE`. SSE: the first frame is `id: <digest>` with `event: ready` and `data: {digest}`; every poll (`intervalMs`, server-side observation read) whose 16-hex SHA-256 digest of the connector-plane projection differs emits `event: change` with the new digest as id and in `data`; idle heartbeats are `: heartbeat` comments every `heartbeatMs`; the stream ends with `event: closed` and `{reason}` in `max_events`, `timeout` or `source_error`. A request header `last-event-id` that is not a 16-hex snapshot digest answers `409 E_RESUME_UNAVAILABLE`; a valid marker resumes from the host journal (see D-N15g): missed frames replay as `event: replay` with `data: {event, digest, at}`, then a fresh `event: ready` carries `{digest, replayed}`; an unknown or evicted marker answers `event: resync` with `data: {digest, reason}` in `unknown_event` or `journal_unavailable` |
+| `GET /workbench/aws/connectors/stream` | Closed query keys `intervalMs` `[50, 60000]` (default 1000), `timeoutMs` `[1, 120000]` (default 30000), `maxEvents` `[1, 100]` (default 10) and `heartbeatMs` `[50, 60000]` (default 15000); unknown keys answer `400 E_VALIDATION_FAILED`, out-of-range values `422 E_VIEW_BAD_INPUT`, and a node without AWS observation answers `503 E_VIEW_BACKEND_UNAVAILABLE`. SSE: the first frame is `id: <digest>` with `event: ready` and `data: {digest}`; every poll (`intervalMs`) or host-published change signal whose 16-hex SHA-256 digest of the connector-plane projection differs emits `event: change` with the new digest as id and in `data` (see D-N15i: the node watches the shared connector files, so a write committed by another process wakes the stream immediately and the projection reads the durable files); idle heartbeats are `: heartbeat` comments every `heartbeatMs`; the stream ends with `event: closed` and `{reason}` in `max_events`, `timeout` or `source_error`. A request header `last-event-id` that is not a 16-hex snapshot digest answers `409 E_RESUME_UNAVAILABLE`; a valid marker resumes from the host journal (see D-N15g): missed frames replay as `event: replay` with `data: {event, digest, at}`, then a fresh `event: ready` carries `{digest, replayed}`; an unknown or evicted marker answers `event: resync` with `data: {digest, reason}` in `unknown_event` or `journal_unavailable` |
 | `POST /workbench/aws/push-approvals/{approvalId}/approve` / `/reject` | Same body, query and role rules as D-N15a; an expired target answers `410 E_AWS_APPROVAL_EXPIRED` |
 
 The Workbench **AWS connectors** panel opens the live stream on load and shows a
@@ -3615,6 +3615,26 @@ directly through the ledger) still fails when approved, settling as `failed` wit
 `E_AWS_BAD_QUERY`. Overriding a driver without supplying `validatePush` keeps only
 the generic shape check, so second-party kinds stay free to define their own item
 schema.
+
+Cross-process stream push and read-through connector observation (D-N15i) wake a
+live AWS connector stream as soon as any process sharing the data directory commits a
+change. The node watches `aws-connectors.json` and `aws-connector-approvals.json` in the
+data directory and publishes one signal per observed change into a coalescing hub
+(`WorkbenchAwsStreamSignalHub`, injected as `WorkbenchGatewayOptions.awsStreamSignals`):
+a stream subscriber holds one pending slot, so signals arriving before its refresh
+finishes are counted in `signal.coalesced` instead of queueing, and the next refresh of
+the `GET /workbench/aws/connectors/stream` digest observes the latest state. The
+`intervalMs` poll stays as the fallback when no signal arrives, a watcher that cannot
+start (missing or blocked path) leaves the stream polling, and a signal never writes a
+frame unless the 16-hex digest actually moved. Because another process's write is not in
+the serving process's in-memory registry or ledger, the Workbench observation now reads
+the durable files (`observeAwsConnectorPlaneFiles`): missing or malformed files read as
+empty surfaces, a pending approval whose lifetime elapsed reads as `expired`, an approval
+stored as claimed-but-unfinished stays `approved` instead of being settled as
+interrupted, and the stored audit chain is verified read-only. The observation sees the
+latest committed connectors, approvals and audit chain from any writer on the shared data
+directory. Writes themselves remain single-process last-writer-wins; concurrent writers
+are not merged.
 
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
