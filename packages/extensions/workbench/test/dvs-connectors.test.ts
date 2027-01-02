@@ -1,0 +1,772 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { WorkbenchConfig } from '@agentix-e/novadb-specs';
+import {
+  DEFAULT_WORKBENCH_DVS_PULL_APPROVAL_LIMIT,
+  MAX_WORKBENCH_DVS_CONNECTOR_ID_LENGTH,
+  MAX_WORKBENCH_DVS_PULL_APPROVAL_LIMIT,
+  MAX_WORKBENCH_DVS_PULL_APPROVAL_REASON_LENGTH,
+  MAX_WORKBENCH_DVS_TABLE_LENGTH,
+  NovaError,
+  WORKBENCH_DVS_CONNECTOR_PULL_APPROVAL_POLICIES,
+  WORKBENCH_DVS_PULL_APPROVAL_DECISIONS,
+  WORKBENCH_DVS_PULL_APPROVAL_STATES,
+  createWorkbenchGateway,
+  filterWorkbenchDvsPullApprovals,
+  isWorkbenchDvsPullApprovalState,
+  parseWorkbenchDvsConnectorListQuery,
+  parseWorkbenchDvsPullApprovalDecisionBody,
+  parseWorkbenchDvsPullApprovalQuery,
+  summarizeWorkbenchDvsPullApprovals,
+  type WorkbenchDvsConnectorObservation,
+  type WorkbenchDvsConnectorPlaneObservation,
+  type WorkbenchDvsPullApprovalControl,
+  type WorkbenchDvsPullApprovalObservation,
+  type WorkbenchGatewayHost,
+  type WorkbenchGatewayOptions,
+  type WorkbenchHttpReply,
+} from '../src/index.ts';
+
+function workbenchConfig(): WorkbenchConfig {
+  return {
+    link: { maxHops: 4, channels: [] },
+    transports: { offered: [], accept: [], require: [], mode: 'strict' },
+    audit: { enabled: true },
+    persistence: { enabled: false },
+    overview: { sampleIntervalMs: 0, maxSamples: 120, persistence: false },
+    copy: { availableLocales: ['en'], defaultLocale: 'en', fallbackLocale: null, catalogs: {} },
+    supportedMajors: [1],
+    allowThirdPartyRenderers: false,
+    rendererDefaultPriority: 100,
+    actionForwarding: false,
+  };
+}
+
+function sampleConnector(
+  overrides: Partial<WorkbenchDvsConnectorObservation> = {},
+): WorkbenchDvsConnectorObservation {
+  return {
+    id: 'orders-pg',
+    kind: 'postgres',
+    location: '[redacted]',
+    credentialsRef: '[redacted]',
+    priority: 100,
+    pullApproval: 'none',
+    pullApprovalQuorum: null,
+    pullApprovalApprovers: null,
+    pullApprovalTtlMs: null,
+    capabilities: ['read', 'write'],
+    ...overrides,
+  };
+}
+
+function sampleApproval(
+  approvalId: string,
+  state: WorkbenchDvsPullApprovalObservation['state'],
+  overrides: Partial<WorkbenchDvsPullApprovalObservation> = {},
+): WorkbenchDvsPullApprovalObservation {
+  return {
+    approvalId,
+    connectorId: 'orders-pg',
+    connectorKind: 'postgres',
+    table: 'orders',
+    requestedBy: 'bob@platform',
+    requestedAt: 1000,
+    expiresAt: 601_000,
+    quorum: 1,
+    approvers: null,
+    reason: null,
+    decisionReason: null,
+    state,
+    approvals: [],
+    decidedBy: null,
+    decidedAt: null,
+    consumedAt: null,
+    history: [{ event: 'requested', at: 1000, actor: 'bob@platform', reason: null }],
+    ...overrides,
+  };
+}
+
+function samplePlane(): WorkbenchDvsConnectorPlaneObservation {
+  return {
+    connectors: [
+      sampleConnector(),
+      sampleConnector({
+        id: 'events-duckdb',
+        kind: 'duckdb',
+        credentialsRef: null,
+        priority: 250,
+        pullApproval: 'required',
+        pullApprovalQuorum: 2,
+        pullApprovalApprovers: ['ops@platform', 'sre@platform'],
+        pullApprovalTtlMs: 60_000,
+      }),
+    ],
+    connectorAudit: {
+      entries: 4,
+      head: { seq: 4, hash: 'b'.repeat(64) },
+      anchor: { seq: 1, hash: 'c'.repeat(64) },
+      valid: true,
+    },
+    approvals: [
+      sampleApproval('dvspull-5', 'pending', { requestedAt: 5000, expiresAt: 605_000 }),
+      sampleApproval('dvspull-4', 'consumed', {
+        connectorId: 'events-duckdb',
+        connectorKind: 'duckdb',
+        table: 'events',
+        requestedAt: 4000,
+        decidedBy: 'alice@platform',
+        decidedAt: 4100,
+        consumedAt: 4200,
+        approvers: ['alice@platform', 'carol@platform'],
+        approvals: [{ actor: 'alice@platform', at: 4100, reason: 'looks good' }],
+      }),
+      sampleApproval('dvspull-3', 'rejected', {
+        requestedAt: 3000,
+        decidedBy: 'alice@platform',
+        decidedAt: 3100,
+        decisionReason: 'not needed',
+      }),
+      sampleApproval('dvspull-2', 'approved', {
+        connectorId: 'events-duckdb',
+        connectorKind: 'duckdb',
+        table: 'events',
+        requestedAt: 2000,
+        decidedBy: 'alice@platform',
+        decidedAt: 2100,
+      }),
+      sampleApproval('dvspull-1', 'withdrawn', {
+        requestedAt: 1000,
+        decidedBy: 'bob@platform',
+        decidedAt: 1100,
+      }),
+    ],
+    audit: {
+      entries: 11,
+      head: { seq: 11, hash: 'a'.repeat(64) },
+      anchor: null,
+      valid: true,
+    },
+  };
+}
+
+function expectNovaError(fn: () => unknown, code: string, message?: RegExp): void {
+  assert.throws(fn, (error: unknown) => {
+    assert.ok(error instanceof NovaError, `expected NovaError, got ${String(error)}`);
+    assert.equal(error.code, code);
+    if (message !== undefined) assert.match(error.message, message);
+    return true;
+  });
+}
+
+test('dvs connector observation query parsers enforce closed keys and bounds', () => {
+  assert.deepEqual(
+    [...WORKBENCH_DVS_CONNECTOR_PULL_APPROVAL_POLICIES],
+    ['none', 'required'],
+  );
+  assert.deepEqual(
+    [...WORKBENCH_DVS_PULL_APPROVAL_STATES],
+    ['pending', 'approved', 'rejected', 'withdrawn', 'consumed', 'expired'],
+  );
+  for (const state of WORKBENCH_DVS_PULL_APPROVAL_STATES) {
+    assert.equal(isWorkbenchDvsPullApprovalState(state), true);
+  }
+  assert.equal(isWorkbenchDvsPullApprovalState('completed'), false);
+
+  parseWorkbenchDvsConnectorListQuery(new URL('http://localhost/workbench/dvs/connectors'));
+  expectNovaError(
+    () => parseWorkbenchDvsConnectorListQuery(new URL('http://localhost/x?limit=1')),
+    'E_VALIDATION_FAILED',
+    /limit/,
+  );
+  expectNovaError(
+    () => parseWorkbenchDvsConnectorListQuery(new URL('http://localhost/x?extra=1&other=2')),
+    'E_VALIDATION_FAILED',
+    /extra, other/,
+  );
+
+  assert.deepEqual(parseWorkbenchDvsPullApprovalQuery(new URL('http://localhost/x')), {
+    limit: DEFAULT_WORKBENCH_DVS_PULL_APPROVAL_LIMIT,
+  });
+  assert.deepEqual(
+    parseWorkbenchDvsPullApprovalQuery(
+      new URL('http://localhost/x?state=pending&connectorId=orders-pg&table=orders&limit=3'),
+    ),
+    { state: 'pending', connectorId: 'orders-pg', table: 'orders', limit: 3 },
+  );
+  assert.deepEqual(
+    parseWorkbenchDvsPullApprovalQuery(
+      new URL(`http://localhost/x?limit=${MAX_WORKBENCH_DVS_PULL_APPROVAL_LIMIT}`),
+    ),
+    { limit: MAX_WORKBENCH_DVS_PULL_APPROVAL_LIMIT },
+  );
+  expectNovaError(
+    () => parseWorkbenchDvsPullApprovalQuery(new URL('http://localhost/x?state=completed')),
+    'E_VIEW_BAD_INPUT',
+    /state must be one of/,
+  );
+  expectNovaError(
+    () => parseWorkbenchDvsPullApprovalQuery(new URL('http://localhost/x?connectorId=')),
+    'E_VIEW_BAD_INPUT',
+    /connectorId/,
+  );
+  expectNovaError(
+    () =>
+      parseWorkbenchDvsPullApprovalQuery(
+        new URL(
+          `http://localhost/x?connectorId=${'a'.repeat(MAX_WORKBENCH_DVS_CONNECTOR_ID_LENGTH + 1)}`,
+        ),
+      ),
+    'E_VIEW_BAD_INPUT',
+    /connectorId/,
+  );
+  expectNovaError(
+    () => parseWorkbenchDvsPullApprovalQuery(new URL('http://localhost/x?table=')),
+    'E_VIEW_BAD_INPUT',
+    /table/,
+  );
+  expectNovaError(
+    () =>
+      parseWorkbenchDvsPullApprovalQuery(
+        new URL(`http://localhost/x?table=${'t'.repeat(MAX_WORKBENCH_DVS_TABLE_LENGTH + 1)}`),
+      ),
+    'E_VIEW_BAD_INPUT',
+    /table/,
+  );
+  for (const limit of ['0', '129', 'abc', '-1', '1.5']) {
+    expectNovaError(
+      () => parseWorkbenchDvsPullApprovalQuery(new URL(`http://localhost/x?limit=${limit}`)),
+      'E_VIEW_BAD_INPUT',
+      /limit must be an integer/,
+    );
+  }
+  expectNovaError(
+    () => parseWorkbenchDvsPullApprovalQuery(new URL('http://localhost/x?extra=1')),
+    'E_VALIDATION_FAILED',
+    /query parameter extra is not supported here/,
+  );
+});
+
+test('dvs pull approval filters and summaries narrow one snapshot deterministically', () => {
+  const plane = samplePlane();
+  assert.deepEqual(
+    filterWorkbenchDvsPullApprovals(plane.approvals, { limit: 50 }).map(
+      (entry) => entry.approvalId,
+    ),
+    ['dvspull-5', 'dvspull-4', 'dvspull-3', 'dvspull-2', 'dvspull-1'],
+  );
+  assert.deepEqual(
+    filterWorkbenchDvsPullApprovals(plane.approvals, { state: 'rejected', limit: 50 }).map(
+      (entry) => entry.approvalId,
+    ),
+    ['dvspull-3'],
+  );
+  assert.deepEqual(
+    filterWorkbenchDvsPullApprovals(plane.approvals, { connectorId: 'events-duckdb', limit: 50 }).map(
+      (entry) => entry.approvalId,
+    ),
+    ['dvspull-4', 'dvspull-2'],
+  );
+  assert.deepEqual(
+    filterWorkbenchDvsPullApprovals(plane.approvals, {
+      connectorId: 'events-duckdb',
+      table: 'events',
+      state: 'approved',
+      limit: 50,
+    }).map((entry) => entry.approvalId),
+    ['dvspull-2'],
+  );
+  assert.deepEqual(
+    filterWorkbenchDvsPullApprovals(plane.approvals, {
+      connectorId: 'orders-pg',
+      table: 'events',
+      limit: 50,
+    }),
+    [],
+  );
+  assert.deepEqual(
+    filterWorkbenchDvsPullApprovals(plane.approvals, { limit: 1 }).map(
+      (entry) => entry.approvalId,
+    ),
+    ['dvspull-5'],
+  );
+
+  assert.deepEqual(summarizeWorkbenchDvsPullApprovals(plane.approvals), {
+    pending: 1,
+    approved: 1,
+    rejected: 1,
+    withdrawn: 1,
+    consumed: 1,
+    expired: 0,
+    total: 5,
+  });
+  assert.deepEqual(summarizeWorkbenchDvsPullApprovals(plane.approvals, { connectorId: 'events-duckdb' }), {
+    pending: 0,
+    approved: 1,
+    rejected: 0,
+    withdrawn: 0,
+    consumed: 1,
+    expired: 0,
+    total: 2,
+  });
+  assert.deepEqual(
+    summarizeWorkbenchDvsPullApprovals(plane.approvals, {
+      connectorId: 'orders-pg',
+      table: 'orders',
+    }),
+    {
+      pending: 1,
+      approved: 0,
+      rejected: 1,
+      withdrawn: 1,
+      consumed: 0,
+      expired: 0,
+      total: 3,
+    },
+  );
+  assert.deepEqual(summarizeWorkbenchDvsPullApprovals(plane.approvals, { table: 'events' }), {
+    pending: 0,
+    approved: 1,
+    rejected: 0,
+    withdrawn: 0,
+    consumed: 1,
+    expired: 0,
+    total: 2,
+  });
+  assert.deepEqual(summarizeWorkbenchDvsPullApprovals([], { connectorId: 'orders-pg' }), {
+    pending: 0,
+    approved: 0,
+    rejected: 0,
+    withdrawn: 0,
+    consumed: 0,
+    expired: 0,
+    total: 0,
+  });
+});
+
+interface CapturedRoute {
+  readonly method: string;
+  readonly pattern: string;
+  readonly handler: (
+    params: Record<string, string>,
+    ctx: never,
+  ) => WorkbenchHttpReply | Promise<WorkbenchHttpReply>;
+}
+
+function captureRoutes(
+  dvsConnectorPlane?: () => WorkbenchDvsConnectorPlaneObservation | null,
+  controls: Pick<
+    WorkbenchGatewayOptions,
+    'dvsConnectorPlane' | 'dvsPullApprovalControl' | 'dvsPullApprovalRoles'
+  > = {},
+): {
+  routes: CapturedRoute[];
+  cleanup(): void;
+} {
+  const dataDir = mkdtempSync(join(tmpdir(), 'novadb-wb-dvs-'));
+  const gateway = createWorkbenchGateway({
+    workbench: workbenchConfig(),
+    dataDir,
+    ...(dvsConnectorPlane === undefined ? {} : { dvsConnectorPlane }),
+    ...controls,
+  });
+  const routes: CapturedRoute[] = [];
+  const host: WorkbenchGatewayHost = {
+    add(method, pattern, handler) {
+      routes.push({ method, pattern, handler: handler as never });
+    },
+    addStaticAsset() {},
+    engine: { query: () => ({ results: { rows: [] } }) },
+    lsn: () => 11,
+  };
+  gateway.register(host);
+  return {
+    routes,
+    cleanup(): void {
+      rmSync(dataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+function findRoute(routes: readonly CapturedRoute[], method: string, pattern: string): CapturedRoute {
+  const route = routes.find((entry) => entry.method === method && entry.pattern === pattern);
+  assert.ok(route !== undefined, `missing route ${method} ${pattern}`);
+  return route;
+}
+
+function context(
+  url: string,
+  overrides: {
+    readonly method?: string;
+    readonly headers?: Record<string, string>;
+    readonly body?: unknown;
+    readonly principal?: string;
+  } = {},
+): never {
+  const parsed = new URL(url, 'http://localhost');
+  return {
+    method: overrides.method ?? 'GET',
+    pathname: parsed.pathname,
+    url: parsed,
+    headers: overrides.headers ?? {},
+    tenant: 'tenant-a',
+    principal: overrides.principal ?? 'tester',
+    body: overrides.body,
+    idempotencyKey: undefined,
+  } as never;
+}
+
+function replyOf(reply: WorkbenchHttpReply | Promise<WorkbenchHttpReply>): WorkbenchHttpReply {
+  assert.ok(!(reply instanceof Promise), 'route handler must answer synchronously');
+  return reply;
+}
+
+function resultsOf(reply: WorkbenchHttpReply | Promise<WorkbenchHttpReply>): Record<string, unknown> {
+  const results = replyOf(reply).results;
+  assert.ok(typeof results === 'object' && results !== null);
+  return results as Record<string, unknown>;
+}
+
+test('dvs connector routes report unavailable without a host source', () => {
+  const captured = captureRoutes();
+  try {
+    const connectors = findRoute(captured.routes, 'GET', '/workbench/dvs/connectors');
+    const approvals = findRoute(captured.routes, 'GET', '/workbench/dvs/pull-approvals');
+    const emptyAudit = { entries: 0, head: null, anchor: null, valid: true };
+    assert.deepEqual(resultsOf(connectors.handler({}, context('/workbench/dvs/connectors'))), {
+      available: false,
+      connectors: [],
+      connectorAudit: emptyAudit,
+      audit: emptyAudit,
+    });
+    const approvalReply = approvals.handler({}, context('/workbench/dvs/pull-approvals'));
+    assert.ok(!(approvalReply instanceof Promise));
+    assert.equal(approvalReply.applied, 11);
+    assert.deepEqual(resultsOf(approvalReply), {
+      available: false,
+      approvals: [],
+      counts: {
+        pending: 0,
+        approved: 0,
+        rejected: 0,
+        withdrawn: 0,
+        consumed: 0,
+        expired: 0,
+        total: 0,
+      },
+    });
+    expectNovaError(
+      () => approvals.handler({}, context('/workbench/dvs/pull-approvals?state=completed')),
+      'E_VIEW_BAD_INPUT',
+    );
+    expectNovaError(
+      () => connectors.handler({}, context('/workbench/dvs/connectors?limit=1')),
+      'E_VALIDATION_FAILED',
+    );
+  } finally {
+    captured.cleanup();
+  }
+
+  const nullSource = captureRoutes(() => null);
+  try {
+    const connectors = findRoute(nullSource.routes, 'GET', '/workbench/dvs/connectors');
+    const approvals = findRoute(nullSource.routes, 'GET', '/workbench/dvs/pull-approvals');
+    const connectorsResults = resultsOf(connectors.handler({}, context('/workbench/dvs/connectors')));
+    assert.equal(connectorsResults.available, false);
+    assert.deepEqual(connectorsResults.connectorAudit, {
+      entries: 0,
+      head: null,
+      anchor: null,
+      valid: true,
+    });
+    assert.equal(
+      resultsOf(approvals.handler({}, context('/workbench/dvs/pull-approvals'))).available,
+      false,
+    );
+  } finally {
+    nullSource.cleanup();
+  }
+});
+
+test('dvs connector routes project connectors, filter pull approvals and scope counts', () => {
+  const captured = captureRoutes(samplePlane);
+  try {
+    const connectorsRoute = findRoute(captured.routes, 'GET', '/workbench/dvs/connectors');
+    const approvalsRoute = findRoute(captured.routes, 'GET', '/workbench/dvs/pull-approvals');
+
+    const connectorsReply = connectorsRoute.handler({}, context('/workbench/dvs/connectors'));
+    assert.ok(!(connectorsReply instanceof Promise));
+    assert.equal(connectorsReply.applied, 11);
+    assert.deepEqual(resultsOf(connectorsReply), {
+      available: true,
+      connectors: samplePlane().connectors,
+      connectorAudit: samplePlane().connectorAudit,
+      audit: samplePlane().audit,
+    });
+
+    const allReply = approvalsRoute.handler({}, context('/workbench/dvs/pull-approvals'));
+    assert.ok(!(allReply instanceof Promise));
+    assert.equal(allReply.applied, 11);
+    const all = resultsOf(allReply);
+    assert.equal(all.available, true);
+    assert.deepEqual(
+      (all.approvals as readonly WorkbenchDvsPullApprovalObservation[]).map(
+        (entry) => entry.approvalId,
+      ),
+      ['dvspull-5', 'dvspull-4', 'dvspull-3', 'dvspull-2', 'dvspull-1'],
+    );
+    assert.deepEqual(all.counts, {
+      pending: 1,
+      approved: 1,
+      rejected: 1,
+      withdrawn: 1,
+      consumed: 1,
+      expired: 0,
+      total: 5,
+    });
+
+    const scoped = resultsOf(
+      approvalsRoute.handler(
+        {},
+        context(
+          '/workbench/dvs/pull-approvals?connectorId=events-duckdb&table=events&state=approved&limit=1',
+        ),
+      ),
+    );
+    assert.deepEqual(
+      (scoped.approvals as readonly WorkbenchDvsPullApprovalObservation[]).map(
+        (entry) => entry.approvalId,
+      ),
+      ['dvspull-2'],
+    );
+    assert.deepEqual(scoped.counts, {
+      pending: 0,
+      approved: 1,
+      rejected: 0,
+      withdrawn: 0,
+      consumed: 1,
+      expired: 0,
+      total: 2,
+    });
+
+    const limited = resultsOf(
+      approvalsRoute.handler({}, context('/workbench/dvs/pull-approvals?limit=2')),
+    );
+    assert.equal((limited.approvals as readonly unknown[]).length, 2);
+
+    const unknown = resultsOf(
+      approvalsRoute.handler({}, context('/workbench/dvs/pull-approvals?connectorId=missing')),
+    );
+    assert.deepEqual(unknown.approvals, []);
+    assert.deepEqual(unknown.counts, {
+      pending: 0,
+      approved: 0,
+      rejected: 0,
+      withdrawn: 0,
+      consumed: 0,
+      expired: 0,
+      total: 0,
+    });
+
+    expectNovaError(
+      () => approvalsRoute.handler({}, context('/workbench/dvs/pull-approvals?limit=0')),
+      'E_VIEW_BAD_INPUT',
+    );
+    expectNovaError(
+      () => approvalsRoute.handler({}, context('/workbench/dvs/pull-approvals?tenant=other')),
+      'E_VALIDATION_FAILED',
+    );
+  } finally {
+    captured.cleanup();
+  }
+});
+
+test('dvs pull approval decision body accepts only an optional bounded reason', () => {
+  assert.deepEqual([...WORKBENCH_DVS_PULL_APPROVAL_DECISIONS], ['approve', 'reject']);
+  assert.equal(parseWorkbenchDvsPullApprovalDecisionBody(undefined), null);
+  assert.equal(parseWorkbenchDvsPullApprovalDecisionBody(null), null);
+  assert.equal(parseWorkbenchDvsPullApprovalDecisionBody({}), null);
+  assert.equal(parseWorkbenchDvsPullApprovalDecisionBody({ reason: undefined }), null);
+  assert.equal(parseWorkbenchDvsPullApprovalDecisionBody({ reason: null }), null);
+  assert.equal(parseWorkbenchDvsPullApprovalDecisionBody({ reason: '   ' }), null);
+  assert.equal(parseWorkbenchDvsPullApprovalDecisionBody({ reason: '  reviewed  ' }), 'reviewed');
+  assert.equal(
+    parseWorkbenchDvsPullApprovalDecisionBody({
+      reason: 'x'.repeat(MAX_WORKBENCH_DVS_PULL_APPROVAL_REASON_LENGTH),
+    })?.length,
+    MAX_WORKBENCH_DVS_PULL_APPROVAL_REASON_LENGTH,
+  );
+  for (const body of [
+    [],
+    7,
+    'approved',
+    { nope: true },
+    { reason: 7 },
+    { reason: 'x'.repeat(MAX_WORKBENCH_DVS_PULL_APPROVAL_REASON_LENGTH + 1) },
+  ]) {
+    expectNovaError(
+      () => parseWorkbenchDvsPullApprovalDecisionBody(body),
+      'E_VIEW_BAD_INPUT',
+      /DVS pull approval decision/,
+    );
+  }
+});
+
+test('dvs pull approval decision routes require control and honour role gates', async () => {
+  const approvePath = '/workbench/dvs/pull-approvals/dvspull-5/approve';
+  const rejectPath = '/workbench/dvs/pull-approvals/dvspull-5/reject';
+  const missing = captureRoutes();
+  try {
+    const approve = findRoute(
+      missing.routes,
+      'POST',
+      '/workbench/dvs/pull-approvals/:approvalId/approve',
+    );
+    await assert.rejects(
+      async () => {
+        await approve.handler({ approvalId: 'dvspull-5' }, context(approvePath, { method: 'POST' }));
+      },
+      (error: unknown) => {
+        assert.ok(error instanceof NovaError);
+        assert.equal(error.code, 'E_VIEW_BACKEND_UNAVAILABLE');
+        return true;
+      },
+    );
+  } finally {
+    missing.cleanup();
+  }
+
+  const calls: Array<readonly [string, string, string | null, string]> = [];
+  const control: WorkbenchDvsPullApprovalControl = {
+    approve: (approvalId, reason, actor) => {
+      calls.push(['approve', approvalId, reason, actor]);
+      return Promise.resolve(sampleApproval(approvalId, 'approved', { decidedBy: actor }));
+    },
+    reject: (approvalId, reason, actor) => {
+      calls.push(['reject', approvalId, reason, actor]);
+      return sampleApproval(approvalId, 'rejected', { decidedBy: actor });
+    },
+  };
+  const captured = captureRoutes(samplePlane, {
+    dvsPullApprovalControl: control,
+    dvsPullApprovalRoles: ['ops'],
+  });
+  try {
+    const approve = findRoute(
+      captured.routes,
+      'POST',
+      '/workbench/dvs/pull-approvals/:approvalId/approve',
+    );
+    const reject = findRoute(
+      captured.routes,
+      'POST',
+      '/workbench/dvs/pull-approvals/:approvalId/reject',
+    );
+
+    await assert.rejects(
+      async () => {
+        await approve.handler({ approvalId: 'dvspull-5' }, context(approvePath, { method: 'POST' }));
+      },
+      (error: unknown) => {
+        assert.ok(error instanceof NovaError);
+        assert.equal(error.code, 'E_VIEW_FORBIDDEN');
+        assert.equal(error.status, 403);
+        return true;
+      },
+    );
+    await assert.rejects(
+      async () => {
+        await reject.handler(
+          { approvalId: 'dvspull-5' },
+          context(rejectPath, { method: 'POST', headers: { 'x-novadb-roles': 'viewer' } }),
+        );
+      },
+      (error: unknown) => {
+        assert.ok(error instanceof NovaError);
+        assert.equal(error.code, 'E_VIEW_FORBIDDEN');
+        return true;
+      },
+    );
+    assert.equal(calls.length, 0);
+
+    const approvedReply = await approve.handler(
+      { approvalId: 'dvspull-5' },
+      context(approvePath, {
+        method: 'POST',
+        headers: { 'x-novadb-roles': 'ops' },
+        principal: 'alice@platform',
+        body: { reason: '  reviewed  ' },
+      }),
+    );
+    assert.equal(approvedReply.status, 200);
+    assert.equal(approvedReply.applied, 11);
+    const approvedResults = resultsOf(approvedReply);
+    assert.equal(
+      (approvedResults.approval as WorkbenchDvsPullApprovalObservation).state,
+      'approved',
+    );
+    assert.equal(
+      (approvedResults.approval as WorkbenchDvsPullApprovalObservation).decidedBy,
+      'alice@platform',
+    );
+
+    const rejectedReply = await reject.handler(
+      { approvalId: 'dvspull-5' },
+      context(rejectPath, {
+        method: 'POST',
+        headers: { 'x-novadb-roles': 'ops' },
+        principal: 'carol@platform',
+      }),
+    );
+    assert.equal(rejectedReply.status, 200);
+    assert.equal(
+      (resultsOf(rejectedReply).approval as WorkbenchDvsPullApprovalObservation).state,
+      'rejected',
+    );
+    assert.deepEqual(calls, [
+      ['approve', 'dvspull-5', 'reviewed', 'alice@platform'],
+      ['reject', 'dvspull-5', null, 'carol@platform'],
+    ]);
+
+    await assert.rejects(
+      async () => {
+        await approve.handler(
+          { approvalId: 'dvspull-5' },
+          context(`${approvePath}?force=1`, {
+            method: 'POST',
+            headers: { 'x-novadb-roles': 'ops' },
+          }),
+        );
+      },
+      (error: unknown) => {
+        assert.ok(error instanceof NovaError);
+        assert.equal(error.code, 'E_VALIDATION_FAILED');
+        assert.equal(error.status, 400);
+        return true;
+      },
+    );
+    await assert.rejects(
+      async () => {
+        await approve.handler(
+          { approvalId: 'dvspull-5' },
+          context(approvePath, {
+            method: 'POST',
+            headers: { 'x-novadb-roles': 'ops' },
+            body: { nope: true },
+          }),
+        );
+      },
+      (error: unknown) => {
+        assert.ok(error instanceof NovaError);
+        assert.equal(error.code, 'E_VIEW_BAD_INPUT');
+        assert.equal(error.status, 422);
+        return true;
+      },
+    );
+  } finally {
+    captured.cleanup();
+  }
+});

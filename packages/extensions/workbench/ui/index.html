@@ -20,6 +20,7 @@
         <a href="#replication-section">Replication</a>
         <a href="#extensions-section">Extensions</a>
         <a href="#aws-section">AWS connectors</a>
+        <a href="#dvs-section">DVS connectors</a>
         <a href="#layout-section">Layout</a>
         <a href="#view-section">View</a>
         <a href="#stream-section">Event stream</a>
@@ -1633,6 +1634,73 @@
               </tr>
             </thead>
             <tbody id="aws-approvals-body"></tbody>
+          </table>
+        </div>
+      </section>
+      <section aria-labelledby="dvs-section-heading" id="dvs-section">
+        <h2 id="dvs-section-heading">DVS connectors</h2>
+        <p class="lede">Observe registered DVS connectors, their pull approval policy and the human approvals that gate connector pulls on this node. Locations and credential references stay redacted; pending approvals expire after the connector or node TTL, and the panel refreshes itself while open.</p>
+        <div class="dvs-controls">
+          <span id="dvs-refresh-state" class="dvs-refresh-state" data-state="idle">Idle</span>
+          <button id="dvs-refresh" type="button">Refresh DVS connectors</button>
+          <label for="dvs-approval-state">Approval state</label>
+          <select id="dvs-approval-state">
+            <option value="">All states</option>
+            <option value="pending">pending</option>
+            <option value="approved">approved</option>
+            <option value="rejected">rejected</option>
+            <option value="withdrawn">withdrawn</option>
+            <option value="consumed">consumed</option>
+            <option value="expired">expired</option>
+          </select>
+          <label for="dvs-decision-reason">Decision note (optional)</label>
+          <input id="dvs-decision-reason" type="text" maxlength="512" autocomplete="off" placeholder="Reason for approve or reject" />
+        </div>
+        <p id="dvs-status" role="status" aria-live="polite" data-state="idle">DVS connectors not loaded.</p>
+        <div id="dvs-error" role="alert" hidden></div>
+        <p id="dvs-summary" class="dvs-summary"></p>
+        <p id="dvs-audit" class="dvs-summary" aria-live="polite"></p>
+        <p id="dvs-connector-audit" class="dvs-summary" aria-live="polite"></p>
+        <ul id="dvs-approval-distribution" class="dvs-distribution" aria-label="Pull approval state distribution"></ul>
+        <h3 id="dvs-connectors-heading">Registered connectors</h3>
+        <div class="table-wrap" role="region" aria-label="DVS connectors table" tabindex="0">
+          <table id="dvs-connectors" aria-labelledby="dvs-connectors-heading">
+            <thead>
+              <tr>
+                <th scope="col">Connector</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Location</th>
+                <th scope="col">Credentials</th>
+                <th scope="col">Priority</th>
+                <th scope="col">Pull approval</th>
+                <th scope="col">Policy</th>
+                <th scope="col">Capabilities</th>
+              </tr>
+            </thead>
+            <tbody id="dvs-connectors-body"></tbody>
+          </table>
+        </div>
+        <h3 id="dvs-approvals-heading">Pull approvals</h3>
+        <div class="table-wrap" role="region" aria-label="DVS pull approvals table" tabindex="0">
+          <table id="dvs-approvals" aria-labelledby="dvs-approvals-heading">
+            <thead>
+              <tr>
+                <th scope="col">Approval</th>
+                <th scope="col">Connector</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Table</th>
+                <th scope="col">State</th>
+                <th scope="col">Requested by</th>
+                <th scope="col">Requested at</th>
+                <th scope="col">Expires at</th>
+                <th scope="col">Approvals</th>
+                <th scope="col">Decided by</th>
+                <th scope="col">Outcome</th>
+                <th scope="col">History</th>
+                <th scope="col">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="dvs-approvals-body"></tbody>
           </table>
         </div>
       </section>

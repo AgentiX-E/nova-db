@@ -272,6 +272,18 @@ const awsAuditEl = document.querySelector('#aws-audit');
 const awsApprovalDistributionEl = document.querySelector('#aws-approval-distribution');
 const awsConnectorsBodyEl = document.querySelector('#aws-connectors-body');
 const awsApprovalsBodyEl = document.querySelector('#aws-approvals-body');
+const dvsRefreshStateEl = document.querySelector('#dvs-refresh-state');
+const dvsRefreshEl = document.querySelector('#dvs-refresh');
+const dvsApprovalStateEl = document.querySelector('#dvs-approval-state');
+const dvsDecisionReasonEl = document.querySelector('#dvs-decision-reason');
+const dvsStatusEl = document.querySelector('#dvs-status');
+const dvsErrorEl = document.querySelector('#dvs-error');
+const dvsSummaryEl = document.querySelector('#dvs-summary');
+const dvsAuditEl = document.querySelector('#dvs-audit');
+const dvsConnectorAuditEl = document.querySelector('#dvs-connector-audit');
+const dvsApprovalDistributionEl = document.querySelector('#dvs-approval-distribution');
+const dvsConnectorsBodyEl = document.querySelector('#dvs-connectors-body');
+const dvsApprovalsBodyEl = document.querySelector('#dvs-approvals-body');
 const extensionsRefreshEl = document.querySelector('#extensions-refresh');
 const extensionsLiveEl = document.querySelector('#extensions-live');
 const extensionsStatusEl = document.querySelector('#extensions-status');
@@ -6977,23 +6989,23 @@ const AWS_EMPTY_COUNTS = {
   total: 0,
 };
 
-function awsApprovalTimestamp(value) {
+function approvalTimestamp(value) {
   return typeof value === 'number' ? new Date(value).toISOString() : '-';
 }
 
-function awsApprovalHistoryText(history) {
+function approvalHistoryText(history) {
   if (!Array.isArray(history) || history.length === 0) return '-';
   return history
     .map((entry) => {
       const actor = entry.actor === null || entry.actor === undefined ? 'system' : entry.actor;
       const note =
         entry.reason === null || entry.reason === undefined ? '' : ` (${entry.reason})`;
-      return `${entry.event} ${awsApprovalTimestamp(entry.at)} ${actor}${note}`;
+      return `${entry.event} ${approvalTimestamp(entry.at)} ${actor}${note}`;
     })
     .join(' | ');
 }
 
-function awsApprovalGrantsText(approval) {
+function approvalGrantsText(approval) {
   const approvals = Array.isArray(approval.approvals) ? approval.approvals : [];
   const quorum = typeof approval.quorum === 'number' ? approval.quorum : 1;
   if (approvals.length === 0) return `0/${quorum}`;
@@ -7105,9 +7117,9 @@ function renderAwsApprovalRows(approvals) {
         approval.state,
         String(approval.itemCount),
         approval.requestedBy,
-        awsApprovalTimestamp(approval.requestedAt),
-        awsApprovalTimestamp(approval.expiresAt),
-        awsApprovalGrantsText(approval),
+        approvalTimestamp(approval.requestedAt),
+        approvalTimestamp(approval.expiresAt),
+        approvalGrantsText(approval),
         approval.decidedBy ?? '-',
         awsApprovalOutcome(approval),
       ];
@@ -7119,7 +7131,7 @@ function renderAwsApprovalRows(approvals) {
       }
       const historyCell = document.createElement('td');
       historyCell.className = 'aws-history';
-      historyCell.textContent = awsApprovalHistoryText(approval.history);
+      historyCell.textContent = approvalHistoryText(approval.history);
       row.append(historyCell);
       const actions = document.createElement('td');
       if (approval.state === 'pending') {
@@ -7337,6 +7349,293 @@ async function startAwsLive() {
   }
 }
 
+const DVS_APPROVAL_STATES = ['pending', 'approved', 'rejected', 'withdrawn', 'consumed', 'expired'];
+const DVS_EMPTY_COUNTS = {
+  pending: 0,
+  approved: 0,
+  rejected: 0,
+  withdrawn: 0,
+  consumed: 0,
+  expired: 0,
+  total: 0,
+};
+
+function setDvsRefreshState(state, text) {
+  dvsRefreshStateEl.dataset.state = state;
+  dvsRefreshStateEl.textContent = text;
+}
+
+function dvsAuditText(audit) {
+  if (audit === null || typeof audit !== 'object') return 'unavailable';
+  const entries = typeof audit.entries === 'number' ? audit.entries : 0;
+  const head = audit.head;
+  const headText =
+    head !== null &&
+    typeof head === 'object' &&
+    typeof head.seq === 'number' &&
+    typeof head.hash === 'string'
+      ? `head #${head.seq} ${head.hash.slice(0, 12)}`
+      : 'head -';
+  const verdict = audit.valid === true ? 'chain verified' : 'chain broken';
+  return `${entries} entries | ${headText} | ${verdict}`;
+}
+
+function dvsConnectorPolicyText(connector) {
+  if (connector.pullApproval !== 'required') return '-';
+  const parts = [];
+  if (typeof connector.pullApprovalQuorum === 'number') {
+    parts.push(`quorum ${connector.pullApprovalQuorum}`);
+  }
+  if (
+    Array.isArray(connector.pullApprovalApprovers) &&
+    connector.pullApprovalApprovers.length > 0
+  ) {
+    parts.push(`approvers ${connector.pullApprovalApprovers.length}`);
+  }
+  if (typeof connector.pullApprovalTtlMs === 'number') {
+    parts.push(`ttl ${connector.pullApprovalTtlMs}ms`);
+  }
+  return parts.length === 0 ? 'node defaults' : parts.join(', ');
+}
+
+function dvsApprovalOutcome(approval) {
+  if (approval.state === 'consumed' && typeof approval.consumedAt === 'number') {
+    return `consumed ${approvalTimestamp(approval.consumedAt)}`;
+  }
+  if (approval.decisionReason !== null && approval.decisionReason !== undefined) {
+    return approval.decisionReason;
+  }
+  if (approval.reason !== null && approval.reason !== undefined) return approval.reason;
+  return '-';
+}
+
+function renderDvsApprovalDistribution(counts) {
+  const total = typeof counts.total === 'number' ? counts.total : 0;
+  dvsApprovalDistributionEl.replaceChildren(
+    ...DVS_APPROVAL_STATES.map((state) => {
+      const value = typeof counts[state] === 'number' ? counts[state] : 0;
+      const item = document.createElement('li');
+      item.className = 'dvs-distribution-row';
+      item.dataset.state = state;
+      const label = document.createElement('span');
+      label.className = 'dvs-distribution-state';
+      label.textContent = state;
+      const meter = document.createElement('progress');
+      meter.max = total === 0 ? 1 : total;
+      meter.value = value;
+      meter.setAttribute('aria-label', `${state} pull approvals`);
+      const count = document.createElement('span');
+      count.className = 'dvs-distribution-count';
+      count.textContent = String(value);
+      item.append(label, meter, count);
+      return item;
+    }),
+  );
+}
+
+function dvsDecisionButton(approvalId, decision, label) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'dvs-decision-button';
+  button.dataset.dvsDecision = decision;
+  button.dataset.dvsApprovalId = approvalId;
+  button.textContent = label;
+  button.setAttribute('aria-label', `${label} DVS pull approval ${approvalId}`);
+  return button;
+}
+
+function renderDvsApprovalRows(approvals) {
+  if (approvals.length === 0) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 13;
+    cell.textContent = 'No DVS pull approvals.';
+    row.append(cell);
+    dvsApprovalsBodyEl.replaceChildren(row);
+    return;
+  }
+  dvsApprovalsBodyEl.replaceChildren(
+    ...approvals.map((approval) => {
+      const row = document.createElement('tr');
+      row.dataset.approvalState = approval.state;
+      const cells = [
+        approval.approvalId,
+        approval.connectorId,
+        approval.connectorKind,
+        approval.table,
+        approval.state,
+        approval.requestedBy,
+        approvalTimestamp(approval.requestedAt),
+        approvalTimestamp(approval.expiresAt),
+        approvalGrantsText(approval),
+        approval.decidedBy ?? '-',
+        dvsApprovalOutcome(approval),
+      ];
+      for (let index = 0; index < cells.length; index += 1) {
+        const cell = document.createElement('td');
+        cell.textContent = cells[index];
+        if (index === 8) cell.className = 'dvs-grants';
+        row.append(cell);
+      }
+      const historyCell = document.createElement('td');
+      historyCell.className = 'dvs-history';
+      historyCell.textContent = approvalHistoryText(approval.history);
+      row.append(historyCell);
+      const actions = document.createElement('td');
+      if (approval.state === 'pending') {
+        const group = document.createElement('div');
+        group.className = 'dvs-actions';
+        group.append(
+          dvsDecisionButton(approval.approvalId, 'approve', 'Approve'),
+          dvsDecisionButton(approval.approvalId, 'reject', 'Reject'),
+        );
+        actions.append(group);
+      } else {
+        actions.textContent = '-';
+      }
+      row.append(actions);
+      return row;
+    }),
+  );
+}
+
+async function decideDvsApproval(approvalId, decision) {
+  dvsErrorEl.hidden = true;
+  dvsErrorEl.textContent = '';
+  dvsStatusEl.dataset.state = 'loading';
+  dvsStatusEl.textContent = `${decision === 'approve' ? 'Approving' : 'Rejecting'} pull approval ${approvalId}...`;
+  const note = dvsDecisionReasonEl.value.trim();
+  try {
+    const response = await fetch(
+      `/workbench/dvs/pull-approvals/${encodeURIComponent(approvalId)}/${decision}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify(note.length === 0 ? {} : { reason: note }),
+      },
+    );
+    const body = await response.json();
+    if (!response.ok) {
+      throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    }
+    await requestDvsLoad('loud');
+    if (dvsStatusEl.dataset.state === 'ready') {
+      dvsDecisionReasonEl.value = '';
+      dvsStatusEl.dataset.state = 'ready';
+      dvsStatusEl.textContent = `Pull approval ${approvalId} ${decision === 'approve' ? 'approved' : 'rejected'}.`;
+    }
+  } catch (error) {
+    dvsStatusEl.dataset.state = 'error';
+    dvsStatusEl.textContent = 'DVS pull approval decision failed.';
+    dvsErrorEl.hidden = false;
+    dvsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+let dvsLoadActive = false;
+let dvsPendingLoad = null;
+let dvsLoadChain = Promise.resolve();
+
+function requestDvsLoad(mode) {
+  if (mode === 'loud') dvsPendingLoad = 'loud';
+  else if (dvsPendingLoad !== 'loud') dvsPendingLoad = 'silent';
+  if (dvsLoadActive) return dvsLoadChain;
+  dvsLoadActive = true;
+  dvsLoadChain = (async () => {
+    try {
+      while (dvsPendingLoad !== null) {
+        const next = dvsPendingLoad;
+        dvsPendingLoad = null;
+        await loadDvsConnectors(next !== 'loud');
+      }
+    } finally {
+      dvsLoadActive = false;
+    }
+  })();
+  return dvsLoadChain;
+}
+
+async function loadDvsConnectors(silent = false) {
+  if (!silent) {
+    dvsErrorEl.hidden = true;
+    dvsErrorEl.textContent = '';
+    dvsStatusEl.dataset.state = 'loading';
+    dvsStatusEl.textContent = 'Loading DVS connectors...';
+    setDvsRefreshState('refreshing', 'Refreshing');
+  }
+  try {
+    const state = dvsApprovalStateEl.value;
+    const approvalsQuery = state === '' ? '' : `?state=${encodeURIComponent(state)}`;
+    const [connectorResponse, approvalResponse] = await Promise.all([
+      fetch('/workbench/dvs/connectors', { headers: { accept: 'application/json' } }),
+      fetch(`/workbench/dvs/pull-approvals${approvalsQuery}`, {
+        headers: { accept: 'application/json' },
+      }),
+    ]);
+    const connectorBody = await connectorResponse.json();
+    if (!connectorResponse.ok) {
+      throw new Error(`${connectorBody.code}: ${connectorBody.detail ?? connectorBody.title}`);
+    }
+    const approvalBody = await approvalResponse.json();
+    if (!approvalResponse.ok) {
+      throw new Error(`${approvalBody.code}: ${approvalBody.detail ?? approvalBody.title}`);
+    }
+    const connectorResults = connectorBody.results ?? {};
+    const approvalResults = approvalBody.results ?? {};
+    const available = connectorResults.available === true;
+    const connectors = Array.isArray(connectorResults.connectors) ? connectorResults.connectors : [];
+    const approvals = Array.isArray(approvalResults.approvals) ? approvalResults.approvals : [];
+    const counts = approvalResults.counts ?? DVS_EMPTY_COUNTS;
+    renderDvsApprovalDistribution(counts);
+    renderExtensionTable(
+      dvsConnectorsBodyEl,
+      connectors.map((connector) => [
+        connector.id,
+        connector.kind,
+        connector.location,
+        connector.credentialsRef ?? '-',
+        String(connector.priority),
+        connector.pullApproval,
+        dvsConnectorPolicyText(connector),
+        Array.isArray(connector.capabilities) && connector.capabilities.length > 0
+          ? connector.capabilities.join(', ')
+          : '-',
+      ]),
+      'No DVS connectors registered.',
+      8,
+    );
+    renderDvsApprovalRows(approvals);
+    if (available) {
+      dvsSummaryEl.textContent = `Connectors ${connectors.length} | pull approvals ${counts.total} (pending ${counts.pending}, approved ${counts.approved}, rejected ${counts.rejected}, withdrawn ${counts.withdrawn}, consumed ${counts.consumed}, expired ${counts.expired})`;
+    } else {
+      dvsSummaryEl.textContent = 'DVS connector plane is not configured on this node.';
+    }
+    dvsAuditEl.textContent = available
+      ? `Pull approval audit: ${dvsAuditText(connectorResults.audit)}`
+      : 'Pull approval audit: unavailable';
+    dvsConnectorAuditEl.textContent = available
+      ? `Connector audit: ${dvsAuditText(connectorResults.connectorAudit)}`
+      : 'Connector audit: unavailable';
+    setDvsRefreshState('ready', 'Ready');
+    if (!silent) {
+      if (available) {
+        dvsStatusEl.dataset.state = 'ready';
+        dvsStatusEl.textContent = `DVS connectors refreshed: ${connectors.length} connectors, ${approvals.length} pull approvals shown.`;
+      } else {
+        dvsStatusEl.dataset.state = 'ready';
+        dvsStatusEl.textContent = 'DVS connector plane is not configured on this node.';
+      }
+    }
+  } catch (error) {
+    if (silent) return;
+    setDvsRefreshState('ready', 'Ready');
+    dvsStatusEl.dataset.state = 'error';
+    dvsStatusEl.textContent = 'DVS connectors observation failed.';
+    dvsErrorEl.hidden = false;
+    dvsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
 async function loadExtensions() {
   extensionsErrorEl.hidden = true;
   extensionsErrorEl.textContent = '';
@@ -7402,6 +7701,22 @@ awsApprovalsBodyEl.addEventListener('click', (event) => {
   const approvalId = button.dataset.awsApprovalId;
   if ((decision !== 'approve' && decision !== 'reject') || typeof approvalId !== 'string') return;
   void decideAwsApproval(approvalId, decision);
+});
+dvsRefreshEl.addEventListener('click', () => {
+  void requestDvsLoad('loud');
+});
+dvsApprovalStateEl.addEventListener('change', () => {
+  void requestDvsLoad('loud');
+});
+dvsApprovalsBodyEl.addEventListener('click', (event) => {
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  const button = target.closest('button[data-dvs-decision]');
+  if (!(button instanceof HTMLButtonElement)) return;
+  const decision = button.dataset.dvsDecision;
+  const approvalId = button.dataset.dvsApprovalId;
+  if ((decision !== 'approve' && decision !== 'reject') || typeof approvalId !== 'string') return;
+  void decideDvsApproval(approvalId, decision);
 });
 overviewRefreshEl.addEventListener('click', () => {
   void loadOverview();
@@ -8769,5 +9084,9 @@ void loadStorageActivityMetrics();
 void loadExtensions();
 void requestAwsLoad('loud');
 void startAwsLive();
+void requestDvsLoad('loud');
+setInterval(() => {
+  void requestDvsLoad('silent');
+}, 5000);
 void loadRuns();
 void loadReplication();

@@ -607,6 +607,10 @@ import {
 } from './extension-lifecycle.ts';
 import { observeExtensionAuditPage, observeExtensionLifecycle } from './extension-observation.ts';
 import { observeAwsConnectorPlaneFiles } from './workbench-aws-connectors.ts';
+import {
+  observeDvsConnectorPlaneFiles,
+  projectDvsPullApproval,
+} from './workbench-dvs-connectors.ts';
 import { EXTENSION_ROLLOUT_FILE } from './extension-rollout-ledger.ts';
 import { EXTENSION_RELEASE_FREEZE_WINDOWS_FILE } from './release-freeze-windows.ts';
 import { EXTENSION_RELEASE_SIGNING_REVOCATIONS_FILE } from './release-signing-keys.ts';
@@ -1586,6 +1590,14 @@ export interface NovaServerOptions {
    */
   readonly awsPushApprovalRoles?: readonly string[];
   /**
+   * Optional roles permitted to approve or reject DVS pull approvals through
+   * `POST /workbench/dvs/pull-approvals/:approvalId/approve` and `/reject`,
+   * read from the `x-novadb-roles` request header. Absent leaves both decision
+   * routes open to any caller; a present list must name 1..8 distinct printable
+   * role names and callers without one of them receive `403 E_VIEW_FORBIDDEN`.
+   */
+  readonly dvsPullApprovalRoles?: readonly string[];
+  /**
    * Optional download approval interceptor for the Workbench download routes
    * (`GET /workbench/overview/history/export`,
    * `GET /workbench/extensions/alarm-activity/export` and
@@ -1884,6 +1896,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const awsPushApprovalRoles = parseWorkbenchOverviewAlertRoles(
     options.awsPushApprovalRoles,
     'awsPushApprovalRoles',
+  );
+  const dvsPullApprovalRoles = parseWorkbenchOverviewAlertRoles(
+    options.dvsPullApprovalRoles,
+    'dvsPullApprovalRoles',
   );
   const workbenchDownloadApproval = parseWorkbenchDownloadApprovalOptions(
     options.workbenchDownloadApproval,
@@ -4305,6 +4321,34 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         ...(awsApprovals === null ? {} : { approvals: awsApprovals }),
       })
     : null;
+  const dvsPullApprovals = config.extensions.virtualization
+    ? (options.virtualization?.pullApprovals ??
+      new DvsPullApprovalStore({
+        filePath: join(config.dataDir, DVS_PULL_APPROVAL_FILE),
+        ...(options.virtualization?.pullApprovalTtlMs === undefined
+          ? {}
+          : { ttlMs: options.virtualization.pullApprovalTtlMs }),
+        ...(options.virtualization?.pullApprovalQuorum === undefined
+          ? {}
+          : { quorum: options.virtualization.pullApprovalQuorum }),
+        ...(options.virtualization?.pullApprovalApprovers === undefined
+          ? {}
+          : { approvers: options.virtualization.pullApprovalApprovers }),
+      }))
+    : null;
+  const virtualizationGateway = config.extensions.virtualization
+    ? createVirtualizationGateway({
+        ...(options.virtualization ?? {}),
+        ...(options.virtualization?.connectorPersistence === undefined
+          ? {
+              connectorPersistence: new DvsConnectorRegistryStore({
+                filePath: join(config.dataDir, DVS_CONNECTOR_REGISTRY_FILE),
+              }),
+            }
+          : {}),
+        ...(dvsPullApprovals === null ? {} : { pullApprovals: dvsPullApprovals }),
+      })
+    : null;
   const workbenchAwsSignals = config.extensions.workbench
     ? new WorkbenchAwsStreamSignalWatcher({ dataDir: config.dataDir })
     : null;
@@ -4598,6 +4642,26 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             }),
           extensionObservation: () =>
             observeExtensionLifecycle({ lifecycle: extensionLifecycle, upgrades: extensionUpgrades }),
+          ...(dvsPullApprovalRoles === null ? {} : { dvsPullApprovalRoles }),
+          ...(virtualizationGateway === null
+            ? {}
+            : {
+                dvsConnectorPlane: () =>
+                  observeDvsConnectorPlaneFiles({
+                    registryFile: join(config.dataDir, DVS_CONNECTOR_REGISTRY_FILE),
+                    approvalFile: join(config.dataDir, DVS_PULL_APPROVAL_FILE),
+                  }),
+                dvsPullApprovalControl: {
+                  approve: (approvalId: string, reason: string | null, actor: string) =>
+                    projectDvsPullApproval(
+                      virtualizationGateway.pullApprovals.approve(approvalId, actor, reason),
+                    ),
+                  reject: (approvalId: string, reason: string | null, actor: string) =>
+                    projectDvsPullApproval(
+                      virtualizationGateway.pullApprovals.reject(approvalId, actor, reason),
+                    ),
+                },
+              }),
           ...(awsPushApprovalRoles === null ? {} : { awsPushApprovalRoles }),
           ...(awsGateway === null
             ? {}
@@ -4689,34 +4753,6 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           governance: mqsGateway.governance,
         })
       : null;
-  const dvsPullApprovals = config.extensions.virtualization
-    ? (options.virtualization?.pullApprovals ??
-      new DvsPullApprovalStore({
-        filePath: join(config.dataDir, DVS_PULL_APPROVAL_FILE),
-        ...(options.virtualization?.pullApprovalTtlMs === undefined
-          ? {}
-          : { ttlMs: options.virtualization.pullApprovalTtlMs }),
-        ...(options.virtualization?.pullApprovalQuorum === undefined
-          ? {}
-          : { quorum: options.virtualization.pullApprovalQuorum }),
-        ...(options.virtualization?.pullApprovalApprovers === undefined
-          ? {}
-          : { approvers: options.virtualization.pullApprovalApprovers }),
-      }))
-    : null;
-  const virtualizationGateway = config.extensions.virtualization
-    ? createVirtualizationGateway({
-        ...(options.virtualization ?? {}),
-        ...(options.virtualization?.connectorPersistence === undefined
-          ? {
-              connectorPersistence: new DvsConnectorRegistryStore({
-                filePath: join(config.dataDir, DVS_CONNECTOR_REGISTRY_FILE),
-              }),
-            }
-          : {}),
-        ...(dvsPullApprovals === null ? {} : { pullApprovals: dvsPullApprovals }),
-      })
-    : null;
   const capabilities: readonly string[] = Object.freeze([
     ...BASE_CAPABILITIES,
     ...(config.ontology.projection.enabled ? ['ontology'] : []),

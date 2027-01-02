@@ -23,6 +23,18 @@ import type {
   WorkbenchAwsStreamSignalSource,
 } from './aws-stream-signals.ts';
 import {
+  filterWorkbenchDvsPullApprovals,
+  parseWorkbenchDvsConnectorListQuery,
+  parseWorkbenchDvsPullApprovalDecisionBody,
+  parseWorkbenchDvsPullApprovalQuery,
+  summarizeWorkbenchDvsPullApprovals,
+  type WorkbenchDvsAuditObservation,
+  type WorkbenchDvsConnectorPlaneObservation,
+  type WorkbenchDvsConnectorPlaneSource,
+  type WorkbenchDvsPullApprovalControl,
+  type WorkbenchDvsPullApprovalDecision,
+} from './dvs-connectors.ts';
+import {
   WORKBENCH_DOWNLOAD_APPROVAL_HEADER,
   filterWorkbenchDownloadApprovals,
   isWorkbenchDownloadApprovalId,
@@ -331,6 +343,27 @@ export interface WorkbenchGatewayOptions {
    * `403 E_VIEW_FORBIDDEN` on both decision routes.
    */
   readonly awsPushApprovalRoles?: readonly string[];
+  /**
+   * Optional host reader for the DVS connector plane: registered connectors,
+   * their pull approval policy and pending or settled pull approvals. The
+   * Workbench extension never imports the DVS extension package, so the
+   * composition root projects that state through this source. Without it both
+   * DVS routes answer `available: false`.
+   */
+  readonly dvsConnectorPlane?: WorkbenchDvsConnectorPlaneSource;
+  /**
+   * Optional host control for inline DVS pull approval decisions. The
+   * composition root wires it to the live pull approval ledger; without it the
+   * decision routes answer `503 E_VIEW_BACKEND_UNAVAILABLE`.
+   */
+  readonly dvsPullApprovalControl?: WorkbenchDvsPullApprovalControl;
+  /**
+   * Roles allowed to approve or reject DVS pull approvals, read from the
+   * `x-novadb-roles` request header. An empty or absent list permits any
+   * caller; otherwise callers without one of these roles receive
+   * `403 E_VIEW_FORBIDDEN` on both decision routes.
+   */
+  readonly dvsPullApprovalRoles?: readonly string[];
   /**
    * Optional host control for the Workbench approval routes. The composition
    * root wires it to the lifecycle surface; without it the approval routes
@@ -2477,6 +2510,76 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       );
       host.add('POST', '/workbench/aws/push-approvals/:approvalId/reject', (params, ctx) =>
         decideAwsPushApproval(params.approvalId!, 'reject', ctx),
+      );
+
+      const readDvsConnectorPlane = (): WorkbenchDvsConnectorPlaneObservation | null =>
+        options.dvsConnectorPlane === undefined ? null : options.dvsConnectorPlane();
+      const emptyDvsAudit: WorkbenchDvsAuditObservation = Object.freeze({
+        entries: 0,
+        head: null,
+        anchor: null,
+        valid: true,
+      });
+
+      host.add('GET', '/workbench/dvs/connectors', (_params, ctx) => {
+        parseWorkbenchDvsConnectorListQuery(ctx.url);
+        const plane = readDvsConnectorPlane();
+        return {
+          status: 200,
+          results: {
+            available: plane !== null,
+            connectors: plane === null ? [] : [...plane.connectors],
+            connectorAudit: plane === null ? emptyDvsAudit : plane.connectorAudit,
+            audit: plane === null ? emptyDvsAudit : plane.audit,
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/dvs/pull-approvals', (_params, ctx) => {
+        const query = parseWorkbenchDvsPullApprovalQuery(ctx.url);
+        const plane = readDvsConnectorPlane();
+        const approvals = plane === null ? [] : plane.approvals;
+        return {
+          status: 200,
+          results: {
+            available: plane !== null,
+            approvals: filterWorkbenchDvsPullApprovals(approvals, query),
+            counts: summarizeWorkbenchDvsPullApprovals(approvals, query),
+          },
+          applied: lsn(),
+        };
+      });
+
+      const decideDvsPullApproval = async (
+        approvalId: string,
+        decision: WorkbenchDvsPullApprovalDecision,
+        ctx: WorkbenchHttpContext,
+      ): Promise<WorkbenchHttpReply> => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        requireRoles(
+          ctx.headers,
+          options.dvsPullApprovalRoles ?? [],
+          decision === 'approve' ? 'approving DVS pull approvals' : 'rejecting DVS pull approvals',
+        );
+        const control = options.dvsPullApprovalControl;
+        if (control === undefined) {
+          throw new NovaError(
+            'E_VIEW_BACKEND_UNAVAILABLE',
+            'DVS pull approval control is not configured on this node',
+          );
+        }
+        const reason = parseWorkbenchDvsPullApprovalDecisionBody(ctx.body);
+        const approval = await Promise.resolve(
+          control[decision](approvalId, reason, ctx.principal),
+        );
+        return { status: 200, results: { approval }, applied: lsn() };
+      };
+      host.add('POST', '/workbench/dvs/pull-approvals/:approvalId/approve', (params, ctx) =>
+        decideDvsPullApproval(params.approvalId!, 'approve', ctx),
+      );
+      host.add('POST', '/workbench/dvs/pull-approvals/:approvalId/reject', (params, ctx) =>
+        decideDvsPullApproval(params.approvalId!, 'reject', ctx),
       );
 
       host.add('GET', '/workbench/extensions', (_params, ctx) => {
