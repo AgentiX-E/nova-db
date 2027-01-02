@@ -1341,6 +1341,21 @@ read and projects the five chains without the absolute data directory;
 the reference page renders them in an **Audit archives** section that refreshes on demand
 and every ten seconds.
 
+DVS connector tenant scopes and the pull approval policy matrix (D-N15y) isolate the
+virtualization connector plane between tenants and add a node-level policy layer over
+pull approvals. `packages/extensions/dvs/src/registry.ts` adds the closed optional
+`tenant` field to connector registrations (wildcard `*` default; legacy schema-1 snapshots
+restore without it as `*`), filters `list` and `resolve` by the request tenant and answers
+`E_DVS_TENANT_FORBIDDEN` (403) when a kind exists only outside that tenant.
+`packages/extensions/dvs/src/policy.ts` validates the node policy matrix (at most 64
+rules keyed by `tenant` and `kind` with `*` wildcards) and composes it with the connector
+registration: the most specific rule wins, requirements are kept by either layer, the
+quorum is the larger value, the lifetime the shorter value and the allowlist the
+intersection, and unsatisfiable combinations answer `E_DVS_POLICY_CONFLICT` (409). The
+gateway enforces the tenant scope on every connector route, drives the pull approval flow
+from the effective policy and exposes `GET /control/policy-matrix` and
+`GET /control/connectors/{id}/policy`.
+
 Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
 `E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node
 `NovaError` catalogue and `config.extensions` parser include the matching codes and switches.

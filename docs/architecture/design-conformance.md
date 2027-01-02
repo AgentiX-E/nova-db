@@ -19798,6 +19798,81 @@ the absolute data directory.
   verification cost linear in archive size on every poll, and cannot compare against an
   operator-supplied external anchor from the browser.
 
+## D-N15y corrections (DVS connector tenant scopes and pull approval policy matrix)
+
+**Scope.** D-N15l gave DVS connectors update/remove and frozen registries, and D-N15o gave
+per-connector pull approval policies, but every tenant could still list, resolve, pull and
+mutate every connector and approval policy could only be set on one registration at a
+time. D-N15y adds a closed `tenant` scope to connectors and a node-level pull approval
+policy matrix keyed by tenant and kind.
+
+- **Tenant scope** (`packages/extensions/dvs/src/registry.ts`). `ConnectorRegistration`
+  gains `tenant` (`*` default, shared with every tenant, or a name matching
+  `^[a-z0-9][a-z0-9-]{0,63}$`); `isValidDvsTenantScope` and `isConnectorVisibleTo`
+  encode the rule. `list(kind, tenant?)` and `resolve(kind, tenant?)` filter by the
+  request tenant, `resolve` answers `403 E_DVS_TENANT_FORBIDDEN` when a kind exists only
+  for another tenant (ties and freezes stay unchanged), and `register(body, tenant?)` /
+  `update(id, body, tenant?)` refuse a body whose `tenant` is outside the actor tenant
+  after schema validation. The schema-1 snapshot stays compatible: registrations restored
+  without `tenant` read as `*`.
+- **Policy matrix** (`packages/extensions/dvs/src/policy.ts`, new). `DvsPolicyRule
+  {tenant, kind, pullApproval, pullApprovalQuorum, pullApprovalApprovers,
+  pullApprovalTtlMs}` reuses the shared `parseDvsPullApprovalPolicyFields` parser extracted
+  from registration validation. `parseDvsPolicyRules` accepts at most 64 rules (`*`
+  wildcard for tenant and kind, closed fields, no duplicate coordinates).
+  `createDvsPolicyMatrix(input)` exposes `rules`, `match(kind, tenant)` and
+  `resolve(connector, tenant)`. Precedence is `(tenant, kind)` over `(tenant, *)` over
+  `(*, kind)` over `(*, *)`, so a tenant rule may shadow a broader kind rule. Composition
+  only tightens: either layer requiring approval keeps the requirement, the quorum is the
+  maximum provided value, the lifetime the minimum and the approver allowlist the
+  intersection; disjoint allowlists or a quorum above the effective allowlist answer
+  `409 E_DVS_POLICY_CONFLICT`.
+- **Gateway** (`packages/extensions/dvs/src/gateway.ts`, `packages/extensions/dvs/src/errors.ts`,
+  `packages/node/src/errors.ts`). `createVirtualizationGateway` accepts `policyMatrix`
+  (validated at creation with `422 E_VIRTUALIZATION_BAD_REQUEST`), exposes it on the
+  gateway and drives the pull approval flow from the effective policy instead of the raw
+  registration. Every connector route requires a connector visible to `ctx.tenant`
+  (`403 E_DVS_TENANT_FORBIDDEN`). New routes: `GET /control/policy-matrix` and
+  `GET /control/connectors/:id/policy` (both reject query parameters with
+  `422 E_VIRTUALIZATION_BAD_REQUEST`). Two error codes were added to both catalogues:
+  `E_DVS_POLICY_CONFLICT` (409) and `E_DVS_TENANT_FORBIDDEN` (403).
+- **Reference documentation** (`docs/guides/user-manual.md`,
+  `docs/architecture/overview.md`, `packages/extensions/dvs/README.md`). The manual
+  documents the closed `tenant` field, scope behavior, matrix precedence, merge rules,
+  both policy routes and both error codes; the overview records the extension design and
+  the README the package contract.
+- **Verification.** New cases: `packages/extensions/dvs/test/policy.test.ts` (six tests:
+  error codes and tenant helpers including registration validation; rule validation with
+  duplicates, wildcards, bounds and delegated policy fields; precedence matrix across all
+  four specificity levels and invalid matrices at gateway creation; tightening merge with
+  requirement floor, quorum max, lifetime min, allowlist intersection and null layers;
+  conflict detection for disjoint allowlists and overflowing quorum; registry tenant
+  filtering, legacy snapshot restore, tenant-scoped registration and update, forbidden
+  resolve and tie-free resolution), a new gateway test over a real HTTP peer (cross-tenant
+  listings, policy routes, every cross-tenant refusal without driver contact, policy-driven
+  two-approver redemption, tenant shadowing, default-ledger fallback, PUT resetting scope
+  to `*`, resolve freeze ordering), and a real HTTP node test in
+  `packages/node/test/dvs-connectors-http.test.ts` (two tenants over HTTP, policy matrix
+  through the node composition root, cross-tenant 403s across six routes, two-approver
+  redemption, shadowed direct pull and restart persistence of connector scopes). Existing
+  `virtualization.test.ts`, `dvs-gateway.test.ts` and `dvs-drivers.test.ts` expectations
+  were extended with the default `tenant: '*'`. `npm run verify` is green: 2899 Node tests
+  (2898 pass, 1 `psql`-dependent skip, 0 failures), coverage gate measured 290 source
+  files with every dimension at or above 95% and 242 files at 100% in all four dimensions
+  (overall 99.87% statements, 99.45% branches, 99.96% functions, 99.87% lines; lowest
+  branches 96.15%), `policy.ts`, `registry.ts`, `gateway.ts`, `errors.ts` and
+  `node/src/errors.ts` at 100/100/100/100, lint 679 modules clean, layout-gate 11
+  documented packages 0 known deviations, release-gate 11 packages checked 0 violations,
+  total tarball 1910230 bytes.
+- **Honest remaining.** The Workbench DVS panel does not yet display tenant scopes or
+  policy rules; the matrix is node configuration, not a persisted audited resource with
+  its own change history or HITL approval; the full tenancy vocabulary of the
+  virtualization plan (roles, role attributes, condition language, masking, suspended or
+  unknown tenants, admins) is still not wired to `/control/*`; policy resolution runs per
+  request with no caching; the resolved policy is visible only over the extension gateway
+  and not projected into usage or decision records; and cross-node policy consistency
+  depends on operators passing the same matrix to every node.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
