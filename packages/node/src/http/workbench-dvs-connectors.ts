@@ -13,6 +13,7 @@ import {
   MAX_WORKBENCH_DVS_CONNECTORS,
   type WorkbenchDvsAuditAnchorObservation,
   type WorkbenchDvsAuditObservation,
+  type WorkbenchDvsConnectorAuditEntryObservation,
   type WorkbenchDvsConnectorObservation,
   type WorkbenchDvsConnectorPlaneObservation,
   type WorkbenchDvsPullApprovalObservation,
@@ -22,6 +23,7 @@ import {
   createConnectorRegistry,
   createDvsPullApprovals,
   type ConnectorListEntry,
+  type DvsConnectorAuditEntry,
   type DvsConnectorAuditVerification,
   type DvsPullApproval,
   type DvsPullApprovalAuditVerification,
@@ -108,6 +110,20 @@ function projectConnectorAudit(
   };
 }
 
+function projectConnectorAuditEntry(
+  entry: DvsConnectorAuditEntry,
+): WorkbenchDvsConnectorAuditEntryObservation {
+  return {
+    seq: entry.seq,
+    at: entry.at,
+    action: entry.action,
+    connectorId: entry.connectorId,
+    connectorKind: entry.connectorKind,
+    digest: entry.digest,
+    hash: entry.hash,
+  };
+}
+
 function projectPullApprovalAudit(
   verification: DvsPullApprovalAuditVerification,
 ): WorkbenchDvsAuditObservation {
@@ -157,6 +173,7 @@ export function observeDvsConnectorPlaneFiles(
       .slice(0, MAX_WORKBENCH_DVS_CONNECTORS)
       .map(projectConnector),
     connectorAudit: projectConnectorAudit(registry.verifyAudit()),
+    connectorEntries: registry.snapshot().audit.entries.map(projectConnectorAuditEntry),
     approvals: approvals
       .list({ limit: WORKBENCH_DVS_APPROVAL_PROJECTION_LIMIT })
       .approvals.map(projectDvsPullApproval),

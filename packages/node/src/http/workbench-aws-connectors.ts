@@ -9,6 +9,8 @@
  */
 import { readFileSync } from 'node:fs';
 import type {
+  WorkbenchAwsConnectorAuditEntryObservation,
+  WorkbenchAwsConnectorAuditObservation,
   WorkbenchAwsConnectorObservation,
   WorkbenchAwsConnectorPlaneObservation,
   WorkbenchAwsPushApprovalAuditObservation,
@@ -17,6 +19,8 @@ import type {
 import {
   createAwsConnectorRegistry,
   observeAwsPushApprovalSnapshot,
+  type AwsConnectorAuditEntry,
+  type AwsConnectorAuditVerification,
   type AwsConnectorListEntry,
   type AwsConnectorRegistry,
   type AwsPushApprovalLedger,
@@ -96,6 +100,37 @@ function projectAudit(
   };
 }
 
+function projectConnectorAudit(
+  verification: AwsConnectorAuditVerification,
+): WorkbenchAwsConnectorAuditObservation {
+  return {
+    entries: verification.checked,
+    head:
+      verification.head === null
+        ? null
+        : { seq: verification.head.seq, hash: verification.head.hash },
+    anchor:
+      verification.anchor === null
+        ? null
+        : { seq: verification.anchor.seq, hash: verification.anchor.hash },
+    valid: verification.valid,
+  };
+}
+
+function projectConnectorAuditEntry(
+  entry: AwsConnectorAuditEntry,
+): WorkbenchAwsConnectorAuditEntryObservation {
+  return {
+    seq: entry.seq,
+    at: entry.at,
+    action: entry.action,
+    connectorId: entry.connectorId,
+    connectorKind: entry.connectorKind,
+    digest: entry.digest,
+    hash: entry.hash,
+  };
+}
+
 /**
  * Project one live registry and one live approval ledger into the neutral
  * bounded observation shape. Both surfaces may be absent when only one side is
@@ -114,6 +149,12 @@ function projectAwsConnectorPlane(
             .list({ limit: WORKBENCH_AWS_APPROVAL_PROJECTION_LIMIT })
             .map(projectApproval),
     audit: projectAudit(approvals),
+    connectorAudit:
+      registry === null
+        ? { entries: 0, head: null, anchor: null, valid: true }
+        : projectConnectorAudit(registry.verifyAudit()),
+    connectorEntries:
+      registry === null ? [] : registry.snapshot().audit.entries.map(projectConnectorAuditEntry),
   };
 }
 
@@ -183,5 +224,7 @@ export function observeAwsConnectorPlaneFiles(
       anchor: approvals.audit.anchor,
       valid: approvals.audit.valid,
     },
+    connectorAudit: projectConnectorAudit(registry.verifyAudit()),
+    connectorEntries: registry.snapshot().audit.entries.map(projectConnectorAuditEntry),
   };
 }

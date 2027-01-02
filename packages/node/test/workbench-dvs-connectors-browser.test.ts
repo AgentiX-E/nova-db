@@ -270,6 +270,48 @@ test('workbench dvs panel renders connectors, pull approvals, filters and decisi
       (await page.locator('#dvs-connector-audit').textContent()) ?? '',
       /^Connector audit: 1 entries \| head #1 [0-9a-f]{12} \| chain verified$/,
     );
+    assert.deepEqual(await page.locator('#dvs-audit-history thead th').allTextContents(), [
+      'Sequence',
+      'Recorded at',
+      'Action',
+      'Connector',
+      'Kind',
+      'Digest',
+    ]);
+    assert.equal(await page.locator('#dvs-audit-history-body tr').count(), 1);
+    const auditCells = await page
+      .locator('#dvs-audit-history-body tr')
+      .nth(0)
+      .locator('td')
+      .allTextContents();
+    assert.equal(auditCells[0], '1');
+    assert.match(auditCells[1] ?? '', /^\d{4}-\d{2}-\d{2}T/);
+    assert.equal(auditCells[2], 'register');
+    assert.equal(auditCells[3], 'peer-orders');
+    assert.equal(auditCells[4], 'novadb');
+    assert.match(auditCells[5] ?? '', /^[0-9a-f]{12}$/);
+    await page.selectOption('#dvs-audit-action', 'update');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return (
+        scope.document.querySelector('#dvs-audit-history-body')?.textContent ?? ''
+      ).includes('No DVS connector audit entries.');
+    });
+    await page.selectOption('#dvs-audit-action', '');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return (
+        scope.document.querySelector('#dvs-audit-history-body tr td')?.textContent ?? ''
+      ) === '1';
+    });
     assert.equal(await page.locator('#dvs-approval-distribution li').count(), 6);
     assert.deepEqual(
       await page.locator('#dvs-approval-distribution .dvs-distribution-count').allTextContents(),

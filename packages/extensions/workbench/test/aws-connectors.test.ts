@@ -5,23 +5,30 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WorkbenchConfig } from '@agentix-e/novadb-specs';
 import {
+  DEFAULT_WORKBENCH_AWS_CONNECTOR_AUDIT_LIMIT,
   DEFAULT_WORKBENCH_AWS_PUSH_APPROVAL_LIMIT,
+  MAX_WORKBENCH_AWS_CONNECTOR_AUDIT_LIMIT,
   MAX_WORKBENCH_AWS_CONNECTOR_ID_LENGTH,
   MAX_WORKBENCH_AWS_PUSH_APPROVAL_LIMIT,
   MAX_WORKBENCH_AWS_PUSH_APPROVAL_REASON_LENGTH,
   NovaError,
+  WORKBENCH_AWS_CONNECTOR_ACTIONS,
   WORKBENCH_AWS_CONNECTOR_APPROVAL_POLICIES,
   WORKBENCH_AWS_PUSH_APPROVAL_DECISIONS,
   WORKBENCH_AWS_PUSH_APPROVAL_STATES,
   WorkbenchAwsStreamSignalHub,
   createWorkbenchGateway,
+  filterWorkbenchAwsConnectorAudit,
   filterWorkbenchAwsPushApprovals,
+  isWorkbenchAwsConnectorAction,
   isWorkbenchAwsPushApprovalState,
+  parseWorkbenchAwsConnectorAuditQuery,
   parseWorkbenchAwsConnectorListQuery,
   parseWorkbenchAwsPushApprovalDecisionBody,
   parseWorkbenchAwsPushApprovalQuery,
   summarizeWorkbenchAwsPushApprovals,
   workbenchAwsConnectorPlaneDigest,
+  type WorkbenchAwsConnectorAuditEntryObservation,
   type WorkbenchAwsConnectorObservation,
   type WorkbenchAwsConnectorPlaneObservation,
   type WorkbenchAwsPushApprovalControl,
@@ -69,6 +76,25 @@ function sampleConnector(
   };
 }
 
+function sampleAuditEntry(
+  seq: number,
+  action: WorkbenchAwsConnectorAuditEntryObservation['action'],
+  overrides: Partial<WorkbenchAwsConnectorAuditEntryObservation> = {},
+): WorkbenchAwsConnectorAuditEntryObservation {
+  return {
+    seq,
+    at: 1000 + seq,
+    action,
+    connectorId: 'orders-bucket',
+    connectorKind: 's3',
+    digest: String(seq).repeat(64).slice(0, 64),
+    hash: String(seq + 1)
+      .repeat(64)
+      .slice(0, 64),
+    ...overrides,
+  };
+}
+
 function sampleApproval(
   approvalId: string,
   state: WorkbenchAwsPushApprovalObservation['state'],
@@ -112,6 +138,18 @@ function samplePlane(): WorkbenchAwsConnectorPlaneObservation {
         approvalTtlMs: 60000,
         capabilities: ['batch-read', 'batch-write'],
       }),
+    ],
+    connectorAudit: {
+      entries: 4,
+      head: { seq: 4, hash: 'b'.repeat(64) },
+      anchor: { seq: 1, hash: 'c'.repeat(64) },
+      valid: true,
+    },
+    connectorEntries: [
+      sampleAuditEntry(1, 'register'),
+      sampleAuditEntry(2, 'register', { connectorId: 'events-queue', connectorKind: 'sqs' }),
+      sampleAuditEntry(3, 'update', { connectorId: 'events-queue', connectorKind: 'sqs' }),
+      sampleAuditEntry(4, 'remove'),
     ],
     approvals: [
       sampleApproval('awspush-5', 'pending', { requestedAt: 5000, reason: 'rotate values' }),
@@ -240,6 +278,103 @@ test('aws connector observation query parsers enforce closed keys and bounds', (
     'E_VALIDATION_FAILED',
     /query parameter extra is not supported here/,
   );
+});
+
+test('aws connector audit query parsers and filters page one snapshot deterministically', () => {
+  assert.deepEqual([...WORKBENCH_AWS_CONNECTOR_ACTIONS], ['register', 'update', 'remove']);
+  for (const action of WORKBENCH_AWS_CONNECTOR_ACTIONS) {
+    assert.equal(isWorkbenchAwsConnectorAction(action), true);
+  }
+  assert.equal(isWorkbenchAwsConnectorAction('delete'), false);
+
+  assert.deepEqual(parseWorkbenchAwsConnectorAuditQuery(new URL('http://localhost/x')), {
+    limit: DEFAULT_WORKBENCH_AWS_CONNECTOR_AUDIT_LIMIT,
+  });
+  assert.deepEqual(
+    parseWorkbenchAwsConnectorAuditQuery(
+      new URL('http://localhost/x?action=update&connectorId=events-queue&after=2&limit=1'),
+    ),
+    { action: 'update', connectorId: 'events-queue', after: 2, limit: 1 },
+  );
+  assert.deepEqual(
+    parseWorkbenchAwsConnectorAuditQuery(
+      new URL(`http://localhost/x?after=0&limit=${MAX_WORKBENCH_AWS_CONNECTOR_AUDIT_LIMIT}`),
+    ),
+    { after: 0, limit: MAX_WORKBENCH_AWS_CONNECTOR_AUDIT_LIMIT },
+  );
+  expectNovaError(
+    () => parseWorkbenchAwsConnectorAuditQuery(new URL('http://localhost/x?action=delete')),
+    'E_VIEW_BAD_INPUT',
+    /action must be one of/,
+  );
+  for (const connectorId of ['', 'a'.repeat(MAX_WORKBENCH_AWS_CONNECTOR_ID_LENGTH + 1)]) {
+    expectNovaError(
+      () =>
+        parseWorkbenchAwsConnectorAuditQuery(
+          new URL(`http://localhost/x?connectorId=${encodeURIComponent(connectorId)}`),
+        ),
+      'E_VIEW_BAD_INPUT',
+      /connectorId/,
+    );
+  }
+  for (const after of ['abc', '-1', '1.5', '1e3', '9'.repeat(30)]) {
+    expectNovaError(
+      () => parseWorkbenchAwsConnectorAuditQuery(new URL(`http://localhost/x?after=${after}`)),
+      'E_VIEW_BAD_INPUT',
+      /after must be a non-negative integer/,
+    );
+  }
+  for (const limit of ['0', '129', 'abc', '-1', '1.5']) {
+    expectNovaError(
+      () => parseWorkbenchAwsConnectorAuditQuery(new URL(`http://localhost/x?limit=${limit}`)),
+      'E_VIEW_BAD_INPUT',
+      /limit must be an integer/,
+    );
+  }
+  expectNovaError(
+    () => parseWorkbenchAwsConnectorAuditQuery(new URL('http://localhost/x?extra=1')),
+    'E_VALIDATION_FAILED',
+    /query parameter extra is not supported here/,
+  );
+
+  const plane = samplePlane();
+  assert.deepEqual(
+    filterWorkbenchAwsConnectorAudit(plane.connectorEntries, { limit: 50 }).entries.map(
+      (entry) => entry.seq,
+    ),
+    [1, 2, 3, 4],
+  );
+  assert.deepEqual(
+    filterWorkbenchAwsConnectorAudit(plane.connectorEntries, { action: 'update', limit: 50 }).entries.map(
+      (entry) => entry.seq,
+    ),
+    [3],
+  );
+  assert.deepEqual(
+    filterWorkbenchAwsConnectorAudit(plane.connectorEntries, {
+      connectorId: 'events-queue',
+      limit: 50,
+    }).entries.map((entry) => entry.seq),
+    [2, 3],
+  );
+  const paged = filterWorkbenchAwsConnectorAudit(plane.connectorEntries, { after: 1, limit: 2 });
+  assert.deepEqual(paged.entries.map((entry) => entry.seq), [2, 3]);
+  assert.equal(paged.matched, 3);
+  assert.equal(paged.nextAfter, 3);
+  const tail = filterWorkbenchAwsConnectorAudit(plane.connectorEntries, { after: 1, limit: 3 });
+  assert.deepEqual(tail.entries.map((entry) => entry.seq), [2, 3, 4]);
+  assert.equal(tail.matched, 3);
+  assert.equal(tail.nextAfter, null);
+  assert.deepEqual(filterWorkbenchAwsConnectorAudit(plane.connectorEntries, { after: 99, limit: 50 }), {
+    entries: [],
+    matched: 0,
+    nextAfter: null,
+  });
+  assert.deepEqual(filterWorkbenchAwsConnectorAudit([], { limit: 50 }), {
+    entries: [],
+    matched: 0,
+    nextAfter: null,
+  });
 });
 
 test('aws push approval filters and summaries narrow one snapshot deterministically', () => {
@@ -424,11 +559,30 @@ test('aws connector routes report unavailable without a host source', () => {
   try {
     const connectors = findRoute(captured.routes, 'GET', '/workbench/aws/connectors');
     const approvals = findRoute(captured.routes, 'GET', '/workbench/aws/push-approvals');
+    const audit = findRoute(captured.routes, 'GET', '/workbench/aws/connector-audit');
     assert.deepEqual(resultsOf(connectors.handler({}, context('/workbench/aws/connectors'))), {
       available: false,
       connectors: [],
       audit: { entries: 0, head: null, anchor: null, valid: true },
+      connectorAudit: { entries: 0, head: null, anchor: null, valid: true },
     });
+    const auditReply = audit.handler({}, context('/workbench/aws/connector-audit'));
+    assert.ok(!(auditReply instanceof Promise));
+    assert.equal(auditReply.applied, 11);
+    assert.deepEqual(resultsOf(auditReply), {
+      available: false,
+      entries: [],
+      matched: 0,
+      nextAfter: null,
+    });
+    expectNovaError(
+      () => audit.handler({}, context('/workbench/aws/connector-audit?extra=1')),
+      'E_VALIDATION_FAILED',
+    );
+    expectNovaError(
+      () => audit.handler({}, context('/workbench/aws/connector-audit?action=delete')),
+      'E_VIEW_BAD_INPUT',
+    );
     const approvalReply = approvals.handler({}, context('/workbench/aws/push-approvals'));
     assert.ok(!(approvalReply instanceof Promise));
     assert.equal(approvalReply.applied, 11);
@@ -461,9 +615,21 @@ test('aws connector routes report unavailable without a host source', () => {
   try {
     const connectors = findRoute(nullSource.routes, 'GET', '/workbench/aws/connectors');
     const approvals = findRoute(nullSource.routes, 'GET', '/workbench/aws/push-approvals');
-    assert.equal(resultsOf(connectors.handler({}, context('/workbench/aws/connectors'))).available, false);
+    const audit = findRoute(nullSource.routes, 'GET', '/workbench/aws/connector-audit');
+    const connectorsResults = resultsOf(connectors.handler({}, context('/workbench/aws/connectors')));
+    assert.equal(connectorsResults.available, false);
+    assert.deepEqual(connectorsResults.connectorAudit, {
+      entries: 0,
+      head: null,
+      anchor: null,
+      valid: true,
+    });
     assert.equal(
       resultsOf(approvals.handler({}, context('/workbench/aws/push-approvals'))).available,
+      false,
+    );
+    assert.equal(
+      resultsOf(audit.handler({}, context('/workbench/aws/connector-audit'))).available,
       false,
     );
   } finally {
@@ -476,6 +642,7 @@ test('aws connector routes project connectors, filter approvals and scope counts
   try {
     const connectorsRoute = findRoute(captured.routes, 'GET', '/workbench/aws/connectors');
     const approvalsRoute = findRoute(captured.routes, 'GET', '/workbench/aws/push-approvals');
+    const auditRoute = findRoute(captured.routes, 'GET', '/workbench/aws/connector-audit');
 
     const connectorsReply = connectorsRoute.handler({}, context('/workbench/aws/connectors'));
     assert.ok(!(connectorsReply instanceof Promise));
@@ -484,7 +651,43 @@ test('aws connector routes project connectors, filter approvals and scope counts
       available: true,
       connectors: samplePlane().connectors,
       audit: samplePlane().audit,
+      connectorAudit: samplePlane().connectorAudit,
     });
+
+    const allAudit = resultsOf(auditRoute.handler({}, context('/workbench/aws/connector-audit')));
+    assert.equal(allAudit.available, true);
+    assert.equal((allAudit.entries as readonly unknown[]).length, 4);
+    assert.equal(allAudit.matched, 4);
+    assert.equal(allAudit.nextAfter, null);
+    const pagedAudit = resultsOf(
+      auditRoute.handler({}, context('/workbench/aws/connector-audit?after=1&limit=2')),
+    );
+    assert.deepEqual(
+      (pagedAudit.entries as readonly WorkbenchAwsConnectorAuditEntryObservation[]).map(
+        (entry) => entry.seq,
+      ),
+      [2, 3],
+    );
+    assert.equal(pagedAudit.matched, 3);
+    assert.equal(pagedAudit.nextAfter, 3);
+    const filteredAudit = resultsOf(
+      auditRoute.handler(
+        {},
+        context('/workbench/aws/connector-audit?action=register&connectorId=events-queue'),
+      ),
+    );
+    assert.deepEqual(
+      (filteredAudit.entries as readonly WorkbenchAwsConnectorAuditEntryObservation[]).map(
+        (entry) => entry.seq,
+      ),
+      [2],
+    );
+    assert.equal(filteredAudit.matched, 1);
+    assert.equal(filteredAudit.nextAfter, null);
+    expectNovaError(
+      () => auditRoute.handler({}, context('/workbench/aws/connector-audit?limit=0')),
+      'E_VIEW_BAD_INPUT',
+    );
 
     const allReply = approvalsRoute.handler({}, context('/workbench/aws/push-approvals'));
     assert.ok(!(allReply instanceof Promise));

@@ -102,6 +102,7 @@ test('workbench dvs projection reads durable files, redacts locations and report
     assert.deepEqual(empty, {
       connectors: [],
       connectorAudit: { entries: 0, head: null, anchor: null, valid: true },
+      connectorEntries: [],
       approvals: [],
       audit: { entries: 0, head: null, anchor: null, valid: true },
     });
@@ -190,6 +191,21 @@ test('workbench dvs projection reads durable files, redacts locations and report
     assert.match(plane.connectorAudit.head?.hash ?? '', /^[0-9a-f]{64}$/);
     assert.equal(plane.connectorAudit.anchor, null);
     assert.equal(plane.connectorAudit.valid, true);
+    assert.deepEqual(
+      plane.connectorEntries.map((entry) => [
+        entry.seq,
+        entry.action,
+        entry.connectorId,
+        entry.connectorKind,
+      ]),
+      [
+        [1, 'register', 'orders-pg', 'postgres'],
+        [2, 'register', 'peer-orders', 'novadb'],
+      ],
+    );
+    assert.match(plane.connectorEntries[0]!.digest, /^[0-9a-f]{64}$/);
+    assert.match(plane.connectorEntries[0]!.hash, /^[0-9a-f]{64}$/);
+    assert.equal('prev' in plane.connectorEntries[0]!, false);
 
     assert.equal(plane.approvals.length, 2);
     const consumed = plane.approvals[0]!;
@@ -274,6 +290,7 @@ test('workbench dvs projection reads durable files, redacts locations and report
       anchor: null,
       valid: true,
     });
+    assert.deepEqual(malformed.connectorEntries, []);
     assert.deepEqual(malformed.approvals, []);
     assert.deepEqual(malformed.audit, {
       entries: 0,
@@ -391,6 +408,61 @@ test('workbench dvs routes observe real HTTP connectors and pull approvals acros
     assert.match(connectorAudit.head?.hash ?? '', /^[0-9a-f]{64}$/);
     assert.equal(connectorAudit.anchor, null);
     assert.equal(connectorAudit.valid, true);
+    const auditHistory = await call(running.base, 'GET', '/workbench/dvs/connector-audit');
+    assert.equal(auditHistory.status, 200, auditHistory.text);
+    const auditResults = resultsOf(auditHistory);
+    assert.equal(auditResults['available'], true);
+    assert.equal(auditResults['matched'], 2);
+    assert.equal(auditResults['nextAfter'], null);
+    assert.deepEqual(
+      (auditResults['entries'] as Record<string, unknown>[]).map((entry) => [
+        entry['seq'],
+        entry['action'],
+        entry['connectorId'],
+        entry['connectorKind'],
+      ]),
+      [
+        [1, 'register', 'peer-orders', 'novadb'],
+        [2, 'register', 'peer-audit', 'novadb'],
+      ],
+    );
+    const pagedAudit = await call(
+      running.base,
+      'GET',
+      '/workbench/dvs/connector-audit?after=0&limit=1',
+    );
+    assert.equal(pagedAudit.status, 200, pagedAudit.text);
+    const pagedResults = resultsOf(pagedAudit);
+    assert.deepEqual(
+      (pagedResults['entries'] as Record<string, unknown>[]).map((entry) => entry['seq']),
+      [1],
+    );
+    assert.equal(pagedResults['matched'], 2);
+    assert.equal(pagedResults['nextAfter'], 1);
+    const filteredAudit = await call(
+      running.base,
+      'GET',
+      '/workbench/dvs/connector-audit?action=register&connectorId=peer-audit',
+    );
+    assert.equal(filteredAudit.status, 200, filteredAudit.text);
+    assert.deepEqual(
+      (resultsOf(filteredAudit)['entries'] as Record<string, unknown>[]).map(
+        (entry) => entry['connectorId'],
+      ),
+      ['peer-audit'],
+    );
+    const badAuditQuery = await call(
+      running.base,
+      'GET',
+      '/workbench/dvs/connector-audit?action=delete',
+    );
+    assert.equal(badAuditQuery.status, 422, badAuditQuery.text);
+    const unknownAuditQuery = await call(
+      running.base,
+      'GET',
+      '/workbench/dvs/connector-audit?extra=1',
+    );
+    assert.equal(unknownAuditQuery.status, 400, unknownAuditQuery.text);
     const approvalAudit = connectorResults['audit'] as {
       entries: number;
       head: { seq: number; hash: string } | null;
@@ -646,6 +718,19 @@ test('workbench dvs routes observe real HTTP connectors and pull approvals acros
       (restartedConnectorResults['connectorAudit'] as { entries: number }).entries,
       2,
     );
+    const restartedAudit = await call(running.base, 'GET', '/workbench/dvs/connector-audit');
+    assert.equal(restartedAudit.status, 200, restartedAudit.text);
+    assert.deepEqual(
+      (resultsOf(restartedAudit)['entries'] as Record<string, unknown>[]).map((entry) => [
+        entry['seq'],
+        entry['action'],
+        entry['connectorId'],
+      ]),
+      [
+        [1, 'register', 'peer-orders'],
+        [2, 'register', 'peer-audit'],
+      ],
+    );
     const restartedList = await call(running.base, 'GET', '/workbench/dvs/pull-approvals');
     assert.equal(restartedList.status, 200, restartedList.text);
     const restartedResults = resultsOf(restartedList);
@@ -678,6 +763,7 @@ test('workbench dvs routes observe real HTTP connectors and pull approvals acros
     assert.equal(restartedPlane.audit.head?.seq, 7);
     assert.equal(restartedPlane.connectorAudit.entries, 2);
     assert.equal(restartedPlane.connectorAudit.valid, true);
+    assert.equal(restartedPlane.connectorEntries.length, 2);
   } finally {
     await running.close();
     await peer.close();

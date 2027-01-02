@@ -272,6 +272,9 @@ const awsAuditEl = document.querySelector('#aws-audit');
 const awsApprovalDistributionEl = document.querySelector('#aws-approval-distribution');
 const awsConnectorsBodyEl = document.querySelector('#aws-connectors-body');
 const awsApprovalsBodyEl = document.querySelector('#aws-approvals-body');
+const awsAuditActionEl = document.querySelector('#aws-audit-action');
+const awsConnectorAuditEl = document.querySelector('#aws-connector-audit');
+const awsAuditHistoryBodyEl = document.querySelector('#aws-audit-history-body');
 const dvsRefreshStateEl = document.querySelector('#dvs-refresh-state');
 const dvsRefreshEl = document.querySelector('#dvs-refresh');
 const dvsApprovalStateEl = document.querySelector('#dvs-approval-state');
@@ -284,6 +287,8 @@ const dvsConnectorAuditEl = document.querySelector('#dvs-connector-audit');
 const dvsApprovalDistributionEl = document.querySelector('#dvs-approval-distribution');
 const dvsConnectorsBodyEl = document.querySelector('#dvs-connectors-body');
 const dvsApprovalsBodyEl = document.querySelector('#dvs-approvals-body');
+const dvsAuditActionEl = document.querySelector('#dvs-audit-action');
+const dvsAuditHistoryBodyEl = document.querySelector('#dvs-audit-history-body');
 const gcpRefreshStateEl = document.querySelector('#gcp-refresh-state');
 const gcpRefreshEl = document.querySelector('#gcp-refresh');
 const gcpAuditActionEl = document.querySelector('#gcp-audit-action');
@@ -7226,9 +7231,14 @@ async function loadAwsConnectors(silent = false) {
   try {
     const state = awsApprovalStateEl.value;
     const approvalsQuery = state === '' ? '' : `?state=${encodeURIComponent(state)}`;
-    const [connectorResponse, approvalResponse] = await Promise.all([
+    const action = awsAuditActionEl.value;
+    const auditQuery = action === '' ? '' : `?action=${encodeURIComponent(action)}`;
+    const [connectorResponse, approvalResponse, auditResponse] = await Promise.all([
       fetch('/workbench/aws/connectors', { headers: { accept: 'application/json' } }),
       fetch(`/workbench/aws/push-approvals${approvalsQuery}`, {
+        headers: { accept: 'application/json' },
+      }),
+      fetch(`/workbench/aws/connector-audit${auditQuery}`, {
         headers: { accept: 'application/json' },
       }),
     ]);
@@ -7240,11 +7250,17 @@ async function loadAwsConnectors(silent = false) {
     if (!approvalResponse.ok) {
       throw new Error(`${approvalBody.code}: ${approvalBody.detail ?? approvalBody.title}`);
     }
+    const auditBody = await auditResponse.json();
+    if (!auditResponse.ok) {
+      throw new Error(`${auditBody.code}: ${auditBody.detail ?? auditBody.title}`);
+    }
     const connectorResults = connectorBody.results ?? {};
     const approvalResults = approvalBody.results ?? {};
+    const auditResults = auditBody.results ?? {};
     const available = connectorResults.available === true;
     const connectors = Array.isArray(connectorResults.connectors) ? connectorResults.connectors : [];
     const approvals = Array.isArray(approvalResults.approvals) ? approvalResults.approvals : [];
+    const entries = Array.isArray(auditResults.entries) ? auditResults.entries : [];
     const counts = approvalResults.counts ?? AWS_EMPTY_COUNTS;
     renderAwsApprovalDistribution(counts);
     renderExtensionTable(
@@ -7265,6 +7281,11 @@ async function loadAwsConnectors(silent = false) {
       8,
     );
     renderAwsApprovalRows(approvals);
+    renderConnectorAuditRows(
+      awsAuditHistoryBodyEl,
+      entries,
+      'No AWS connector audit entries.',
+    );
     if (available) {
       awsSummaryEl.textContent = `Connectors ${connectors.length} | push approvals ${counts.total} (pending ${counts.pending}, approved ${counts.approved}, completed ${counts.completed}, failed ${counts.failed}, rejected ${counts.rejected}, expired ${counts.expired})`;
     } else {
@@ -7273,6 +7294,9 @@ async function loadAwsConnectors(silent = false) {
     awsAuditEl.textContent = available
       ? awsAuditText(connectorResults.audit)
       : 'Audit: unavailable';
+    awsConnectorAuditEl.textContent = available
+      ? `Connector audit: ${auditChainText(connectorResults.connectorAudit)}`
+      : 'Connector audit: unavailable';
     if (!silent) {
       if (available) {
         awsStatusEl.dataset.state = 'ready';
@@ -7575,9 +7599,14 @@ async function loadDvsConnectors(silent = false) {
   try {
     const state = dvsApprovalStateEl.value;
     const approvalsQuery = state === '' ? '' : `?state=${encodeURIComponent(state)}`;
-    const [connectorResponse, approvalResponse] = await Promise.all([
+    const action = dvsAuditActionEl.value;
+    const auditQuery = action === '' ? '' : `?action=${encodeURIComponent(action)}`;
+    const [connectorResponse, approvalResponse, auditResponse] = await Promise.all([
       fetch('/workbench/dvs/connectors', { headers: { accept: 'application/json' } }),
       fetch(`/workbench/dvs/pull-approvals${approvalsQuery}`, {
+        headers: { accept: 'application/json' },
+      }),
+      fetch(`/workbench/dvs/connector-audit${auditQuery}`, {
         headers: { accept: 'application/json' },
       }),
     ]);
@@ -7589,11 +7618,17 @@ async function loadDvsConnectors(silent = false) {
     if (!approvalResponse.ok) {
       throw new Error(`${approvalBody.code}: ${approvalBody.detail ?? approvalBody.title}`);
     }
+    const auditBody = await auditResponse.json();
+    if (!auditResponse.ok) {
+      throw new Error(`${auditBody.code}: ${auditBody.detail ?? auditBody.title}`);
+    }
     const connectorResults = connectorBody.results ?? {};
     const approvalResults = approvalBody.results ?? {};
+    const auditResults = auditBody.results ?? {};
     const available = connectorResults.available === true;
     const connectors = Array.isArray(connectorResults.connectors) ? connectorResults.connectors : [];
     const approvals = Array.isArray(approvalResults.approvals) ? approvalResults.approvals : [];
+    const entries = Array.isArray(auditResults.entries) ? auditResults.entries : [];
     const counts = approvalResults.counts ?? DVS_EMPTY_COUNTS;
     renderDvsApprovalDistribution(counts);
     renderExtensionTable(
@@ -7614,6 +7649,11 @@ async function loadDvsConnectors(silent = false) {
       8,
     );
     renderDvsApprovalRows(approvals);
+    renderConnectorAuditRows(
+      dvsAuditHistoryBodyEl,
+      entries,
+      'No DVS connector audit entries.',
+    );
     if (available) {
       dvsSummaryEl.textContent = `Connectors ${connectors.length} | pull approvals ${counts.total} (pending ${counts.pending}, approved ${counts.approved}, rejected ${counts.rejected}, withdrawn ${counts.withdrawn}, consumed ${counts.consumed}, expired ${counts.expired})`;
     } else {
@@ -7650,17 +7690,17 @@ function setGcpRefreshState(state, text) {
   gcpRefreshStateEl.textContent = text;
 }
 
-function renderGcpAuditRows(entries) {
+function renderConnectorAuditRows(bodyEl, entries, emptyText) {
   if (entries.length === 0) {
     const row = document.createElement('tr');
     const cell = document.createElement('td');
     cell.colSpan = 6;
-    cell.textContent = 'No GCP connector audit entries.';
+    cell.textContent = emptyText;
     row.append(cell);
-    gcpAuditHistoryBodyEl.replaceChildren(row);
+    bodyEl.replaceChildren(row);
     return;
   }
-  gcpAuditHistoryBodyEl.replaceChildren(
+  bodyEl.replaceChildren(
     ...[...entries].reverse().map((entry) => {
       const row = document.createElement('tr');
       const cells = [
@@ -7756,7 +7796,11 @@ async function loadGcpConnectors(silent = false) {
       'No GCP connectors registered.',
       6,
     );
-    renderGcpAuditRows(entries);
+    renderConnectorAuditRows(
+      gcpAuditHistoryBodyEl,
+      entries,
+      'No GCP connector audit entries.',
+    );
     if (available) {
       gcpSummaryEl.textContent = `Connectors ${connectors.length} | connector audit entries ${auditTotal}`;
     } else {
@@ -7838,6 +7882,9 @@ extensionsRefreshEl.addEventListener('click', loadExtensions);
 awsRefreshEl.addEventListener('click', () => {
   void requestAwsLoad('loud');
 });
+awsAuditActionEl.addEventListener('change', () => {
+  void requestAwsLoad('loud');
+});
 awsApprovalStateEl.addEventListener('change', () => {
   void requestAwsLoad('loud');
 });
@@ -7852,6 +7899,9 @@ awsApprovalsBodyEl.addEventListener('click', (event) => {
   void decideAwsApproval(approvalId, decision);
 });
 dvsRefreshEl.addEventListener('click', () => {
+  void requestDvsLoad('loud');
+});
+dvsAuditActionEl.addEventListener('change', () => {
   void requestDvsLoad('loud');
 });
 dvsApprovalStateEl.addEventListener('change', () => {

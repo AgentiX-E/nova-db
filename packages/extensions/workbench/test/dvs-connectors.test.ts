@@ -5,22 +5,29 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WorkbenchConfig } from '@agentix-e/novadb-specs';
 import {
+  DEFAULT_WORKBENCH_DVS_CONNECTOR_AUDIT_LIMIT,
   DEFAULT_WORKBENCH_DVS_PULL_APPROVAL_LIMIT,
+  MAX_WORKBENCH_DVS_CONNECTOR_AUDIT_LIMIT,
   MAX_WORKBENCH_DVS_CONNECTOR_ID_LENGTH,
   MAX_WORKBENCH_DVS_PULL_APPROVAL_LIMIT,
   MAX_WORKBENCH_DVS_PULL_APPROVAL_REASON_LENGTH,
   MAX_WORKBENCH_DVS_TABLE_LENGTH,
   NovaError,
+  WORKBENCH_DVS_CONNECTOR_ACTIONS,
   WORKBENCH_DVS_CONNECTOR_PULL_APPROVAL_POLICIES,
   WORKBENCH_DVS_PULL_APPROVAL_DECISIONS,
   WORKBENCH_DVS_PULL_APPROVAL_STATES,
   createWorkbenchGateway,
+  filterWorkbenchDvsConnectorAudit,
   filterWorkbenchDvsPullApprovals,
+  isWorkbenchDvsConnectorAction,
   isWorkbenchDvsPullApprovalState,
+  parseWorkbenchDvsConnectorAuditQuery,
   parseWorkbenchDvsConnectorListQuery,
   parseWorkbenchDvsPullApprovalDecisionBody,
   parseWorkbenchDvsPullApprovalQuery,
   summarizeWorkbenchDvsPullApprovals,
+  type WorkbenchDvsConnectorAuditEntryObservation,
   type WorkbenchDvsConnectorObservation,
   type WorkbenchDvsConnectorPlaneObservation,
   type WorkbenchDvsPullApprovalControl,
@@ -59,6 +66,25 @@ function sampleConnector(
     pullApprovalApprovers: null,
     pullApprovalTtlMs: null,
     capabilities: ['read', 'write'],
+    ...overrides,
+  };
+}
+
+function sampleAuditEntry(
+  seq: number,
+  action: WorkbenchDvsConnectorAuditEntryObservation['action'],
+  overrides: Partial<WorkbenchDvsConnectorAuditEntryObservation> = {},
+): WorkbenchDvsConnectorAuditEntryObservation {
+  return {
+    seq,
+    at: 1000 + seq,
+    action,
+    connectorId: 'orders-pg',
+    connectorKind: 'postgres',
+    digest: String(seq).repeat(64).slice(0, 64),
+    hash: String(seq + 1)
+      .repeat(64)
+      .slice(0, 64),
     ...overrides,
   };
 }
@@ -111,6 +137,15 @@ function samplePlane(): WorkbenchDvsConnectorPlaneObservation {
       anchor: { seq: 1, hash: 'c'.repeat(64) },
       valid: true,
     },
+    connectorEntries: [
+      sampleAuditEntry(1, 'register'),
+      sampleAuditEntry(2, 'register', {
+        connectorId: 'events-duckdb',
+        connectorKind: 'duckdb',
+      }),
+      sampleAuditEntry(3, 'update', { connectorId: 'events-duckdb', connectorKind: 'duckdb' }),
+      sampleAuditEntry(4, 'remove'),
+    ],
     approvals: [
       sampleApproval('dvspull-5', 'pending', { requestedAt: 5000, expiresAt: 605_000 }),
       sampleApproval('dvspull-4', 'consumed', {
@@ -248,6 +283,103 @@ test('dvs connector observation query parsers enforce closed keys and bounds', (
     'E_VALIDATION_FAILED',
     /query parameter extra is not supported here/,
   );
+});
+
+test('dvs connector audit query parsers and filters page one snapshot deterministically', () => {
+  assert.deepEqual([...WORKBENCH_DVS_CONNECTOR_ACTIONS], ['register', 'update', 'remove']);
+  for (const action of WORKBENCH_DVS_CONNECTOR_ACTIONS) {
+    assert.equal(isWorkbenchDvsConnectorAction(action), true);
+  }
+  assert.equal(isWorkbenchDvsConnectorAction('delete'), false);
+
+  assert.deepEqual(parseWorkbenchDvsConnectorAuditQuery(new URL('http://localhost/x')), {
+    limit: DEFAULT_WORKBENCH_DVS_CONNECTOR_AUDIT_LIMIT,
+  });
+  assert.deepEqual(
+    parseWorkbenchDvsConnectorAuditQuery(
+      new URL('http://localhost/x?action=update&connectorId=events-duckdb&after=2&limit=1'),
+    ),
+    { action: 'update', connectorId: 'events-duckdb', after: 2, limit: 1 },
+  );
+  assert.deepEqual(
+    parseWorkbenchDvsConnectorAuditQuery(
+      new URL(`http://localhost/x?after=0&limit=${MAX_WORKBENCH_DVS_CONNECTOR_AUDIT_LIMIT}`),
+    ),
+    { after: 0, limit: MAX_WORKBENCH_DVS_CONNECTOR_AUDIT_LIMIT },
+  );
+  expectNovaError(
+    () => parseWorkbenchDvsConnectorAuditQuery(new URL('http://localhost/x?action=delete')),
+    'E_VIEW_BAD_INPUT',
+    /action must be one of/,
+  );
+  for (const connectorId of ['', 'a'.repeat(MAX_WORKBENCH_DVS_CONNECTOR_ID_LENGTH + 1)]) {
+    expectNovaError(
+      () =>
+        parseWorkbenchDvsConnectorAuditQuery(
+          new URL(`http://localhost/x?connectorId=${encodeURIComponent(connectorId)}`),
+        ),
+      'E_VIEW_BAD_INPUT',
+      /connectorId/,
+    );
+  }
+  for (const after of ['abc', '-1', '1.5', '1e3', '9'.repeat(30)]) {
+    expectNovaError(
+      () => parseWorkbenchDvsConnectorAuditQuery(new URL(`http://localhost/x?after=${after}`)),
+      'E_VIEW_BAD_INPUT',
+      /after must be a non-negative integer/,
+    );
+  }
+  for (const limit of ['0', '129', 'abc', '-1', '1.5']) {
+    expectNovaError(
+      () => parseWorkbenchDvsConnectorAuditQuery(new URL(`http://localhost/x?limit=${limit}`)),
+      'E_VIEW_BAD_INPUT',
+      /limit must be an integer/,
+    );
+  }
+  expectNovaError(
+    () => parseWorkbenchDvsConnectorAuditQuery(new URL('http://localhost/x?extra=1')),
+    'E_VALIDATION_FAILED',
+    /query parameter extra is not supported here/,
+  );
+
+  const plane = samplePlane();
+  assert.deepEqual(
+    filterWorkbenchDvsConnectorAudit(plane.connectorEntries, { limit: 50 }).entries.map(
+      (entry) => entry.seq,
+    ),
+    [1, 2, 3, 4],
+  );
+  assert.deepEqual(
+    filterWorkbenchDvsConnectorAudit(plane.connectorEntries, { action: 'update', limit: 50 }).entries.map(
+      (entry) => entry.seq,
+    ),
+    [3],
+  );
+  assert.deepEqual(
+    filterWorkbenchDvsConnectorAudit(plane.connectorEntries, {
+      connectorId: 'events-duckdb',
+      limit: 50,
+    }).entries.map((entry) => entry.seq),
+    [2, 3],
+  );
+  const paged = filterWorkbenchDvsConnectorAudit(plane.connectorEntries, { after: 1, limit: 2 });
+  assert.deepEqual(paged.entries.map((entry) => entry.seq), [2, 3]);
+  assert.equal(paged.matched, 3);
+  assert.equal(paged.nextAfter, 3);
+  const tail = filterWorkbenchDvsConnectorAudit(plane.connectorEntries, { after: 1, limit: 3 });
+  assert.deepEqual(tail.entries.map((entry) => entry.seq), [2, 3, 4]);
+  assert.equal(tail.matched, 3);
+  assert.equal(tail.nextAfter, null);
+  assert.deepEqual(filterWorkbenchDvsConnectorAudit(plane.connectorEntries, { after: 99, limit: 50 }), {
+    entries: [],
+    matched: 0,
+    nextAfter: null,
+  });
+  assert.deepEqual(filterWorkbenchDvsConnectorAudit([], { limit: 50 }), {
+    entries: [],
+    matched: 0,
+    nextAfter: null,
+  });
 });
 
 test('dvs pull approval filters and summaries narrow one snapshot deterministically', () => {
@@ -435,6 +567,7 @@ test('dvs connector routes report unavailable without a host source', () => {
   try {
     const connectors = findRoute(captured.routes, 'GET', '/workbench/dvs/connectors');
     const approvals = findRoute(captured.routes, 'GET', '/workbench/dvs/pull-approvals');
+    const audit = findRoute(captured.routes, 'GET', '/workbench/dvs/connector-audit');
     const emptyAudit = { entries: 0, head: null, anchor: null, valid: true };
     assert.deepEqual(resultsOf(connectors.handler({}, context('/workbench/dvs/connectors'))), {
       available: false,
@@ -442,6 +575,23 @@ test('dvs connector routes report unavailable without a host source', () => {
       connectorAudit: emptyAudit,
       audit: emptyAudit,
     });
+    const auditReply = audit.handler({}, context('/workbench/dvs/connector-audit'));
+    assert.ok(!(auditReply instanceof Promise));
+    assert.equal(auditReply.applied, 11);
+    assert.deepEqual(resultsOf(auditReply), {
+      available: false,
+      entries: [],
+      matched: 0,
+      nextAfter: null,
+    });
+    expectNovaError(
+      () => audit.handler({}, context('/workbench/dvs/connector-audit?extra=1')),
+      'E_VALIDATION_FAILED',
+    );
+    expectNovaError(
+      () => audit.handler({}, context('/workbench/dvs/connector-audit?action=delete')),
+      'E_VIEW_BAD_INPUT',
+    );
     const approvalReply = approvals.handler({}, context('/workbench/dvs/pull-approvals'));
     assert.ok(!(approvalReply instanceof Promise));
     assert.equal(approvalReply.applied, 11);
@@ -474,6 +624,7 @@ test('dvs connector routes report unavailable without a host source', () => {
   try {
     const connectors = findRoute(nullSource.routes, 'GET', '/workbench/dvs/connectors');
     const approvals = findRoute(nullSource.routes, 'GET', '/workbench/dvs/pull-approvals');
+    const audit = findRoute(nullSource.routes, 'GET', '/workbench/dvs/connector-audit');
     const connectorsResults = resultsOf(connectors.handler({}, context('/workbench/dvs/connectors')));
     assert.equal(connectorsResults.available, false);
     assert.deepEqual(connectorsResults.connectorAudit, {
@@ -486,6 +637,10 @@ test('dvs connector routes report unavailable without a host source', () => {
       resultsOf(approvals.handler({}, context('/workbench/dvs/pull-approvals'))).available,
       false,
     );
+    assert.equal(
+      resultsOf(audit.handler({}, context('/workbench/dvs/connector-audit'))).available,
+      false,
+    );
   } finally {
     nullSource.cleanup();
   }
@@ -496,6 +651,7 @@ test('dvs connector routes project connectors, filter pull approvals and scope c
   try {
     const connectorsRoute = findRoute(captured.routes, 'GET', '/workbench/dvs/connectors');
     const approvalsRoute = findRoute(captured.routes, 'GET', '/workbench/dvs/pull-approvals');
+    const auditRoute = findRoute(captured.routes, 'GET', '/workbench/dvs/connector-audit');
 
     const connectorsReply = connectorsRoute.handler({}, context('/workbench/dvs/connectors'));
     assert.ok(!(connectorsReply instanceof Promise));
@@ -506,6 +662,41 @@ test('dvs connector routes project connectors, filter pull approvals and scope c
       connectorAudit: samplePlane().connectorAudit,
       audit: samplePlane().audit,
     });
+
+    const allAudit = resultsOf(auditRoute.handler({}, context('/workbench/dvs/connector-audit')));
+    assert.equal(allAudit.available, true);
+    assert.equal((allAudit.entries as readonly unknown[]).length, 4);
+    assert.equal(allAudit.matched, 4);
+    assert.equal(allAudit.nextAfter, null);
+    const pagedAudit = resultsOf(
+      auditRoute.handler({}, context('/workbench/dvs/connector-audit?after=1&limit=2')),
+    );
+    assert.deepEqual(
+      (pagedAudit.entries as readonly WorkbenchDvsConnectorAuditEntryObservation[]).map(
+        (entry) => entry.seq,
+      ),
+      [2, 3],
+    );
+    assert.equal(pagedAudit.matched, 3);
+    assert.equal(pagedAudit.nextAfter, 3);
+    const filteredAudit = resultsOf(
+      auditRoute.handler(
+        {},
+        context('/workbench/dvs/connector-audit?action=register&connectorId=events-duckdb'),
+      ),
+    );
+    assert.deepEqual(
+      (filteredAudit.entries as readonly WorkbenchDvsConnectorAuditEntryObservation[]).map(
+        (entry) => entry.seq,
+      ),
+      [2],
+    );
+    assert.equal(filteredAudit.matched, 1);
+    assert.equal(filteredAudit.nextAfter, null);
+    expectNovaError(
+      () => auditRoute.handler({}, context('/workbench/dvs/connector-audit?limit=0')),
+      'E_VIEW_BAD_INPUT',
+    );
 
     const allReply = approvalsRoute.handler({}, context('/workbench/dvs/pull-approvals'));
     assert.ok(!(allReply instanceof Promise));

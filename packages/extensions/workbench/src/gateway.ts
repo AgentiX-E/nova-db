@@ -4,13 +4,16 @@ import type { TransportRequirements, WorkbenchConfig } from '@agentix-e/novadb-s
 import { NovaError } from './errors.ts';
 import { UI_ASSET_PATHS, UI_SECURITY_HEADERS, loadUiAsset } from './assets.ts';
 import {
+  filterWorkbenchAwsConnectorAudit,
   filterWorkbenchAwsPushApprovals,
   isWorkbenchAwsStreamEventId,
+  parseWorkbenchAwsConnectorAuditQuery,
   parseWorkbenchAwsConnectorListQuery,
   parseWorkbenchAwsPushApprovalDecisionBody,
   parseWorkbenchAwsPushApprovalQuery,
   summarizeWorkbenchAwsPushApprovals,
   workbenchAwsConnectorPlaneDigest,
+  type WorkbenchAwsConnectorAuditObservation,
   type WorkbenchAwsConnectorPlaneObservation,
   type WorkbenchAwsConnectorPlaneSource,
   type WorkbenchAwsPushApprovalAuditObservation,
@@ -23,7 +26,9 @@ import type {
   WorkbenchAwsStreamSignalSource,
 } from './aws-stream-signals.ts';
 import {
+  filterWorkbenchDvsConnectorAudit,
   filterWorkbenchDvsPullApprovals,
+  parseWorkbenchDvsConnectorAuditQuery,
   parseWorkbenchDvsConnectorListQuery,
   parseWorkbenchDvsPullApprovalDecisionBody,
   parseWorkbenchDvsPullApprovalQuery,
@@ -2251,6 +2256,12 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
         anchor: null,
         valid: true,
       });
+      const emptyAwsConnectorAudit: WorkbenchAwsConnectorAuditObservation = Object.freeze({
+        entries: 0,
+        head: null,
+        anchor: null,
+        valid: true,
+      });
 
       host.add('GET', '/workbench/aws/connectors', (_params, ctx) => {
         parseWorkbenchAwsConnectorListQuery(ctx.url);
@@ -2261,6 +2272,26 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             available: plane !== null,
             connectors: plane === null ? [] : [...plane.connectors],
             audit: plane === null ? emptyAwsAudit : plane.audit,
+            connectorAudit: plane === null ? emptyAwsConnectorAudit : plane.connectorAudit,
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/aws/connector-audit', (_params, ctx) => {
+        const query = parseWorkbenchAwsConnectorAuditQuery(ctx.url);
+        const plane = readAwsConnectorPlane();
+        const page =
+          plane === null
+            ? { entries: [], matched: 0, nextAfter: null }
+            : filterWorkbenchAwsConnectorAudit(plane.connectorEntries, query);
+        return {
+          status: 200,
+          results: {
+            available: plane !== null,
+            entries: page.entries,
+            matched: page.matched,
+            nextAfter: page.nextAfter,
           },
           applied: lsn(),
         };
@@ -2547,6 +2578,25 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             connectors: plane === null ? [] : [...plane.connectors],
             connectorAudit: plane === null ? emptyDvsAudit : plane.connectorAudit,
             audit: plane === null ? emptyDvsAudit : plane.audit,
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/dvs/connector-audit', (_params, ctx) => {
+        const query = parseWorkbenchDvsConnectorAuditQuery(ctx.url);
+        const plane = readDvsConnectorPlane();
+        const page =
+          plane === null
+            ? { entries: [], matched: 0, nextAfter: null }
+            : filterWorkbenchDvsConnectorAudit(plane.connectorEntries, query);
+        return {
+          status: 200,
+          results: {
+            available: plane !== null,
+            entries: page.entries,
+            matched: page.matched,
+            nextAfter: page.nextAfter,
           },
           applied: lsn(),
         };

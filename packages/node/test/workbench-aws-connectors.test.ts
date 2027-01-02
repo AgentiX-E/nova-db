@@ -141,6 +141,39 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
     },
   ]);
   assert.deepEqual(registryOnly.approvals, []);
+  assert.equal(registryOnly.connectorAudit.entries, 1);
+  assert.equal(registryOnly.connectorAudit.head?.seq, 1);
+  assert.match(registryOnly.connectorAudit.head?.hash ?? '', /^[0-9a-f]{64}$/);
+  assert.equal(registryOnly.connectorAudit.anchor, null);
+  assert.equal(registryOnly.connectorAudit.valid, true);
+  assert.equal(registryOnly.connectorEntries.length, 1);
+  assert.deepEqual(
+    {
+      seq: registryOnly.connectorEntries[0]!.seq,
+      action: registryOnly.connectorEntries[0]!.action,
+      connectorId: registryOnly.connectorEntries[0]!.connectorId,
+      connectorKind: registryOnly.connectorEntries[0]!.connectorKind,
+    },
+    { seq: 1, action: 'register', connectorId: 'orders-bucket', connectorKind: 's3' },
+  );
+  assert.match(registryOnly.connectorEntries[0]!.digest, /^[0-9a-f]{64}$/);
+  assert.match(registryOnly.connectorEntries[0]!.hash, /^[0-9a-f]{64}$/);
+  assert.equal('prev' in registryOnly.connectorEntries[0]!, false);
+
+  // A trimmed audit log keeps a non-null prefix anchor.
+  const trimmed = createAwsConnectorRegistry({ auditCapacity: 1 });
+  trimmed.register({ id: 'one', kind: 's3', location: 's3://one' });
+  trimmed.register({ id: 'two', kind: 's3', location: 's3://two' });
+  const trimmedPlane = observeAwsConnectorPlane({ registry: trimmed, approvals: null });
+  assert.ok(trimmedPlane !== null);
+  assert.equal(trimmedPlane.connectorAudit.entries, 1);
+  assert.equal(trimmedPlane.connectorAudit.anchor?.seq, 1);
+  assert.match(trimmedPlane.connectorAudit.anchor?.hash ?? '', /^[0-9a-f]{64}$/);
+  assert.equal(trimmedPlane.connectorAudit.head?.seq, 2);
+  assert.deepEqual(
+    trimmedPlane.connectorEntries.map((entry) => entry.seq),
+    [2],
+  );
 
   let clock = 1000;
   const ledger = createAwsPushApprovals({ now: () => clock });
@@ -174,6 +207,13 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
   const projected = observeAwsConnectorPlane({ registry: null, approvals: ledger });
   assert.ok(projected !== null);
   assert.deepEqual(projected.connectors, []);
+  assert.deepEqual(projected.connectorAudit, {
+    entries: 0,
+    head: null,
+    anchor: null,
+    valid: true,
+  });
+  assert.deepEqual(projected.connectorEntries, []);
   assert.deepEqual(projected.approvals, [
     {
       approvalId: 'awspush-4',
@@ -348,6 +388,12 @@ test('workbench observes real AWS connectors and push approvals across a restart
         anchor: { seq: number; digest: string } | null;
         valid: boolean;
       };
+      connectorAudit: {
+        entries: number;
+        head: { seq: number; hash: string } | null;
+        anchor: { seq: number; hash: string } | null;
+        valid: boolean;
+      };
     };
     assert.equal(connectorResults.available, true);
     assert.equal(connectorResults.audit.valid, true);
@@ -355,6 +401,12 @@ test('workbench observes real AWS connectors and push approvals across a restart
     assert.equal(connectorResults.audit.head?.seq, 3);
     assert.match(connectorResults.audit.head?.digest ?? '', /^[0-9a-f]{64}$/);
     assert.equal(connectorResults.audit.anchor, null);
+    const connectorAudit = connectorResults.connectorAudit;
+    assert.equal(connectorAudit.entries, 2);
+    assert.equal(connectorAudit.head?.seq, 2);
+    assert.match(connectorAudit.head?.hash ?? '', /^[0-9a-f]{64}$/);
+    assert.equal(connectorAudit.anchor, null);
+    assert.equal(connectorAudit.valid, true);
     assert.deepEqual(
       connectorResults.connectors.map((entry) => [
         entry.id,
@@ -368,6 +420,74 @@ test('workbench observes real AWS connectors and push approvals across a restart
         ['orders-bucket', 's3', 's3://orders-bucket', 'required', ['batch-read', 'batch-write']],
       ],
     );
+
+    const auditHistory = await call(running.base, 'GET', '/workbench/aws/connector-audit');
+    assert.equal(auditHistory.status, 200, auditHistory.text);
+    const auditResults = auditHistory.body.results as {
+      available: boolean;
+      entries: Record<string, unknown>[];
+      matched: number;
+      nextAfter: number | null;
+    };
+    assert.equal(auditResults.available, true);
+    assert.equal(auditResults.matched, 2);
+    assert.equal(auditResults.nextAfter, null);
+    assert.deepEqual(
+      auditResults.entries.map((entry) => [
+        entry['seq'],
+        entry['action'],
+        entry['connectorId'],
+        entry['connectorKind'],
+      ]),
+      [
+        [1, 'register', 'orders-bucket', 's3'],
+        [2, 'register', 'events-bucket', 's3'],
+      ],
+    );
+    assert.match(String(auditResults.entries[0]?.['digest'] ?? ''), /^[0-9a-f]{64}$/);
+    assert.match(String(auditResults.entries[0]?.['hash'] ?? ''), /^[0-9a-f]{64}$/);
+    assert.equal('prev' in (auditResults.entries[0] ?? {}), false);
+    const pagedAudit = await call(
+      running.base,
+      'GET',
+      '/workbench/aws/connector-audit?after=1&limit=1',
+    );
+    assert.equal(pagedAudit.status, 200, pagedAudit.text);
+    const pagedResults = pagedAudit.body.results as {
+      entries: Record<string, unknown>[];
+      matched: number;
+      nextAfter: number | null;
+    };
+    assert.deepEqual(
+      pagedResults.entries.map((entry) => entry['seq']),
+      [2],
+    );
+    assert.equal(pagedResults.matched, 1);
+    assert.equal(pagedResults.nextAfter, null);
+    const filteredAudit = await call(
+      running.base,
+      'GET',
+      '/workbench/aws/connector-audit?action=register&connectorId=events-bucket',
+    );
+    assert.equal(filteredAudit.status, 200, filteredAudit.text);
+    assert.deepEqual(
+      (filteredAudit.body.results as { entries: Record<string, unknown>[] }).entries.map(
+        (entry) => entry['connectorId'],
+      ),
+      ['events-bucket'],
+    );
+    const badAuditQuery = await call(
+      running.base,
+      'GET',
+      '/workbench/aws/connector-audit?action=delete',
+    );
+    assert.equal(badAuditQuery.status, 422, badAuditQuery.text);
+    const unknownAuditQuery = await call(
+      running.base,
+      'GET',
+      '/workbench/aws/connector-audit?extra=1',
+    );
+    assert.equal(unknownAuditQuery.status, 400, unknownAuditQuery.text);
 
     const approvals = await call(running.base, 'GET', '/workbench/aws/push-approvals');
     assert.equal(approvals.status, 200, approvals.text);
@@ -946,6 +1066,8 @@ test('observeAwsConnectorPlaneFiles reads the shared durable plane across writer
       connectors: [],
       approvals: [],
       audit: { entries: 0, head: null, anchor: null, valid: true },
+      connectorAudit: { entries: 0, head: null, anchor: null, valid: true },
+      connectorEntries: [],
     });
 
     // Malformed files read as empty surfaces instead of failing the observation.
@@ -956,6 +1078,13 @@ test('observeAwsConnectorPlaneFiles reads the shared durable plane across writer
     assert.deepEqual(malformed.connectors, []);
     assert.deepEqual(malformed.approvals, []);
     assert.deepEqual(malformed.audit, { entries: 0, head: null, anchor: null, valid: true });
+    assert.deepEqual(malformed.connectorAudit, {
+      entries: 0,
+      head: null,
+      anchor: null,
+      valid: true,
+    });
+    assert.deepEqual(malformed.connectorEntries, []);
 
     // One writer persists a connector and a pending approval.
     const registryStore = new AwsConnectorRegistryStore({ filePath: registryFile });
@@ -1014,6 +1143,21 @@ test('observeAwsConnectorPlaneFiles reads the shared durable plane across writer
     assert.equal(observed.audit.valid, true);
     assert.ok(observed.audit.head !== null);
     assert.ok(observed.audit.entries >= 1);
+    assert.equal(observed.connectorAudit.entries, 1);
+    assert.equal(observed.connectorAudit.head?.seq, 1);
+    assert.equal(observed.connectorAudit.anchor, null);
+    assert.equal(observed.connectorAudit.valid, true);
+    assert.deepEqual(
+      observed.connectorEntries.map((entry) => [
+        entry.seq,
+        entry.action,
+        entry.connectorId,
+        entry.connectorKind,
+      ]),
+      [[1, 'register', 'orders-bucket', 's3']],
+    );
+    assert.match(observed.connectorEntries[0]!.digest, /^[0-9a-f]{64}$/);
+    assert.match(observed.connectorEntries[0]!.hash, /^[0-9a-f]{64}$/);
 
     // Once the approval lifetime elapsed the same file reads as expired.
     const expired = observeAwsConnectorPlaneFiles({

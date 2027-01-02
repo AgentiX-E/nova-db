@@ -45,6 +45,18 @@ export const MAX_WORKBENCH_DVS_PULL_APPROVAL_LIMIT = 128;
 /** Longest connector id the Workbench accepts as a filter bound. */
 export const MAX_WORKBENCH_DVS_CONNECTOR_ID_LENGTH = 64;
 
+/** Connector lifecycle actions recorded by the DVS connector audit chain. */
+export const WORKBENCH_DVS_CONNECTOR_ACTIONS = ['register', 'update', 'remove'] as const;
+
+/** Connector lifecycle action observed by the Workbench. */
+export type WorkbenchDvsConnectorAction = (typeof WORKBENCH_DVS_CONNECTOR_ACTIONS)[number];
+
+/** Default number of connector audit entries a Workbench read returns. */
+export const DEFAULT_WORKBENCH_DVS_CONNECTOR_AUDIT_LIMIT = 50;
+
+/** Largest number of connector audit entries a Workbench read returns. */
+export const MAX_WORKBENCH_DVS_CONNECTOR_AUDIT_LIMIT = 128;
+
 /** Longest table name the Workbench accepts as a filter bound. */
 export const MAX_WORKBENCH_DVS_TABLE_LENGTH = 128;
 
@@ -139,11 +151,40 @@ export interface WorkbenchDvsAuditObservation {
   readonly valid: boolean;
 }
 
+/** One hash-chained DVS connector mutation as observed by the Workbench. */
+export interface WorkbenchDvsConnectorAuditEntryObservation {
+  readonly seq: number;
+  readonly at: number;
+  readonly action: WorkbenchDvsConnectorAction;
+  readonly connectorId: string;
+  readonly connectorKind: string;
+  readonly digest: string;
+  readonly hash: string;
+}
+
+/** Validated query for the DVS connector audit history route. */
+export interface WorkbenchDvsConnectorAuditQuery {
+  readonly action?: WorkbenchDvsConnectorAction;
+  readonly connectorId?: string;
+  readonly after?: number;
+  readonly limit: number;
+}
+
+/** One page of DVS connector audit history answered to the Workbench. */
+export interface WorkbenchDvsConnectorAuditPage {
+  readonly entries: readonly WorkbenchDvsConnectorAuditEntryObservation[];
+  /** Entries past the cursor matching the action and connector filters. */
+  readonly matched: number;
+  readonly nextAfter: number | null;
+}
+
 /** Complete connector-plane snapshot a host source answers for one read. */
 export interface WorkbenchDvsConnectorPlaneObservation {
   readonly connectors: readonly WorkbenchDvsConnectorObservation[];
   /** Hash-chain summary of connector registry mutations. */
   readonly connectorAudit: WorkbenchDvsAuditObservation;
+  /** Retained connector mutation audit entries in ascending sequence order. */
+  readonly connectorEntries: readonly WorkbenchDvsConnectorAuditEntryObservation[];
   readonly approvals: readonly WorkbenchDvsPullApprovalObservation[];
   /** Hash-chain summary of pull approval lifecycle transitions. */
   readonly audit: WorkbenchDvsAuditObservation;
@@ -191,9 +232,16 @@ export function isWorkbenchDvsPullApprovalState(
   return (WORKBENCH_DVS_PULL_APPROVAL_STATES as readonly string[]).includes(value);
 }
 
+/** Narrow a string to the closed DVS connector action set. */
+export function isWorkbenchDvsConnectorAction(
+  value: string,
+): value is WorkbenchDvsConnectorAction {
+  return (WORKBENCH_DVS_CONNECTOR_ACTIONS as readonly string[]).includes(value);
+}
+
 /**
  * Validate the connector listing query. The route takes no parameters, so any
- * query key answers `422 E_VIEW_BAD_INPUT` rather than being ignored.
+ * query key answers `400 E_VALIDATION_FAILED` rather than being ignored.
  */
 export function parseWorkbenchDvsConnectorListQuery(url: URL): void {
   const keys = [...url.searchParams.keys()];
@@ -203,6 +251,94 @@ export function parseWorkbenchDvsConnectorListQuery(url: URL): void {
       `query parameters are not supported here: ${keys.join(', ')}`,
     );
   }
+}
+
+/**
+ * Validate the connector audit history query: closed keys `action`,
+ * `connectorId`, `after` and `limit`. Unknown keys answer `400
+ * E_VALIDATION_FAILED`; malformed values answer `422 E_VIEW_BAD_INPUT`. The
+ * cursor `after` selects entries strictly newer than the given sequence.
+ */
+export function parseWorkbenchDvsConnectorAuditQuery(url: URL): WorkbenchDvsConnectorAuditQuery {
+  for (const name of url.searchParams.keys()) {
+    if (name !== 'action' && name !== 'connectorId' && name !== 'after' && name !== 'limit') {
+      throw new NovaError('E_VALIDATION_FAILED', `query parameter ${name} is not supported here`);
+    }
+  }
+  const action = url.searchParams.get('action');
+  if (action !== null && !isWorkbenchDvsConnectorAction(action)) {
+    throw new NovaError(
+      'E_VIEW_BAD_INPUT',
+      `action must be one of ${WORKBENCH_DVS_CONNECTOR_ACTIONS.join(', ')}`,
+    );
+  }
+  const connectorId = url.searchParams.get('connectorId');
+  if (
+    connectorId !== null &&
+    (connectorId.length === 0 || connectorId.length > MAX_WORKBENCH_DVS_CONNECTOR_ID_LENGTH)
+  ) {
+    throw new NovaError(
+      'E_VIEW_BAD_INPUT',
+      `connectorId must be a non-empty string of at most ${MAX_WORKBENCH_DVS_CONNECTOR_ID_LENGTH} characters`,
+    );
+  }
+  const rawAfter = url.searchParams.get('after');
+  let after: number | undefined;
+  if (rawAfter !== null) {
+    if (!/^[0-9]+$/.test(rawAfter)) {
+      throw new NovaError('E_VIEW_BAD_INPUT', 'after must be a non-negative integer');
+    }
+    const value = Number(rawAfter);
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new NovaError('E_VIEW_BAD_INPUT', 'after must be a non-negative integer');
+    }
+    after = value;
+  }
+  const rawLimit = url.searchParams.get('limit');
+  let limit = DEFAULT_WORKBENCH_DVS_CONNECTOR_AUDIT_LIMIT;
+  if (rawLimit !== null) {
+    if (!/^[0-9]+$/.test(rawLimit)) {
+      throw new NovaError(
+        'E_VIEW_BAD_INPUT',
+        `limit must be an integer between 1 and ${MAX_WORKBENCH_DVS_CONNECTOR_AUDIT_LIMIT}`,
+      );
+    }
+    const value = Number(rawLimit);
+    if (value < 1 || value > MAX_WORKBENCH_DVS_CONNECTOR_AUDIT_LIMIT) {
+      throw new NovaError(
+        'E_VIEW_BAD_INPUT',
+        `limit must be an integer between 1 and ${MAX_WORKBENCH_DVS_CONNECTOR_AUDIT_LIMIT}`,
+      );
+    }
+    limit = value;
+  }
+  return {
+    ...(action === null ? {} : { action }),
+    ...(connectorId === null ? {} : { connectorId }),
+    ...(after === undefined ? {} : { after }),
+    limit,
+  };
+}
+
+/**
+ * Apply the validated action, connector, cursor and limit bounds to one
+ * snapshot. Entries stay in ascending sequence order; `nextAfter` names the
+ * last returned sequence when more matches remain so the caller can page.
+ */
+export function filterWorkbenchDvsConnectorAudit(
+  entries: readonly WorkbenchDvsConnectorAuditEntryObservation[],
+  query: WorkbenchDvsConnectorAuditQuery,
+): WorkbenchDvsConnectorAuditPage {
+  const after = query.after ?? 0;
+  const matched = entries.filter(
+    (entry) =>
+      entry.seq > after &&
+      (query.action === undefined || entry.action === query.action) &&
+      (query.connectorId === undefined || entry.connectorId === query.connectorId),
+  );
+  const page = matched.slice(0, query.limit);
+  const nextAfter = matched.length > page.length ? page[page.length - 1]!.seq : null;
+  return { entries: page, matched: matched.length, nextAfter };
 }
 
 /**

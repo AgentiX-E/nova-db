@@ -1590,11 +1590,19 @@
           </select>
           <label for="aws-decision-reason">Decision note (optional)</label>
           <input id="aws-decision-reason" type="text" maxlength="512" autocomplete="off" placeholder="Reason for approve or reject" />
+          <label for="aws-audit-action">Audit action</label>
+          <select id="aws-audit-action">
+            <option value="">All actions</option>
+            <option value="register">register</option>
+            <option value="update">update</option>
+            <option value="remove">remove</option>
+          </select>
         </div>
         <p id="aws-status" role="status" aria-live="polite" data-state="idle">AWS connectors not loaded.</p>
         <div id="aws-error" role="alert" hidden></div>
         <p id="aws-summary" class="aws-summary"></p>
         <p id="aws-audit" class="aws-summary" aria-live="polite"></p>
+        <p id="aws-connector-audit" class="aws-summary" aria-live="polite"></p>
         <ul id="aws-approval-distribution" class="aws-distribution" aria-label="Push approval state distribution"></ul>
         <h3 id="aws-connectors-heading">Registered connectors</h3>
         <div class="table-wrap" role="region" aria-label="AWS connectors table" tabindex="0">
@@ -1637,6 +1645,22 @@
             <tbody id="aws-approvals-body"></tbody>
           </table>
         </div>
+        <h3 id="aws-audit-history-heading">Connector change history</h3>
+        <div class="table-wrap" role="region" aria-label="AWS connector audit history table" tabindex="0">
+          <table id="aws-audit-history" aria-labelledby="aws-audit-history-heading">
+            <thead>
+              <tr>
+                <th scope="col">Sequence</th>
+                <th scope="col">Recorded at</th>
+                <th scope="col">Action</th>
+                <th scope="col">Connector</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Digest</th>
+              </tr>
+            </thead>
+            <tbody id="aws-audit-history-body"></tbody>
+          </table>
+        </div>
       </section>
       <section aria-labelledby="dvs-section-heading" id="dvs-section">
         <h2 id="dvs-section-heading">DVS connectors</h2>
@@ -1656,6 +1680,13 @@
           </select>
           <label for="dvs-decision-reason">Decision note (optional)</label>
           <input id="dvs-decision-reason" type="text" maxlength="512" autocomplete="off" placeholder="Reason for approve or reject" />
+          <label for="dvs-audit-action">Audit action</label>
+          <select id="dvs-audit-action">
+            <option value="">All actions</option>
+            <option value="register">register</option>
+            <option value="update">update</option>
+            <option value="remove">remove</option>
+          </select>
         </div>
         <p id="dvs-status" role="status" aria-live="polite" data-state="idle">DVS connectors not loaded.</p>
         <div id="dvs-error" role="alert" hidden></div>
@@ -1702,6 +1733,22 @@
               </tr>
             </thead>
             <tbody id="dvs-approvals-body"></tbody>
+          </table>
+        </div>
+        <h3 id="dvs-audit-history-heading">Connector change history</h3>
+        <div class="table-wrap" role="region" aria-label="DVS connector audit history table" tabindex="0">
+          <table id="dvs-audit-history" aria-labelledby="dvs-audit-history-heading">
+            <thead>
+              <tr>
+                <th scope="col">Sequence</th>
+                <th scope="col">Recorded at</th>
+                <th scope="col">Action</th>
+                <th scope="col">Connector</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Digest</th>
+              </tr>
+            </thead>
+            <tbody id="dvs-audit-history-body"></tbody>
           </table>
         </div>
       </section>
