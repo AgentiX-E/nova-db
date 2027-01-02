@@ -19357,6 +19357,84 @@ document faces over committed ontology records, with an `ontology` startup block
   visibility (unlike the redacted DVS and GCP projections) to match the AWS control
   plane listing, which is a documented asymmetry.
 
+## D-N15s corrections (Workbench GCP connector health probes and credential descriptor view)
+
+- **Scope.** D-N15q gave the Workbench a read-only GCP connector panel with change
+  history but left two gaps documented as honest remaining: the panel had no health
+  probe and no credential chain view, and the GCP gateway kept its credential
+  descriptor in process memory only, so it vanished on restart and could not be
+  observed from the file-backed Workbench plane. D-N15s makes the non-secret
+  credential descriptor durable, exposes a read-only Workbench view of it and adds an
+  on-demand health probe route wired to the live GCP driver without any
+  extension-to-extension or node-to-extension import.
+- **GCP extension** (`packages/extensions/gcp/src/credentials.ts`, `gateway.ts`).
+  `GcpCredentialsPersistence` (`load()` / `save(config)`) is a new durable port on
+  `GcpGatewayOptions.credentialPersistence`; `parseStoredGcpCredentials` restores only
+  the closed `{provider, expireAfterMs}` shape, refuses unknown or secret fields and
+  falls back to the default chain for any malformed snapshot. `POST
+  /admin/gcp/credentials` saves the accepted config, and the gateway exposes
+  `probeHealth(id)` (the same closed `{ok, capabilities, message}` answer as the
+  existing `GET /gcp/connectors/:id/health` route, which now delegates to it) that maps
+  driver failures to `ok: false` with the driver message and unknown ids to
+  `E_GCP_CONNECTOR_NOT_FOUND`.
+- **Workbench observation and gateway** (`packages/extensions/workbench/src/gcp-connectors.ts`,
+  `gateway.ts`). The GCP plane observation gains `credentials`
+  (`WorkbenchGcpCredentialDescriptorObservation`: `{chain, provider, source,
+  expireAfterMs, secretsInConfig}` with `secretsInConfig: false`), plus
+  `WorkbenchGcpConnectorHealthObservation`, `WorkbenchGcpConnectorHealthProbe`,
+  `isWorkbenchGcpConnectorId` and the `WorkbenchGatewayOptions.gcpConnectorHealthProbe`
+  control. `GET /workbench/gcp/credentials` accepts no query parameters (any key
+  answers `400 E_VALIDATION_FAILED`) and returns `{available, credentials}`, with
+  `{available: false, credentials: null}` when no plane source is configured.
+  `GET /workbench/gcp/connectors/:id/health` rejects query parameters with `400
+  E_VALIDATION_FAILED`, validates the id against the GCP connector id grammar (`422
+  E_VIEW_BAD_INPUT`), answers `503 E_VIEW_BACKEND_UNAVAILABLE` when the host probe is
+  absent, and otherwise returns `{id, ok, capabilities, message}`.
+- **Node projection and wiring** (`packages/node/src/http/gcp-connector-registry.ts`,
+  `workbench-gcp-connectors.ts`, `server.ts`). `GcpCredentialsStore` persists the
+  descriptor config in `gcp-credentials.json` with atomic `0600` writes and tolerant
+  reads, and is wired as the default `credentialPersistence` unless the caller injects
+  one. `observeGcpConnectorPlaneFiles` accepts `credentialsFile` (omitted or null reads
+  the default chain) and projects the sanitized descriptor through
+  `parseStoredGcpCredentials` and `gcpCredentialDescriptor`. The composition root
+  passes `credentialsFile` and wires `gcpConnectorHealthProbe` to
+  `gcpGateway.probeHealth(id)` when the GCP extension is enabled.
+- **Reference page** (`packages/extensions/workbench/ui/index.html`, `style.css`,
+  `app.mjs`). The GCP panel adds a read-only `Credentials: ...` line and a seventh
+  **Health** column with a **Probe** button per connector; probing calls the health
+  route on demand and renders `Healthy` or `Unhealthy: <message>` (or `Probe failed:
+  ...`), keeping the last result per connector across periodic refreshes through the
+  `gcpHealthResults` map.
+- **Verification.** `packages/extensions/gcp/test/gcp-extension.test.ts` adds
+  `parseStoredGcpCredentials` cases and `gcp-gateway.test.ts` adds credential
+  persistence, tampered-storage restoration and `probeHealth` assertions against the
+  real fake upstream; `packages/extensions/workbench/test/gcp-connectors.test.ts`
+  extends the unavailable, projection and new credential/health route tests;
+  `packages/node/test/workbench-gcp-connectors.test.ts` adds persisted-descriptor and
+  tampered-file projection cases, a real HTTP health probe test with a fake GCS
+  upstream (healthy, upstream 500, unknown id 404, bad id 422, bad query 400), real
+  HTTP credential descriptor assertions and post-restart checks; `packages/node/test/
+  gcp-connectors-http.test.ts` adds `GcpCredentialsStore` unit cases and a restart
+  persistence test with a secret-bearing tampered file; the real Chromium browser
+  suite asserts the credentials line, seven-column header, per-row probe results for a
+  healthy and an unhealthy connector, and post-update descriptor refresh with zero axe
+  violations. `npm run verify` is green: 2856 Node tests (2855 pass, 1 `psql`-dependent
+  skip, 0 failures), coverage gate measured 284 source files with every dimension at or
+  above 95% and 235 files at 100% in all four dimensions (overall 99.87% statements,
+  99.45% branches, 99.96% functions, 99.87% lines, lowest branch 96.15%),
+  `credentials.ts`, `gcp/src/gateway.ts`, `gcp-connectors.ts`, `workbench/src/gateway.ts`,
+  `gcp-connector-registry.ts` and `workbench-gcp-connectors.ts` at 100/100/100/100,
+  lint 667 modules clean, layout-gate 11 documented packages 0 known deviations,
+  release-gate 11 packages checked, 0 violations, total tarball 1889203 bytes.
+- **Honest remaining.** Health probes are on-demand single-connector requests without
+  history, caching or continuous monitoring, and the GCP panel's last probe result is
+  client-side only; the credential descriptor view is read-only and does not bind
+  per-connector `credentialsRef` names to descriptor entries; GCP still has no push
+  stream, mutation control or connector-change HITL approval in the Workbench; AWS and
+  DVS still keep their credential descriptors in control-plane memory without
+  persistence; what D-N15r recorded about audit export, query authorization, signed
+  WORM evidence and the AWS location visibility asymmetry remains open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

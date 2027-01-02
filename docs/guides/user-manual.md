@@ -3852,6 +3852,26 @@ helper also used by the GCP panel. The AWS panel refreshes through its live stre
 the DVS panel every five seconds; the change history routes have no push stream, audit
 export or verification route, and connector mutations still happen outside the Workbench.
 
+Workbench GCP connector health probes and credential descriptor view (D-N15s) close the two
+D-N15q gaps where the GCP panel had no health probe and no read-only credential chain view.
+The GCP extension now persists the non-secret credential config through
+`GcpGatewayOptions.credentialPersistence` (`gcp-credentials.json`, `0600` atomic writes) and
+exposes `probeHealth(id)` on the gateway. Stored descriptors accept only the closed
+`{provider, expireAfterMs}` schema; a file that is malformed or carries any secret field
+falls back to the default chain. The composition root projects the descriptor through
+`gcpConnectorPlane` and a health probe through `gcpConnectorHealthProbe`, so the Workbench
+extension still never imports the GCP extension package.
+
+| Route | Behavior |
+|---|---|
+| `GET /workbench/gcp/credentials` | No query parameters (any key answers `400 E_VALIDATION_FAILED`). Returns `{available, credentials}` where `credentials` is `{chain, provider, source, expireAfterMs, secretsInConfig}` (`source` is `default-chain` or `configured`, `secretsInConfig` is always `false`); without the GCP extension answers `{available: false, credentials: null}` |
+| `GET /workbench/gcp/connectors/{id}/health` | No query parameters (any key answers `400 E_VALIDATION_FAILED`); an id outside the GCP connector id grammar answers `422 E_VIEW_BAD_INPUT`. Probes one registered connector through its live driver and returns `{id, ok, capabilities, message}`; unknown ids answer `404 E_GCP_CONNECTOR_NOT_FOUND`, and without a configured probe the route answers `503 E_VIEW_BACKEND_UNAVAILABLE` |
+
+The reference page's **GCP connectors** panel now shows a read-only `Credentials: ...` line
+and a seventh **Health** column with a **Probe** button per connector. Probing calls the
+health route on demand and reports `Healthy` or `Unhealthy: <message>` in the row; the last
+result per connector stays visible across periodic refreshes while the page is open.
+
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
 observation snapshots. The Workbench extension still never imports the node package:

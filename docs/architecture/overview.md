@@ -1278,6 +1278,17 @@ composition root projects retained mutation entries from the durable connector r
 snapshots with the chain `prev` link stripped. The reference page reuses one shared
 change-history table renderer across the AWS, DVS and GCP panels.
 
+Workbench GCP connector health probes and credential descriptor view (D-N15s) add the
+read-only credential chain view and on-demand health probing the D-N15q panel lacked. The
+GCP extension persists the non-secret credential config behind
+`GcpGatewayOptions.credentialPersistence` with `parseStoredGcpCredentials` restoring only the
+closed `{provider, expireAfterMs}` shape and exposes `probeHealth(id)`; the node composition
+root projects the descriptor through the existing GCP connector plane and wires a
+`gcpConnectorHealthProbe` control into the Workbench gateway. Two new routes serve the
+Workbench: `GET /workbench/gcp/credentials` returns the sanitized descriptor and
+`GET /workbench/gcp/connectors/:id/health` probes one connector through its live driver.
+The reference page shows the credential descriptor and a per-row health probe column.
+
 Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
 `E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node
 `NovaError` catalogue and `config.extensions` parser include the matching codes and switches.
