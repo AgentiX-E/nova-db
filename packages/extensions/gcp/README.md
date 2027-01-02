@@ -14,7 +14,11 @@ priority?}` with a `gcp://<name>` credential reference and a priority in `0..100
 kind to its winner (top-priority ties answer `409 E_TIE_BROKEN`), updates or removes a
 registration by id (`update(id, body)`, `remove(id)`, re-validating the closed schema and
 firing `onChange`; absent ids answer `404 E_GCP_CONNECTOR_NOT_FOUND`) and exports a
-schema-1 snapshot that the node persists atomically in `gcp-connectors.json`.
+schema-2 snapshot that the node persists atomically in `gcp-connectors.json`. Every
+accepted registration, update and removal appends a hash-chained audit entry (`seq`, `at`,
+`action`, `connectorId`, `connectorKind`, `credentialsRef`, `digest`, `prev`, `hash`)
+anchored at an optional head `{seq, hash}`; schema-1 snapshots still load, with an empty
+audit log marked `intact: false`.
 
 ## Gateway routes
 
@@ -23,6 +27,11 @@ schema-1 snapshot that the node persists atomically in `gcp-connectors.json`.
 - `PUT /admin/gcp/connectors/:id` - replace an existing connector (`{connector}`).
 - `DELETE /admin/gcp/connectors/:id` - remove a connector (`{id, removed: true}`).
 - `POST /admin/gcp/connectors/resolve` - resolve a kind to its selected connector.
+- `GET /admin/gcp/connectors/audit` - page the audit chain (`{audit}`) with the closed
+  query parameters `action`, `connectorId`, `after`, `limit` and `format`; `format=jsonl`
+  downloads `gcp-connector-audit.jsonl` as `application/x-ndjson`.
+- `GET /admin/gcp/connectors/audit/verify` - verify the full chain and anchor
+  (`{verification}` with `valid`, `checked`, `head`, `anchor`, `brokenAt`, `reason`).
 - `POST /gcp/connectors/:id/pull` - read through the kind's REST driver
   (`{query, cursor?}`).
 - `POST /gcp/connectors/:id/push` - write through the kind's REST driver (`{items}`).

@@ -1128,7 +1128,9 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   registry with per-kind location grammars (`pubsub://<project>/<topic>`,
   `bigquery://<project>/<dataset>/<table>`, `gs://<bucket>[/<prefix>]`), priority
   resolution with tie detection and a schema-1 snapshot persisted in
-  `gcp-connectors.json`; zero-dependency REST drivers on Node `fetch` serve `GET`/`POST
+  `gcp-connectors.json`; since D-N15m the snapshot is schema 2 with a hash-chained
+  connector mutation audit log and head anchor, described below. Zero-dependency REST
+  drivers on Node `fetch` serve `GET`/`POST
   /admin/gcp/connectors`, `POST /admin/gcp/connectors/resolve` and
   `POST`/`GET /gcp/connectors/{id}/{pull,push,health}` against the configured endpoint
   (or the official GCP hosts) with an injected bearer token source, per-kind driver
@@ -1174,7 +1176,29 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   replace or remove a connector before it freezes, `resolve` rejects a tied top priority
   with `409 E_TIE_BROKEN`, and the first successful resolve freezes the registry so later
   registrations, updates or removals answer `409 E_REGISTRY_FROZEN` (matching the
-  virtualization plan invariant V-12).
+  virtualization plan invariant V-12). Since D-N15m connectors, the freeze flag and
+  a schema-1 audit chain persist in `dvs-connectors.json` through
+  `DvsConnectorRegistryStore` (injected as
+  `VirtualizationGatewayOptions.connectorPersistence`) and restart with the same state.
+
+Connector mutation audit chains and durable DVS state (D-N15m) add attribution and
+tamper evidence to those mutations. The GCP and DVS registries record every accepted
+`register`, `update` and `remove` as a hash-chained entry (`seq`, `at`, `action`,
+`connectorId`, `connectorKind`, `credentialsRef`, SHA-256 canonical `digest` of the
+stored registration, `prev` and `hash`) bounded at 512 entries with a `{seq, hash}` head
+anchor for trimmed history; `GET /admin/gcp/connectors/audit` and `GET
+/control/connectors/audit` page it through the closed query set `action`, `connectorId`,
+`after`, `limit` and `format` (`jsonl` exports `application/x-ndjson`), and the matching
+`/audit/verify` routes return `{valid, checked, head, anchor, brokenAt, reason}`
+reporting `false` for gaps, broken links, digest mismatches or a missing or malformed
+stored log. GCP snapshots move to schema 2 carrying the audit log while schema-1
+snapshots still load with `intact: false`; the DVS registry gains a schema-1 snapshot
+`{schema, frozen, connectors, audit}` restored on start. The node stores
+(`GcpConnectorRegistryStore`, `DvsConnectorRegistryStore`) append new entries to an
+immutable JSONL archive and atomically write a head anchor file with mode `0600`, so the
+archived history survives restarts without duplicating sequence numbers. Audit logs are
+append-only client-side evidence, not signed or server-enforced WORM storage, and
+mutations still require no approval.
 
 Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
 `E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node

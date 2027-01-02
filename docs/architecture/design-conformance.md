@@ -18853,6 +18853,81 @@ document faces over committed ontology records, with an `ontology` startup block
   process exit; there is still no per-kind node policy matrix, tenant authorization on
   registry mutation, or Workbench surface for GCP/DVS connector lifecycle.
 
+## D-N15m corrections (connector mutation audit chains and durable DVS state)
+
+- **Scope.** Make connector lifecycle mutations attributable and tamper-evident and keep
+  the DVS registry state across restarts. Every accepted `register`, `update` and
+  `remove` on the GCP and DVS connector registries appends a hash-chained audit entry,
+  each gateway exposes paged read and verification routes plus an NDJSON export, and the
+  node host persists DVS connectors, freeze state and audit alongside GCP snapshots and
+  appends new audit entries to an immutable archive with a head anchor. AWS connectors
+  keep their existing audit chain untouched; no new dependency, token or evaluation logic
+  is introduced and no extension imports another extension or the node package.
+- **GCP (`packages/extensions/gcp/src/connector-audit.ts`, `connectors.ts`,
+  `gateway.ts`).** The new audit module defines `GcpConnectorAuditLog` (at most 512
+  entries, oldest entries trimmed into a `{seq, hash}` anchor, `intact` flag),
+  `gcpConnectorAuditDigest` (SHA-256 over canonical JSON of the stored registration),
+  `gcpConnectorAuditEntryHash` and `verifyGcpConnectorAudit(entries, anchor)` returning
+  `{valid, checked, head, anchor, brokenAt, reason}`; verification reports `audit
+  sequence gap`, `previous digest mismatch` or `digest mismatch` for broken links and
+  forces `valid: false` with `audit log was missing or malformed in the stored snapshot`
+  when a stored log was discarded as malformed. `GcpConnectorSnapshot` moves to schema 2
+  carrying `audit`; schema-1 snapshots still parse and load with an empty log marked
+  `intact: false`. The gateway adds `GET /admin/gcp/connectors/audit` with the closed
+  query set `action` (`register`/`update`/`remove`), `connectorId`, `after` (`0`-`10`
+  digits), `limit` (`1`-`200`, default `100`) and `format` (`json`/`jsonl`), answering
+  `{audit}` pages or raw `application/x-ndjson` with `content-disposition: attachment;
+  filename="gcp-connector-audit.jsonl"`, plus `GET /admin/gcp/connectors/audit/verify`
+  answering `{verification}`; unknown or malformed query values answer `422
+  E_GCP_BAD_CONNECTORS`.
+- **DVS (`packages/extensions/dvs/src/connector-audit.ts`, `registry.ts`, `gateway.ts`).**
+  The same audit chain is implemented with DVS names (`dvsConnectorAuditDigest`,
+  `DvsConnectorAuditEntry`), with nullable `credentialsRef` in the digested subject. The
+  registry gains a schema-1 snapshot `{schema, frozen, connectors, audit}`, a `snapshot()`
+  method and a `createConnectorRegistry({snapshot, onChange, now, auditCapacity})`
+  option set that restores connectors, the freeze flag and the audit log, skipping
+  malformed or duplicate stored entries; a successful `resolve` now fires `onChange`
+  when it freezes the registry. `parseConnectorRegistration` accepts an explicit `null`
+  `credentialsRef` so snapshots round-trip. The gateway adds `GET
+  /control/connectors/audit` (same closed query set, `jsonl` filename
+  `dvs-connector-audit.jsonl`, invalid values `422 E_VIRTUALIZATION_BAD_REQUEST`) and
+  `GET /control/connectors/audit/verify`, and accepts
+  `VirtualizationGatewayOptions.connectorPersistence` so an injected registry still
+  persists through the composition root.
+- **Node (`packages/node/src/http/connector-audit-archive.ts`,
+  `gcp-connector-registry.ts`, `dvs-connector-registry.ts`, `server.ts`).**
+  `ConnectorAuditArchive` appends only entries with a `seq` above its last-seen sequence
+  to a JSONL file in `0600` mode (sorted by `seq`, malformed entries ignored) and
+  atomically rewrites an anchor JSON `{schema: 1, seq, hash}` through a `0600` temporary
+  file and rename, recovering its watermark from the anchor or by scanning the archive
+  when the anchor is absent or malformed. `GcpConnectorRegistryStore` syncs the archive
+  and anchor beside `gcp-connectors.json` (configurable paths, `null` disables) only
+  after a successful snapshot rename, and the new `DvsConnectorRegistryStore` implements
+  `DvsConnectorPersistence` over `dvs-connectors.json` with the matching archive
+  (`dvs-connector-audit.jsonl`) and anchor (`dvs-connector-audit.anchor.json`).
+  `createServer` injects the DVS store unless the caller supplies
+  `virtualization.connectorPersistence` and forwards the request `url` to the GCP
+  gateway context for audit query parsing.
+- **Verification.** New suites
+  `packages/extensions/gcp/test/gcp-connector-audit.test.ts`,
+  `packages/extensions/dvs/test/dvs-connector-audit.test.ts` and
+  `packages/node/test/connector-audit-archive.test.ts` cover digest canonicalisation,
+  hash verification failure modes, page filters and limits, trimming and anchor
+  continuation, malformed stored logs, snapshot restoration, archive idempotence, anchor
+  recovery and archive paths blocked by directories; `gcp-gateway.test.ts`,
+  `dvs-gateway.test.ts` and `virtualization.test.ts` assert the new routes, NDJSON
+  headers, verification output and `422` rejections; `gcp-connectors-http.test.ts` and
+  `dvs-connectors-http.test.ts` exercise audit pages, NDJSON export, verification,
+  immutable archives and anchors across real server restarts over real HTTP.
+- **Honest remaining.** Audit logs are append-only client-side evidence: entries are not
+  signed, not shipped to an external WORM store and depend on the host not rewriting the
+  archive or anchor files; concurrent writers still use last-write-wins snapshots (the
+  archive deduplicates by sequence number but does not merge divergent branches);
+  mutation still requires no approval (no HITL gate); DVS usage counters and pull
+  decisions remain process-local in memory; AWS connector mutation audit has no archive
+  or anchor file in the node host; there is still no per-kind node policy matrix, tenant
+  authorization on registry mutation, or Workbench surface for connector audit history.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
