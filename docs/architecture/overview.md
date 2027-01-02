@@ -1258,6 +1258,17 @@ principal to the live ledger behind optional `dvsPullApprovalRoles`. The referen
 page renders a DVS panel that refreshes on demand and every five seconds. There is no
 DVS push stream yet and connector mutations still happen only through the control API.
 
+Workbench GCP connector observability (D-N15q) surfaces the GCP connector plane and its
+change history in the browser: `packages/extensions/workbench/src/gcp-connectors.ts`
+validates the closed query surface and the node composition root projects the durable
+`gcp-connectors.json` snapshot through `WorkbenchGatewayOptions.gcpConnectorPlane` with
+redacted locations and credential references. `GET /workbench/gcp/connectors` returns
+connectors and the connector mutation audit summary; `GET /workbench/gcp/connector-audit`
+pages the retained hash-chained mutation entries by `action`, `connectorId`, `after` and
+`limit`. The reference page adds a GCP panel that refreshes on demand and every five
+seconds. There is no GCP push stream, health probe or connector mutation control in the
+Workbench yet.
+
 Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
 `E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node
 `NovaError` catalogue and `config.extensions` parser include the matching codes and switches.

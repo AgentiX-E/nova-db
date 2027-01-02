@@ -3804,6 +3804,29 @@ history column, draws a per-state distribution bar, shows both audit chains
 **Reject** buttons on `pending` rows with a shared **Decision note (optional)** input.
 The panel has no push stream and relies on the periodic refresh.
 
+Workbench GCP connector observability (D-N15q) adds a third connector panel next to the
+AWS and DVS panels. The composition root projects the durable `gcp-connectors.json`
+snapshot through `WorkbenchGatewayOptions.gcpConnectorPlane`; the Workbench extension
+never imports the GCP extension package, connector `location` and `credentialsRef`
+arrive redacted as `[redacted]`, and retained connector mutation entries expose
+`{seq, at, action, connectorId, connectorKind, digest, hash}` without the chain `prev`
+link. Without the GCP extension both routes answer `available: false` with empty
+collections, and a snapshot whose audit log is missing or malformed still projects its
+connectors with `valid: false`.
+
+| Route | Behavior |
+|---|---|
+| `GET /workbench/gcp/connectors` | No query parameters (any key answers `400 E_VALIDATION_FAILED`). Returns `{available, connectors, connectorAudit}` where each connector carries `{id, kind, location, credentialsRef, priority, capabilities}` sorted by kind, priority descending then id, and `connectorAudit` carries `{entries, head, anchor, valid}` with `{seq, hash}` chain links |
+| `GET /workbench/gcp/connector-audit` | Closed query keys `action` (`register`, `update`, `remove`), `connectorId` (GCP connector id grammar, at most 64 characters), `after` (non-negative integer cursor; only entries strictly newer than it) and `limit` (`1`-`128`, default `50`); unknown keys answer `400 E_VALIDATION_FAILED` and bad values `422 E_VIEW_BAD_INPUT`. Returns `{available, entries, matched, nextAfter}` where `entries` are ascending `{seq, at, action, connectorId, connectorKind, digest, hash}` records, `matched` counts matches past the cursor and `nextAfter` is the last returned sequence while more matches remain |
+
+The reference page at `/workbench/ui/` adds a **GCP connectors** panel that loads both
+routes when opened, on **Refresh GCP connectors**, on action filter changes and every
+five seconds while the page is open. It lists registered connectors with capabilities,
+renders connector change history newest first with an action filter and a digest prefix,
+and shows the connector audit chain summary (`Connector audit: ...`). The panel has no
+push stream, health probe or connector mutation control; connector changes still go
+through `POST`, `PUT` and `DELETE /admin/gcp/connectors*`.
+
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
 observation snapshots. The Workbench extension still never imports the node package:

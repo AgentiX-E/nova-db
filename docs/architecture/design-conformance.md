@@ -19213,6 +19213,82 @@ document faces over committed ontology records, with an `ontology` startup block
   than signed WORM evidence, and connector mutation on DVS, GCP and the AWS connector
   plane has no unified HITL gate yet.
 
+## D-N15q corrections (Workbench GCP connector panel and change history)
+
+- **Scope.** D-N15p closed the Workbench DVS panel, D-N15n gave AWS connector mutations a
+  hash-chained audit log, and D-N15m gave GCP connector mutations the same audit log, but
+  the Workbench still had no view of the GCP connector plane and no connector change
+  history view at all. D-N15q adds the third read-only connector panel without any
+  extension-to-extension or node-to-extension import, keeps the Workbench read-only
+  toward connector registration and exposes the GCP connector mutation history with a
+  closed query surface.
+- **Observation model and parsers** (`packages/extensions/workbench/src/gcp-connectors.ts`).
+  Exports `WORKBENCH_GCP_CONNECTOR_ACTIONS` (`register`, `update`, `remove`),
+  `MAX_WORKBENCH_GCP_CONNECTORS` (64), `DEFAULT_WORKBENCH_GCP_AUDIT_LIMIT` (50),
+  `MAX_WORKBENCH_GCP_AUDIT_LIMIT` (128), `MAX_WORKBENCH_GCP_CONNECTOR_ID_LENGTH` (64),
+  `isWorkbenchGcpConnectorAction`, `parseWorkbenchGcpConnectorListQuery`,
+  `parseWorkbenchGcpConnectorAuditQuery` and `filterWorkbenchGcpConnectorAudit`. The
+  observation shape carries `connectors` (`id`, `kind`, redacted `location`, redacted
+  `credentialsRef`, `priority`, `capabilities`), one audit summary `{entries, head,
+  anchor, valid}` with `{seq, hash}` links, and `entries` (`seq`, `at`, `action`,
+  `connectorId`, `connectorKind`, `digest`, `hash`). The listing route rejects every
+  query key with `400 E_VALIDATION_FAILED`; the audit route accepts closed keys
+  `action`, `connectorId`, `after` and `limit` (unknown keys `400 E_VALIDATION_FAILED`,
+  malformed values `422 E_VIEW_BAD_INPUT`), keeps entries in ascending sequence order
+  and answers `{entries, matched, nextAfter}` where `nextAfter` is the last returned
+  sequence while more matches remain.
+- **Gateway routes** (`packages/extensions/workbench/src/gateway.ts`,
+  `WorkbenchGatewayOptions.gcpConnectorPlane`). `GET /workbench/gcp/connectors` answers
+  `{available, connectors, connectorAudit}` and `GET /workbench/gcp/connector-audit`
+  answers `{available, entries, matched, nextAfter}`; without a host source both answer
+  `available: false` with empty collections and the empty audit summary `{entries: 0,
+  head: null, anchor: null, valid: true}`. The Workbench extension remains read-only for
+  GCP: no mutation or health routes were added.
+- **Node projection and wiring** (`packages/node/src/http/workbench-gcp-connectors.ts`,
+  `packages/node/src/http/server.ts`). `observeGcpConnectorPlaneFiles({registryFile})`
+  reads the durable `gcp-connectors.json` snapshot through `createGcpConnectorRegistry`,
+  so every process pointing at the data directory observes the same connectors and
+  change history; missing, unreadable or malformed files read as an empty plane, a
+  legacy schema-1 snapshot still projects its connectors with `valid: false`, and a
+  snapshot without a usable audit log reports `valid: false` with zero entries.
+  Locations and credential references are redacted as `[redacted]`, connectors are
+  bounded by `MAX_WORKBENCH_GCP_CONNECTORS`, and audit entries are projected from the
+  retained log without `prev`. `server.ts` forwards the snapshot through
+  `WorkbenchGatewayOptions.gcpConnectorPlane` when the GCP extension is enabled.
+- **Reference page** (`packages/extensions/workbench/ui/index.html`, `style.css`,
+  `app.mjs`). The page adds a **GCP connectors** section (thirteenth navigation link,
+  refresh button, action filter, connector table, change history table and audit line),
+  loads both routes on open, on refresh, on filter change and every five seconds, and
+  renders audit entries newest first with a 12-character digest prefix. The shared audit
+  text helper was renamed `auditChainText` so the DVS and GCP panels use one formatter.
+- **Verification.** New suite `packages/extensions/workbench/test/gcp-connectors.test.ts`
+  (4 tests) covers constants, closed query parsing and bounds, deterministic filtering
+  and paging, unavailable/null host sources, route projections and query errors.
+  `packages/node/test/workbench-gcp-connectors.test.ts` (3 tests) covers the durable file
+  projection (missing file, redaction, ordering, audit entries and chain summary,
+  malformed JSON, wrong schema, legacy schema and missing audit integrity) and a real
+  HTTP lifecycle (register, update, remove, connector list, paged and filtered audit
+  history, invalid query errors, persistence across a restart, unavailable plane without
+  the GCP extension). `packages/node/test/workbench-gcp-connectors-browser.test.ts`
+  drives the real reference page in Chromium (table headers and cells, redaction,
+  newest-first history, action filter, refresh button, five-second auto refresh, zero
+  page errors, zero axe violations); the existing overview browser test updates its
+  navigation count from 12 to 13. `npm run verify` is green: 2847 Node tests
+  (2846 pass, 1 `psql`-dependent skip, 0 failures), coverage gate measured 284 source
+  files with every dimension at or above 95% and 235 files at 100% in all four
+  dimensions (overall 99.87% statements, 99.44% branches, 99.96% functions, 99.87%
+  lines, lowest branch 96.15%), `gcp-connectors.ts` and `workbench-gcp-connectors.ts`
+  at 100/100/100/100, lint 667 modules clean, layout-gate 11 documented packages
+  0 known deviations, release-gate 11 packages checked, 0 violations, total tarball
+  1884152 bytes.
+- **Honest remaining.** The GCP panel has no push/live stream (five-second polling
+  only), no health probe or connector health history, no Workbench-side connector
+  registration, update or removal, no credentials descriptor view (provider and token
+  chain remain control-plane state), no audit export or verification route in the
+  Workbench, and no connector mutation HITL gate. DVS and AWS panels still show only
+  audit summaries, without change history entries; GCP is the first panel with a
+  paged change history.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
