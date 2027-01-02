@@ -3522,6 +3522,36 @@ disabled) and the panel renders
 | `GET /aws/push-approvals/audit` | Closed query keys `approvalId`, `event` (one of the six events), `after` (`0`-`9999999999`), `limit` (`1`-`200`, default `100`) and `format` (`json`, `jsonl` or `csv`, default `json`); any other key or bad value answers `422 E_AWS_BAD_APPROVAL`. Answers `{audit: {entries, nextAfter, matched, head, anchor, intact}}` as JSON, or the page's entries as `application/x-ndjson` or `text/csv` with a `content-disposition: attachment; filename="aws-push-approval-audit.<jsonl|csv>"` header and the applied sequence header |
 | `GET /aws/push-approvals/audit/verify` | No query keys (any key answers `422 E_AWS_BAD_APPROVAL`); answers `{verification: {valid, checked, head, anchor, brokenAt, reason}}`, where `brokenAt` is the offending entry's `seq` and `reason` is `audit sequence gap`, `previous digest mismatch`, `digest mismatch` or `audit log was missing or malformed in the stored snapshot` |
 
+Per-connector push approval policies (D-N15e) let each registered connector override the
+node-wide push approval quorum, allowlist and TTL. `POST /admin/connectors` accepts three
+optional fields beside the existing `approval: "required"`: `approvalQuorum` (integer
+`1`-`5`), `approvalApprovers` (array of `1`-`64` unique non-empty principals of at most
+256 characters) and `approvalTtlMs` (integer `1000`-`2592000000`). The fields are only
+allowed when `approval` is `required` (otherwise `422 E_AWS_BAD_CONNECTORS`), and
+`approvalQuorum` may not exceed the number of `approvalApprovers` when both are set.
+Omitted fields stay `null`, meaning the node settings apply, and
+`GET /admin/connectors` echoes all three on every connector.
+
+When a gated push is requested, the connector's overrides are resolved into the approval
+record: `expiresAt` uses `approvalTtlMs`, the record's `quorum` uses `approvalQuorum`,
+and `approvalApprovers` replaces the node allowlist for that approval (omitted keeps the
+node allowlist). The ledger re-checks the resolved policy and answers
+`422 E_AWS_BAD_APPROVAL` when an override is malformed, when the effective quorum
+exceeds the effective allowlist size, or when a connector's quorum cannot be met under
+the node allowlist. Decisions keep every D-N15a-D-N15d rule: self-approval, duplicate
+grants, quorum progression, rejection, expiry and audit entries. The persisted snapshot
+moves to schema 5, adding the per-record `approvers` override (`null` when inherited);
+schema 1 to 4 snapshots load with `approvers: null` and keep their synthesized or stored
+audit chain; schema 5 rejects an `approvers` field that is not `null` or a non-empty
+array of up to 64 unique principals of at most 256 characters, and rejects records whose
+`quorum` exceeds the allowlist size or whose grants name a principal outside it.
+
+The Workbench connector projection adds `approvalQuorum`, `approvalApprovers` and
+`approvalTtlMs` to every connector, and the **Registered connectors** table gains a
+**Policy** column (8 columns) rendered as `-` for `approval: "none"`, `node defaults`
+for `required` without overrides, or `quorum N, approvers N, ttl Nms` for the fields
+that are set.
+
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
 observation snapshots. The Workbench extension still never imports the node package:

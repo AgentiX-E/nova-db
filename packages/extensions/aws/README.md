@@ -20,8 +20,13 @@ npm install @agentix-e/novadb-extension-aws
   (`default`, `env`, `ini`, `instance-metadata`, `token-file`) and expiry.
 - `GET`/`POST /admin/connectors` - list or register connectors. Registration is a closed
   schema: `id`, `kind`, `location`, optional `credentialsRef` (`aws://default`), `priority`
-  (`100`, range `0`-`1000`) and `approval` (`none` by default or `required`), at most 64
-  connectors.
+  (`100`, range `0`-`1000`), `approval` (`none` by default or `required`) and, when
+  `approval` is `required`, optional per-connector policy overrides: `approvalQuorum`
+  (integer `1`-`5`), `approvalApprovers` (array of `1`-`64` unique non-empty principals of
+  at most 256 characters) and `approvalTtlMs` (integer `1000`-`2592000000`). Policy
+  fields on a connector whose `approval` is not `required` and a quorum above the
+  override allowlist size answer `422 E_AWS_BAD_CONNECTORS`. Omitted policy fields are
+  `null` and inherit the node settings; the listing echoes them.
 - `POST /connectors/:id/pull` - read rows with `{query, cursor}` from kinds that declare
   `batch-read`.
 - `POST /connectors/:id/push` - write `{items, reason?}` (1-100 objects) to kinds that
@@ -53,7 +58,12 @@ Pending approvals expire after `ttlMs` (ledger option, default 24 hours; configu
 many distinct grants an approval needs, and `approvers` (ledger option, default empty;
 configured from `aws.pushApprovers`, at most 64 unique principals) restricts approvals
 and rejections to listed principals. Every approval projection also carries `quorum`
-and `approvals` (one `{actor, at, reason}` entry per grant).
+and `approvals` (one `{actor, at, reason}` entry per grant). A connector's
+`approvalQuorum`, `approvalApprovers` and `approvalTtlMs` override those node settings
+for approvals requested on that connector: the record captures the quorum, the
+connector allowlist (which then replaces the node allowlist for its decisions) and the
+computed `expiresAt`. The ledger rejects malformed overrides or an effective quorum
+above the effective allowlist size with `422 E_AWS_BAD_APPROVAL`.
 - `GET /aws/push-approvals/audit` - page and filter the hash-chained approval audit log.
   Closed query keys: `approvalId`, `event` (`requested`, `approved`, `rejected`,
   `completed`, `failed` or `expired`), `after` (`0`-`9999999999`), `limit` (`1`-`200`,
@@ -75,22 +85,28 @@ at most 512 entries and trims the oldest into an anchor `{seq, digest}` that the
 entry chains to.
 
 The node host persists approval transitions atomically to `aws-connector-approvals.json`
-in the configured `dataDir` (schema 4: `{schema, nextSeq, approvals, audit: {anchor, entries, intact}}`,
-mode `0600`); omitted, the gateway keeps approvals in memory. Loading a schema 1
-snapshot derives `expiresAt` from `requestedAt + 24 hours` and rebuilds the history from
-the stored fields; schema 1 and 2 snapshots load with `quorum: 1` and grants derived
-from `decidedBy`, `decidedAt` and `decisionReason`; schema 1, 2 and 3 snapshots load
-with an audit chain synthesized from their approval histories (schema 4 keeps its stored
-log, and a missing or malformed log marks verification `valid: false`).
+in the configured `dataDir` (schema 5:
+`{schema, nextSeq, approvals, audit: {anchor, entries, intact}}`, mode `0600`); omitted,
+the gateway keeps approvals in memory. Each schema 5 record carries an `approvers`
+override that is `null` when the node allowlist applies; loading a schema 1 snapshot
+derives `expiresAt` from `requestedAt + 24 hours` and rebuilds the history from the
+stored fields; schema 1 and 2 snapshots load with `quorum: 1`, grants derived from
+`decidedBy`, `decidedAt` and `decisionReason` and `approvers: null`; schema 1, 2 and 3
+snapshots load with an audit chain synthesized from their approval histories (schema 4
+and 5 keep their stored log, and a missing or malformed log marks verification
+`valid: false`); schema 4 snapshots load with `approvers: null`.
 
 The node host also exposes the connector plane through the Workbench extension:
 `GET /workbench/aws/connectors` and `GET /workbench/aws/push-approvals` list registered
 connectors and projected approvals, while `POST /workbench/aws/push-approvals/:approvalId/approve`
 and `/reject` apply decisions through `AwsGateway.approvePush` and `rejectPush`. The
 connector listing also carries `audit: {entries, head, anchor, valid}` from the approval
-ledger's chain verification. The Workbench page renders the tables (including the
-`Approvals` column shown as `n/quorum`), inline Approve/Reject buttons and an `Audit:`
-summary line in its AWS connectors panel, and follows changes through
+ledger's chain verification. The connector projection also carries
+`approvalQuorum`, `approvalApprovers` and `approvalTtlMs`. The Workbench page renders the
+tables (including the `Approvals` column shown as `n/quorum` and a `Policy` column
+showing `-`, `node defaults` or the configured `quorum`, `approvers` count and `ttl`),
+inline Approve/Reject buttons and an `Audit:` summary line in its AWS connectors panel,
+and follows changes through
 `GET /workbench/aws/connectors/stream`, an SSE stream that emits a `ready` frame and
 digest-gated `change` frames. The Workbench package never imports this package; the node
 composition root wires both observation and decisions.

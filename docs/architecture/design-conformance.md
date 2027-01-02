@@ -18280,6 +18280,86 @@ document faces over committed ontology records, with an `ontology` startup block
   policies remain open. No npm publication, linking, API key or evaluation logic was
   introduced.
 
+## D-N15e corrections (per-connector push approval policies)
+
+- **Scope.** Close the D-N15d honest-remaining gap "per-connector approval policies":
+  each registered AWS connector can override the node-level push approval quorum,
+  approver allowlist and TTL, and the Workbench panel exposes the effective policy.
+- **Connector registration (`packages/extensions/aws/src/connectors.ts`).**
+  `AwsConnectorRegistration` adds `approvalQuorum: number | null`,
+  `approvalApprovers: readonly string[] | null` and `approvalTtlMs: number | null`,
+  and the closed registration schema adds `approvalQuorum` (integer 1-5),
+  `approvalApprovers` (array of 1-64 unique non-empty principals of at most 256
+  characters) and `approvalTtlMs` (integer 1000-2592000000) guarded by
+  `MIN/MAX_AWS_CONNECTOR_APPROVAL_*`. The three fields are accepted only when
+  `approval` is `required`; a policy field on an unguarded connector, an out-of-range
+  value, a malformed allowlist and an `approvalQuorum` above the override allowlist size
+  answer `422 E_AWS_BAD_CONNECTORS`. Omitted fields are `null` (inherit node settings)
+  and the registry listing echoes them with the existing connector fields.
+- **Ledger overrides (`approvals.ts`).** `AwsPushApprovalCreateInput` gains optional
+  `quorum`, `approvers` and `ttlMs`; `request` validates them (422
+  `E_AWS_BAD_APPROVAL`), rejects an effective quorum above the effective allowlist size
+  (the override allowlist when given, otherwise the ledger allowlist, which stays
+  unrestricted when empty), and stores `quorum`, the `approvers` override (or `null`)
+  and `expiresAt = requestedAt + ttlMs`. The decision allowlist is
+  `record.approvers ?? ledger allowlist`, so a connector allowlist replaces the node
+  allowlist for its approvals while omission keeps every D-N15a-D-N15d rule intact
+  (self-approval, duplicate-grant conflict, quorum progression, rejection, expiry,
+  audit entries). `validateQuorum` and `validateTtlMs` now back both the ledger options
+  and the per-request overrides.
+- **Gateway (`gateway.ts`).** The `POST /connectors/:id/push` route forwards the
+  connector's non-null `approvalQuorum`, `approvalApprovers` and `approvalTtlMs` to the
+  ledger when it records a pending approval.
+- **Persisted snapshot schema 5 (`approvals.ts`).** `AwsPushApprovalSnapshot.schema` is
+  `5` and each record persists `approvers`. Schema 1 to 4 snapshots load with
+  `approvers: null`; schema 5 validates `approvers` as `null` or a non-empty array of at
+  most 64 unique non-empty principals of at most 256 characters, rejects a record whose
+  `quorum` exceeds the stored allowlist size, and rejects records whose grants name a
+  principal outside the stored allowlist. Schema 4 snapshots keep their stored audit
+  log; schema 1 to 3 still synthesize the audit chain.
+- **Workbench observation and reference page
+  (`packages/extensions/workbench/src/aws-connectors.ts`,
+  `packages/node/src/http/workbench-aws-connectors.ts`,
+  `packages/extensions/workbench/src/gateway.ts`, `ui/`).**
+  `WorkbenchAwsConnectorObservation` adds `approvalQuorum`, `approvalApprovers` and
+  `approvalTtlMs`, the node composition root copies them from the registry entry with a
+  fresh allowlist array, and `GET /workbench/aws/connectors` returns them unchanged.
+  The **Registered connectors** table gains a **Policy** column (8 columns) rendered as
+  `-` for `approval: "none"`, `node defaults` for `required` without overrides, or
+  `quorum N, approvers N, ttl Nms` for the fields that are set; the empty table row
+  spans 8 columns.
+- **Verification.** `packages/extensions/aws/test/aws-connectors.test.ts` covers full,
+  partial and matched policy registrations, 22 invalid bodies (policy on an unguarded
+  connector, quorum/allowlist/TTL bounds and types, duplicates, overlong principals and
+  quorum above allowlist), and registry echo. `packages/extensions/aws/test/aws-approvals.test.ts`
+  covers per-request quorum/approvers/TTL overrides, connector allowlist replacing the
+  node allowlist for approvals and rejections, inherited settings, short-lived expiry,
+  16 invalid overrides, the effective allowlist cap, schema 5 persistence across a
+  restore, schema 4 migration with `approvers: null`, and strict schema 5 rejection of
+  malformed allowlists, quorum above allowlist size and grants outside the allowlist.
+  `packages/node/test/aws-connector-approvals.test.ts` drives real HTTP servers and a
+  real SigV4 S3 protocol server with a node-level quorum of 1, allowlist
+  `node-ops@platform` and TTL of 120000 ms: a connector with `approvalQuorum: 2`,
+  `approvalApprovers: ['ops@platform', 'sre@platform']` and `approvalTtlMs: 30000`
+  records that quorum and expiry, denies the node allowlisted and unrelated principals
+  with 403, keeps the first grant pending without calling the driver, executes exactly
+  one `PUT /policy-bucket/kv/policy` on the second grant, denies node-ops rejection,
+  lets an allowlisted rejection settle, leaves an override-free connector on the node
+  defaults (quorum 1, 120000 ms TTL, node allowlist), rejects a connector whose quorum
+  cannot be met under the node allowlist with 422 `E_AWS_BAD_APPROVAL`, persists
+  schema 5 records with and without `approvers`, and reloads the ledger across a
+  restart with the audit chain still valid. `packages/node/test/workbench-aws-connectors.test.ts`
+  asserts the projected policy fields, `packages/extensions/workbench/test/aws-connectors.test.ts`
+  covers the connector observation shape, and
+  `packages/node/test/workbench-aws-connectors-browser.test.ts` registers a connector
+  with `approvalQuorum: 1`, `approvalApprovers: ['root@platform', 'bob@platform']` and
+  `approvalTtlMs: 600000`, asserting the 8-column header and
+  `quorum 1, approvers 2, ttl 600000ms` cell with zero axe violations.
+- **Honest remaining.** Per-kind write pre-validation, cross-process SSE push with
+  `Last-Event-ID` resume, connector registry persistence, approver groups/roles and
+  per-kind node-level policy matrices remain open. No npm publication, linking, API key
+  or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

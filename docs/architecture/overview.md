@@ -1083,6 +1083,12 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   pages and filters entries as JSON, JSONL or CSV, `GET /aws/push-approvals/audit/verify`
   recomputes the chain, and the Workbench connector plane projects `audit`
   (`{entries, head, anchor, valid}`) for an `Audit:` summary line.
+  Since D-N15e `POST /admin/connectors` accepts optional `approvalQuorum` (`1`-`5`),
+  `approvalApprovers` (`1`-`64` unique principals) and `approvalTtlMs`
+  (`1000`-`2592000000`) when `approval` is `required`; a gated push captures those
+  overrides as its record `quorum`, `approvers` and `expiresAt`, snapshots persist
+  schema 5 (schema 1-4 load with `approvers: null`), and the Workbench connector
+  projection and panel expose the policy in a `Policy` column.
 - **GCP (`packages/extensions/gcp`, `@agentix-e/novadb-extension-gcp`).** Mirrors the AWS
   control-plane shape for `GET`/`POST /admin/gcp/credentials` with its own provider set
   (`default`, `environment`, `service-account`, `metadata`), refuses embedded private keys or
