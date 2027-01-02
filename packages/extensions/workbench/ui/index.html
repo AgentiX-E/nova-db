@@ -21,6 +21,7 @@
         <a href="#extensions-section">Extensions</a>
         <a href="#aws-section">AWS connectors</a>
         <a href="#dvs-section">DVS connectors</a>
+        <a href="#gcp-section">GCP connectors</a>
         <a href="#layout-section">Layout</a>
         <a href="#view-section">View</a>
         <a href="#stream-section">Event stream</a>
@@ -1701,6 +1702,57 @@
               </tr>
             </thead>
             <tbody id="dvs-approvals-body"></tbody>
+          </table>
+        </div>
+      </section>
+      <section aria-labelledby="gcp-section-heading" id="gcp-section">
+        <h2 id="gcp-section-heading">GCP connectors</h2>
+        <p class="lede">Observe registered GCP connectors, their capabilities and the hash-chained connector mutation history on this node. Locations and credential references stay redacted, and the panel refreshes itself while open.</p>
+        <div class="gcp-controls">
+          <span id="gcp-refresh-state" class="gcp-refresh-state" data-state="idle">Idle</span>
+          <button id="gcp-refresh" type="button">Refresh GCP connectors</button>
+          <label for="gcp-audit-action">Audit action</label>
+          <select id="gcp-audit-action">
+            <option value="">All actions</option>
+            <option value="register">register</option>
+            <option value="update">update</option>
+            <option value="remove">remove</option>
+          </select>
+        </div>
+        <p id="gcp-status" role="status" aria-live="polite" data-state="idle">GCP connectors not loaded.</p>
+        <div id="gcp-error" role="alert" hidden></div>
+        <p id="gcp-summary" class="gcp-summary"></p>
+        <p id="gcp-audit" class="gcp-summary" aria-live="polite"></p>
+        <h3 id="gcp-connectors-heading">Registered connectors</h3>
+        <div class="table-wrap" role="region" aria-label="GCP connectors table" tabindex="0">
+          <table id="gcp-connectors" aria-labelledby="gcp-connectors-heading">
+            <thead>
+              <tr>
+                <th scope="col">Connector</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Location</th>
+                <th scope="col">Credentials</th>
+                <th scope="col">Priority</th>
+                <th scope="col">Capabilities</th>
+              </tr>
+            </thead>
+            <tbody id="gcp-connectors-body"></tbody>
+          </table>
+        </div>
+        <h3 id="gcp-audit-history-heading">Connector change history</h3>
+        <div class="table-wrap" role="region" aria-label="GCP connector audit history table" tabindex="0">
+          <table id="gcp-audit-history" aria-labelledby="gcp-audit-history-heading">
+            <thead>
+              <tr>
+                <th scope="col">Sequence</th>
+                <th scope="col">Recorded at</th>
+                <th scope="col">Action</th>
+                <th scope="col">Connector</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Digest</th>
+              </tr>
+            </thead>
+            <tbody id="gcp-audit-history-body"></tbody>
           </table>
         </div>
       </section>

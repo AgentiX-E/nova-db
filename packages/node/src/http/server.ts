@@ -611,6 +611,7 @@ import {
   observeDvsConnectorPlaneFiles,
   projectDvsPullApproval,
 } from './workbench-dvs-connectors.ts';
+import { observeGcpConnectorPlaneFiles } from './workbench-gcp-connectors.ts';
 import { EXTENSION_ROLLOUT_FILE } from './extension-rollout-ledger.ts';
 import { EXTENSION_RELEASE_FREEZE_WINDOWS_FILE } from './release-freeze-windows.ts';
 import { EXTENSION_RELEASE_SIGNING_REVOCATIONS_FILE } from './release-signing-keys.ts';
@@ -4643,6 +4644,14 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           extensionObservation: () =>
             observeExtensionLifecycle({ lifecycle: extensionLifecycle, upgrades: extensionUpgrades }),
           ...(dvsPullApprovalRoles === null ? {} : { dvsPullApprovalRoles }),
+          ...(config.extensions.gcp
+            ? {
+                gcpConnectorPlane: () =>
+                  observeGcpConnectorPlaneFiles({
+                    registryFile: join(config.dataDir, GCP_CONNECTOR_REGISTRY_FILE),
+                  }),
+              }
+            : {}),
           ...(virtualizationGateway === null
             ? {}
             : {

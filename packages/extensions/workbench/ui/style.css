@@ -1136,3 +1136,35 @@ th[data-column] {
 #dvs-decision-reason {
   min-width: 220px;
 }
+
+.gcp-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.gcp-summary {
+  font-weight: 600;
+}
+
+.gcp-refresh-state {
+  font-size: 0.85em;
+  font-weight: 600;
+  padding: 2px 8px;
+  border: 1px solid #57606a;
+  border-radius: 999px;
+  color: #57606a;
+}
+
+.gcp-refresh-state[data-state="refreshing"] {
+  color: #9a6700;
+  border-color: #9a6700;
+}
+
+.gcp-refresh-state[data-state="ready"] {
+  color: #1a7f37;
+  border-color: #1a7f37;
+}
+

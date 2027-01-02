@@ -35,6 +35,14 @@ import {
   type WorkbenchDvsPullApprovalDecision,
 } from './dvs-connectors.ts';
 import {
+  filterWorkbenchGcpConnectorAudit,
+  parseWorkbenchGcpConnectorAuditQuery,
+  parseWorkbenchGcpConnectorListQuery,
+  type WorkbenchGcpAuditObservation,
+  type WorkbenchGcpConnectorPlaneObservation,
+  type WorkbenchGcpConnectorPlaneSource,
+} from './gcp-connectors.ts';
+import {
   WORKBENCH_DOWNLOAD_APPROVAL_HEADER,
   filterWorkbenchDownloadApprovals,
   isWorkbenchDownloadApprovalId,
@@ -364,6 +372,14 @@ export interface WorkbenchGatewayOptions {
    * `403 E_VIEW_FORBIDDEN` on both decision routes.
    */
   readonly dvsPullApprovalRoles?: readonly string[];
+  /**
+   * Optional host reader for the GCP connector plane: registered connectors,
+   * their hash-chain audit summary and retained connector mutation entries.
+   * The Workbench extension never imports the GCP extension package, so the
+   * composition root projects that state through this source. Without it both
+   * GCP routes answer `available: false`.
+   */
+  readonly gcpConnectorPlane?: WorkbenchGcpConnectorPlaneSource;
   /**
    * Optional host control for the Workbench approval routes. The composition
    * root wires it to the lifecycle surface; without it the approval routes
@@ -2581,6 +2597,48 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
       host.add('POST', '/workbench/dvs/pull-approvals/:approvalId/reject', (params, ctx) =>
         decideDvsPullApproval(params.approvalId!, 'reject', ctx),
       );
+
+      const readGcpConnectorPlane = (): WorkbenchGcpConnectorPlaneObservation | null =>
+        options.gcpConnectorPlane === undefined ? null : options.gcpConnectorPlane();
+      const emptyGcpAudit: WorkbenchGcpAuditObservation = Object.freeze({
+        entries: 0,
+        head: null,
+        anchor: null,
+        valid: true,
+      });
+
+      host.add('GET', '/workbench/gcp/connectors', (_params, ctx) => {
+        parseWorkbenchGcpConnectorListQuery(ctx.url);
+        const plane = readGcpConnectorPlane();
+        return {
+          status: 200,
+          results: {
+            available: plane !== null,
+            connectors: plane === null ? [] : [...plane.connectors],
+            connectorAudit: plane === null ? emptyGcpAudit : plane.audit,
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/gcp/connector-audit', (_params, ctx) => {
+        const query = parseWorkbenchGcpConnectorAuditQuery(ctx.url);
+        const plane = readGcpConnectorPlane();
+        const page =
+          plane === null
+            ? { entries: [], matched: 0, nextAfter: null }
+            : filterWorkbenchGcpConnectorAudit(plane.entries, query);
+        return {
+          status: 200,
+          results: {
+            available: plane !== null,
+            entries: page.entries,
+            matched: page.matched,
+            nextAfter: page.nextAfter,
+          },
+          applied: lsn(),
+        };
+      });
 
       host.add('GET', '/workbench/extensions', (_params, ctx) => {
         checkQueryKeys(ctx.url, new Set(['limit', 'since', 'until']));

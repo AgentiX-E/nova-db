@@ -15,6 +15,7 @@ export * from './download-approval-notify-audit.ts';
 export * from './dvs-connectors.ts';
 export * from './errors.ts';
 export * from './extension-lifecycle.ts';
+export * from './gcp-connectors.ts';
 export * from './gateway.ts';
 export * from './layout.ts';
 export * from './link.ts';

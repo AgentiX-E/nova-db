@@ -284,6 +284,15 @@ const dvsConnectorAuditEl = document.querySelector('#dvs-connector-audit');
 const dvsApprovalDistributionEl = document.querySelector('#dvs-approval-distribution');
 const dvsConnectorsBodyEl = document.querySelector('#dvs-connectors-body');
 const dvsApprovalsBodyEl = document.querySelector('#dvs-approvals-body');
+const gcpRefreshStateEl = document.querySelector('#gcp-refresh-state');
+const gcpRefreshEl = document.querySelector('#gcp-refresh');
+const gcpAuditActionEl = document.querySelector('#gcp-audit-action');
+const gcpStatusEl = document.querySelector('#gcp-status');
+const gcpErrorEl = document.querySelector('#gcp-error');
+const gcpSummaryEl = document.querySelector('#gcp-summary');
+const gcpAuditEl = document.querySelector('#gcp-audit');
+const gcpConnectorsBodyEl = document.querySelector('#gcp-connectors-body');
+const gcpAuditHistoryBodyEl = document.querySelector('#gcp-audit-history-body');
 const extensionsRefreshEl = document.querySelector('#extensions-refresh');
 const extensionsLiveEl = document.querySelector('#extensions-live');
 const extensionsStatusEl = document.querySelector('#extensions-status');
@@ -7365,7 +7374,7 @@ function setDvsRefreshState(state, text) {
   dvsRefreshStateEl.textContent = text;
 }
 
-function dvsAuditText(audit) {
+function auditChainText(audit) {
   if (audit === null || typeof audit !== 'object') return 'unavailable';
   const entries = typeof audit.entries === 'number' ? audit.entries : 0;
   const head = audit.head;
@@ -7611,10 +7620,10 @@ async function loadDvsConnectors(silent = false) {
       dvsSummaryEl.textContent = 'DVS connector plane is not configured on this node.';
     }
     dvsAuditEl.textContent = available
-      ? `Pull approval audit: ${dvsAuditText(connectorResults.audit)}`
+      ? `Pull approval audit: ${auditChainText(connectorResults.audit)}`
       : 'Pull approval audit: unavailable';
     dvsConnectorAuditEl.textContent = available
-      ? `Connector audit: ${dvsAuditText(connectorResults.connectorAudit)}`
+      ? `Connector audit: ${auditChainText(connectorResults.connectorAudit)}`
       : 'Connector audit: unavailable';
     setDvsRefreshState('ready', 'Ready');
     if (!silent) {
@@ -7633,6 +7642,146 @@ async function loadDvsConnectors(silent = false) {
     dvsStatusEl.textContent = 'DVS connectors observation failed.';
     dvsErrorEl.hidden = false;
     dvsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+function setGcpRefreshState(state, text) {
+  gcpRefreshStateEl.dataset.state = state;
+  gcpRefreshStateEl.textContent = text;
+}
+
+function renderGcpAuditRows(entries) {
+  if (entries.length === 0) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 6;
+    cell.textContent = 'No GCP connector audit entries.';
+    row.append(cell);
+    gcpAuditHistoryBodyEl.replaceChildren(row);
+    return;
+  }
+  gcpAuditHistoryBodyEl.replaceChildren(
+    ...[...entries].reverse().map((entry) => {
+      const row = document.createElement('tr');
+      const cells = [
+        String(entry.seq),
+        approvalTimestamp(entry.at),
+        entry.action,
+        entry.connectorId,
+        entry.connectorKind,
+        typeof entry.digest === 'string' ? entry.digest.slice(0, 12) : '-',
+      ];
+      for (const text of cells) {
+        const cell = document.createElement('td');
+        cell.textContent = text;
+        row.append(cell);
+      }
+      return row;
+    }),
+  );
+}
+
+let gcpLoadActive = false;
+let gcpPendingLoad = null;
+let gcpLoadChain = Promise.resolve();
+
+function requestGcpLoad(mode) {
+  if (mode === 'loud') gcpPendingLoad = 'loud';
+  else if (gcpPendingLoad !== 'loud') gcpPendingLoad = 'silent';
+  if (gcpLoadActive) return gcpLoadChain;
+  gcpLoadActive = true;
+  gcpLoadChain = (async () => {
+    try {
+      while (gcpPendingLoad !== null) {
+        const next = gcpPendingLoad;
+        gcpPendingLoad = null;
+        await loadGcpConnectors(next !== 'loud');
+      }
+    } finally {
+      gcpLoadActive = false;
+    }
+  })();
+  return gcpLoadChain;
+}
+
+async function loadGcpConnectors(silent = false) {
+  if (!silent) {
+    gcpErrorEl.hidden = true;
+    gcpErrorEl.textContent = '';
+    gcpStatusEl.dataset.state = 'loading';
+    gcpStatusEl.textContent = 'Loading GCP connectors...';
+    setGcpRefreshState('refreshing', 'Refreshing');
+  }
+  try {
+    const action = gcpAuditActionEl.value;
+    const auditQuery = action === '' ? '' : `?action=${encodeURIComponent(action)}`;
+    const [connectorResponse, auditResponse] = await Promise.all([
+      fetch('/workbench/gcp/connectors', { headers: { accept: 'application/json' } }),
+      fetch(`/workbench/gcp/connector-audit${auditQuery}`, {
+        headers: { accept: 'application/json' },
+      }),
+    ]);
+    const connectorBody = await connectorResponse.json();
+    if (!connectorResponse.ok) {
+      throw new Error(`${connectorBody.code}: ${connectorBody.detail ?? connectorBody.title}`);
+    }
+    const auditBody = await auditResponse.json();
+    if (!auditResponse.ok) {
+      throw new Error(`${auditBody.code}: ${auditBody.detail ?? auditBody.title}`);
+    }
+    const connectorResults = connectorBody.results ?? {};
+    const auditResults = auditBody.results ?? {};
+    const available = connectorResults.available === true;
+    const connectors = Array.isArray(connectorResults.connectors) ? connectorResults.connectors : [];
+    const entries = Array.isArray(auditResults.entries) ? auditResults.entries : [];
+    const auditSummary = connectorResults.connectorAudit;
+    const auditTotal =
+      auditSummary !== null &&
+      typeof auditSummary === 'object' &&
+      typeof auditSummary.entries === 'number'
+        ? auditSummary.entries
+        : 0;
+    renderExtensionTable(
+      gcpConnectorsBodyEl,
+      connectors.map((connector) => [
+        connector.id,
+        connector.kind,
+        connector.location,
+        connector.credentialsRef ?? '-',
+        String(connector.priority),
+        Array.isArray(connector.capabilities) && connector.capabilities.length > 0
+          ? connector.capabilities.join(', ')
+          : '-',
+      ]),
+      'No GCP connectors registered.',
+      6,
+    );
+    renderGcpAuditRows(entries);
+    if (available) {
+      gcpSummaryEl.textContent = `Connectors ${connectors.length} | connector audit entries ${auditTotal}`;
+    } else {
+      gcpSummaryEl.textContent = 'GCP connector plane is not configured on this node.';
+    }
+    gcpAuditEl.textContent = available
+      ? `Connector audit: ${auditChainText(auditSummary)}`
+      : 'Connector audit: unavailable';
+    setGcpRefreshState('ready', 'Ready');
+    if (!silent) {
+      if (available) {
+        gcpStatusEl.dataset.state = 'ready';
+        gcpStatusEl.textContent = `GCP connectors refreshed: ${connectors.length} connectors, ${entries.length} audit entries shown.`;
+      } else {
+        gcpStatusEl.dataset.state = 'ready';
+        gcpStatusEl.textContent = 'GCP connector plane is not configured on this node.';
+      }
+    }
+  } catch (error) {
+    if (silent) return;
+    setGcpRefreshState('ready', 'Ready');
+    gcpStatusEl.dataset.state = 'error';
+    gcpStatusEl.textContent = 'GCP connectors observation failed.';
+    gcpErrorEl.hidden = false;
+    gcpErrorEl.textContent = error instanceof Error ? error.message : String(error);
   }
 }
 
@@ -7717,6 +7866,12 @@ dvsApprovalsBodyEl.addEventListener('click', (event) => {
   const approvalId = button.dataset.dvsApprovalId;
   if ((decision !== 'approve' && decision !== 'reject') || typeof approvalId !== 'string') return;
   void decideDvsApproval(approvalId, decision);
+});
+gcpRefreshEl.addEventListener('click', () => {
+  void requestGcpLoad('loud');
+});
+gcpAuditActionEl.addEventListener('change', () => {
+  void requestGcpLoad('loud');
 });
 overviewRefreshEl.addEventListener('click', () => {
   void loadOverview();
@@ -9087,6 +9242,10 @@ void startAwsLive();
 void requestDvsLoad('loud');
 setInterval(() => {
   void requestDvsLoad('silent');
+}, 5000);
+void requestGcpLoad('loud');
+setInterval(() => {
+  void requestGcpLoad('silent');
 }, 5000);
 void loadRuns();
 void loadReplication();
