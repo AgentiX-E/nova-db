@@ -270,6 +270,31 @@ test('workbench dvs panel renders connectors, pull approvals, filters and decisi
       (await page.locator('#dvs-connector-audit').textContent()) ?? '',
       /^Connector audit: 1 entries \| head #1 [0-9a-f]{12} \| chain verified$/,
     );
+    assert.equal(
+      await page.locator('#dvs-usage').textContent(),
+      'Data plane: 0 pulls, 0 refusals across 0 connectors | 0 of 0 decisions shown',
+    );
+    assert.deepEqual(await page.locator('#dvs-usage-table thead th').allTextContents(), [
+      'Connector',
+      'Pulls',
+      'Refusals',
+      'Last decision',
+    ]);
+    assert.equal(
+      await page.locator('#dvs-usage-body').textContent(),
+      'No DVS data-plane usage recorded.',
+    );
+    assert.deepEqual(await page.locator('#dvs-decisions thead th').allTextContents(), [
+      'Decision',
+      'Connector',
+      'Kind',
+      'Table',
+      'Priority',
+    ]);
+    assert.equal(
+      await page.locator('#dvs-decisions-body').textContent(),
+      'No DVS pull decisions recorded.',
+    );
     assert.deepEqual(await page.locator('#dvs-audit-history thead th').allTextContents(), [
       'Sequence',
       'Recorded at',
@@ -422,6 +447,33 @@ test('workbench dvs panel renders connectors, pull approvals, filters and decisi
       (await page.locator('#dvs-audit').textContent()) ?? '',
       /^Pull approval audit: 5 entries \| head #5 [0-9a-f]{12} \| chain verified$/,
     );
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return (
+        scope.document.querySelector('#dvs-usage')?.textContent ===
+        'Data plane: 1 pulls, 0 refusals across 1 connectors | 1 of 1 decisions shown'
+      );
+    });
+    const usageCells = await page
+      .locator('#dvs-usage-body tr')
+      .nth(0)
+      .locator('td')
+      .allTextContents();
+    assert.equal(usageCells[0], 'peer-orders');
+    assert.equal(usageCells[1], '1');
+    assert.equal(usageCells[2], '0');
+    assert.match(usageCells[3] ?? '', /^dec-[0-9a-f]{16}$/);
+    const decisionCells = await page
+      .locator('#dvs-decisions-body tr')
+      .nth(0)
+      .locator('td')
+      .allTextContents();
+    assert.equal(decisionCells[0], usageCells[3]);
+    assert.deepEqual(decisionCells.slice(1), ['peer-orders', 'novadb', 'orders', '100']);
 
     const third = await call(
       local.base,

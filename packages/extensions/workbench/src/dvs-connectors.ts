@@ -57,6 +57,15 @@ export const DEFAULT_WORKBENCH_DVS_CONNECTOR_AUDIT_LIMIT = 50;
 /** Largest number of connector audit entries a Workbench read returns. */
 export const MAX_WORKBENCH_DVS_CONNECTOR_AUDIT_LIMIT = 128;
 
+/** Most DVS data-plane usage counters the Workbench projects per read. */
+export const MAX_WORKBENCH_DVS_USAGE = 64;
+
+/** Default number of DVS pull decisions a Workbench read returns. */
+export const DEFAULT_WORKBENCH_DVS_DECISION_LIMIT = 50;
+
+/** Largest number of DVS pull decisions a Workbench read returns. */
+export const MAX_WORKBENCH_DVS_DECISION_LIMIT = 128;
+
 /** Longest table name the Workbench accepts as a filter bound. */
 export const MAX_WORKBENCH_DVS_TABLE_LENGTH = 128;
 
@@ -178,6 +187,37 @@ export interface WorkbenchDvsConnectorAuditPage {
   readonly nextAfter: number | null;
 }
 
+/** Per-connector data-plane counters as observed by the Workbench. */
+export interface WorkbenchDvsConnectorUsageObservation {
+  readonly connectorId: string;
+  readonly pull: number;
+  readonly refusals: number;
+  readonly lastDecisionId: string | null;
+}
+
+/** One deterministic DVS pull decision as observed by the Workbench. */
+export interface WorkbenchDvsDecisionObservation {
+  readonly decisionId: string;
+  readonly operation: 'pull';
+  readonly connectorId: string;
+  readonly kind: string;
+  readonly table: string;
+  readonly priority: number;
+}
+
+/** Validated query for the DVS pull decision listing route. */
+export interface WorkbenchDvsDecisionQuery {
+  readonly connectorId?: string;
+  readonly limit: number;
+}
+
+/** One page of DVS pull decisions answered to the Workbench. */
+export interface WorkbenchDvsDecisionPage {
+  readonly decisions: readonly WorkbenchDvsDecisionObservation[];
+  /** Decisions matching the connector filter before the limit is applied. */
+  readonly matched: number;
+}
+
 /** Complete connector-plane snapshot a host source answers for one read. */
 export interface WorkbenchDvsConnectorPlaneObservation {
   readonly connectors: readonly WorkbenchDvsConnectorObservation[];
@@ -188,6 +228,10 @@ export interface WorkbenchDvsConnectorPlaneObservation {
   readonly approvals: readonly WorkbenchDvsPullApprovalObservation[];
   /** Hash-chain summary of pull approval lifecycle transitions. */
   readonly audit: WorkbenchDvsAuditObservation;
+  /** Per-connector data-plane counters sorted by connector id; bounded by `MAX_WORKBENCH_DVS_USAGE`. */
+  readonly usage: readonly WorkbenchDvsConnectorUsageObservation[];
+  /** Retained pull decisions in newest-first order; bounded by the data-plane retention cap. */
+  readonly decisions: readonly WorkbenchDvsDecisionObservation[];
 }
 
 /** Host reader projecting live DVS connector state into Workbench observations. */
@@ -339,6 +383,66 @@ export function filterWorkbenchDvsConnectorAudit(
   const page = matched.slice(0, query.limit);
   const nextAfter = matched.length > page.length ? page[page.length - 1]!.seq : null;
   return { entries: page, matched: matched.length, nextAfter };
+}
+
+/**
+ * Validate the DVS pull decision listing query: closed keys `connectorId` and
+ * `limit`. Unknown keys answer `400 E_VALIDATION_FAILED`; malformed values
+ * answer `422 E_VIEW_BAD_INPUT`.
+ */
+export function parseWorkbenchDvsDecisionQuery(url: URL): WorkbenchDvsDecisionQuery {
+  for (const name of url.searchParams.keys()) {
+    if (name !== 'connectorId' && name !== 'limit') {
+      throw new NovaError('E_VALIDATION_FAILED', `query parameter ${name} is not supported here`);
+    }
+  }
+  const connectorId = url.searchParams.get('connectorId');
+  if (
+    connectorId !== null &&
+    (connectorId.length === 0 || connectorId.length > MAX_WORKBENCH_DVS_CONNECTOR_ID_LENGTH)
+  ) {
+    throw new NovaError(
+      'E_VIEW_BAD_INPUT',
+      `connectorId must be a non-empty string of at most ${MAX_WORKBENCH_DVS_CONNECTOR_ID_LENGTH} characters`,
+    );
+  }
+  const rawLimit = url.searchParams.get('limit');
+  let limit = DEFAULT_WORKBENCH_DVS_DECISION_LIMIT;
+  if (rawLimit !== null) {
+    if (!/^[0-9]+$/.test(rawLimit)) {
+      throw new NovaError(
+        'E_VIEW_BAD_INPUT',
+        `limit must be an integer between 1 and ${MAX_WORKBENCH_DVS_DECISION_LIMIT}`,
+      );
+    }
+    const value = Number(rawLimit);
+    if (value < 1 || value > MAX_WORKBENCH_DVS_DECISION_LIMIT) {
+      throw new NovaError(
+        'E_VIEW_BAD_INPUT',
+        `limit must be an integer between 1 and ${MAX_WORKBENCH_DVS_DECISION_LIMIT}`,
+      );
+    }
+    limit = value;
+  }
+  return {
+    ...(connectorId === null ? {} : { connectorId }),
+    limit,
+  };
+}
+
+/**
+ * Apply the validated connector filter and limit to one newest-first decision
+ * snapshot. `matched` counts every matching decision before the limit applies.
+ */
+export function filterWorkbenchDvsDecisions(
+  decisions: readonly WorkbenchDvsDecisionObservation[],
+  query: WorkbenchDvsDecisionQuery,
+): WorkbenchDvsDecisionPage {
+  const matched =
+    query.connectorId === undefined
+      ? decisions
+      : decisions.filter((decision) => decision.connectorId === query.connectorId);
+  return { decisions: matched.slice(0, query.limit), matched: matched.length };
 }
 
 /**

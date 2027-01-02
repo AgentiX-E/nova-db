@@ -53,7 +53,8 @@ Routes registered by `createVirtualizationGateway`:
   `GET /control/pull-approvals/audit/verify` verifies the chain and its trimmed-prefix
   anchor.
 - `GET /control/usage`, `GET /control/decisions` and `GET /control/decisions/:id` expose
-  per-connector counters and deterministic pull decisions.
+  per-connector counters and deterministic pull decisions; usage counters and decisions are
+  persisted across restarts through the data-plane snapshot.
 - `GET /control/connectors/audit` pages the connector mutation audit chain (`action`,
   `connectorId`, `after`, `limit`, `format=json` or `jsonl`) and `GET
   /control/connectors/audit/verify` verifies the hash chain and its head anchor.
@@ -79,8 +80,14 @@ host persists it atomically in `dvs-connectors.json` plus an immutable audit arc
 persisted by `DvsPullApprovalStore` in `dvs-pull-approvals.json` with an immutable
 `dvs-pull-approval-audit.jsonl` archive and `dvs-pull-approval-audit.anchor.json` head
 anchor, injected as `pullApprovals`. Registry mutations, freeze state, pending approvals
-and both audit chains therefore survive restarts. Usage counters and decisions
-remain process-local in-memory state.
+and both audit chains therefore survive restarts. Data-plane usage counters and pull
+decisions persist through `DvsDataPlanePersistence` (`load()` / `save(snapshot)`), injected
+as `dataPlanePersistence`; the schema-1 snapshot `{schema, usage, decisions}` is restored
+through `parseDvsDataPlaneSnapshot`, which validates every entry, deduplicates usage by
+connector id (sorted, at most 256 connectors) and decisions by id (newest-first, at most
+500 entries), and treats a malformed container as empty state. `createConnectorDataPlane`
+also accepts `snapshot` and `onChange` directly and exposes `snapshot()`. The node host
+persists the snapshot atomically in `dvs-data-plane.json` through `DvsDataPlaneStore`.
 
 ## Requirements
 

@@ -7,7 +7,11 @@ import {
   type DvsConnectorAuditFormat,
   type DvsConnectorAuditQuery,
 } from './connector-audit.ts';
-import { createConnectorDataPlane } from './data-plane.ts';
+import {
+  createConnectorDataPlane,
+  type DvsDataPlanePersistence,
+  type DvsDataPlaneSnapshot,
+} from './data-plane.ts';
 import { createDvsDrivers, isValidDvsTableName } from './drivers.ts';
 import type { DvsConnectorDriver, DvsTokenSource } from './drivers.ts';
 import { NovaError } from './errors.ts';
@@ -86,6 +90,8 @@ export interface VirtualizationGatewayOptions {
   readonly pullApprovalQuorum?: number;
   /** Default pull approver allowlist when the ledger is created in memory. */
   readonly pullApprovalApprovers?: readonly string[];
+  /** Durable data-plane usage and decision state supplied by the host; omitted keeps it in memory. */
+  readonly dataPlanePersistence?: DvsDataPlanePersistence;
   readonly drivers?: ReadonlyMap<string, DvsConnectorDriver>;
   readonly tokenSource?: DvsTokenSource | null;
   readonly requestTimeoutMs?: number;
@@ -457,11 +463,18 @@ export function createVirtualizationGateway(options: VirtualizationGatewayOption
         : { approvers: options.pullApprovalApprovers }),
     });
   const drivers = createDvsDrivers(options.drivers);
+  const dataPlanePersistence = options.dataPlanePersistence;
   const plane = createConnectorDataPlane({
     registry,
     drivers,
     tokenSource: options.tokenSource ?? null,
     ...(options.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: options.requestTimeoutMs }),
+    ...(dataPlanePersistence === undefined
+      ? {}
+      : {
+          snapshot: dataPlanePersistence.load(),
+          onChange: (snapshot: DvsDataPlaneSnapshot) => dataPlanePersistence.save(snapshot),
+        }),
   });
 
   return {

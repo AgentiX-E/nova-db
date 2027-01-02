@@ -12,6 +12,7 @@ import type {
   ConnectorRegistration,
   ConnectorSnapshot,
   DvsConnectorDriver,
+  DvsDataPlaneSnapshot,
   VirtualizationGatewayHost,
   VirtualizationHttpContext,
   VirtualizationHttpReply,
@@ -1191,4 +1192,125 @@ test('pull approval routes gate connector pulls and expose listing, audit and de
 
   tick += 10;
   assert.equal(gateway.pullApprovals.list().total, 3);
+});
+
+test('virtualization gateway persists data-plane usage and decisions across restarts', async () => {
+  const driver: DvsConnectorDriver = {
+    kind: 'postgres',
+    async pull(_registration, table) {
+      return {
+        table,
+        columns: [{ name: 'n', type: 'bigint' }],
+        rows: [[42]],
+        watermark: { groupId: 'pg', lsn: 7 },
+        replayDigest: 'b'.repeat(64),
+      };
+    },
+    async health() {
+      return { state: 'up', ok: true };
+    },
+  };
+  const registry = createConnectorRegistry();
+  registry.register({ id: 'pg', kind: 'postgres', location: 'postgres://db' });
+  let stored: unknown = null;
+  const saves: DvsDataPlaneSnapshot[] = [];
+  const persistence = {
+    load: () => stored,
+    save: (snapshot: DvsDataPlaneSnapshot) => {
+      saves.push(snapshot);
+      stored = snapshot;
+    },
+  };
+  const drivers = new Map<string, DvsConnectorDriver>([['postgres', driver]]);
+  const first = createVirtualizationGateway({ registry, drivers, dataPlanePersistence: persistence });
+  const routes = new Map<string, RouteHandler>();
+  first.register({
+    lsn: () => 5,
+    add(method, pattern, handler) {
+      routes.set(`${method} ${pattern}`, handler);
+    },
+  });
+  const pulled = await invoke(
+    routes,
+    'POST',
+    '/control/connectors/:id/pull',
+    contextOf({ table: 'orders' }, 'http://localhost/control/connectors/pg/pull', { id: 'pg' }),
+  );
+  const pulledResults = pulled.results as { decisionId: string; rows: unknown[] };
+  assert.deepEqual(pulledResults.rows, [[42]]);
+  assert.equal(saves.length, 1);
+  assert.equal(saves[0]!.schema, 1);
+  assert.deepEqual(saves[0]!.usage, [
+    { connectorId: 'pg', pull: 1, refusals: 0, lastDecisionId: pulledResults.decisionId },
+  ]);
+  assert.equal(saves[0]!.decisions.length, 1);
+  const refused = await rejectionCode(() =>
+    invoke(
+      routes,
+      'POST',
+      '/control/connectors/:id/push',
+      contextOf({ items: [1] }, 'http://localhost/control/connectors/pg/push', { id: 'pg' }),
+    ),
+  );
+  assert.equal(refused.code, 'E_CAPABILITY_UNSUPPORTED');
+  assert.equal(saves.length, 2);
+  assert.equal(saves[1]!.usage[0]!.refusals, 1);
+
+  const second = createVirtualizationGateway({
+    registry,
+    drivers,
+    dataPlanePersistence: persistence,
+  });
+  const restoredRoutes = new Map<string, RouteHandler>();
+  second.register({
+    lsn: () => 6,
+    add(method, pattern, handler) {
+      restoredRoutes.set(`${method} ${pattern}`, handler);
+    },
+  });
+  const usage = await invoke(
+    restoredRoutes,
+    'GET',
+    '/control/usage',
+    contextOf(undefined, 'http://localhost/control/usage'),
+  );
+  assert.deepEqual(usage.results, [
+    { connectorId: 'pg', pull: 1, refusals: 1, lastDecisionId: pulledResults.decisionId },
+  ]);
+  const decisions = await invoke(
+    restoredRoutes,
+    'GET',
+    '/control/decisions',
+    contextOf(undefined, 'http://localhost/control/decisions'),
+  );
+  assert.deepEqual(
+    (decisions.results as { decisionId: string }[]).map((entry) => entry.decisionId),
+    [pulledResults.decisionId],
+  );
+  const single = await invoke(
+    restoredRoutes,
+    'GET',
+    '/control/decisions/:id',
+    contextOf(undefined, `http://localhost/control/decisions/${pulledResults.decisionId}`, {
+      id: pulledResults.decisionId,
+    }),
+  );
+  assert.equal((single.results as { table: string }).table, 'orders');
+  const again = await invoke(
+    restoredRoutes,
+    'POST',
+    '/control/connectors/:id/pull',
+    contextOf({ table: 'orders' }, 'http://localhost/control/connectors/pg/pull', { id: 'pg' }),
+  );
+  assert.equal((again.results as { decisionId: string }).decisionId, pulledResults.decisionId);
+  assert.equal(saves.length, 3);
+  assert.equal(saves[2]!.usage[0]!.pull, 2);
+  assert.equal(saves[2]!.decisions.length, 1);
+
+  const malformed = createVirtualizationGateway({
+    registry,
+    drivers,
+    dataPlanePersistence: { load: () => ({ schema: 99 }), save: () => undefined },
+  });
+  assert.equal(malformed.registry.list(undefined).length, 1);
 });

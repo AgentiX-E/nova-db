@@ -289,6 +289,9 @@ const dvsConnectorsBodyEl = document.querySelector('#dvs-connectors-body');
 const dvsApprovalsBodyEl = document.querySelector('#dvs-approvals-body');
 const dvsAuditActionEl = document.querySelector('#dvs-audit-action');
 const dvsAuditHistoryBodyEl = document.querySelector('#dvs-audit-history-body');
+const dvsUsageEl = document.querySelector('#dvs-usage');
+const dvsUsageBodyEl = document.querySelector('#dvs-usage-body');
+const dvsDecisionsBodyEl = document.querySelector('#dvs-decisions-body');
 const gcpRefreshStateEl = document.querySelector('#gcp-refresh-state');
 const gcpRefreshEl = document.querySelector('#gcp-refresh');
 const gcpAuditActionEl = document.querySelector('#gcp-audit-action');
@@ -7602,15 +7605,18 @@ async function loadDvsConnectors(silent = false) {
     const approvalsQuery = state === '' ? '' : `?state=${encodeURIComponent(state)}`;
     const action = dvsAuditActionEl.value;
     const auditQuery = action === '' ? '' : `?action=${encodeURIComponent(action)}`;
-    const [connectorResponse, approvalResponse, auditResponse] = await Promise.all([
-      fetch('/workbench/dvs/connectors', { headers: { accept: 'application/json' } }),
-      fetch(`/workbench/dvs/pull-approvals${approvalsQuery}`, {
-        headers: { accept: 'application/json' },
-      }),
-      fetch(`/workbench/dvs/connector-audit${auditQuery}`, {
-        headers: { accept: 'application/json' },
-      }),
-    ]);
+    const [connectorResponse, approvalResponse, auditResponse, usageResponse, decisionResponse] =
+      await Promise.all([
+        fetch('/workbench/dvs/connectors', { headers: { accept: 'application/json' } }),
+        fetch(`/workbench/dvs/pull-approvals${approvalsQuery}`, {
+          headers: { accept: 'application/json' },
+        }),
+        fetch(`/workbench/dvs/connector-audit${auditQuery}`, {
+          headers: { accept: 'application/json' },
+        }),
+        fetch('/workbench/dvs/usage', { headers: { accept: 'application/json' } }),
+        fetch('/workbench/dvs/decisions', { headers: { accept: 'application/json' } }),
+      ]);
     const connectorBody = await connectorResponse.json();
     if (!connectorResponse.ok) {
       throw new Error(`${connectorBody.code}: ${connectorBody.detail ?? connectorBody.title}`);
@@ -7623,9 +7629,22 @@ async function loadDvsConnectors(silent = false) {
     if (!auditResponse.ok) {
       throw new Error(`${auditBody.code}: ${auditBody.detail ?? auditBody.title}`);
     }
+    const usageBody = await usageResponse.json();
+    if (!usageResponse.ok) {
+      throw new Error(`${usageBody.code}: ${usageBody.detail ?? usageBody.title}`);
+    }
+    const decisionBody = await decisionResponse.json();
+    if (!decisionResponse.ok) {
+      throw new Error(`${decisionBody.code}: ${decisionBody.detail ?? decisionBody.title}`);
+    }
     const connectorResults = connectorBody.results ?? {};
     const approvalResults = approvalBody.results ?? {};
     const auditResults = auditBody.results ?? {};
+    const usageResults = usageBody.results ?? {};
+    const decisionResults = decisionBody.results ?? {};
+    const usage = Array.isArray(usageResults.usage) ? usageResults.usage : [];
+    const decisions = Array.isArray(decisionResults.decisions) ? decisionResults.decisions : [];
+    const decisionsMatched = Number(decisionResults.matched ?? decisions.length);
     const available = connectorResults.available === true;
     const connectors = Array.isArray(connectorResults.connectors) ? connectorResults.connectors : [];
     const approvals = Array.isArray(approvalResults.approvals) ? approvalResults.approvals : [];
@@ -7649,6 +7668,29 @@ async function loadDvsConnectors(silent = false) {
       'No DVS connectors registered.',
       8,
     );
+    renderExtensionTable(
+      dvsUsageBodyEl,
+      usage.map((entry) => [
+        entry.connectorId,
+        String(entry.pull),
+        String(entry.refusals),
+        entry.lastDecisionId ?? '-',
+      ]),
+      'No DVS data-plane usage recorded.',
+      4,
+    );
+    renderExtensionTable(
+      dvsDecisionsBodyEl,
+      decisions.map((decision) => [
+        decision.decisionId,
+        decision.connectorId,
+        decision.kind,
+        decision.table,
+        String(decision.priority),
+      ]),
+      'No DVS pull decisions recorded.',
+      5,
+    );
     renderDvsApprovalRows(approvals);
     renderConnectorAuditRows(
       dvsAuditHistoryBodyEl,
@@ -7666,6 +7708,11 @@ async function loadDvsConnectors(silent = false) {
     dvsConnectorAuditEl.textContent = available
       ? `Connector audit: ${auditChainText(connectorResults.connectorAudit)}`
       : 'Connector audit: unavailable';
+    const pullTotal = usage.reduce((sum, entry) => sum + Number(entry.pull ?? 0), 0);
+    const refusalTotal = usage.reduce((sum, entry) => sum + Number(entry.refusals ?? 0), 0);
+    dvsUsageEl.textContent = available
+      ? `Data plane: ${pullTotal} pulls, ${refusalTotal} refusals across ${usage.length} connectors | ${decisions.length} of ${decisionsMatched} decisions shown`
+      : 'Data plane: unavailable';
     setDvsRefreshState('ready', 'Ready');
     if (!silent) {
       if (available) {

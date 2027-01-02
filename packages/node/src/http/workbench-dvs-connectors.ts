@@ -11,20 +11,26 @@
 import { readFileSync } from 'node:fs';
 import {
   MAX_WORKBENCH_DVS_CONNECTORS,
+  MAX_WORKBENCH_DVS_USAGE,
   type WorkbenchDvsAuditAnchorObservation,
   type WorkbenchDvsAuditObservation,
   type WorkbenchDvsConnectorAuditEntryObservation,
   type WorkbenchDvsConnectorObservation,
   type WorkbenchDvsConnectorPlaneObservation,
+  type WorkbenchDvsConnectorUsageObservation,
+  type WorkbenchDvsDecisionObservation,
   type WorkbenchDvsPullApprovalObservation,
 } from '@agentix-e/novadb-extension-workbench';
 import {
   MAX_DVS_PULL_APPROVALS,
   createConnectorRegistry,
   createDvsPullApprovals,
+  parseDvsDataPlaneSnapshot,
   type ConnectorListEntry,
   type DvsConnectorAuditEntry,
   type DvsConnectorAuditVerification,
+  type DvsConnectorUsage,
+  type DvsDecision,
   type DvsPullApproval,
   type DvsPullApprovalAuditVerification,
 } from '@agentix-e/novadb-extension-dvs';
@@ -39,6 +45,8 @@ export const WORKBENCH_DVS_APPROVAL_PROJECTION_LIMIT = MAX_DVS_PULL_APPROVALS;
 export interface DvsConnectorPlaneFileInputs {
   readonly registryFile: string;
   readonly approvalFile: string;
+  /** Durable data-plane snapshot file; omitted or null observes empty usage and decisions. */
+  readonly dataPlaneFile?: string | null;
   /** Clock used to report due pending approvals as expired; defaults to the wall clock. */
   readonly now?: () => number;
 }
@@ -135,6 +143,26 @@ function projectPullApprovalAudit(
   };
 }
 
+function projectUsage(entry: DvsConnectorUsage): WorkbenchDvsConnectorUsageObservation {
+  return {
+    connectorId: entry.connectorId,
+    pull: entry.pull,
+    refusals: entry.refusals,
+    lastDecisionId: entry.lastDecisionId,
+  };
+}
+
+function projectDecision(entry: DvsDecision): WorkbenchDvsDecisionObservation {
+  return {
+    decisionId: entry.decisionId,
+    operation: entry.operation,
+    connectorId: entry.connectorId,
+    kind: entry.kind,
+    table: entry.table,
+    priority: entry.priority,
+  };
+}
+
 function readJsonSnapshot(filePath: string): unknown {
   let text: string;
   try {
@@ -167,6 +195,9 @@ export function observeDvsConnectorPlaneFiles(
     snapshot: readJsonSnapshot(inputs.approvalFile),
     ...(inputs.now === undefined ? {} : { now: inputs.now }),
   });
+  const dataPlane = parseDvsDataPlaneSnapshot(
+    typeof inputs.dataPlaneFile === 'string' ? readJsonSnapshot(inputs.dataPlaneFile) : null,
+  );
   return {
     connectors: registry
       .list(undefined)
@@ -178,5 +209,7 @@ export function observeDvsConnectorPlaneFiles(
       .list({ limit: WORKBENCH_DVS_APPROVAL_PROJECTION_LIMIT })
       .approvals.map(projectDvsPullApproval),
     audit: projectPullApprovalAudit(approvals.verifyAudit()),
+    usage: dataPlane.usage.slice(0, MAX_WORKBENCH_DVS_USAGE).map(projectUsage),
+    decisions: dataPlane.decisions.map(projectDecision),
   };
 }

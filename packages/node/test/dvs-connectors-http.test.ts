@@ -25,6 +25,7 @@ import {
   DVS_CONNECTOR_REGISTRY_FILE,
   DvsConnectorRegistryStore,
 } from '../src/http/dvs-connector-registry.ts';
+import { DVS_DATA_PLANE_FILE, DvsDataPlaneStore } from '../src/http/dvs-data-plane.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 
 interface TestServer {
@@ -865,5 +866,118 @@ test('node forwards virtualization pull approval defaults to the durable approva
     assert.equal((resultsOf(second)['approval'] as Record<string, unknown>)['state'], 'approved');
   } finally {
     await server.close();
+  }
+});
+
+test('dvs data plane store persists snapshots atomically and tolerates bad files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-dvs-data-plane-store-'));
+  try {
+    const memory = new DvsDataPlaneStore();
+    assert.equal(memory.load(), null);
+    const sample = {
+      schema: 1 as const,
+      usage: [
+        { connectorId: 'pg', pull: 1, refusals: 0, lastDecisionId: 'dec-0123456789abcdef' },
+      ],
+      decisions: [
+        {
+          decisionId: 'dec-0123456789abcdef',
+          operation: 'pull' as const,
+          connectorId: 'pg',
+          kind: 'postgres',
+          table: 'orders',
+          priority: 100,
+        },
+      ],
+    };
+    memory.save(sample);
+
+    const filePath = join(dir, 'state', DVS_DATA_PLANE_FILE);
+    const store = new DvsDataPlaneStore({ filePath });
+    assert.equal(store.load(), null);
+    store.save(sample);
+    assert.equal(existsSync(filePath), true);
+    assert.equal(statSync(filePath).mode & 0o777, 0o600);
+    assert.equal(readFileSync(filePath, 'utf8').endsWith('\n'), true);
+    assert.deepEqual(JSON.parse(readFileSync(filePath, 'utf8')), sample);
+    assert.deepEqual(store.load(), sample);
+
+    const corruptPath = join(dir, 'corrupt.json');
+    writeFileSync(corruptPath, '{not json', 'utf8');
+    assert.equal(new DvsDataPlaneStore({ filePath: corruptPath }).load(), null);
+
+    const blocker = join(dir, 'blocker');
+    writeFileSync(blocker, 'file', 'utf8');
+    const blocked = new DvsDataPlaneStore({ filePath: join(blocker, DVS_DATA_PLANE_FILE) });
+    blocked.save(sample);
+    assert.equal(blocked.load(), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('dvs data-plane usage and decisions survive node restarts over real HTTP', async () => {
+  const peer = await start();
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-dvs-data-plane-restart-'));
+  let local = await startIn(dir);
+  try {
+    await seedPeer(peer);
+    const peerPort = new URL(peer.base).port;
+    const registered = await call(local.base, 'POST', '/control/connectors', {
+      id: 'peer-orders',
+      kind: 'novadb',
+      location: `novadb://127.0.0.1:${peerPort}`,
+    });
+    assert.equal(registered.status, 200);
+    const pulled = await call(local.base, 'POST', '/control/connectors/peer-orders/pull', {
+      table: 'orders',
+    });
+    assert.equal(pulled.status, 200);
+    const decisionId = String(resultsOf(pulled)['decisionId']);
+    assert.match(decisionId, /^dec-[0-9a-f]{16}$/);
+    assertProblem(
+      await call(local.base, 'POST', '/control/connectors/peer-orders/push', {
+        items: [{ amount: 1 }],
+      }),
+      409,
+      'E_CAPABILITY_UNSUPPORTED',
+    );
+    assert.equal(existsSync(join(dir, DVS_DATA_PLANE_FILE)), true);
+    await local.close();
+
+    local = await startIn(dir);
+    const usage = await call(local.base, 'GET', '/control/usage');
+    assert.equal(usage.status, 200);
+    assert.deepEqual(usage.json?.['results'], [
+      { connectorId: 'peer-orders', pull: 1, refusals: 1, lastDecisionId: decisionId },
+    ]);
+    const decisions = await call(local.base, 'GET', '/control/decisions');
+    assert.equal(decisions.status, 200);
+    const decisionList = decisions.json?.['results'] as Record<string, unknown>[];
+    assert.equal(decisionList.length, 1);
+    assert.equal(decisionList[0]!['decisionId'], decisionId);
+    assert.deepEqual([decisionList[0]!['operation'], decisionList[0]!['table'], decisionList[0]!['priority']], [
+      'pull',
+      'orders',
+      100,
+    ]);
+    const single = await call(local.base, 'GET', `/control/decisions/${decisionId}`);
+    assert.equal(single.status, 200);
+    assert.deepEqual(single.json?.['results'], decisionList[0]);
+    const again = await call(local.base, 'POST', '/control/connectors/peer-orders/pull', {
+      table: 'orders',
+    });
+    assert.equal(again.status, 200);
+    assert.equal(resultsOf(again)['decisionId'], decisionId);
+    const usageAfter = await call(local.base, 'GET', '/control/usage');
+    assert.deepEqual(usageAfter.json?.['results'], [
+      { connectorId: 'peer-orders', pull: 2, refusals: 1, lastDecisionId: decisionId },
+    ]);
+    const decisionsAfter = await call(local.base, 'GET', '/control/decisions');
+    assert.equal((decisionsAfter.json?.['results'] as unknown[]).length, 1);
+  } finally {
+    await local.close();
+    await peer.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

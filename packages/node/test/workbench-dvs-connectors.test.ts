@@ -15,6 +15,7 @@ import {
   DVS_CONNECTOR_REGISTRY_FILE,
   DvsConnectorRegistryStore,
 } from '../src/http/dvs-connector-registry.ts';
+import { DVS_DATA_PLANE_FILE, DvsDataPlaneStore } from '../src/http/dvs-data-plane.ts';
 import {
   DVS_PULL_APPROVAL_FILE,
   DvsPullApprovalStore,
@@ -105,6 +106,8 @@ test('workbench dvs projection reads durable files, redacts locations and report
       connectorEntries: [],
       approvals: [],
       audit: { entries: 0, head: null, anchor: null, valid: true },
+      usage: [],
+      decisions: [],
     });
     assert.equal(WORKBENCH_DVS_APPROVAL_PROJECTION_LIMIT, 128);
 
@@ -292,12 +295,89 @@ test('workbench dvs projection reads durable files, redacts locations and report
     });
     assert.deepEqual(malformed.connectorEntries, []);
     assert.deepEqual(malformed.approvals, []);
+    assert.deepEqual(malformed.usage, []);
+    assert.deepEqual(malformed.decisions, []);
     assert.deepEqual(malformed.audit, {
       entries: 0,
       head: null,
       anchor: null,
       valid: false,
     });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workbench dvs projection reads durable data-plane usage and decisions and tolerates bad files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-dvs-dataplane-'));
+  try {
+    const registryFile = join(dir, DVS_CONNECTOR_REGISTRY_FILE);
+    const approvalFile = join(dir, DVS_PULL_APPROVAL_FILE);
+    const dataPlaneFile = join(dir, DVS_DATA_PLANE_FILE);
+    const store = new DvsDataPlaneStore({ filePath: dataPlaneFile });
+    store.save({
+      schema: 1,
+      usage: [
+        {
+          connectorId: 'peer-orders',
+          pull: 4,
+          refusals: 1,
+          lastDecisionId: 'dec-0123456789abcdef',
+        },
+      ],
+      decisions: [
+        {
+          decisionId: 'dec-0123456789abcdef',
+          operation: 'pull',
+          connectorId: 'peer-orders',
+          kind: 'novadb',
+          table: 'orders',
+          priority: 100,
+        },
+      ],
+    });
+
+    const plane = observeDvsConnectorPlaneFiles({ registryFile, approvalFile, dataPlaneFile });
+    assert.deepEqual(plane.usage, [
+      {
+        connectorId: 'peer-orders',
+        pull: 4,
+        refusals: 1,
+        lastDecisionId: 'dec-0123456789abcdef',
+      },
+    ]);
+    assert.deepEqual(plane.decisions, [
+      {
+        decisionId: 'dec-0123456789abcdef',
+        operation: 'pull',
+        connectorId: 'peer-orders',
+        kind: 'novadb',
+        table: 'orders',
+        priority: 100,
+      },
+    ]);
+
+    const nullFile = observeDvsConnectorPlaneFiles({
+      registryFile,
+      approvalFile,
+      dataPlaneFile: null,
+    });
+    assert.deepEqual(nullFile.usage, []);
+    assert.deepEqual(nullFile.decisions, []);
+
+    writeFileSync(dataPlaneFile, 'not json\n', 'utf8');
+    const malformed = observeDvsConnectorPlaneFiles({ registryFile, approvalFile, dataPlaneFile });
+    assert.deepEqual(malformed.usage, []);
+    assert.deepEqual(malformed.decisions, []);
+
+    writeFileSync(dataPlaneFile, JSON.stringify({ schema: 2 }), 'utf8');
+    const wrongSchema = observeDvsConnectorPlaneFiles({
+      registryFile,
+      approvalFile,
+      dataPlaneFile,
+    });
+    assert.deepEqual(wrongSchema.usage, []);
+    assert.deepEqual(wrongSchema.decisions, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -671,6 +751,64 @@ test('workbench dvs routes observe real HTTP connectors and pull approvals acros
     assert.equal(snapshot['approvalId'], 'dvspull-1');
     assert.equal((snapshot['rows'] as unknown[]).length, 2);
 
+    const usage = await call(running.base, 'GET', '/workbench/dvs/usage');
+    assert.equal(usage.status, 200, usage.text);
+    const usageResults = resultsOf(usage);
+    assert.equal(usageResults['available'], true);
+    const usageEntries = usageResults['usage'] as Record<string, unknown>[];
+    assert.equal(usageEntries.length, 1);
+    assert.equal(usageEntries[0]!['connectorId'], 'peer-orders');
+    assert.equal(usageEntries[0]!['pull'], 1);
+    assert.equal(usageEntries[0]!['refusals'], 0);
+    assert.match(String(usageEntries[0]!['lastDecisionId']), /^dec-[0-9a-f]{16}$/);
+    const badUsageQuery = await call(running.base, 'GET', '/workbench/dvs/usage?limit=1');
+    assert.equal(badUsageQuery.status, 400, badUsageQuery.text);
+    assert.equal(badUsageQuery.body['code'], 'E_VALIDATION_FAILED');
+
+    const decisions = await call(running.base, 'GET', '/workbench/dvs/decisions');
+    assert.equal(decisions.status, 200, decisions.text);
+    const decisionResults = resultsOf(decisions);
+    assert.equal(decisionResults['available'], true);
+    assert.equal(decisionResults['matched'], 1);
+    const decisionEntries = decisionResults['decisions'] as Record<string, unknown>[];
+    assert.equal(decisionEntries.length, 1);
+    assert.equal(decisionEntries[0]!['decisionId'], usageEntries[0]!['lastDecisionId']);
+    assert.deepEqual(
+      [
+        decisionEntries[0]!['operation'],
+        decisionEntries[0]!['connectorId'],
+        decisionEntries[0]!['kind'],
+        decisionEntries[0]!['table'],
+        decisionEntries[0]!['priority'],
+      ],
+      ['pull', 'peer-orders', 'novadb', 'orders', 100],
+    );
+    const scopedDecisions = await call(
+      running.base,
+      'GET',
+      '/workbench/dvs/decisions?connectorId=peer-audit',
+    );
+    assert.equal(scopedDecisions.status, 200, scopedDecisions.text);
+    const scopedDecisionResults = resultsOf(scopedDecisions);
+    assert.deepEqual(scopedDecisionResults['decisions'], []);
+    assert.equal(scopedDecisionResults['matched'], 0);
+    const limitedDecisions = await call(
+      running.base,
+      'GET',
+      '/workbench/dvs/decisions?connectorId=peer-orders&limit=1',
+    );
+    assert.equal(limitedDecisions.status, 200, limitedDecisions.text);
+    assert.equal(
+      (resultsOf(limitedDecisions)['decisions'] as Record<string, unknown>[]).length,
+      1,
+    );
+    const badDecisionLimit = await call(running.base, 'GET', '/workbench/dvs/decisions?limit=0');
+    assert.equal(badDecisionLimit.status, 422, badDecisionLimit.text);
+    assert.equal(badDecisionLimit.body['code'], 'E_VIEW_BAD_INPUT');
+    const badDecisionKey = await call(running.base, 'GET', '/workbench/dvs/decisions?extra=1');
+    assert.equal(badDecisionKey.status, 400, badDecisionKey.text);
+    assert.equal(badDecisionKey.body['code'], 'E_VALIDATION_FAILED');
+
     const consumed = await call(
       running.base,
       'GET',
@@ -754,9 +892,27 @@ test('workbench dvs routes observe real HTTP connectors and pull approvals acros
       expired: 0,
       total: 3,
     });
+    const restartedUsage = await call(running.base, 'GET', '/workbench/dvs/usage');
+    assert.equal(restartedUsage.status, 200, restartedUsage.text);
+    const restartedUsageEntries = resultsOf(restartedUsage)['usage'] as Record<string, unknown>[];
+    assert.equal(restartedUsageEntries.length, 1);
+    assert.equal(restartedUsageEntries[0]!['connectorId'], 'peer-orders');
+    assert.equal(restartedUsageEntries[0]!['pull'], 1);
+    assert.equal(restartedUsageEntries[0]!['refusals'], 0);
+    const restartedDecisions = await call(
+      running.base,
+      'GET',
+      '/workbench/dvs/decisions?connectorId=peer-orders&limit=1',
+    );
+    assert.equal(restartedDecisions.status, 200, restartedDecisions.text);
+    const restartedDecisionResults = resultsOf(restartedDecisions);
+    assert.equal(restartedDecisionResults['matched'], 1);
+    assert.deepEqual(restartedDecisionResults['decisions'], decisionResults['decisions']);
+
     const restartedPlane = observeDvsConnectorPlaneFiles({
       registryFile: join(dataDir, DVS_CONNECTOR_REGISTRY_FILE),
       approvalFile: join(dataDir, DVS_PULL_APPROVAL_FILE),
+      dataPlaneFile: join(dataDir, DVS_DATA_PLANE_FILE),
     });
     assert.equal(restartedPlane.audit.entries, 7);
     assert.equal(restartedPlane.audit.valid, true);
@@ -764,6 +920,8 @@ test('workbench dvs routes observe real HTTP connectors and pull approvals acros
     assert.equal(restartedPlane.connectorAudit.entries, 2);
     assert.equal(restartedPlane.connectorAudit.valid, true);
     assert.equal(restartedPlane.connectorEntries.length, 2);
+    assert.equal(restartedPlane.usage.length, 1);
+    assert.equal(restartedPlane.decisions.length, 1);
   } finally {
     await running.close();
     await peer.close();
@@ -825,6 +983,19 @@ test('workbench dvs routes report unavailable without virtualization and validat
       );
       assert.equal(decision.status, 503, decision.text);
       assert.equal(decision.body['code'], 'E_VIEW_BACKEND_UNAVAILABLE');
+      const usage = await call(running.base, 'GET', '/workbench/dvs/usage');
+      assert.equal(usage.status, 200, usage.text);
+      assert.deepEqual(resultsOf(usage), { available: false, usage: [] });
+      const decisions = await call(running.base, 'GET', '/workbench/dvs/decisions');
+      assert.equal(decisions.status, 200, decisions.text);
+      assert.deepEqual(resultsOf(decisions), {
+        available: false,
+        decisions: [],
+        matched: 0,
+      });
+      const badUsage = await call(running.base, 'GET', '/workbench/dvs/usage?limit=1');
+      assert.equal(badUsage.status, 400, badUsage.text);
+      assert.equal(badUsage.body['code'], 'E_VALIDATION_FAILED');
     } finally {
       await running.close();
     }

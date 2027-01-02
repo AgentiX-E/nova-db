@@ -647,6 +647,7 @@ import {
   DVS_CONNECTOR_REGISTRY_FILE,
   DvsConnectorRegistryStore,
 } from './dvs-connector-registry.ts';
+import { DVS_DATA_PLANE_FILE, DvsDataPlaneStore } from './dvs-data-plane.ts';
 import {
   DVS_PULL_APPROVAL_FILE,
   DvsPullApprovalStore,
@@ -4349,6 +4350,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
               }),
             }
           : {}),
+        ...(options.virtualization?.dataPlanePersistence === undefined
+          ? {
+              dataPlanePersistence: new DvsDataPlaneStore({
+                filePath: join(config.dataDir, DVS_DATA_PLANE_FILE),
+              }),
+            }
+          : {}),
         ...(dvsPullApprovals === null ? {} : { pullApprovals: dvsPullApprovals }),
       })
     : null;
@@ -4663,6 +4671,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                   observeDvsConnectorPlaneFiles({
                     registryFile: join(config.dataDir, DVS_CONNECTOR_REGISTRY_FILE),
                     approvalFile: join(config.dataDir, DVS_PULL_APPROVAL_FILE),
+                    dataPlaneFile: join(config.dataDir, DVS_DATA_PLANE_FILE),
                   }),
                 dvsPullApprovalControl: {
                   approve: (approvalId: string, reason: string | null, actor: string) =>

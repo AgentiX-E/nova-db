@@ -1693,6 +1693,7 @@
         <p id="dvs-summary" class="dvs-summary"></p>
         <p id="dvs-audit" class="dvs-summary" aria-live="polite"></p>
         <p id="dvs-connector-audit" class="dvs-summary" aria-live="polite"></p>
+        <p id="dvs-usage" class="dvs-summary" aria-live="polite"></p>
         <ul id="dvs-approval-distribution" class="dvs-distribution" aria-label="Pull approval state distribution"></ul>
         <h3 id="dvs-connectors-heading">Registered connectors</h3>
         <div class="table-wrap" role="region" aria-label="DVS connectors table" tabindex="0">
@@ -1710,6 +1711,20 @@
               </tr>
             </thead>
             <tbody id="dvs-connectors-body"></tbody>
+          </table>
+        </div>
+        <h3 id="dvs-usage-heading">Data-plane usage</h3>
+        <div class="table-wrap" role="region" aria-label="DVS data-plane usage table" tabindex="0">
+          <table id="dvs-usage-table" aria-labelledby="dvs-usage-heading">
+            <thead>
+              <tr>
+                <th scope="col">Connector</th>
+                <th scope="col">Pulls</th>
+                <th scope="col">Refusals</th>
+                <th scope="col">Last decision</th>
+              </tr>
+            </thead>
+            <tbody id="dvs-usage-body"></tbody>
           </table>
         </div>
         <h3 id="dvs-approvals-heading">Pull approvals</h3>
@@ -1749,6 +1764,21 @@
               </tr>
             </thead>
             <tbody id="dvs-audit-history-body"></tbody>
+          </table>
+        </div>
+        <h3 id="dvs-decisions-heading">Recent pull decisions</h3>
+        <div class="table-wrap" role="region" aria-label="DVS pull decisions table" tabindex="0">
+          <table id="dvs-decisions" aria-labelledby="dvs-decisions-heading">
+            <thead>
+              <tr>
+                <th scope="col">Decision</th>
+                <th scope="col">Connector</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Table</th>
+                <th scope="col">Priority</th>
+              </tr>
+            </thead>
+            <tbody id="dvs-decisions-body"></tbody>
           </table>
         </div>
       </section>

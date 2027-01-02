@@ -26,10 +26,13 @@ import type {
   WorkbenchAwsStreamSignalSource,
 } from './aws-stream-signals.ts';
 import {
+  MAX_WORKBENCH_DVS_USAGE,
   filterWorkbenchDvsConnectorAudit,
+  filterWorkbenchDvsDecisions,
   filterWorkbenchDvsPullApprovals,
   parseWorkbenchDvsConnectorAuditQuery,
   parseWorkbenchDvsConnectorListQuery,
+  parseWorkbenchDvsDecisionQuery,
   parseWorkbenchDvsPullApprovalDecisionBody,
   parseWorkbenchDvsPullApprovalQuery,
   summarizeWorkbenchDvsPullApprovals,
@@ -2621,6 +2624,37 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             available: plane !== null,
             approvals: filterWorkbenchDvsPullApprovals(approvals, query),
             counts: summarizeWorkbenchDvsPullApprovals(approvals, query),
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/dvs/usage', (_params, ctx) => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        const plane = readDvsConnectorPlane();
+        return {
+          status: 200,
+          results: {
+            available: plane !== null,
+            usage: plane === null ? [] : plane.usage.slice(0, MAX_WORKBENCH_DVS_USAGE),
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/dvs/decisions', (_params, ctx) => {
+        const query = parseWorkbenchDvsDecisionQuery(ctx.url);
+        const plane = readDvsConnectorPlane();
+        const page =
+          plane === null
+            ? { decisions: [], matched: 0 }
+            : filterWorkbenchDvsDecisions(plane.decisions, query);
+        return {
+          status: 200,
+          results: {
+            available: plane !== null,
+            decisions: page.decisions,
+            matched: page.matched,
           },
           applied: lsn(),
         };

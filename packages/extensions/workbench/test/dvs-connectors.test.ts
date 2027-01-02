@@ -6,12 +6,15 @@ import { join } from 'node:path';
 import type { WorkbenchConfig } from '@agentix-e/novadb-specs';
 import {
   DEFAULT_WORKBENCH_DVS_CONNECTOR_AUDIT_LIMIT,
+  DEFAULT_WORKBENCH_DVS_DECISION_LIMIT,
   DEFAULT_WORKBENCH_DVS_PULL_APPROVAL_LIMIT,
   MAX_WORKBENCH_DVS_CONNECTOR_AUDIT_LIMIT,
   MAX_WORKBENCH_DVS_CONNECTOR_ID_LENGTH,
+  MAX_WORKBENCH_DVS_DECISION_LIMIT,
   MAX_WORKBENCH_DVS_PULL_APPROVAL_LIMIT,
   MAX_WORKBENCH_DVS_PULL_APPROVAL_REASON_LENGTH,
   MAX_WORKBENCH_DVS_TABLE_LENGTH,
+  MAX_WORKBENCH_DVS_USAGE,
   NovaError,
   WORKBENCH_DVS_CONNECTOR_ACTIONS,
   WORKBENCH_DVS_CONNECTOR_PULL_APPROVAL_POLICIES,
@@ -19,11 +22,13 @@ import {
   WORKBENCH_DVS_PULL_APPROVAL_STATES,
   createWorkbenchGateway,
   filterWorkbenchDvsConnectorAudit,
+  filterWorkbenchDvsDecisions,
   filterWorkbenchDvsPullApprovals,
   isWorkbenchDvsConnectorAction,
   isWorkbenchDvsPullApprovalState,
   parseWorkbenchDvsConnectorAuditQuery,
   parseWorkbenchDvsConnectorListQuery,
+  parseWorkbenchDvsDecisionQuery,
   parseWorkbenchDvsPullApprovalDecisionBody,
   parseWorkbenchDvsPullApprovalQuery,
   summarizeWorkbenchDvsPullApprovals,
@@ -185,6 +190,28 @@ function samplePlane(): WorkbenchDvsConnectorPlaneObservation {
       anchor: null,
       valid: true,
     },
+    usage: [
+      { connectorId: 'events-duckdb', pull: 2, refusals: 1, lastDecisionId: 'dec-2222222222222222' },
+      { connectorId: 'orders-pg', pull: 3, refusals: 0, lastDecisionId: 'dec-1111111111111111' },
+    ],
+    decisions: [
+      {
+        decisionId: 'dec-2222222222222222',
+        operation: 'pull',
+        connectorId: 'events-duckdb',
+        kind: 'duckdb',
+        table: 'events',
+        priority: 250,
+      },
+      {
+        decisionId: 'dec-1111111111111111',
+        operation: 'pull',
+        connectorId: 'orders-pg',
+        kind: 'postgres',
+        table: 'orders',
+        priority: 100,
+      },
+    ],
   };
 }
 
@@ -616,6 +643,24 @@ test('dvs connector routes report unavailable without a host source', () => {
       () => connectors.handler({}, context('/workbench/dvs/connectors?limit=1')),
       'E_VALIDATION_FAILED',
     );
+    const usage = findRoute(captured.routes, 'GET', '/workbench/dvs/usage');
+    const decisions = findRoute(captured.routes, 'GET', '/workbench/dvs/decisions');
+    const usageReply = usage.handler({}, context('/workbench/dvs/usage'));
+    assert.ok(!(usageReply instanceof Promise));
+    assert.deepEqual(resultsOf(usageReply), { available: false, usage: [] });
+    expectNovaError(
+      () => usage.handler({}, context('/workbench/dvs/usage?limit=1')),
+      'E_VALIDATION_FAILED',
+    );
+    assert.deepEqual(resultsOf(decisions.handler({}, context('/workbench/dvs/decisions'))), {
+      available: false,
+      decisions: [],
+      matched: 0,
+    });
+    expectNovaError(
+      () => decisions.handler({}, context('/workbench/dvs/decisions?extra=1')),
+      'E_VALIDATION_FAILED',
+    );
   } finally {
     captured.cleanup();
   }
@@ -625,6 +670,8 @@ test('dvs connector routes report unavailable without a host source', () => {
     const connectors = findRoute(nullSource.routes, 'GET', '/workbench/dvs/connectors');
     const approvals = findRoute(nullSource.routes, 'GET', '/workbench/dvs/pull-approvals');
     const audit = findRoute(nullSource.routes, 'GET', '/workbench/dvs/connector-audit');
+    const usage = findRoute(nullSource.routes, 'GET', '/workbench/dvs/usage');
+    const decisions = findRoute(nullSource.routes, 'GET', '/workbench/dvs/decisions');
     const connectorsResults = resultsOf(connectors.handler({}, context('/workbench/dvs/connectors')));
     assert.equal(connectorsResults.available, false);
     assert.deepEqual(connectorsResults.connectorAudit, {
@@ -641,6 +688,15 @@ test('dvs connector routes report unavailable without a host source', () => {
       resultsOf(audit.handler({}, context('/workbench/dvs/connector-audit'))).available,
       false,
     );
+    assert.deepEqual(resultsOf(usage.handler({}, context('/workbench/dvs/usage'))), {
+      available: false,
+      usage: [],
+    });
+    assert.deepEqual(resultsOf(decisions.handler({}, context('/workbench/dvs/decisions'))), {
+      available: false,
+      decisions: [],
+      matched: 0,
+    });
   } finally {
     nullSource.cleanup();
   }
@@ -770,9 +826,116 @@ test('dvs connector routes project connectors, filter pull approvals and scope c
       () => approvalsRoute.handler({}, context('/workbench/dvs/pull-approvals?tenant=other')),
       'E_VALIDATION_FAILED',
     );
+
+    const usageRoute = findRoute(captured.routes, 'GET', '/workbench/dvs/usage');
+    const decisionsRoute = findRoute(captured.routes, 'GET', '/workbench/dvs/decisions');
+    const usageReply = usageRoute.handler({}, context('/workbench/dvs/usage'));
+    assert.ok(!(usageReply instanceof Promise));
+    assert.equal(usageReply.applied, 11);
+    assert.deepEqual(resultsOf(usageReply), {
+      available: true,
+      usage: samplePlane().usage,
+    });
+
+    const allDecisions = resultsOf(decisionsRoute.handler({}, context('/workbench/dvs/decisions')));
+    assert.equal(allDecisions.available, true);
+    assert.deepEqual(allDecisions.decisions, samplePlane().decisions);
+    assert.equal(allDecisions.matched, 2);
+    const scopedDecisions = resultsOf(
+      decisionsRoute.handler(
+        {},
+        context('/workbench/dvs/decisions?connectorId=events-duckdb&limit=1'),
+      ),
+    );
+    assert.deepEqual(scopedDecisions.decisions, [samplePlane().decisions[0]]);
+    assert.equal(scopedDecisions.matched, 1);
+    const missingDecisions = resultsOf(
+      decisionsRoute.handler({}, context('/workbench/dvs/decisions?connectorId=missing')),
+    );
+    assert.deepEqual(missingDecisions.decisions, []);
+    assert.equal(missingDecisions.matched, 0);
+    expectNovaError(
+      () => decisionsRoute.handler({}, context('/workbench/dvs/decisions?limit=0')),
+      'E_VIEW_BAD_INPUT',
+    );
+    expectNovaError(
+      () => decisionsRoute.handler({}, context('/workbench/dvs/decisions?connectorId=')),
+      'E_VIEW_BAD_INPUT',
+    );
+    expectNovaError(
+      () => decisionsRoute.handler({}, context('/workbench/dvs/decisions?tenant=other')),
+      'E_VALIDATION_FAILED',
+    );
   } finally {
     captured.cleanup();
   }
+});
+
+test('dvs decision query parsers enforce closed keys and bounds and filter newest-first pages', () => {
+  assert.equal(DEFAULT_WORKBENCH_DVS_DECISION_LIMIT, 50);
+  assert.equal(MAX_WORKBENCH_DVS_DECISION_LIMIT, 128);
+  assert.equal(MAX_WORKBENCH_DVS_USAGE, 64);
+  const plane = samplePlane();
+  assert.deepEqual(
+    parseWorkbenchDvsDecisionQuery(new URL('http://localhost/workbench/dvs/decisions')),
+    { limit: 50 },
+  );
+  assert.deepEqual(
+    parseWorkbenchDvsDecisionQuery(
+      new URL('http://localhost/workbench/dvs/decisions?connectorId=events-duckdb&limit=1'),
+    ),
+    { connectorId: 'events-duckdb', limit: 1 },
+  );
+  expectNovaError(
+    () => parseWorkbenchDvsDecisionQuery(new URL('http://localhost/workbench/dvs/decisions?extra=1')),
+    'E_VALIDATION_FAILED',
+    /not supported/,
+  );
+  expectNovaError(
+    () => parseWorkbenchDvsDecisionQuery(new URL('http://localhost/workbench/dvs/decisions?connectorId=')),
+    'E_VIEW_BAD_INPUT',
+    /connectorId/,
+  );
+  expectNovaError(
+    () =>
+      parseWorkbenchDvsDecisionQuery(
+        new URL(`http://localhost/workbench/dvs/decisions?connectorId=${'a'.repeat(65)}`),
+      ),
+    'E_VIEW_BAD_INPUT',
+    /connectorId/,
+  );
+  expectNovaError(
+    () => parseWorkbenchDvsDecisionQuery(new URL('http://localhost/workbench/dvs/decisions?limit=abc')),
+    'E_VIEW_BAD_INPUT',
+    /limit/,
+  );
+  expectNovaError(
+    () => parseWorkbenchDvsDecisionQuery(new URL('http://localhost/workbench/dvs/decisions?limit=0')),
+    'E_VIEW_BAD_INPUT',
+    /limit/,
+  );
+  expectNovaError(
+    () => parseWorkbenchDvsDecisionQuery(new URL('http://localhost/workbench/dvs/decisions?limit=129')),
+    'E_VIEW_BAD_INPUT',
+    /limit/,
+  );
+  assert.deepEqual(filterWorkbenchDvsDecisions(plane.decisions, { limit: 50 }), {
+    decisions: plane.decisions,
+    matched: 2,
+  });
+  assert.deepEqual(
+    filterWorkbenchDvsDecisions(plane.decisions, { connectorId: 'orders-pg', limit: 50 }),
+    { decisions: [plane.decisions[1]], matched: 1 },
+  );
+  assert.deepEqual(filterWorkbenchDvsDecisions(plane.decisions, { limit: 1 }), {
+    decisions: [plane.decisions[0]],
+    matched: 2,
+  });
+  assert.deepEqual(
+    filterWorkbenchDvsDecisions(plane.decisions, { connectorId: 'missing', limit: 50 }),
+    { decisions: [], matched: 0 },
+  );
+  assert.deepEqual(filterWorkbenchDvsDecisions([], { limit: 50 }), { decisions: [], matched: 0 });
 });
 
 test('dvs pull approval decision body accepts only an optional bounded reason', () => {

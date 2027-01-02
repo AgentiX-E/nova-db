@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { NovaError } from './errors.ts';
 import { connectorCapabilities } from './registry.ts';
 import type { ConnectorRegistration, ConnectorRegistry } from './registry.ts';
-import { DEFAULT_DVS_REQUEST_TIMEOUT_MS } from './drivers.ts';
+import { DEFAULT_DVS_REQUEST_TIMEOUT_MS, isValidDvsTableName } from './drivers.ts';
 import type {
   DvsConnectorDriver,
   DvsConnectorDrivers,
@@ -13,6 +13,9 @@ import type {
 } from './drivers.ts';
 
 export const MAX_DVS_DECISIONS = 500;
+export const MAX_DVS_USAGE_CONNECTORS = 256;
+export const DVS_DATA_PLANE_SNAPSHOT_SCHEMA = 1;
+export const DVS_DECISION_ID_PATTERN = /^dec-[0-9a-f]{16}$/;
 
 export interface DvsDecision {
   readonly decisionId: string;
@@ -36,11 +39,30 @@ export interface DvsHealthResult {
   readonly health: DvsConnectorHealth;
 }
 
+/** Durable data-plane state: bounded usage counters and retained pull decisions. */
+export interface DvsDataPlaneSnapshot {
+  readonly schema: typeof DVS_DATA_PLANE_SNAPSHOT_SCHEMA;
+  readonly usage: readonly DvsConnectorUsage[];
+  readonly decisions: readonly DvsDecision[];
+}
+
+/** Durable data-plane state port supplied by the host; omitted keeps state in memory. */
+export interface DvsDataPlanePersistence {
+  /** Stored snapshot, or null when nothing was persisted yet. */
+  load(): unknown;
+  /** Persist the full snapshot after every accepted state change. */
+  save(snapshot: DvsDataPlaneSnapshot): void;
+}
+
 export interface DvsDataPlaneOptions {
   readonly registry: ConnectorRegistry;
   readonly drivers: DvsConnectorDrivers;
   readonly tokenSource?: DvsTokenSource | null;
   readonly requestTimeoutMs?: number;
+  /** Persisted snapshot restored before the first operation. */
+  readonly snapshot?: unknown;
+  /** Called with the full snapshot after every accepted state change. */
+  readonly onChange?: (snapshot: DvsDataPlaneSnapshot) => void;
 }
 
 export interface DvsDataPlane {
@@ -52,6 +74,8 @@ export interface DvsDataPlane {
   usage(): readonly DvsConnectorUsage[];
   decisions(): readonly DvsDecision[];
   decision(decisionId: string): DvsDecision;
+  /** Full durable state: usage sorted by connector id and decisions newest first. */
+  snapshot(): DvsDataPlaneSnapshot;
 }
 
 interface MutableUsage {
@@ -79,6 +103,97 @@ function normalizeDriverFailure(error: unknown, connectorId: string): NovaError 
   });
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parseUsageEntry(value: unknown): DvsConnectorUsage | null {
+  if (!isRecord(value)) return null;
+  const connectorId = value['connectorId'];
+  const pull = value['pull'];
+  const refusals = value['refusals'];
+  const lastDecisionId = value['lastDecisionId'];
+  if (typeof connectorId !== 'string' || connectorId.length === 0) return null;
+  if (!isNonNegativeInteger(pull) || !isNonNegativeInteger(refusals)) return null;
+  if (
+    lastDecisionId !== null &&
+    (typeof lastDecisionId !== 'string' || !DVS_DECISION_ID_PATTERN.test(lastDecisionId))
+  ) {
+    return null;
+  }
+  return Object.freeze({
+    connectorId,
+    pull,
+    refusals,
+    lastDecisionId: lastDecisionId === null ? null : (lastDecisionId as string),
+  });
+}
+
+function parseDecision(value: unknown): DvsDecision | null {
+  if (!isRecord(value)) return null;
+  const decisionId = value['decisionId'];
+  const operation = value['operation'];
+  const connectorId = value['connectorId'];
+  const kind = value['kind'];
+  const table = value['table'];
+  const priority = value['priority'];
+  if (typeof decisionId !== 'string' || !DVS_DECISION_ID_PATTERN.test(decisionId)) return null;
+  if (operation !== 'pull') return null;
+  if (typeof connectorId !== 'string' || connectorId.length === 0) return null;
+  if (typeof kind !== 'string' || kind.length === 0) return null;
+  if (typeof table !== 'string' || !isValidDvsTableName(table)) return null;
+  if (typeof priority !== 'number' || !Number.isInteger(priority) || priority < 0 || priority > 1000) {
+    return null;
+  }
+  return Object.freeze({
+    decisionId,
+    operation: 'pull' as const,
+    connectorId,
+    kind,
+    table,
+    priority,
+  });
+}
+
+/**
+ * Restore one persisted data-plane snapshot. Malformed containers read as
+ * empty state and malformed entries are skipped individually; usage stays
+ * sorted by connector id (bounded at `MAX_DVS_USAGE_CONNECTORS`) and decisions
+ * keep their newest-first order (bounded at `MAX_DVS_DECISIONS`).
+ */
+export function parseDvsDataPlaneSnapshot(snapshot: unknown): {
+  readonly usage: readonly DvsConnectorUsage[];
+  readonly decisions: readonly DvsDecision[];
+} {
+  if (!isRecord(snapshot) || snapshot['schema'] !== DVS_DATA_PLANE_SNAPSHOT_SCHEMA) {
+    return { usage: Object.freeze([]), decisions: Object.freeze([]) };
+  }
+  const usage: DvsConnectorUsage[] = [];
+  const rawUsage = Array.isArray(snapshot['usage']) ? snapshot['usage'] : [];
+  for (const raw of rawUsage) {
+    if (usage.length >= MAX_DVS_USAGE_CONNECTORS) break;
+    const entry = parseUsageEntry(raw);
+    if (entry === null || usage.some((existing) => existing.connectorId === entry.connectorId)) continue;
+    usage.push(entry);
+  }
+  usage.sort((left, right) => left.connectorId.localeCompare(right.connectorId));
+  const decisions: DvsDecision[] = [];
+  const rawDecisions = Array.isArray(snapshot['decisions']) ? snapshot['decisions'] : [];
+  const seen = new Set<string>();
+  for (const raw of rawDecisions) {
+    if (decisions.length >= MAX_DVS_DECISIONS) break;
+    const entry = parseDecision(raw);
+    if (entry === null || seen.has(entry.decisionId)) continue;
+    seen.add(entry.decisionId);
+    decisions.push(entry);
+  }
+  return { usage: Object.freeze(usage), decisions: Object.freeze(decisions) };
+}
+
 /**
  * Connector data plane: resolves a registered connector into its driver,
  * enforces declared capabilities, records deterministic pull decisions and
@@ -91,9 +206,21 @@ export function createConnectorDataPlane(options: DvsDataPlaneOptions): DvsDataP
     requestTimeoutMs: options.requestTimeoutMs ?? DEFAULT_DVS_REQUEST_TIMEOUT_MS,
     tokenSource: options.tokenSource ?? null,
   };
+  const restored = parseDvsDataPlaneSnapshot(options.snapshot);
   const usage = new Map<string, MutableUsage>();
-  const decisionList: DvsDecision[] = [];
+  for (const entry of restored.usage) {
+    usage.set(entry.connectorId, {
+      connectorId: entry.connectorId,
+      pull: entry.pull,
+      refusals: entry.refusals,
+      lastDecisionId: entry.lastDecisionId,
+    });
+  }
+  const decisionList: DvsDecision[] = [...restored.decisions];
   const decisionById = new Map<string, DvsDecision>();
+  for (const entry of decisionList) {
+    decisionById.set(entry.decisionId, entry);
+  }
 
   const requireConnector = (connectorId: string): ConnectorRegistration => {
     const connector = registry.get(connectorId);
@@ -114,8 +241,27 @@ export function createConnectorDataPlane(options: DvsDataPlaneOptions): DvsDataP
     return entry;
   };
 
+  const usageEntries = (): readonly DvsConnectorUsage[] =>
+    Object.freeze(
+      [...usage.values()]
+        .sort((left, right) => left.connectorId.localeCompare(right.connectorId))
+        .map((entry) => Object.freeze({ ...entry })),
+    );
+
+  const snapshot = (): DvsDataPlaneSnapshot =>
+    Object.freeze({
+      schema: DVS_DATA_PLANE_SNAPSHOT_SCHEMA,
+      usage: usageEntries(),
+      decisions: Object.freeze([...decisionList]),
+    });
+
+  const notify = (): void => {
+    if (options.onChange !== undefined) options.onChange(snapshot());
+  };
+
   const refuse = (connector: ConnectorRegistration, operation: 'pull' | 'push', detail: string): NovaError => {
     countersFor(connector.id).refusals += 1;
+    notify();
     return new NovaError('E_CAPABILITY_UNSUPPORTED', detail, {
       id: connector.id,
       kind: connector.kind,
@@ -162,13 +308,14 @@ export function createConnectorDataPlane(options: DvsDataPlaneOptions): DvsDataP
       const counters = countersFor(connector.id);
       counters.pull += 1;
       counters.lastDecisionId = decision.decisionId;
-      let snapshot: DvsSnapshot;
+      notify();
+      let result: DvsSnapshot;
       try {
-        snapshot = await pull(connector, table, context);
+        result = await pull(connector, table, context);
       } catch (error) {
         throw normalizeDriverFailure(error, connector.id);
       }
-      return { snapshot, decision };
+      return { snapshot: result, decision };
     },
 
     async push(connectorId, items) {
@@ -211,11 +358,7 @@ export function createConnectorDataPlane(options: DvsDataPlaneOptions): DvsDataP
     },
 
     usage() {
-      return Object.freeze(
-        [...usage.values()]
-          .sort((left, right) => left.connectorId.localeCompare(right.connectorId))
-          .map((entry) => Object.freeze({ ...entry })),
-      );
+      return usageEntries();
     },
 
     decisions() {
@@ -231,5 +374,7 @@ export function createConnectorDataPlane(options: DvsDataPlaneOptions): DvsDataP
       }
       return decision;
     },
+
+    snapshot,
   };
 }
