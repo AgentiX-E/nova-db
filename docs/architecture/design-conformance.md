@@ -19659,6 +19659,83 @@ storage and effective-allowlist expansion.
   approval gate, no AWS push approval archive export route exists, and the AWS location
   visibility asymmetry remains open.
 
+## D-N15w corrections (GCP health probe history and credential binding views)
+
+**Scope.** D-N15s gave the Workbench a read-only GCP credential descriptor and an
+on-demand health probe, but each probe was stateless: results vanished on the next click,
+restarts left no trace, and operators had no view of which connectors share a credential
+reference. D-N15w makes GCP health probing observable over time and adds per-reference
+credential bindings without disclosing reference names.
+
+- **Probe history** (`packages/extensions/gcp/src/health-history.ts`).
+  `GcpHealthProbeRecord {at, connectorId, connectorKind, ok, latencyMs, message}`, schema 1
+  `{schema, probes}` snapshots, `MAX_GCP_HEALTH_PROBES` = 64, default page size 20 and
+  maximum 200, `MAX_GCP_HEALTH_LATENCY_MS` = 3600000 and
+  `MAX_GCP_HEALTH_MESSAGE_LENGTH` = 512. `parseGcpHealthProbeSnapshot` skips any entry that
+  is not a complete probe record and restores an empty history for any other document;
+  `createGcpHealthHistory({snapshot?, onChange?, capacity?})` records explicit-timestamp
+  probes, clamps failure messages, trims oldest beyond capacity and pages newest first with
+  `matched` counts and an optional `connectorId` filter.
+- **Gateway** (`packages/extensions/gcp/src/gateway.ts`). `GcpGatewayOptions` gains
+  `healthHistoryPersistence` and `now`; `GcpGateway` exposes `healthHistory`; `probeHealth`
+  measures latency with the gateway clock and records both healthy and failed probes (a
+  driver exception still answers `ok: false` but is now recorded with its message). New
+  route `GET /admin/gcp/connectors/health-history` with closed query keys `connectorId` and
+  `limit` (`1`-`200`, default 20) answering `{history: {probes, matched}}` newest first;
+  unknown keys and malformed values answer `422 E_GCP_BAD_CONNECTORS`.
+- **Node host** (`packages/node/src/http/gcp-connector-registry.ts`,
+  `packages/node/src/http/server.ts`, `packages/node/src/http/workbench-gcp-connectors.ts`).
+  `GcpHealthHistoryStore` writes `gcp-health-probes.json` atomically (mode `0600`) and the
+  server wires it into both the gateway option and the Workbench plain-file projection.
+  `observeGcpConnectorPlaneFiles` gains `healthHistoryFile`, computes `bindings` from the
+  real `credentialsRef` values before redaction and projects `probes`.
+- **Workbench** (`packages/extensions/workbench/src/gcp-connectors.ts`,
+  `packages/extensions/workbench/src/gateway.ts`,
+  `packages/extensions/workbench/ui/index.html`,
+  `packages/extensions/workbench/ui/app.mjs`). `WorkbenchGcpCredentialBindingObservation`
+  labels the default reference `default` and other references `named-<n>` in lexicographic
+  order, keeping names redacted while exposing grouping, provider and source.
+  `WorkbenchGcpHealthProbeObservation` plus `parseWorkbenchGcpHealthProbeQuery` (closed keys
+  `connectorId`, `limit` `1`-`128`, default 20) and `filterWorkbenchGcpHealthProbes` back the
+  new `GET /workbench/gcp/connector-health-history` route; `GET /workbench/gcp/credentials`
+  adds `bindings`. The reference page adds a five-column **Credential bindings** table and a
+  six-column **Health probe history** table and refreshes them after an on-demand probe.
+- **Reference documentation** (`docs/guides/user-manual.md`, `docs/architecture/overview.md`,
+  `packages/extensions/gcp/README.md`). The user manual documents the probe contract,
+  persistence, bounded history, both routes and the two tables; the README lists the new
+  route and health history options.
+- **Verification.** New and extended cases: `gcp/test/health-history.test.ts` (six tests:
+  constants and message clamp, snapshot restore matrix with malformed entries and the
+  64-entry cap, record/list/page/persistence behaviour, capacity trimming and invalid
+  capacities, real fake-upstream gateway probes covering latency, failure messages, restore,
+  tampering and memory mode, route query matrix), `gcp/test/gcp-extension.test.ts` (route
+  key list), `workbench/test/gcp-connectors.test.ts` (two new tests for the health probe
+  query parser, filter bounds, bindings and both routes with and without a plane),
+  `node/test/gcp-connectors-http.test.ts` (health history over real HTTP with query matrix,
+  restart persistence, tampered schema 2 file, `GcpHealthHistoryStore` atomic `0600`
+  writes), `node/test/workbench-gcp-connectors.test.ts` (bindings, probes, health history
+  file projection including malformed files, real HTTP probe history and filter, disabled
+  extension answers) and `node/test/workbench-gcp-connectors-browser.test.ts` (real
+  Chromium+axe: both tables, headers, initial and post-registration bindings, probe history
+  rows after Healthy and Unhealthy probes, configured provider update and 0 axe violations).
+  `npm run verify` is green: 2884 Node tests (2883 pass, 1 `psql`-dependent skip, 0
+  failures), coverage gate measured 287 source files with every dimension at or above 95%
+  and 239 files at 100% in all four dimensions (overall 99.87% statements, 99.45% branches,
+  99.96% functions, 99.87% lines; lowest branches 96.15%), `health-history.ts`,
+  `gcp-connectors.ts`, `gcp-connector-registry.ts` and `workbench-gcp-connectors.ts` at
+  100/100/100/100, lint 672 modules clean, layout-gate 11 documented packages 0 known
+  deviations, release-gate 11 packages checked, 0 violations, total tarball 1902806 bytes.
+- **Honest remaining.** Health history lives in one node-local file with last-writer-wins
+  semantics across concurrent node processes, retains at most 64 probes with no time window,
+  rotation or immutable archive, and records only probes (not pull/push calls). Binding rows
+  label non-default references `named-<n>` instead of exposing the real reference string,
+  and all references still resolve to the single node credential descriptor because no
+  per-reference override exists. The Workbench does not link credential mutations into the
+  connector audit chain, does not paginate probe history or filter by outcome, and the probe
+  history is not exported for offline analysis. Connector registration still has no HITL
+  approval gate, the AWS location visibility asymmetry remains open, and GCP still has no
+  dedicated push stream.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

@@ -1322,6 +1322,16 @@ remains forbidden. The Workbench connector and approval projections add `approva
 and `groups`, the connector **Policy** text appends `groups <names>`, and the **Push
 approvals** table gains a **Groups** column (14 columns).
 
+GCP health probe history and credential bindings (D-N15w) extend the GCP extension with a
+bounded probe ledger (`packages/extensions/gcp/src/health-history.ts`: schema 1 snapshot,
+64 retained probes, explicit `at` timestamps, 512-character message clamp, strict restore)
+persisted by `packages/node/src/http/gcp-connector-registry.ts` as `gcp-health-probes.json`.
+The gateway records every probe from `probeHealth`, exposes
+`GET /admin/gcp/connectors/health-history`, and the Workbench projection adds `bindings`
+(redacted `default` / `named-<n>` reference groups with provider and source) and `probes`
+to the GCP plane with `GET /workbench/gcp/connector-health-history`, rendered as
+**Credential bindings** and **Health probe history** tables.
+
 Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
 `E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node
 `NovaError` catalogue and `config.extensions` parser include the matching codes and switches.

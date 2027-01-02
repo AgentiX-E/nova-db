@@ -4007,6 +4007,46 @@ approvals** table gains a **Groups** column (14 columns) rendering the group nam
 | `POST /aws/push-approvals/{approvalId}/reject` | Same effective allowlist; a member of a named group may reject the approval |
 | `POST /admin/connectors` | Optional `approvalGroups` (registered group names, `approval: "required"` only); unknown or malformed names answer `422 E_AWS_BAD_CONNECTORS` |
 
+GCP health probe history and credential binding views (D-N15w) make GCP connector health
+observable over time and show how connectors bind to credential references. Every
+successful or failed `/gcp/connectors/{id}/health` probe (and every Workbench health
+probe, which calls the same gateway method) records `{at, connectorId, connectorKind, ok,
+latencyMs, message}`; the node host writes `<dataDir>/gcp-health-probes.json` (schema 1,
+mode `0600`) through `GcpGatewayOptions.healthHistoryPersistence`. The history keeps at
+most 64 probes, stamps `at` at completion, measures `latencyMs` with the gateway clock
+(`GcpGatewayOptions.now`, default wall clock), clamps failure messages to 512 characters
+and drops the oldest record first. Stored snapshots are untrusted input: records that are
+not a complete probe (unknown connector kind, malformed id, negative or out-of-range
+latency, message longer than 512 characters) are skipped and anything that is not a
+schema 1 `{schema, probes}` document restores an empty history.
+
+`GET /admin/gcp/connectors/health-history` pages that history newest first with closed
+query parameters `connectorId` (connector id grammar) and `limit` (`1`-`200`, default
+`20`); unknown keys or malformed values answer `422 E_GCP_BAD_CONNECTORS`, and the answer
+is `{history: {probes, matched}}` where `matched` counts every retained matching probe.
+
+The Workbench adds two read-only views beside the existing GCP panels.
+`GET /workbench/gcp/credentials` keeps its descriptor answer and adds `bindings`, one row
+per credential reference grouping the connectors that share it; references stay redacted,
+so the Workbench labels the default reference `default` and any other reference
+`named-<n>` in lexicographic order, and every row carries the provider and source of the
+node credential descriptor. `GET /workbench/gcp/connector-health-history` returns the
+projected probes newest first with closed query keys `connectorId` and `limit`
+(`1`-`128`, default `20`; unknown keys answer `400 E_VALIDATION_FAILED`, bad values `422
+E_VIEW_BAD_INPUT`) and answers `{available: false, probes: [], matched: 0}` when the GCP
+extension is disabled. The reference page adds a five-column **Credential bindings**
+table (`Binding`, `Kind`, `Connectors`, `Provider`, `Source`) and a six-column **Health
+probe history** table (`Probed at`, `Connector`, `Kind`, `Result`, `Latency (ms)`,
+`Message`) that refreshes after each on-demand probe and on the existing five-second
+poll.
+
+| Route | Behavior |
+|---|---|
+| `GET /admin/gcp/connectors/health-history` | Closed query keys `connectorId` and `limit` (`1`-`200`, default `20`); unknown keys or malformed values answer `422 E_GCP_BAD_CONNECTORS`; answers `{history: {probes, matched}}` newest first |
+| `GET /gcp/connectors/{id}/health` | Probes the connector driver and appends one probe record (including failures, which still answer `200` with `ok: false`) |
+| `GET /workbench/gcp/credentials` | Adds `bindings` (redacted `default` / `named-<n>` groups with provider and source) to the credential descriptor answer |
+| `GET /workbench/gcp/connector-health-history` | Closed query keys `connectorId` and `limit` (`1`-`128`, default `20`); answers `{available, probes, matched}` newest first, or `{available: false, probes: [], matched: 0}` without the GCP extension |
+
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
 observation snapshots. The Workbench extension still never imports the node package:
