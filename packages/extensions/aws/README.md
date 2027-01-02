@@ -27,6 +27,10 @@ npm install @agentix-e/novadb-extension-aws
   fields on a connector whose `approval` is not `required` and a quorum above the
   override allowlist size answer `422 E_AWS_BAD_CONNECTORS`. Omitted policy fields are
   `null` and inherit the node settings; the listing echoes them.
+- `PUT /admin/connectors/:id` - replace an existing connector with the same closed schema
+  (body `id` optional but must match the route id; absent ids answer
+  `404 E_AWS_CONNECTOR_NOT_FOUND`), returning `{connector}`.
+- `DELETE /admin/connectors/:id` - remove a connector, returning `{id, removed: true}`.
 - `POST /connectors/:id/pull` - read rows with `{query, cursor}` from kinds that declare
   `batch-read`.
 - `POST /connectors/:id/push` - write `{items, reason?}` (1-100 objects) to kinds that
@@ -107,8 +111,11 @@ accepts `{snapshot?, onChange?}`, `snapshot()` returns the registry sorted as li
 `parseAwsConnectorSnapshot` restores registrations while skipping malformed entries,
 duplicate ids, entries beyond 64 connectors and snapshot containers that are not
 `{schema: 1, connectors: [...]}`. A missing, unreadable or corrupt file restores an empty
-registry; an id already restored answers `409 E_AWS_CONNECTOR_CONFLICT`. Without a
-`connectorPersistence` option the registry stays in memory.
+registry; an id already restored answers `409 E_AWS_CONNECTOR_CONFLICT`. `update(id, body)`
+and `remove(id)` re-validate and mutate an existing registration (or answer
+`404 E_AWS_CONNECTOR_NOT_FOUND`) and fire `onChange` so the node persists updated and
+deleted connectors atomically. Without a `connectorPersistence` option the registry stays
+in memory.
 
 `observeAwsPushApprovalSnapshot(snapshot, {now?})` projects one persisted approval
 snapshot for read-only observers such as another process's Workbench without mutating

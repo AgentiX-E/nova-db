@@ -11,13 +11,17 @@ grammar: `pubsub://<project>/<topic>`, `bigquery://<project>/<dataset>/<table>` 
 `gs://<bucket>[/<prefix>]`. Registrations accept `{id, kind, location, credentialsRef?,
 priority?}` with a `gcp://<name>` credential reference and a priority in `0..1000`.
 `createGcpConnectorRegistry` lists connectors sorted by kind, priority and id, resolves a
-kind to its winner (top-priority ties answer `409 E_TIE_BROKEN`) and exports a schema-1
-snapshot that the node persists atomically in `gcp-connectors.json`.
+kind to its winner (top-priority ties answer `409 E_TIE_BROKEN`), updates or removes a
+registration by id (`update(id, body)`, `remove(id)`, re-validating the closed schema and
+firing `onChange`; absent ids answer `404 E_GCP_CONNECTOR_NOT_FOUND`) and exports a
+schema-1 snapshot that the node persists atomically in `gcp-connectors.json`.
 
 ## Gateway routes
 
 - `GET`/`POST /admin/gcp/credentials` - describe or update the credential descriptor.
 - `GET`/`POST /admin/gcp/connectors` - list or register connectors.
+- `PUT /admin/gcp/connectors/:id` - replace an existing connector (`{connector}`).
+- `DELETE /admin/gcp/connectors/:id` - remove a connector (`{id, removed: true}`).
 - `POST /admin/gcp/connectors/resolve` - resolve a kind to its selected connector.
 - `POST /gcp/connectors/:id/pull` - read through the kind's REST driver
   (`{query, cursor?}`).

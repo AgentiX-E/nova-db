@@ -23,7 +23,12 @@ plane. Built-in kinds are `novadb`, `postgres`, `mysql`, `duckdb`, `trino`, `aws
 Routes registered by `createVirtualizationGateway`:
 
 - `GET` / `POST /control/connectors` and `POST /control/connectors/resolve` list (with
-  `location` and `credentialsRef` redacted), register and resolve connectors.
+  `location` and `credentialsRef` redacted), register and resolve connectors. `resolve`
+  rejects a tied top priority with `409 E_TIE_BROKEN`, and the first successful resolve
+  freezes the registry so later mutations answer `409 E_REGISTRY_FROZEN`.
+- `PUT` / `DELETE /control/connectors/:id` replace (`{connector}`) or remove (`{id,
+  removed: true}`) a registration before the registry freezes; absent ids answer `404
+  E_CONNECTOR_UNKNOWN`.
 - `POST /control/connectors/:id/health`, `POST /control/connectors/:id/pull` (`{table}`)
   and `POST /control/connectors/:id/push` (`{items}`) run the connector data plane.
 - `GET /control/usage`, `GET /control/decisions` and `GET /control/decisions/:id` expose

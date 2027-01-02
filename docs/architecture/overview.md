@@ -1095,6 +1095,10 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   restored before serving requests (malformed entries, duplicate ids and overflow
   beyond 64 connectors are skipped), so connectors and pending push approvals survive
   restarts.
+  Since D-N15l `PUT /admin/connectors/{id}` replaces an existing connector (full closed
+  schema and policy overrides re-validated, body id optional but must match the route id)
+  and `DELETE /admin/connectors/{id}` removes it, each mutation persisted through the same
+  snapshot callback and absent ids answering `404 E_AWS_CONNECTOR_NOT_FOUND`.
   Since D-N15g the Workbench AWS connector stream journals its `ready`, `change` and
   `resync` frames to `<dataDir>/workbench-aws-stream.json` through the structural
   `WorkbenchGatewayOptions.awsStreamJournal` port backed by
@@ -1129,7 +1133,10 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   `POST`/`GET /gcp/connectors/{id}/{pull,push,health}` against the configured endpoint
   (or the official GCP hosts) with an injected bearer token source, per-kind driver
   overrides and credential wrappers. These routes carry the `/admin/gcp` and `/gcp`
-  prefixes so they never collide with the AWS extension's connector routes.
+  prefixes so they never collide with the AWS extension's connector routes. Since
+  D-N15l `PUT /admin/gcp/connectors/{id}` replaces an existing connector and `DELETE
+  /admin/gcp/connectors/{id}` removes it, re-validating the closed schema and persisting
+  the updated snapshot through `GcpConnectorRegistryStore`.
 - **MQS (`packages/extensions/mqs`, `@agentix-e/novadb-extension-mqs`).** Keeps a shared
   tenant/project queue store for topics, named subscriptions, snapshots, quotas and
   superseded principal lists behind twelve management routes under
@@ -1163,6 +1170,11 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   `GET /control/decisions/:id` expose deterministic pull decisions, `GET /control/usage`
   counts pulls and refusals, and connector listings redact locations and credential
   references. Registry, usage and decisions are process-local and are not yet persisted.
+  Since D-N15l the registry also exposes `PUT`/`DELETE /control/connectors/{id}` to
+  replace or remove a connector before it freezes, `resolve` rejects a tied top priority
+  with `409 E_TIE_BROKEN`, and the first successful resolve freezes the registry so later
+  registrations, updates or removals answer `409 E_REGISTRY_FROZEN` (matching the
+  virtualization plan invariant V-12).
 
 Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
 `E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node

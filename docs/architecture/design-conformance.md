@@ -18790,6 +18790,69 @@ document faces over committed ontology records, with an `ontology` startup block
   per-kind node policy matrix, and DVS routes do not enforce data-plane authorization or
   HITL approvals. Workbench does not yet surface DVS connector lifecycle or health.
 
+## D-N15l corrections (connector update/remove lifecycle and DVS arbitration alignment)
+
+- **Scope.** Give the connector registries of the GCP, AWS and DVS extensions a mutable
+  lifecycle: `update(id, body)` replaces a registration under its existing id and
+  `remove(id)` deletes it, each gateway exposes `PUT`/`DELETE` routes for those mutations,
+  and the DVS registry now follows the virtualization plan's documented tie and freeze
+  rules. No new dependency, token or evaluation logic is introduced and no extension
+  imports another extension or the node package.
+- **GCP (`packages/extensions/gcp/src/connectors.ts`, `gateway.ts`).**
+  `GcpConnectorRegistry.update(id, body)` requires an existing id (`404
+  E_GCP_CONNECTOR_NOT_FOUND`), accepts an object body whose optional `id` must equal the
+  route id (`422 E_GCP_BAD_CONNECTORS` otherwise), re-validates the full closed
+  registration schema and kind/location grammar, replaces the stored registration, fires
+  the `onChange` snapshot callback and returns the new registration. `remove(id)` deletes
+  an existing registration, fires `onChange` and returns the removed registration, or
+  answers `404 E_GCP_CONNECTOR_NOT_FOUND`. The gateway adds `PUT
+  /admin/gcp/connectors/:id` (returning `{connector}`) and `DELETE
+  /admin/gcp/connectors/:id` (returning `{id, removed: true}`), so the node host's
+  `GcpConnectorRegistryStore` persists updates and deletions through the same atomic
+  snapshot write used for registration.
+- **AWS (`packages/extensions/aws/src/connectors.ts`, `gateway.ts`).**
+  `AwsConnectorRegistry.update(id, body)` and `remove(id)` mirror the GCP contract,
+  re-validating the closed AWS schema including per-connector approval policy overrides
+  (`approval`, `approvalQuorum`, `approvalApprovers`, `approvalTtlMs`), answering `404
+  E_AWS_CONNECTOR_NOT_FOUND` or `422 E_AWS_BAD_CONNECTORS`, and firing `onChange` after
+  each accepted mutation so `aws-connectors.json` stays current. The gateway adds `PUT
+  /admin/connectors/:id` (returning `{connector}`) and `DELETE /admin/connectors/:id`
+  (returning `{id, removed: true}`).
+- **DVS (`packages/extensions/dvs/src/registry.ts`, `gateway.ts`, `errors.ts`).**
+  `ConnectorRegistry.update(id, body)` and `remove(id)` require an existing id (`404
+  E_CONNECTOR_UNKNOWN`), accept an object body whose optional `id` must equal the route
+  id (`422 E_VIRTUALIZATION_BAD_REQUEST` otherwise) and re-validate the registration; the
+  gateway adds `PUT`/`DELETE /control/connectors/:id` returning `{connector}` and `{id,
+  removed: true}`. `resolve(kind)` now rejects a tied top priority with `409
+  E_TIE_BROKEN` instead of selecting the lexicographically first id, matching the
+  virtualization plan error table; ties, empty kinds and unknown kinds do not freeze the
+  registry. The first successful `resolve(kind)` freezes the registry and every later
+  `register`, `update` or `remove` answers `409 E_REGISTRY_FROZEN`, matching invariant
+  V-12; read paths (`get`, `list`) and the data plane keep working. Both `E_TIE_BROKEN`
+  and `E_REGISTRY_FROZEN` are added to the DVS error catalogue (`409`, not retryable) and
+  already exist in the node error catalogue.
+- **Node composition.** No node source change was required: the GCP, AWS and DVS gateway
+  adapters already forward `params` and bodies to `PUT`/`DELETE` routes, and the error
+  catalogue already maps `E_GCP_CONNECTOR_NOT_FOUND`, `E_AWS_CONNECTOR_NOT_FOUND`,
+  `E_CONNECTOR_UNKNOWN`, `E_TIE_BROKEN` and `E_REGISTRY_FROZEN`.
+- **Verification.** `packages/extensions/gcp/test/gcp-connectors.test.ts` and
+  `gcp-gateway.test.ts` cover update/remove success, not-found, body-id mismatch,
+  non-object bodies, persistence callbacks and both new routes;
+  `packages/extensions/aws/test/aws-connectors.test.ts` and `aws-extension.test.ts` do the
+  same for AWS including snapshot persistence; `packages/extensions/dvs/test/
+  virtualization.test.ts` covers update/remove, tie rejection, freezing after resolve and
+  both new routes; the node HTTP suites
+  (`gcp-connectors-http.test.ts`, `aws-connectors-http.test.ts`,
+  `dvs-connectors-http.test.ts`) exercise `PUT` and `DELETE` over real HTTP on real
+  servers, including `404` after deletion.
+- **Honest remaining.** Connector updates and removals are last-write-wins with no
+  optimistic versioning, emit no audit entry and require no approval (no HITL gate on
+  registry mutation); the AWS and GCP registries still do not freeze after first resolve;
+  the DVS registry, usage and decisions remain process-local in-memory state; the DVS
+  data plane keeps usage counters and decisions recorded for a removed connector until
+  process exit; there is still no per-kind node policy matrix, tenant authorization on
+  registry mutation, or Workbench surface for GCP/DVS connector lifecycle.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
