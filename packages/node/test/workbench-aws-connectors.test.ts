@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
@@ -12,7 +12,12 @@ import {
   type NovaServer,
   type NovaServerOptions,
 } from '../src/http/server.ts';
-import { observeAwsConnectorPlane } from '../src/http/workbench-aws-connectors.ts';
+import {
+  observeAwsConnectorPlane,
+  observeAwsConnectorPlaneFiles,
+} from '../src/http/workbench-aws-connectors.ts';
+import { AwsConnectorRegistryStore } from '../src/http/aws-connector-registry.ts';
+import { AwsConnectorPushApprovalStore } from '../src/http/aws-connector-approvals.ts';
 import {
   createAwsConnectorRegistry,
   createAwsPushApprovals,
@@ -928,5 +933,147 @@ test('workbench aws decisions require a quorum of allowlisted approvers', async 
     else process.env['AWS_ACCESS_KEY_ID'] = savedId;
     if (savedSecret === undefined) delete process.env['AWS_SECRET_ACCESS_KEY'];
     else process.env['AWS_SECRET_ACCESS_KEY'] = savedSecret;
+  }
+});
+
+test('observeAwsConnectorPlaneFiles reads the shared durable plane across writers', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-aws-files-'));
+  try {
+    const nested = join(dir, 'nested');
+    const registryFile = join(nested, 'aws-connectors.json');
+    const approvalFile = join(nested, 'aws-connector-approvals.json');
+    assert.deepEqual(observeAwsConnectorPlaneFiles({ registryFile, approvalFile }), {
+      connectors: [],
+      approvals: [],
+      audit: { entries: 0, head: null, anchor: null, valid: true },
+    });
+
+    // Malformed files read as empty surfaces instead of failing the observation.
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(registryFile, 'not json', 'utf8');
+    writeFileSync(approvalFile, '[]', 'utf8');
+    const malformed = observeAwsConnectorPlaneFiles({ registryFile, approvalFile });
+    assert.deepEqual(malformed.connectors, []);
+    assert.deepEqual(malformed.approvals, []);
+    assert.deepEqual(malformed.audit, { entries: 0, head: null, anchor: null, valid: true });
+
+    // One writer persists a connector and a pending approval.
+    const registryStore = new AwsConnectorRegistryStore({ filePath: registryFile });
+    const registry = createAwsConnectorRegistry({
+      snapshot: registryStore.load(),
+      onChange: (snapshot) => {
+        registryStore.save(snapshot);
+      },
+    });
+    registry.register({
+      id: 'orders-bucket',
+      kind: 's3',
+      location: 's3://orders-bucket',
+      credentialsRef: 'aws://default',
+      priority: 100,
+      approval: 'required',
+      approvalQuorum: 2,
+      approvalApprovers: ['ops@platform', 'sre@platform'],
+      approvalTtlMs: 60000,
+    });
+    let clock = 1000;
+    const approvals = createAwsPushApprovals({
+      now: () => clock,
+      ttlMs: 60000,
+      onChange: (snapshot) => {
+        writeFileSync(approvalFile, `${JSON.stringify(snapshot)}\n`, 'utf8');
+      },
+    });
+    clock += 10;
+    const pending = approvals.request({
+      connectorId: 'orders-bucket',
+      connectorKind: 's3',
+      requestedBy: 'bob@platform',
+      reason: 'rotate',
+      items: [{ key: 'a' }],
+    });
+
+    const observed = observeAwsConnectorPlaneFiles({
+      registryFile,
+      approvalFile,
+      now: () => clock,
+    });
+    assert.deepEqual(
+      observed.connectors.map((connector) => connector.id),
+      ['orders-bucket'],
+    );
+    assert.equal(observed.connectors[0]?.approvalQuorum, 2);
+    assert.deepEqual(
+      observed.connectors[0]?.approvalApprovers,
+      ['ops@platform', 'sre@platform'],
+    );
+    assert.equal(observed.approvals.length, 1);
+    assert.equal(observed.approvals[0]?.approvalId, pending.approvalId);
+    assert.equal(observed.approvals[0]?.state, 'pending');
+    assert.equal(observed.approvals[0]?.quorum, 1);
+    assert.equal(observed.audit.valid, true);
+    assert.ok(observed.audit.head !== null);
+    assert.ok(observed.audit.entries >= 1);
+
+    // Once the approval lifetime elapsed the same file reads as expired.
+    const expired = observeAwsConnectorPlaneFiles({
+      registryFile,
+      approvalFile,
+      now: () => 1000 + 10 + 60001,
+    });
+    assert.equal(expired.approvals[0]?.state, 'expired');
+    assert.equal(expired.approvals[0]?.decidedAt, 1000 + 10 + 60000);
+    assert.equal(expired.approvals[0]?.history.at(-1)?.event, 'expired');
+
+    // Another writer restores the persisted snapshot, claims the approval and saves it.
+    clock = 2000;
+    const second = createAwsPushApprovals({
+      snapshot: JSON.parse(readFileSync(approvalFile, 'utf8')) as unknown,
+      now: () => clock,
+      onChange: (snapshot) => {
+        writeFileSync(approvalFile, `${JSON.stringify(snapshot)}\n`, 'utf8');
+      },
+    });
+    second.claim(pending.approvalId, 'ops@platform', 'approved');
+    const observedAgain = observeAwsConnectorPlaneFiles({
+      registryFile,
+      approvalFile,
+      now: () => clock,
+    });
+    assert.equal(observedAgain.approvals[0]?.approvalId, pending.approvalId);
+    assert.equal(observedAgain.approvals.length, 1);
+    // The stored claim is reported verbatim, not settled as interrupted.
+    assert.equal(observedAgain.approvals[0]?.state, 'approved');
+    assert.equal(observedAgain.approvals[0]?.error, null);
+
+    // A restarting owner restores the claim as interrupted-failed and persists
+    // that settlement with its next transition, which the observer then reads.
+    const restarted = new AwsConnectorPushApprovalStore({
+      filePath: approvalFile,
+      now: () => clock,
+    });
+    assert.equal(restarted.get(pending.approvalId)?.state, 'failed');
+    clock += 5;
+    restarted.request({
+      connectorId: 'orders-bucket',
+      connectorKind: 's3',
+      requestedBy: 'carol@platform',
+      reason: null,
+      items: [{ key: 'b' }],
+    });
+    const observedSettled = observeAwsConnectorPlaneFiles({
+      registryFile,
+      approvalFile,
+      now: () => clock,
+    });
+    assert.deepEqual(
+      observedSettled.approvals.map((approval) => [approval.approvalId, approval.state]),
+      [
+        ['awspush-2', 'pending'],
+        ['awspush-1', 'failed'],
+      ],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

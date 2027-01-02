@@ -18,6 +18,10 @@ import {
   type WorkbenchAwsPushApprovalDecision,
   type WorkbenchAwsStreamJournal,
 } from './aws-connectors.ts';
+import type {
+  WorkbenchAwsStreamSignal,
+  WorkbenchAwsStreamSignalSource,
+} from './aws-stream-signals.ts';
 import {
   WORKBENCH_DOWNLOAD_APPROVAL_HEADER,
   filterWorkbenchDownloadApprovals,
@@ -310,6 +314,16 @@ export interface WorkbenchGatewayOptions {
    * it a resume attempt answers a `resync` frame with the current snapshot.
    */
   readonly awsStreamJournal?: WorkbenchAwsStreamJournal;
+  /**
+   * Optional cross-process push source for the AWS connector observation
+   * stream. The composition root watches the connector registry and approval
+   * ledger files and publishes one signal per observed change; a live stream
+   * wakes immediately, re-reads the connector plane and emits a `change` frame
+   * when the digest moved, instead of waiting for the next poll tick. The poll
+   * interval stays as the fallback when no signal arrives. Without a source the
+   * stream only polls.
+   */
+  readonly awsStreamSignals?: WorkbenchAwsStreamSignalSource;
   /**
    * Roles allowed to approve or reject AWS push approvals, read from the
    * `x-novadb-roles` request header. An empty or absent list permits any
@@ -2280,14 +2294,28 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             let lastWriteAt = Date.now();
             let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
             let pollTimer: ReturnType<typeof setTimeout> | null = null;
+            let detachSignals: (() => void) | null = null;
+            const clearPoll = (): void => {
+              if (pollTimer !== null) {
+                clearTimeout(pollTimer);
+                pollTimer = null;
+              }
+            };
             const clearTimers = (): void => {
               if (heartbeatTimer !== null) {
                 clearTimeout(heartbeatTimer);
                 heartbeatTimer = null;
               }
-              if (pollTimer !== null) {
-                clearTimeout(pollTimer);
-                pollTimer = null;
+              clearPoll();
+            };
+            const detachSignalSource = (): void => {
+              const detach = detachSignals;
+              detachSignals = null;
+              if (detach === null) return;
+              try {
+                detach();
+              } catch {
+                // Detaching a host subscription must never disturb stream shutdown.
               }
             };
             const writeFrame = (event: string, id: string | null, data: unknown): void => {
@@ -2299,12 +2327,14 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
               if (closed) return;
               closed = true;
               clearTimers();
+              detachSignalSource();
               writeFrame('closed', null, { reason });
               res.end();
             };
             res.on('close', () => {
               closed = true;
               clearTimers();
+              detachSignalSource();
             });
             const scheduleHeartbeat = (): void => {
               heartbeatTimer = setTimeout(() => {
@@ -2368,7 +2398,24 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             }
             scheduleHeartbeat();
             const deadline = Date.now() + timeoutMs;
-            const schedule = (): void => {
+            const refresh = (): void => {
+              if (closed) return;
+              let next: string;
+              try {
+                next = workbenchAwsConnectorPlaneDigest(source());
+              } catch {
+                finish('source_error');
+                return;
+              }
+              if (next === digest) return;
+              digest = next;
+              journal?.append('change', next);
+              writeFrame('change', next, { digest: next });
+              emitted += 1;
+              if (emitted >= maxEvents) finish('max_events');
+            };
+            const armPoll = (): void => {
+              clearPoll();
               const remaining = deadline - Date.now();
               if (remaining <= 0) {
                 finish('timeout');
@@ -2376,27 +2423,27 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
               }
               pollTimer = setTimeout(() => {
                 pollTimer = null;
-                let next: string;
-                try {
-                  next = workbenchAwsConnectorPlaneDigest(source());
-                } catch {
-                  finish('source_error');
-                  return;
-                }
-                if (next !== digest) {
-                  digest = next;
-                  journal?.append('change', next);
-                  writeFrame('change', next, { digest: next });
-                  emitted += 1;
-                  if (emitted >= maxEvents) {
-                    finish('max_events');
-                    return;
-                  }
-                }
-                schedule();
+                refresh();
+                if (!closed) armPoll();
               }, Math.min(intervalMs, remaining));
             };
-            schedule();
+            const wake = (signal: WorkbenchAwsStreamSignal): void => {
+              try {
+                refresh();
+                if (!closed) armPoll();
+              } finally {
+                signal.release();
+              }
+            };
+            if (options.awsStreamSignals !== undefined) {
+              try {
+                detachSignals = options.awsStreamSignals.subscribe(wake);
+              } catch {
+                finish('source_error');
+                return;
+              }
+            }
+            armPoll();
           },
         };
       });

@@ -605,7 +605,7 @@ import {
   type ExtensionLifecycleSnapshot,
 } from './extension-lifecycle.ts';
 import { observeExtensionAuditPage, observeExtensionLifecycle } from './extension-observation.ts';
-import { observeAwsConnectorPlane } from './workbench-aws-connectors.ts';
+import { observeAwsConnectorPlaneFiles } from './workbench-aws-connectors.ts';
 import { EXTENSION_ROLLOUT_FILE } from './extension-rollout-ledger.ts';
 import { EXTENSION_RELEASE_FREEZE_WINDOWS_FILE } from './release-freeze-windows.ts';
 import { EXTENSION_RELEASE_SIGNING_REVOCATIONS_FILE } from './release-signing-keys.ts';
@@ -635,6 +635,7 @@ import {
   WORKBENCH_AWS_STREAM_JOURNAL_FILE,
   WorkbenchAwsStreamJournalStore,
 } from './workbench-aws-stream.ts';
+import { WorkbenchAwsStreamSignalWatcher } from './workbench-aws-signals.ts';
 
 const BASE_CAPABILITIES: readonly string[] = [
   'tables',
@@ -4276,6 +4277,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         ...(awsApprovals === null ? {} : { approvals: awsApprovals }),
       })
     : null;
+  const workbenchAwsSignals = config.extensions.workbench
+    ? new WorkbenchAwsStreamSignalWatcher({ dataDir: config.dataDir })
+    : null;
   const workbenchGateway =
     config.extensions.workbench
       ? createWorkbenchGateway({
@@ -4284,6 +4288,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           awsStreamJournal: new WorkbenchAwsStreamJournalStore({
             filePath: join(config.dataDir, WORKBENCH_AWS_STREAM_JOURNAL_FILE),
           }),
+          ...(workbenchAwsSignals === null ? {} : { awsStreamSignals: workbenchAwsSignals }),
           overview: recordOverviewRead,
           overviewHistory: (query) => overviewHistory.query(query),
           overviewHistoryExport: (range, exportedAt) =>
@@ -4570,9 +4575,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             ? {}
             : {
                 awsConnectorPlane: () =>
-                  observeAwsConnectorPlane({
-                    registry: awsGateway.registry,
-                    approvals: awsApprovals,
+                  observeAwsConnectorPlaneFiles({
+                    registryFile: join(config.dataDir, AWS_CONNECTOR_REGISTRY_FILE),
+                    approvalFile: join(config.dataDir, AWS_CONNECTOR_APPROVAL_FILE),
                   }),
                 awsPushApprovalControl: {
                   approve: (approvalId: string, reason: string | null, actor: string) =>
@@ -8888,6 +8893,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       storageEvents.close();
       extensionLifecycle?.close();
       extensionUpgrades?.close();
+      workbenchAwsSignals?.close();
       await new Promise<void>((resolve) => {
         server.close(() => {
           resolve();

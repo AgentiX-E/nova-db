@@ -110,6 +110,15 @@ duplicate ids, entries beyond 64 connectors and snapshot containers that are not
 registry; an id already restored answers `409 E_AWS_CONNECTOR_CONFLICT`. Without a
 `connectorPersistence` option the registry stays in memory.
 
+`observeAwsPushApprovalSnapshot(snapshot, {now?})` projects one persisted approval
+snapshot for read-only observers such as another process's Workbench without mutating
+or settling it: an approval stored as claimed-but-unfinished stays `approved` (a restore
+settles it `failed` as interrupted), a pending approval whose lifetime elapsed is
+reported as `expired` with the appended history entry, views come newest first by
+request time then sequence, and the stored audit chain is verified against its anchor.
+`parseAwsPushApprovalSnapshot(snapshot, {settleInterrupted?})` keeps the default restore
+semantics and accepts `settleInterrupted: false` for that verbatim projection.
+
 The node host also exposes the connector plane through the Workbench extension:
 `GET /workbench/aws/connectors` and `GET /workbench/aws/push-approvals` list registered
 connectors and projected approvals, while `POST /workbench/aws/push-approvals/:approvalId/approve`

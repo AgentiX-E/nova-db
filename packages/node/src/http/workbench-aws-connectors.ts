@@ -7,17 +7,20 @@
  * is read-only and bounded; approvals carry their public projection only, so
  * stored write payloads stay inside the ledger.
  */
+import { readFileSync } from 'node:fs';
 import type {
   WorkbenchAwsConnectorObservation,
   WorkbenchAwsConnectorPlaneObservation,
   WorkbenchAwsPushApprovalAuditObservation,
   WorkbenchAwsPushApprovalObservation,
 } from '@agentix-e/novadb-extension-workbench';
-import type {
-  AwsConnectorListEntry,
-  AwsConnectorRegistry,
-  AwsPushApprovalLedger,
-  AwsPushApprovalView,
+import {
+  createAwsConnectorRegistry,
+  observeAwsPushApprovalSnapshot,
+  type AwsConnectorListEntry,
+  type AwsConnectorRegistry,
+  type AwsPushApprovalLedger,
+  type AwsPushApprovalView,
 } from '@agentix-e/novadb-extension-aws';
 
 /**
@@ -94,6 +97,27 @@ function projectAudit(
 }
 
 /**
+ * Project one live registry and one live approval ledger into the neutral
+ * bounded observation shape. Both surfaces may be absent when only one side is
+ * configured.
+ */
+function projectAwsConnectorPlane(
+  registry: AwsConnectorRegistry | null,
+  approvals: AwsPushApprovalLedger | null,
+): WorkbenchAwsConnectorPlaneObservation {
+  return {
+    connectors: registry === null ? [] : registry.list().map(projectConnector),
+    approvals:
+      approvals === null
+        ? []
+        : approvals
+            .list({ limit: WORKBENCH_AWS_APPROVAL_PROJECTION_LIMIT })
+            .map(projectApproval),
+    audit: projectAudit(approvals),
+  };
+}
+
+/**
  * Project the configured AWS surfaces. Answers `null` when neither surface
  * exists so the Workbench reports `available: false` instead of inventing
  * empty live state; a connector-only or approval-only surface still reports
@@ -104,14 +128,60 @@ export function observeAwsConnectorPlane(
 ): WorkbenchAwsConnectorPlaneObservation | null {
   const { registry, approvals } = inputs;
   if (registry === null && approvals === null) return null;
+  return projectAwsConnectorPlane(registry, approvals);
+}
+
+function readJsonSnapshot(filePath: string): unknown {
+  let text: string;
+  try {
+    text = readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/** Files that define the shared AWS connector plane. */
+export interface AwsConnectorPlaneFileInputs {
+  readonly registryFile: string;
+  readonly approvalFile: string;
+  /** Clock used to report due pending approvals as expired; defaults to the wall clock. */
+  readonly now?: () => number;
+}
+
+/**
+ * Observe the shared AWS connector plane from its durable files instead of one
+ * process's in-memory copies. Every node process pointing at the same data
+ * directory therefore observes the same connectors, approvals and audit chain,
+ * including changes committed by another process, and a missing, unreadable or
+ * malformed file reads as an empty surface. Approvals are projected read-only:
+ * an approval stored as claimed-but-unfinished stays approved (it is only
+ * settled as interrupted when the owning process restores its ledger), and a
+ * pending approval whose lifetime elapsed is reported as expired.
+ */
+export function observeAwsConnectorPlaneFiles(
+  inputs: AwsConnectorPlaneFileInputs,
+): WorkbenchAwsConnectorPlaneObservation {
+  const registry = createAwsConnectorRegistry({
+    snapshot: readJsonSnapshot(inputs.registryFile),
+  });
+  const approvals = observeAwsPushApprovalSnapshot(readJsonSnapshot(inputs.approvalFile), {
+    ...(inputs.now === undefined ? {} : { now: inputs.now }),
+  });
   return {
-    connectors: registry === null ? [] : registry.list().map(projectConnector),
-    approvals:
-      approvals === null
-        ? []
-        : approvals
-            .list({ limit: WORKBENCH_AWS_APPROVAL_PROJECTION_LIMIT })
-            .map(projectApproval),
-    audit: projectAudit(approvals),
+    connectors: registry.list().map(projectConnector),
+    approvals: approvals.approvals
+      .slice(0, WORKBENCH_AWS_APPROVAL_PROJECTION_LIMIT)
+      .map(projectApproval),
+    audit: {
+      entries: approvals.audit.checked,
+      head: approvals.audit.head,
+      anchor: approvals.audit.anchor,
+      valid: approvals.audit.valid,
+    },
   };
 }

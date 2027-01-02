@@ -402,7 +402,11 @@ function parseStoredApprovers(value: unknown): readonly string[] | null | undefi
   return Object.freeze(approvers);
 }
 
-function parseStoredRecord(value: unknown, schema: 1 | 2 | 3 | 4 | 5): AwsPushApprovalRecord | null {
+function parseStoredRecord(
+  value: unknown,
+  schema: 1 | 2 | 3 | 4 | 5,
+  settleInterrupted: boolean,
+): AwsPushApprovalRecord | null {
   if (!isRecord(value)) return null;
   const approvalId = value['approvalId'];
   if (typeof approvalId !== 'string' || !AWS_PUSH_APPROVAL_ID_PATTERN.test(approvalId)) return null;
@@ -503,9 +507,10 @@ function parseStoredRecord(value: unknown, schema: 1 | 2 | 3 | 4 | 5): AwsPushAp
     if (quorum > recordApprovers.length) return null;
     if (approvals.some((grant) => !recordApprovers.includes(grant.actor))) return null;
   }
-  const normalizedState = state === 'approved' ? 'failed' : state;
-  const normalizedError = state === 'approved' ? APPROVED_INTERRUPTED : error;
-  if (state === 'approved' && schema !== 1) {
+  const interrupted = settleInterrupted && state === 'approved';
+  const normalizedState = interrupted ? 'failed' : state;
+  const normalizedError = interrupted ? APPROVED_INTERRUPTED : error;
+  if (interrupted && schema !== 1) {
     history = appendHistory(history, entry('failed', decidedAt!, decidedBy, null));
   }
   return Object.freeze({
@@ -819,15 +824,31 @@ function emptyAuditLog(): AwsPushApprovalAuditLog {
   return Object.freeze({ anchor: null, entries: Object.freeze([]), intact: true });
 }
 
+/** Options of {@link parseAwsPushApprovalSnapshot}. */
+export interface AwsPushApprovalSnapshotParseOptions {
+  /**
+   * When true (the default) an approval left in the stored `approved` state,
+   * claimed but not completed before the snapshot was written, restores as
+   * failed with an interrupted marker. Set false for a read-only projection
+   * that must report the stored state verbatim.
+   */
+  readonly settleInterrupted?: boolean;
+}
+
 /**
  * Decode a persisted snapshot tolerantly: schema 1 snapshots are upgraded with
  * a default expiry and a rebuilt history, schema 1 to 3 snapshots gain an
  * audit chain synthesized from their histories, schema 4 and 5 keep their
  * stored audit log, malformed records are skipped and an approval interrupted
- * between claim and completion settles as failed. Schema 5 adds the per-approval
+ * between claim and completion settles as failed unless the caller asks to keep
+ * the stored state for a read-only projection. Schema 5 adds the per-approval
  * approver allowlist override, which older schemas load as null.
  */
-export function parseAwsPushApprovalSnapshot(snapshot: unknown): AwsPushApprovalSnapshot {
+export function parseAwsPushApprovalSnapshot(
+  snapshot: unknown,
+  options: AwsPushApprovalSnapshotParseOptions = {},
+): AwsPushApprovalSnapshot {
+  const settleInterrupted = options.settleInterrupted ?? true;
   if (
     !isRecord(snapshot) ||
     (snapshot['schema'] !== 1 &&
@@ -849,7 +870,7 @@ export function parseAwsPushApprovalSnapshot(snapshot: unknown): AwsPushApproval
   const seen = new Set<string>();
   let highest = 0;
   for (const raw of rawRecords) {
-    const record = parseStoredRecord(raw, schema);
+    const record = parseStoredRecord(raw, schema, settleInterrupted);
     if (record === null || seen.has(record.approvalId)) continue;
     seen.add(record.approvalId);
     approvals.push(record);
@@ -1429,4 +1450,61 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
     },
     snapshot,
   };
+}
+
+/** Options of {@link observeAwsPushApprovalSnapshot}. */
+export interface AwsPushApprovalSnapshotObservationOptions {
+  /** Clock used to report due pending approvals as expired; defaults to the wall clock. */
+  readonly now?: () => number;
+}
+
+/** Read-only projection of one persisted push-approval snapshot. */
+export interface AwsPushApprovalSnapshotObservation {
+  /** Newest-first public approval views. */
+  readonly approvals: readonly AwsPushApprovalView[];
+  /** Verification of the persisted audit chain. */
+  readonly audit: AwsPushApprovalAuditVerification;
+}
+
+/**
+ * Project one persisted push-approval snapshot for a read-only observer such
+ * as another process's Workbench, without mutating or settling anything. An
+ * approval stored in the transient `approved` state stays approved instead of
+ * being settled as interrupted, a pending approval whose lifetime elapsed is
+ * reported as expired, approvals are returned newest first, and the stored
+ * audit chain is verified against its anchor.
+ */
+export function observeAwsPushApprovalSnapshot(
+  snapshot: unknown,
+  options: AwsPushApprovalSnapshotObservationOptions = {},
+): AwsPushApprovalSnapshotObservation {
+  const now = options.now ?? ((): number => Date.now());
+  const current = now();
+  const restored = parseAwsPushApprovalSnapshot(snapshot, { settleInterrupted: false });
+  const approvals = [...restored.approvals]
+    .sort((left, right) => {
+      if (left.requestedAt !== right.requestedAt) return right.requestedAt - left.requestedAt;
+      return sequenceOf(right.approvalId) - sequenceOf(left.approvalId);
+    })
+    .map((record) =>
+      formatAwsPushApproval(
+        record.state === 'pending' && record.expiresAt <= current
+          ? {
+              ...record,
+              state: 'expired',
+              decidedAt: record.expiresAt,
+              history: appendHistory(record.history, entry('expired', record.expiresAt, null, null)),
+            }
+          : record,
+      ),
+    );
+  const verification = verifyAwsPushApprovalAudit(restored.audit.entries, restored.audit.anchor);
+  const audit = restored.audit.intact
+    ? verification
+    : Object.freeze({
+        ...verification,
+        valid: false,
+        reason: 'audit log was missing or malformed in the stored snapshot',
+      });
+  return Object.freeze({ approvals: Object.freeze(approvals), audit });
 }

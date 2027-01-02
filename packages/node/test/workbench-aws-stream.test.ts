@@ -396,20 +396,7 @@ process.on('SIGTERM', () => {
       ['--conditions=development', '--input-type=module', '-e', script, dataDir],
       { cwd: resolve(import.meta.dirname, '..'), stdio: ['ignore', 'pipe', 'inherit'] },
     );
-    const childBase = await new Promise<string>((resolvePromise, rejectPromise) => {
-      let output = '';
-      child!.stdout!.on('data', (chunk: Buffer) => {
-        output += chunk.toString('utf8');
-        const index = output.indexOf('\n');
-        if (index < 0) return;
-        const message = JSON.parse(output.slice(0, index)) as { host: string; port: number };
-        resolvePromise(`http://${message.host}:${message.port}`);
-      });
-      child!.once('error', rejectPromise);
-      child!.once('exit', (code) => {
-        rejectPromise(new Error(`child server exited early with code ${String(code)}`));
-      });
-    });
+    const childBase = await waitPeerServer(child);
 
     const resumed = await openStream(
       `${childBase}/workbench/aws/connectors/stream?intervalMs=500&timeoutMs=10000&maxEvents=20`,
@@ -425,14 +412,92 @@ process.on('SIGTERM', () => {
     assert.deepEqual(readyAgain.data, { digest: change.id, replayed: 1 });
     resumed.abort();
   } finally {
-    if (child !== null) {
-      child.kill('SIGTERM');
-      await new Promise<void>((resolvePromise) => {
-        child!.once('exit', () => resolvePromise());
-        setTimeout(resolvePromise, 2000);
-      });
-    }
+    await stopPeerServer(child);
     await running.close();
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('workbench aws connector stream pushes changes written by another process', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'novadb-wb-aws-push-'));
+  const running = await startServer(dataDir);
+  let child: ReturnType<typeof spawn> | null = null;
+  try {
+    const stream = await openStream(
+      `${running.base}/workbench/aws/connectors/stream?intervalMs=60000&timeoutMs=15000&maxEvents=10`,
+    );
+    const ready = await stream.next();
+    assert.equal(ready.event, 'ready');
+
+    child = spawnPeerServer(dataDir);
+    const childBase = await waitPeerServer(child);
+    const started = Date.now();
+    const registered = await call(childBase, 'POST', '/admin/connectors', {
+      id: 'push-a',
+      kind: 's3',
+      location: 's3://push-a',
+    });
+    assert.equal(registered.status, 200, registered.text);
+    const change = await stream.next();
+    assert.equal(change.event, 'change');
+    assert.notEqual(change.id, ready.id);
+    assert.ok(
+      Date.now() - started < 5000,
+      'a pushed change must arrive without waiting for the 60s poll interval',
+    );
+    stream.abort();
+  } finally {
+    await stopPeerServer(child);
+    await running.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+function spawnPeerServer(dataDir: string): ReturnType<typeof spawn> {
+  const script = `
+import { parseUserConfig } from './src/config.ts';
+import { createNovaServer } from './src/http/server.ts';
+const config = parseUserConfig({
+  dataDir: process.argv[1],
+  listen: { host: '127.0.0.1', port: 0 },
+  storage: { fsync: false },
+});
+const server = createNovaServer(config, {});
+const { host, port } = await server.listen();
+process.stdout.write(JSON.stringify({ ready: true, host, port }) + '\\n');
+process.on('SIGTERM', () => {
+  server.close().then(() => process.exit(0));
+});
+`;
+  return spawn(
+    process.execPath,
+    ['--conditions=development', '--input-type=module', '-e', script, dataDir],
+    { cwd: resolve(import.meta.dirname, '..'), stdio: ['ignore', 'pipe', 'inherit'] },
+  );
+}
+
+async function waitPeerServer(child: ReturnType<typeof spawn>): Promise<string> {
+  return await new Promise<string>((resolvePromise, rejectPromise) => {
+    let output = '';
+    child.stdout!.on('data', (chunk: Buffer) => {
+      output += chunk.toString('utf8');
+      const index = output.indexOf('\n');
+      if (index < 0) return;
+      const message = JSON.parse(output.slice(0, index)) as { host: string; port: number };
+      resolvePromise(`http://${message.host}:${message.port}`);
+    });
+    child.once('error', rejectPromise);
+    child.once('exit', (code) => {
+      rejectPromise(new Error(`child server exited early with code ${String(code)}`));
+    });
+  });
+}
+
+async function stopPeerServer(child: ReturnType<typeof spawn> | null): Promise<void> {
+  if (child === null) return;
+  child.kill('SIGTERM');
+  await new Promise<void>((resolvePromise) => {
+    child!.once('exit', () => resolvePromise());
+    setTimeout(resolvePromise, 2000);
+  });
+}

@@ -25,6 +25,7 @@ import {
   formatAwsPushApproval,
   formatAwsPushApprovalAuditCsv,
   formatAwsPushApprovalAuditJsonl,
+  observeAwsPushApprovalSnapshot,
   parseAwsPushApprovalReason,
   parseAwsPushApprovalSnapshot,
   verifyAwsPushApprovalAudit,
@@ -2675,4 +2676,104 @@ test('push approval requests validate the batch deeply before recording an appro
   );
   assert.equal(ledger.get(legacy.approvalId)?.state, 'failed');
   assert.equal(ledger.get(legacy.approvalId)?.error?.code, 'E_AWS_BAD_QUERY');
+});
+
+test('read-only snapshot observation keeps claims unsettled, expires due approvals and verifies audit', () => {
+  let now = 1000;
+  const ledger = createAwsPushApprovals({ now: () => now, ttlMs: 5000 });
+  const first = ledger.request(baseInput({ requestedBy: 'alice@platform', reason: 'one' }));
+  now = 1100;
+  const second = ledger.request(baseInput({ requestedBy: 'alice@platform', reason: null }));
+  now = 1200;
+  ledger.claim(first.approvalId, 'bob@platform', 'ok');
+  const snapshot = JSON.parse(JSON.stringify(ledger.snapshot())) as unknown;
+
+  // A ledger restore settles the claimed-but-unfinished approval as interrupted.
+  const restored = createAwsPushApprovals({ now: () => 1300, snapshot });
+  assert.equal(restored.get(first.approvalId)?.state, 'failed');
+  const settled = parseAwsPushApprovalSnapshot(snapshot, { settleInterrupted: true });
+  assert.equal(
+    settled.approvals.find((record) => record.approvalId === first.approvalId)?.state,
+    'failed',
+  );
+
+  // The read-only observation keeps the stored approved state and lists newest first.
+  const observed = observeAwsPushApprovalSnapshot(snapshot, { now: () => 1300 });
+  assert.deepEqual(
+    observed.approvals.map((view) => [view.approvalId, view.state]),
+    [
+      [second.approvalId, 'pending'],
+      [first.approvalId, 'approved'],
+    ],
+  );
+  assert.equal(observed.audit.valid, true);
+  assert.equal(observed.audit.checked, 3);
+
+  // Once the pending lifetime elapsed it reads as expired; the claim stays approved.
+  const late = observeAwsPushApprovalSnapshot(snapshot, { now: () => 6100 });
+  assert.deepEqual(
+    late.approvals.map((view) => [view.approvalId, view.state]),
+    [
+      [second.approvalId, 'expired'],
+      [first.approvalId, 'approved'],
+    ],
+  );
+  assert.equal(late.approvals[0]?.decidedAt, 6100);
+  assert.equal(late.approvals[0]?.history.at(-1)?.event, 'expired');
+  assert.equal(
+    (snapshot as { approvals: Array<{ state: string }> }).approvals[1]?.state,
+    'pending',
+  );
+
+  // Equal request timestamps order by approval sequence, newest first.
+  const tiedNow = 5000;
+  const tied = createAwsPushApprovals({ now: () => tiedNow, ttlMs: 5000 });
+  tied.request(baseInput({ requestedBy: 'alice@platform', reason: null }));
+  tied.request(baseInput({ requestedBy: 'alice@platform', reason: null }));
+  const tiedObserved = observeAwsPushApprovalSnapshot(
+    JSON.parse(JSON.stringify(tied.snapshot())) as unknown,
+    { now: () => 5000 },
+  );
+  assert.deepEqual(
+    tiedObserved.approvals.map((view) => view.approvalId),
+    ['awspush-2', 'awspush-1'],
+  );
+
+  // A malformed stored audit log projects as invalid with the documented reason.
+  const broken = observeAwsPushApprovalSnapshot(
+    {
+      schema: 4,
+      nextSeq: 3,
+      approvals: (JSON.parse(JSON.stringify(ledger.snapshot())) as { approvals: unknown[] }).approvals,
+      audit: { anchor: null, entries: 'nope' },
+    },
+    { now: () => 1300 },
+  );
+  assert.equal(broken.audit.valid, false);
+  assert.equal(broken.audit.reason, 'audit log was missing or malformed in the stored snapshot');
+  assert.deepEqual(
+    broken.approvals.map((view) => view.state),
+    ['pending', 'approved'],
+  );
+
+  // A ledger list() that settles a due pending approval publishes the settlement.
+  let listNow = 5000;
+  const published: AwsPushApprovalSnapshot[] = [];
+  const expiring = createAwsPushApprovals({
+    now: () => listNow,
+    ttlMs: 1000,
+    onChange: (snapshot) => {
+      published.push(snapshot);
+    },
+  });
+  expiring.request(baseInput({ requestedBy: 'alice@platform', reason: null }));
+  listNow = 6500;
+  assert.equal(expiring.list()[0]?.state, 'expired');
+  assert.equal(published.length, 2);
+
+  // Default options use the wall clock and tolerate a non-snapshot value.
+  const empty = observeAwsPushApprovalSnapshot(null);
+  assert.deepEqual(empty.approvals, []);
+  assert.equal(empty.audit.valid, true);
+  assert.equal(empty.audit.checked, 0);
 });

@@ -13,6 +13,7 @@ import {
   WORKBENCH_AWS_CONNECTOR_APPROVAL_POLICIES,
   WORKBENCH_AWS_PUSH_APPROVAL_DECISIONS,
   WORKBENCH_AWS_PUSH_APPROVAL_STATES,
+  WorkbenchAwsStreamSignalHub,
   createWorkbenchGateway,
   filterWorkbenchAwsPushApprovals,
   isWorkbenchAwsPushApprovalState,
@@ -27,9 +28,12 @@ import {
   type WorkbenchAwsPushApprovalObservation,
   type WorkbenchAwsStreamJournal,
   type WorkbenchAwsStreamJournalEntry,
+  type WorkbenchAwsStreamSignal,
+  type WorkbenchAwsStreamSignalSource,
   type WorkbenchGatewayHost,
   type WorkbenchGatewayOptions,
   type WorkbenchHttpReply,
+  type WorkbenchStreamResponse,
 } from '../src/index.ts';
 
 function workbenchConfig(): WorkbenchConfig {
@@ -345,7 +349,7 @@ function captureRoutes(
   awsConnectorPlane?: () => WorkbenchAwsConnectorPlaneObservation | null,
   controls: Pick<
     WorkbenchGatewayOptions,
-    'awsPushApprovalControl' | 'awsPushApprovalRoles' | 'awsStreamJournal'
+    'awsPushApprovalControl' | 'awsPushApprovalRoles' | 'awsStreamJournal' | 'awsStreamSignals'
   > = {},
 ): {
   routes: CapturedRoute[];
@@ -1166,5 +1170,340 @@ test('aws connector stream journals frames and resumes after Last-Event-ID', asy
     recorder.emitClose();
   } finally {
     journalLess.cleanup();
+  }
+});
+
+test('aws connector stream wakes on pushed signals before the poll interval', async () => {
+  let observation: WorkbenchAwsConnectorPlaneObservation | null = samplePlane();
+  const journal = fakeStreamJournal();
+  const hub = new WorkbenchAwsStreamSignalHub();
+  const captured = captureRoutes(() => observation, {
+    awsStreamJournal: journal,
+    awsStreamSignals: hub,
+  });
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/aws/connectors/stream');
+    const reply = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/aws/connectors/stream?intervalMs=60000&timeoutMs=5000&maxEvents=3'),
+      ),
+    );
+    const recorder = streamRecorder();
+    reply.stream!(recorder);
+    assert.deepEqual(
+      framesOf(recorder).map((frame) => frame.event),
+      ['ready'],
+    );
+    assert.equal(hub.subscriberCount, 1);
+    const started = Date.now();
+    const readyDigest = framesOf(recorder)[0]!.id ?? '';
+    assert.equal(readyDigest, workbenchAwsConnectorPlaneDigest(observation));
+
+    // A signal for an unchanged plane wakes the stream without emitting a frame.
+    assert.equal(hub.publish(), 1);
+    assert.deepEqual(
+      framesOf(recorder).map((frame) => frame.event),
+      ['ready'],
+    );
+
+    // A signal after a real change pushes a change frame far below the poll interval.
+    observation = { ...samplePlane(), connectors: [] };
+    assert.equal(hub.publish(), 1);
+    const pushed = framesOf(recorder);
+    assert.deepEqual(
+      pushed.map((frame) => frame.event),
+      ['ready', 'change'],
+    );
+    const pushedDigest = pushed[1]!.id ?? '';
+    assert.notEqual(pushedDigest, readyDigest);
+    assert.equal(pushedDigest, workbenchAwsConnectorPlaneDigest(observation));
+    assert.deepEqual(JSON.parse(pushed[1]!.data), { digest: pushedDigest });
+    assert.ok(Date.now() - started < 2000, 'a pushed change must not wait for the poll interval');
+    assert.deepEqual(
+      journal.entries.map((entry) => [entry.event, entry.digest]),
+      [
+        ['ready', readyDigest],
+        ['change', pushedDigest],
+      ],
+    );
+
+    // Publishing again without a plane change stays silent.
+    assert.equal(hub.publish(), 1);
+    assert.equal(framesOf(recorder).length, 2);
+
+    // The next pushed change reaches maxEvents and detaches from the hub.
+    observation = samplePlane();
+    assert.equal(hub.publish(), 1);
+    const final = framesOf(recorder);
+    assert.deepEqual(
+      final.map((frame) => frame.event),
+      ['ready', 'change', 'change', 'closed'],
+    );
+    assert.deepEqual(JSON.parse(final[3]!.data), { reason: 'max_events' });
+    assert.equal(hub.subscriberCount, 0);
+    assert.equal(hub.publish(), 0);
+    assert.equal(recorder.ended, true);
+    recorder.emitClose();
+  } finally {
+    captured.cleanup();
+  }
+});
+
+test('aws connector stream reports signal source failures as source_error', () => {
+  const basePlane = samplePlane();
+  const subscribeFailing: WorkbenchAwsStreamSignalSource = {
+    subscribe() {
+      throw new Error('subscribe failed');
+    },
+  };
+  const captured = captureRoutes(() => basePlane, { awsStreamSignals: subscribeFailing });
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/aws/connectors/stream');
+    const reply = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/aws/connectors/stream?intervalMs=50&timeoutMs=2000&maxEvents=5'),
+      ),
+    );
+    const recorder = streamRecorder();
+    reply.stream!(recorder);
+    const frames = framesOf(recorder);
+    assert.deepEqual(
+      frames.map((frame) => frame.event),
+      ['ready', 'closed'],
+    );
+    assert.deepEqual(JSON.parse(frames[1]!.data), { reason: 'source_error' });
+    assert.equal(recorder.ended, true);
+    recorder.emitClose();
+  } finally {
+    captured.cleanup();
+  }
+
+  let failSource = false;
+  const hub = new WorkbenchAwsStreamSignalHub();
+  const failing = captureRoutes(
+    () => {
+      if (failSource) throw new Error('plane down');
+      return basePlane;
+    },
+    { awsStreamSignals: hub },
+  );
+  try {
+    const stream = findRoute(failing.routes, 'GET', '/workbench/aws/connectors/stream');
+    const reply = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/aws/connectors/stream?intervalMs=60000&timeoutMs=5000&maxEvents=5'),
+      ),
+    );
+    const recorder = streamRecorder();
+    reply.stream!(recorder);
+    assert.equal(hub.subscriberCount, 1);
+    failSource = true;
+    assert.equal(hub.publish(), 1);
+    const frames = framesOf(recorder);
+    assert.deepEqual(
+      frames.map((frame) => frame.event),
+      ['ready', 'closed'],
+    );
+    assert.deepEqual(JSON.parse(frames[1]!.data), { reason: 'source_error' });
+    assert.equal(hub.subscriberCount, 0);
+    recorder.emitClose();
+  } finally {
+    failing.cleanup();
+  }
+});
+
+test('aws connector stream detaches pushed signals on close and tolerates faulty detach', () => {
+  let observation: WorkbenchAwsConnectorPlaneObservation | null = samplePlane();
+  const hub = new WorkbenchAwsStreamSignalHub();
+  const captured = captureRoutes(() => observation, { awsStreamSignals: hub });
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/aws/connectors/stream');
+    const reply = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/aws/connectors/stream?intervalMs=60000&timeoutMs=5000&maxEvents=5'),
+      ),
+    );
+    const recorder = streamRecorder();
+    reply.stream!(recorder);
+    assert.equal(hub.subscriberCount, 1);
+    recorder.emitClose();
+    assert.equal(hub.subscriberCount, 0);
+    observation = { ...samplePlane(), connectors: [] };
+    assert.equal(hub.publish(), 0);
+    assert.deepEqual(
+      framesOf(recorder).map((frame) => frame.event),
+      ['ready'],
+    );
+  } finally {
+    captured.cleanup();
+  }
+
+  const basePlane = samplePlane();
+  let plane: WorkbenchAwsConnectorPlaneObservation | null = basePlane;
+  const capturedListener: { current: ((signal: WorkbenchAwsStreamSignal) => void) | null } = {
+    current: null,
+  };
+  const detachThrowing: WorkbenchAwsStreamSignalSource = {
+    subscribe(next) {
+      capturedListener.current = next;
+      return () => {
+        throw new Error('detach failed');
+      };
+    },
+  };
+  const failingDetach = captureRoutes(() => plane, { awsStreamSignals: detachThrowing });
+  try {
+    const stream = findRoute(failingDetach.routes, 'GET', '/workbench/aws/connectors/stream');
+    let releases = 0;
+    const signal = (): WorkbenchAwsStreamSignal => ({
+      coalesced: 0,
+      release() {
+        releases += 1;
+      },
+    });
+
+    const first = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/aws/connectors/stream?intervalMs=60000&timeoutMs=5000&maxEvents=2'),
+      ),
+    );
+    const firstRecorder = streamRecorder();
+    first.stream!(firstRecorder);
+    assert.deepEqual(
+      framesOf(firstRecorder).map((frame) => frame.event),
+      ['ready'],
+    );
+    const closedListener = capturedListener.current;
+    assert.ok(closedListener !== null);
+    firstRecorder.emitClose();
+    closedListener(signal());
+    assert.equal(releases, 1);
+    assert.deepEqual(
+      framesOf(firstRecorder).map((frame) => frame.event),
+      ['ready'],
+    );
+
+    const second = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/aws/connectors/stream?intervalMs=60000&timeoutMs=5000&maxEvents=2'),
+      ),
+    );
+    const secondRecorder = streamRecorder();
+    second.stream!(secondRecorder);
+    const liveListener = capturedListener.current;
+    assert.ok(liveListener !== null && liveListener !== closedListener);
+    plane = { ...samplePlane(), connectors: [] };
+    liveListener(signal());
+    assert.equal(releases, 2);
+    const frames = framesOf(secondRecorder);
+    assert.deepEqual(
+      frames.map((frame) => frame.event),
+      ['ready', 'change', 'closed'],
+    );
+    assert.deepEqual(JSON.parse(frames[2]!.data), { reason: 'max_events' });
+    assert.equal(secondRecorder.ended, true);
+    secondRecorder.emitClose();
+  } finally {
+    failingDetach.cleanup();
+  }
+});
+
+test('aws connector stream polls normally after a synchronous wake on subscribe', async () => {
+  let observation: WorkbenchAwsConnectorPlaneObservation | null = samplePlane();
+  const hub = new WorkbenchAwsStreamSignalHub();
+  let delivered = 0;
+  const syncSource: WorkbenchAwsStreamSignalSource = {
+    subscribe(listener) {
+      listener({
+        coalesced: 0,
+        release() {
+          delivered += 1;
+        },
+      });
+      return hub.subscribe(listener);
+    },
+  };
+  const captured = captureRoutes(() => observation, { awsStreamSignals: syncSource });
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/aws/connectors/stream');
+    const reply = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/aws/connectors/stream?intervalMs=50&timeoutMs=2000&maxEvents=5'),
+      ),
+    );
+    const recorder = streamRecorder();
+    reply.stream!(recorder);
+    assert.equal(delivered, 1);
+    assert.deepEqual(
+      framesOf(recorder).map((frame) => frame.event),
+      ['ready'],
+    );
+    assert.equal(hub.subscriberCount, 1);
+    observation = { ...samplePlane(), connectors: [] };
+    await waitFor(() => framesOf(recorder).some((frame) => frame.event === 'change'));
+    recorder.emitClose();
+    assert.equal(hub.subscriberCount, 0);
+  } finally {
+    captured.cleanup();
+  }
+});
+
+test('aws connector stream stops writing when the client closes during a frame write', () => {
+  let observation: WorkbenchAwsConnectorPlaneObservation | null = samplePlane();
+  const hub = new WorkbenchAwsStreamSignalHub();
+  const captured = captureRoutes(() => observation, { awsStreamSignals: hub });
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/aws/connectors/stream');
+    const reply = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/aws/connectors/stream?intervalMs=60000&timeoutMs=5000&maxEvents=2'),
+      ),
+    );
+    const state: { close: (() => void) | null } = { close: null };
+    const chunks: string[] = [];
+    let writes = 0;
+    let ended = false;
+    const res: WorkbenchStreamResponse = {
+      writeHead() {
+        return undefined;
+      },
+      flushHeaders() {},
+      write(chunk: string): boolean {
+        writes += 1;
+        chunks.push(chunk);
+        if (writes === 2) state.close?.();
+        return true;
+      },
+      end() {
+        ended = true;
+      },
+      on(event, listener) {
+        assert.equal(event, 'close');
+        state.close = listener;
+        return undefined;
+      },
+    };
+    reply.stream!(res);
+    assert.equal(writes, 1);
+    observation = { ...samplePlane(), connectors: [] };
+    assert.equal(hub.publish(), 1);
+    // The second frame write (the change frame) triggers the synchronous
+    // disconnect, so the stream is already closed when maxEvents is reached.
+    assert.equal(writes, 2);
+    assert.equal(ended, false);
+    assert.equal(hub.subscriberCount, 0);
+    const text = chunks.join('');
+    assert.ok(text.includes('event: change'));
+    assert.ok(!text.includes('event: closed'));
+  } finally {
+    captured.cleanup();
   }
 });
