@@ -312,7 +312,13 @@ function respond(
 
 interface Harness {
   readonly gateway: AwsGateway;
-  call(method: string, pattern: string, body?: unknown, params?: Record<string, string>): Promise<AwsHttpReply>;
+  call(
+    method: string,
+    pattern: string,
+    body?: unknown,
+    params?: Record<string, string>,
+    url?: string,
+  ): Promise<AwsHttpReply>;
 }
 
 function harness(options: Parameters<typeof createAwsGateway>[0] = {}): Harness {
@@ -327,7 +333,7 @@ function harness(options: Parameters<typeof createAwsGateway>[0] = {}): Harness 
   gateway.register(host);
   return {
     gateway,
-    async call(method, pattern, body, params = {}) {
+    async call(method, pattern, body, params = {}, url = 'http://127.0.0.1/') {
       const connectorRoute = /^\/connectors\/([^/]+)\/(pull|push|health)$/.exec(pattern);
       const routeKey = connectorRoute === null ? pattern : `/connectors/:id/${connectorRoute[2]}`;
       const handler = routes.get(`${method} ${routeKey}`);
@@ -339,7 +345,7 @@ function harness(options: Parameters<typeof createAwsGateway>[0] = {}): Harness 
         body,
         params: finalParams,
         principal: 'root@platform',
-        url: new URL('http://127.0.0.1/'),
+        url: new URL(url),
       });
     },
   };
@@ -727,9 +733,13 @@ test('connector registry orders by kind, priority and id within its capacity', (
 });
 
 test('connector registry snapshots restore valid registrations and skip malformed entries', () => {
-  assert.equal(AWS_CONNECTOR_SNAPSHOT_SCHEMA, 1);
+  assert.equal(AWS_CONNECTOR_SNAPSHOT_SCHEMA, 2);
   const empty = createAwsConnectorRegistry();
-  assert.deepEqual(empty.snapshot(), { schema: 1, connectors: [] });
+  assert.deepEqual(empty.snapshot(), {
+    schema: 2,
+    connectors: [],
+    audit: { anchor: null, entries: [], intact: true },
+  });
   for (const container of [null, undefined, [], 'snap', 42, { schema: 2, connectors: [] }, { schema: 1 }, { schema: 1, connectors: 'x' }]) {
     assert.deepEqual(parseAwsConnectorSnapshot(container), []);
   }
@@ -749,7 +759,7 @@ test('connector registry snapshots restore valid registrations and skip malforme
   registry.register({ id: 'plain', kind: 's3', location: 's3://plain-bucket', priority: 200 });
   assert.equal(saved.length, 2);
   assert.deepEqual(saved[1], registry.snapshot());
-  assert.equal(saved[1]!.schema, 1);
+  assert.equal(saved[1]!.schema, 2);
   assert.deepEqual(
     saved[1]!.connectors.map((entry) => [entry.id, entry.priority, entry.approvalQuorum, entry.approvalApprovers, entry.approvalTtlMs]),
     [
@@ -831,7 +841,7 @@ test('aws gateway restores and persists connector registrations through host per
   });
   assert.equal(created.status, 200);
   assert.equal(saves.length, 1);
-  assert.equal(saves[0]!.schema, 1);
+  assert.equal(saves[0]!.schema, 2);
   const persisted = JSON.parse(JSON.stringify(stored)) as unknown;
 
   const secondSaves: AwsConnectorSnapshot[] = [];
@@ -1738,4 +1748,110 @@ test('aws gateway maps direct push failures through connectorFailure', async () 
       error.retryable === true &&
       error.message.includes('raw-push-failure'),
   );
+});
+
+test('aws gateway exposes connector audit pages, jsonl export and verification', async () => {
+  const gateway = createAwsGateway();
+  const host = harness();
+  await host.call('POST', '/admin/connectors', {
+    id: 'lake',
+    kind: 's3',
+    location: 's3://acme-lake',
+  });
+  await host.call(
+    'PUT',
+    '/admin/connectors/:id',
+    { kind: 's3', location: 's3://acme-lake-next', priority: 150 },
+    { id: 'lake' },
+  );
+  await host.call('POST', '/admin/connectors', {
+    id: 'events',
+    kind: 'sqs',
+    location: 'https://sqs.us-east-1.amazonaws.com/123456789012/orders',
+  });
+  await host.call('DELETE', '/admin/connectors/:id', undefined, { id: 'events' });
+
+  const listed = await host.call(
+    'GET',
+    '/admin/connectors/audit',
+    undefined,
+    {},
+    'http://localhost/admin/connectors/audit?limit=2',
+  );
+  const audit = (listed.results as { audit: Record<string, unknown> }).audit;
+  assert.equal(audit['matched'], 4);
+  assert.equal((audit['entries'] as unknown[]).length, 2);
+  assert.equal(audit['nextAfter'], 2);
+  const auditHead = audit['head'] as { seq: number; hash: string };
+  assert.equal(auditHead.seq, 4);
+  assert.match(auditHead.hash, /^[0-9a-f]{64}$/);
+  assert.equal(audit['intact'], true);
+
+  const filtered = await host.call(
+    'GET',
+    '/admin/connectors/audit',
+    undefined,
+    {},
+    'http://localhost/admin/connectors/audit?action=remove&connectorId=events&after=2',
+  );
+  const filteredAudit = (filtered.results as { audit: { entries: Array<Record<string, unknown>> } }).audit;
+  assert.equal(filteredAudit.entries.length, 1);
+  assert.equal(filteredAudit.entries[0]!['action'], 'remove');
+  assert.equal(filteredAudit.entries[0]!['connectorId'], 'events');
+
+  const jsonl = await host.call(
+    'GET',
+    '/admin/connectors/audit',
+    undefined,
+    {},
+    'http://localhost/admin/connectors/audit?format=jsonl&limit=1',
+  );
+  assert.equal(jsonl.status, 200);
+  assert.equal(jsonl.results, null);
+  assert.equal(jsonl.raw?.contentType, 'application/x-ndjson; charset=utf-8');
+  assert.equal(
+    jsonl.raw?.headers?.['content-disposition'],
+    'attachment; filename="aws-connector-audit.jsonl"',
+  );
+  assert.equal(jsonl.raw?.headers?.['x-nova-applied'], '42');
+  assert.equal(jsonl.raw?.body.trimEnd().split('\n').length, 1);
+  assert.equal((JSON.parse(jsonl.raw!.body.trim()) as { seq: number }).seq, 1);
+
+  const verified = await host.call(
+    'GET',
+    '/admin/connectors/audit/verify',
+    undefined,
+    {},
+    'http://localhost/admin/connectors/audit/verify',
+  );
+  const verification = (verified.results as { verification: Record<string, unknown> }).verification;
+  assert.equal(verification['valid'], true);
+  assert.equal(verification['checked'], 4);
+  assert.equal((verification['head'] as { seq: number }).seq, 4);
+  assert.equal(gateway.registry.verifyAudit().valid, true);
+
+  const badUrls = [
+    'http://localhost/admin/connectors/audit?unknown=1',
+    'http://localhost/admin/connectors/audit?action=drop',
+    'http://localhost/admin/connectors/audit?connectorId=',
+    `http://localhost/admin/connectors/audit?connectorId=${'x'.repeat(65)}`,
+    'http://localhost/admin/connectors/audit?after=-1',
+    'http://localhost/admin/connectors/audit?after=12345678901',
+    'http://localhost/admin/connectors/audit?limit=abc',
+    'http://localhost/admin/connectors/audit?limit=0',
+    'http://localhost/admin/connectors/audit?limit=201',
+    'http://localhost/admin/connectors/audit?format=xml',
+    'http://localhost/admin/connectors/audit/verify?limit=1',
+  ];
+  for (const url of badUrls) {
+    const key = url.includes('/verify') ? '/admin/connectors/audit/verify' : '/admin/connectors/audit';
+    await assert.rejects(
+      () => host.call('GET', key, undefined, {}, url),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_AWS_BAD_CONNECTORS' &&
+        error.status === 422,
+      url,
+    );
+  }
 });

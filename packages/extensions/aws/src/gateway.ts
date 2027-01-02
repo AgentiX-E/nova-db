@@ -15,6 +15,15 @@ import {
   type AwsConnectorSnapshot,
 } from './connectors.ts';
 import {
+  AWS_CONNECTOR_AUDIT_ACTIONS,
+  AWS_CONNECTOR_AUDIT_FORMATS,
+  MAX_AWS_CONNECTOR_AUDIT_LIMIT,
+  formatAwsConnectorAuditJsonl,
+  type AwsConnectorAuditAction,
+  type AwsConnectorAuditFormat,
+  type AwsConnectorAuditQuery,
+} from './connector-audit.ts';
+import {
   AWS_PUSH_APPROVAL_AUDIT_FORMATS,
   AWS_PUSH_APPROVAL_EVENTS,
   AWS_PUSH_APPROVAL_ID_PATTERN,
@@ -153,6 +162,84 @@ function parsePushBody(body: unknown): { readonly items: unknown; readonly reaso
   }
   const record = body as Record<string, unknown>;
   return { items: record['items'], reason: parseAwsPushApprovalReason(record['reason'], 'reason') };
+}
+
+const CONNECTOR_AUDIT_QUERY_KEYS = new Set(['action', 'connectorId', 'after', 'limit', 'format']);
+
+interface ParsedConnectorAuditQuery {
+  readonly query: AwsConnectorAuditQuery;
+  readonly format: AwsConnectorAuditFormat;
+}
+
+function badConnectorAuditQuery(detail: string, field: string): NovaError {
+  return new NovaError('E_AWS_BAD_CONNECTORS', detail, { field });
+}
+
+function parseConnectorAuditQuery(url: URL): ParsedConnectorAuditQuery {
+  for (const key of url.searchParams.keys()) {
+    if (!CONNECTOR_AUDIT_QUERY_KEYS.has(key)) {
+      throw badConnectorAuditQuery(`audit query parameter ${key} is not declared`, key);
+    }
+  }
+  const actionRaw = url.searchParams.get('action');
+  let action: AwsConnectorAuditAction | undefined;
+  if (actionRaw !== null) {
+    if (!(AWS_CONNECTOR_AUDIT_ACTIONS as readonly string[]).includes(actionRaw)) {
+      throw badConnectorAuditQuery(
+        `action must be one of ${AWS_CONNECTOR_AUDIT_ACTIONS.join(', ')}`,
+        'action',
+      );
+    }
+    action = actionRaw as AwsConnectorAuditAction;
+  }
+  const connectorIdRaw = url.searchParams.get('connectorId');
+  let connectorId: string | undefined;
+  if (connectorIdRaw !== null) {
+    if (connectorIdRaw.length === 0 || connectorIdRaw.length > 64) {
+      throw badConnectorAuditQuery('connectorId must be a non-empty string of at most 64 characters', 'connectorId');
+    }
+    connectorId = connectorIdRaw;
+  }
+  const afterRaw = url.searchParams.get('after');
+  let after: number | undefined;
+  if (afterRaw !== null) {
+    if (!/^\d{1,10}$/.test(afterRaw)) {
+      throw badConnectorAuditQuery('after must be a non-negative integer of at most 10 digits', 'after');
+    }
+    after = Number(afterRaw);
+  }
+  const limitRaw = url.searchParams.get('limit');
+  let limit: number | undefined;
+  if (limitRaw !== null) {
+    if (!/^\d{1,3}$/.test(limitRaw)) {
+      throw badConnectorAuditQuery('limit must be an integer between 1 and 200', 'limit');
+    }
+    const parsed = Number(limitRaw);
+    if (parsed < 1 || parsed > MAX_AWS_CONNECTOR_AUDIT_LIMIT) {
+      throw badConnectorAuditQuery('limit must be an integer between 1 and 200', 'limit');
+    }
+    limit = parsed;
+  }
+  const formatRaw = url.searchParams.get('format');
+  let format: AwsConnectorAuditFormat = 'json';
+  if (formatRaw !== null) {
+    if (!(AWS_CONNECTOR_AUDIT_FORMATS as readonly string[]).includes(formatRaw)) {
+      throw badConnectorAuditQuery(
+        `format must be one of ${AWS_CONNECTOR_AUDIT_FORMATS.join(', ')}`,
+        'format',
+      );
+    }
+    format = formatRaw as AwsConnectorAuditFormat;
+  }
+  return {
+    query: {
+      ...(action === undefined ? {} : { action }),
+      ...(connectorId === undefined ? {} : { connectorId }),
+      ...(after === undefined ? {} : { after }),
+      ...(limit === undefined ? {} : { limit }),
+    },
+    format,
+  };
 }
 
 function parseDecisionBody(body: unknown): string | null {
@@ -437,6 +524,37 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
         const id = String(ctx.params['id']);
         registry.remove(id);
         return { status: 200, results: { id, removed: true }, applied: host.lsn() };
+      });
+      host.add('GET', '/admin/connectors/audit', (ctx) => {
+        const { query, format } = parseConnectorAuditQuery(ctx.url);
+        const page = registry.audit(query);
+        if (format === 'json') {
+          return { status: 200, results: { audit: page }, applied: host.lsn() };
+        }
+        return {
+          status: 200,
+          results: null,
+          applied: host.lsn(),
+          raw: {
+            status: 200,
+            contentType: 'application/x-ndjson; charset=utf-8',
+            headers: {
+              'content-disposition': 'attachment; filename="aws-connector-audit.jsonl"',
+              'x-nova-applied': String(host.lsn()),
+            },
+            body: formatAwsConnectorAuditJsonl(page.entries),
+          },
+        };
+      });
+      host.add('GET', '/admin/connectors/audit/verify', (ctx) => {
+        for (const key of ctx.url.searchParams.keys()) {
+          throw badConnectorAuditQuery(`audit verification does not take query parameter ${key}`, key);
+        }
+        return {
+          status: 200,
+          results: { verification: registry.verifyAudit() },
+          applied: host.lsn(),
+        };
       });
       host.add('POST', '/connectors/:id/pull', async (ctx) => {
         const entry = registry.get(String(ctx.params['id']));

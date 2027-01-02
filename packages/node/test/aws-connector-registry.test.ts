@@ -7,7 +7,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
+import { createAwsConnectorRegistry } from '@agentix-e/novadb-extension-aws';
 import {
+  AWS_CONNECTOR_AUDIT_ANCHOR_FILE,
+  AWS_CONNECTOR_AUDIT_ARCHIVE_FILE,
   AWS_CONNECTOR_REGISTRY_FILE,
   AwsConnectorRegistryStore,
 } from '../src/http/aws-connector-registry.ts';
@@ -116,13 +119,13 @@ test('aws connector registry store persists snapshots atomically and tolerates b
   try {
     const memory = new AwsConnectorRegistryStore();
     assert.equal(memory.load(), null);
-    memory.save({ schema: 1, connectors: [] });
+    memory.save({ schema: 2, connectors: [], audit: { anchor: null, entries: [], intact: true } });
 
     const filePath = join(dir, 'nested', 'state', AWS_CONNECTOR_REGISTRY_FILE);
     const store = new AwsConnectorRegistryStore({ filePath });
     assert.equal(store.load(), null);
     const snapshot = {
-      schema: 1 as const,
+      schema: 2 as const,
       connectors: [
         {
           id: 's3-main',
@@ -136,6 +139,7 @@ test('aws connector registry store persists snapshots atomically and tolerates b
           approvalTtlMs: 60000,
         },
       ],
+      audit: { anchor: null, entries: [], intact: true },
     };
     store.save(snapshot);
     assert.equal(existsSync(filePath), true);
@@ -213,7 +217,7 @@ test('aws connector registrations persist across restarts over real HTTP', async
       schema: number;
       connectors: Array<Record<string, unknown>>;
     };
-    assert.equal(stored.schema, 1);
+    assert.equal(stored.schema, 2);
     assert.deepEqual(
       stored.connectors.map((entry) => [
         entry['id'],
@@ -436,5 +440,167 @@ test('aws connector registrations persist across restarts over real HTTP', async
     else process.env['AWS_ACCESS_KEY_ID'] = savedId;
     if (savedSecret === undefined) delete process.env['AWS_SECRET_ACCESS_KEY'];
     else process.env['AWS_SECRET_ACCESS_KEY'] = savedSecret;
+  }
+});
+
+test('aws connector registry store appends the immutable audit archive and anchor', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-aws-store-archive-'));
+  try {
+    const filePath = join(dir, 'state', AWS_CONNECTOR_REGISTRY_FILE);
+    const store = new AwsConnectorRegistryStore({ filePath });
+    const registry = createAwsConnectorRegistry({ now: () => 1000 });
+    registry.register({ id: 'lake', kind: 's3', location: 's3://acme-lake' });
+    const first = registry.snapshot();
+    assert.equal(first.audit.entries.length, 1);
+    store.save(first);
+    const archivePath = join(dir, 'state', AWS_CONNECTOR_AUDIT_ARCHIVE_FILE);
+    const anchorPath = join(dir, 'state', AWS_CONNECTOR_AUDIT_ANCHOR_FILE);
+    assert.equal(statSync(archivePath).mode & 0o777, 0o600);
+    assert.equal(statSync(anchorPath).mode & 0o777, 0o600);
+    const firstLines = readFileSync(archivePath, 'utf8').trimEnd().split('\n');
+    assert.equal(firstLines.length, 1);
+    assert.deepEqual(JSON.parse(firstLines[0]!), first.audit.entries[0]);
+    assert.deepEqual(JSON.parse(readFileSync(anchorPath, 'utf8')), {
+      schema: 1,
+      seq: 1,
+      hash: first.audit.entries[0]!.hash,
+    });
+
+    registry.update('lake', { id: 'lake', kind: 's3', location: 's3://acme-lake-next' });
+    const second = registry.snapshot();
+    store.save(second);
+    const secondLines = readFileSync(archivePath, 'utf8').trimEnd().split('\n');
+    assert.equal(secondLines.length, 2);
+    assert.deepEqual(JSON.parse(secondLines[1]!), second.audit.entries[1]);
+    assert.deepEqual(JSON.parse(readFileSync(anchorPath, 'utf8')), {
+      schema: 1,
+      seq: 2,
+      hash: second.audit.entries[1]!.hash,
+    });
+
+    const restarted = new AwsConnectorRegistryStore({ filePath });
+    restarted.save(second);
+    assert.equal(readFileSync(archivePath, 'utf8').trimEnd().split('\n').length, 2);
+
+    const customStore = new AwsConnectorRegistryStore({
+      filePath: join(dir, 'other.json'),
+      archiveFilePath: join(dir, 'custom', 'audit.jsonl'),
+      anchorFilePath: join(dir, 'custom', 'audit.anchor.json'),
+    });
+    customStore.save(second);
+    assert.equal(existsSync(join(dir, 'custom', 'audit.jsonl')), true);
+    assert.equal(existsSync(join(dir, 'custom', 'audit.anchor.json')), true);
+
+    const noArchive = new AwsConnectorRegistryStore({
+      filePath: join(dir, 'plain.json'),
+      archiveFilePath: null,
+    });
+    noArchive.save(second);
+    assert.equal(existsSync(join(dir, AWS_CONNECTOR_AUDIT_ARCHIVE_FILE)), false);
+    const noAnchor = new AwsConnectorRegistryStore({
+      filePath: join(dir, 'plain-anchor.json'),
+      anchorFilePath: null,
+    });
+    noAnchor.save(second);
+    assert.equal(existsSync(join(dir, AWS_CONNECTOR_AUDIT_ANCHOR_FILE)), false);
+
+    const directoryTarget = join(dir, 'target-dir');
+    mkdirSync(directoryTarget, { recursive: true });
+    const failedSave = new AwsConnectorRegistryStore({
+      filePath: directoryTarget,
+      archiveFilePath: join(dir, 'failed', 'audit.jsonl'),
+      anchorFilePath: join(dir, 'failed', 'audit.anchor.json'),
+    });
+    failedSave.save(second);
+    assert.equal(existsSync(join(dir, 'failed', 'audit.jsonl')), false);
+
+    const memory = new AwsConnectorRegistryStore();
+    memory.save(second);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('aws connectors audit route and archive continue across restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-aws-http-audit-'));
+  let first: TestServer | null = null;
+  let second: TestServer | null = null;
+  try {
+    first = await startServerAt(dir, { aws: { region: 'us-east-1' } });
+    const created = await call(first.base, 'POST', '/admin/connectors', {
+      id: 'lake',
+      kind: 's3',
+      location: 's3://acme-lake',
+    });
+    assert.equal(created.status, 200, created.text);
+    const updated = await call(first.base, 'PUT', '/admin/connectors/lake', {
+      kind: 's3',
+      location: 's3://acme-lake-next',
+    });
+    assert.equal(updated.status, 200, updated.text);
+    const added = await call(first.base, 'POST', '/admin/connectors', {
+      id: 'events',
+      kind: 'sqs',
+      location: 'https://sqs.us-east-1.amazonaws.com/123456789012/events',
+    });
+    assert.equal(added.status, 200, added.text);
+    assert.equal((await call(first.base, 'DELETE', '/admin/connectors/events')).status, 200);
+
+    const listed = await call(first.base, 'GET', '/admin/connectors/audit?action=update');
+    const audit = (listed.json?.['results'] as { audit: { entries: Array<Record<string, unknown>>; matched: number } }).audit;
+    assert.equal(audit.matched, 1);
+    assert.equal(audit.entries[0]!['action'], 'update');
+    assert.equal(audit.entries[0]!['connectorId'], 'lake');
+
+    const jsonl = await call(first.base, 'GET', '/admin/connectors/audit?format=jsonl');
+    assert.equal(jsonl.status, 200);
+    assert.equal(jsonl.json, null);
+    assert.equal(jsonl.text.trimEnd().split('\n').length, 4);
+    assert.match(jsonl.text.trimEnd().split('\n')[0] ?? '', /"seq":1/);
+    const verified = await call(first.base, 'GET', '/admin/connectors/audit/verify');
+    const verification = (verified.json?.['results'] as { verification: { valid: boolean; checked: number } }).verification;
+    assert.equal(verification.valid, true);
+    assert.equal(verification.checked, 4);
+    await first.close();
+    first = null;
+
+    second = await startServerAt(dir, { aws: { region: 'us-east-1' } });
+    const restored = await call(second.base, 'GET', '/admin/connectors/audit');
+    const restoredAudit = (restored.json?.['results'] as { audit: { matched: number; head: { seq: number } } }).audit;
+    assert.equal(restoredAudit.matched, 4);
+    assert.equal(restoredAudit.head.seq, 4);
+    const recreated = await call(second.base, 'POST', '/admin/connectors', {
+      id: 'events',
+      kind: 'sqs',
+      location: 'https://sqs.us-east-1.amazonaws.com/123456789012/events',
+    });
+    assert.equal(recreated.status, 200, recreated.text);
+    const continued = await call(second.base, 'GET', '/admin/connectors/audit');
+    const continuedAudit = (
+      continued.json?.['results'] as {
+        audit: { matched: number; head: { seq: number; hash: string } };
+      }
+    ).audit;
+    assert.equal(continuedAudit.matched, 5);
+    assert.equal(continuedAudit.head.seq, 5);
+    const archiveLines = readFileSync(join(dir, AWS_CONNECTOR_AUDIT_ARCHIVE_FILE), 'utf8')
+      .trimEnd()
+      .split('\n');
+    assert.equal(archiveLines.length, 5);
+    assert.deepEqual(
+      JSON.parse(readFileSync(join(dir, AWS_CONNECTOR_AUDIT_ANCHOR_FILE), 'utf8')),
+      { schema: 1, seq: 5, hash: continuedAudit.head.hash },
+    );
+    const verifiedAgain = await call(second.base, 'GET', '/admin/connectors/audit/verify');
+    assert.equal(
+      (verifiedAgain.json?.['results'] as { verification: { valid: boolean } }).verification.valid,
+      true,
+    );
+    await second.close();
+    second = null;
+  } finally {
+    if (first !== null) await first.close();
+    if (second !== null) await second.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
