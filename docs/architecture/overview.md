@@ -1182,6 +1182,10 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   a schema-1 audit chain persist in `dvs-connectors.json` through
   `DvsConnectorRegistryStore` (injected as
   `VirtualizationGatewayOptions.connectorPersistence`) and restart with the same state.
+  Since D-N15o a registration may also set `pullApproval: 'required'` (with optional
+  `pullApprovalQuorum` `1`-`5`, `pullApprovalApprovers`, `pullApprovalTtlMs`) so pulls are
+  gated by a human-in-the-loop approval ledger persisted in `dvs-pull-approvals.json`
+  with an immutable audit archive, described below.
 
 Connector mutation audit chains and durable DVS state (D-N15m) add attribution and
 tamper evidence to those mutations. The GCP and DVS registries record every accepted
@@ -1215,6 +1219,31 @@ reason}`; malformed query values answer `422 E_AWS_BAD_CONNECTORS`. AWS snapshot
 schema 2 while schema 1 snapshots still load with `intact: false`, and
 `AwsConnectorRegistryStore` appends new entries to an immutable `aws-connector-audit.jsonl`
 archive with an atomically rewritten `aws-connector-audit.anchor.json` head anchor.
+
+DVS pull approvals (D-N15o) gate connector pulls behind a human-in-the-loop ledger
+(`packages/extensions/dvs/src/pull-approvals.ts`). Registrations accept
+`pullApproval` (`none` default or `required`) plus `pullApprovalQuorum` (`1`-`5`),
+`pullApprovalApprovers` (`1`-`64` unique principals) and `pullApprovalTtlMs`
+(`1000`-`86400000`), which are rejected unless the policy is `required`. A pull on a
+gated connector without the `x-novadb-dvs-pull-approval` header creates a pending
+`dvspull-<n>` record for the requester, connector and table and answers `202 {approval}`
+without calling the driver; a pull carrying the header redeems an approved record once
+for the same requester, connector and table and returns `approvalId` beside the rows.
+Records move through `pending`, `approved`, `rejected`, `withdrawn`, `consumed` and
+`expired` under distinct-principal quorum and allowlist rules, are decided through
+`POST /control/pull-approvals/:approvalId/{approve,reject,withdraw}`, are listed newest
+first and expire at `expiresAt`. Every transition appends a SHA-256 hash-chained entry
+(`seq`, `at`, `approvalId`, `connectorId`, `connectorKind`, `table`, `event`, `state`,
+`actor`, `reason`, `prev`, `hash`) to a bounded 512-entry audit log with a `{seq, hash}`
+anchor; `GET /control/pull-approvals/audit` pages it (`approvalId`, `event`,
+`connectorId`, `after`, `limit`, `format`) and `GET /control/pull-approvals/audit/verify`
+returns `{valid, checked, head, anchor, brokenAt, reason}`. The node host persists the
+schema-1 snapshot `{schema, nextSeq, approvals, audit}` in `dvs-pull-approvals.json`
+through `DvsPullApprovalStore`, appending new entries to an immutable
+`dvs-pull-approval-audit.jsonl` archive with a `dvs-pull-approval-audit.anchor.json`
+head anchor. Approvals are node-local with no notification or external approval system,
+`pullApproval` is not enforced on the AWS or GCP connector extensions, and DVS usage
+counters and decisions remain process-local.
 
 Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
 `E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node

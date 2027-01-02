@@ -1526,10 +1526,10 @@ through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package an
 | `GET`/`PUT /control/mqs/quotas` | MQS | Per-tenant queue/subscription quotas (`maxQueues`, `maxSubscriptions`); super-admin only |
 | `GET`/`PUT /control/mqs/policies`, `GET`/`POST /control/mqs/principals`, `GET`/`POST /control/mqs/resources`, `DELETE /control/mqs/resources/{id}`, `GET`/`POST /control/mqs/bindings`, `GET /control/mqs/decisions`, `POST /control/mqs/validate`, `GET /control/mqs/summary` | MQS | Governance plane over a persisted per-tenant document: XACML-style policies, log-materialized super admins, governed resources, all-or-nothing operation-set bindings, decision audit chain (`?replay=1`), validation reports and summary; super-admin only (`403 E_SUPERADMIN_REQUIRED`); see 7.7.3 |
 | `POST /` (SQS protocol entry) | MQS | AWS SQS-compatible action surface in AWS JSON 1.0 and Query/XML encodings, including `Seek`, over the shared queue store; each action is authorized against the governance document (403 `AccessDenied`); see 7.7.1 and 7.7.3 |
-| `GET`/`POST /control/connectors`, `PUT`/`DELETE /control/connectors/{id}`, `POST /control/connectors/resolve` | Virtualization | List, register, update, remove and resolve deterministic connectors (built-in kinds and `x-*` third-party kinds) by priority then id; `novadb` locations must be `novadb://host[:port]` (paths, userinfo and query strings `422 E_VIRTUALIZATION_BAD_REQUEST`); list entries redact `location` and a non-null `credentialsRef` to `[redacted]`. `PUT`/`DELETE` replace or remove a connector by id (`{connector}` / `{id, removed: true}`; body `id` optional but must match the route id; absent ids `404 E_CONNECTOR_UNKNOWN`). `resolve` rejects a tied top priority with `409 E_TIE_BROKEN` (ties do not freeze the registry) and the first successful resolve freezes the registry so later mutations answer `409 E_REGISTRY_FROZEN` |
-| `POST /control/connectors/{id}/health`, `POST /control/connectors/{id}/pull`, `POST /control/connectors/{id}/push` | Virtualization | Run the connector data plane: health returns `{id, kind, health:{state, ok, reason?}}` (a missing or throwing driver degrades to `state:'down'` with `200`); pull accepts `{table}` and returns `{connectorId, decisionId, table, columns, rows, watermark, replayDigest}`; push accepts `{items}` with 1..100 entries and returns `{connectorId, applied}`. `pull` on the read-only `novadb` kind and `push` on any read-only or driver-less kind answer `409 E_CAPABILITY_UNSUPPORTED`; unknown ids `404 E_CONNECTOR_UNKNOWN`; malformed bodies or table names `422 E_VIRTUALIZATION_BAD_REQUEST`; peer failures `502 E_CONNECTOR_UNREACHABLE` (`E_PEER_REFUSED` for non-2xx, `E_PEER_PROTOCOL` for malformed payloads, both retryable) |
-| `GET /control/usage`, `GET /control/decisions`, `GET /control/decisions/{id}` | Virtualization | Per-connector `{connectorId, pull, refusals, lastDecisionId}` counters sorted by id, the bounded newest-first list of deterministic pull decisions (`dec-<16 hex>` over operation, connector, kind, table and priority) and single-decision lookup (`404 E_DECISION_UNKNOWN`); process-local, not persisted |
-| `GET /control/connectors/audit`, `GET /control/connectors/audit/verify` | Virtualization | Page and verify the connector mutation audit chain with the same closed query parameters (`action`, `connectorId`, `after`, `limit`, `format`; `format=jsonl` answers `application/x-ndjson` as `dvs-connector-audit.jsonl`), unknown or malformed parameters answering `422 E_VIRTUALIZATION_BAD_REQUEST`. The node host persists the registry, freeze state and audit chain in `dvs-connectors.json` and appends the immutable `dvs-connector-audit.jsonl` archive with a `dvs-connector-audit.anchor.json` head anchor, so connectors and the freeze flag survive restarts |
+| `GET`/`POST /control/connectors`, `PUT`/`DELETE /control/connectors/{id}`, `POST /control/connectors/resolve` | Virtualization | List, register, update, remove and resolve deterministic connectors (built-in kinds and `x-*` third-party kinds) by priority then id; `novadb` locations must be `novadb://host[:port]` (paths, userinfo and query strings `422 E_VIRTUALIZATION_BAD_REQUEST`); list entries redact `location` and a non-null `credentialsRef` to `[redacted]`. Registrations also accept `pullApproval` (`none` default, or `required`) with optional `pullApprovalQuorum` (`1`-`5`), `pullApprovalApprovers` (`1`-`64` unique principals of at most 128 characters) and `pullApprovalTtlMs` (`1000`-`86400000`), which are accepted only when `pullApproval` is `required` and stored on the registration. `PUT`/`DELETE` replace or remove a connector by id (`{connector}` / `{id, removed: true}`; body `id` optional but must match the route id; absent ids `404 E_CONNECTOR_UNKNOWN`). `resolve` rejects a tied top priority with `409 E_TIE_BROKEN` (ties do not freeze the registry) and the first successful resolve freezes the registry so later mutations answer `409 E_REGISTRY_FROZEN` |
+| `POST /control/connectors/{id}/health`, `POST /control/connectors/{id}/pull`, `POST /control/connectors/{id}/push` | Virtualization | Run the connector data plane: health returns `{id, kind, health:{state, ok, reason?}}` (a missing or throwing driver degrades to `state:'down'` with `200`); pull accepts `{table, reason?}` and returns `{connectorId, decisionId, table, columns, rows, watermark, replayDigest, approvalId?}`; push accepts `{items}` with 1..100 entries and returns `{connectorId, applied}`. For a connector registered with `pullApproval: 'required'`, a pull without the `x-novadb-dvs-pull-approval` header answers `202 {approval}` with a pending approval and never calls the driver; a pull carrying the header redeems an approved approval once for its connector, table and requester (`approvalId` is echoed in the result), while malformed headers answer `422 E_DVS_BAD_APPROVAL`. `pull` on the read-only `novadb` kind and `push` on any read-only or driver-less kind answer `409 E_CAPABILITY_UNSUPPORTED`; unknown ids `404 E_CONNECTOR_UNKNOWN`; malformed bodies or table names `422 E_VIRTUALIZATION_BAD_REQUEST`; peer failures `502 E_CONNECTOR_UNREACHABLE` (`E_PEER_REFUSED` for non-2xx, `E_PEER_PROTOCOL` for malformed payloads, both retryable) |
+| `GET /control/pull-approvals`, `GET /control/pull-approvals/{approvalId}`, `POST /control/pull-approvals/{approvalId}/{approve,reject,withdraw}` | Virtualization | List pull approvals newest first (closed query `state`, `connectorId`, `table`, `limit` 1..200, `offset`), read one approval (`404 E_DVS_PULL_APPROVAL_NOT_FOUND`), and decide a pending approval with a closed `{reason?}` body. Approvers must not be the requester and must be on the allowlist (`403 E_DVS_PULL_APPROVAL_FORBIDDEN`), a principal cannot approve twice or approve and then reject (`409 E_DVS_PULL_APPROVAL_CONFLICT`), quorum `1`-`5` distinct approvals move a record to `approved`, only the requester withdraws (`withdrawn`), and expired records answer `410 E_DVS_PULL_APPROVAL_EXPIRED`. Redemption consumes an approved record exactly once for its connector and table, and the ledger holds at most 128 records with eviction of terminal records (`409 E_DVS_PULL_APPROVAL_LIMIT` when every record is live) |
+| `GET /control/pull-approvals/audit`, `GET /control/pull-approvals/audit/verify` | Virtualization | Page the hash-chained pull approval lifecycle log (closed query `approvalId`, `event`, `connectorId`, `after`, `limit`, `format`; `format=jsonl` answers `application/x-ndjson` as `dvs-pull-approval-audit.jsonl`) and verify it as `{valid, checked, head, anchor, brokenAt, reason}`; malformed parameters answer `422 E_VIRTUALIZATION_BAD_REQUEST` and the node host persists the ledger in `dvs-pull-approvals.json` with the immutable `dvs-pull-approval-audit.jsonl` archive and `dvs-pull-approval-audit.anchor.json` head anchor |
 
 The AWS connector plane (D-N14x) executes every connector kind through the official AWS SDK v3
 clients (`@aws-sdk/client-*`, `@aws-sdk/credential-providers`) and `@opensearch-project/opensearch`
@@ -3733,6 +3733,42 @@ audit}` while schema 1 snapshots still load with `intact: false`, and
 archive with an atomically written `aws-connector-audit.anchor.json` head anchor beside
 `aws-connectors.json`. Audit logs remain append-only client-side evidence rather than
 signed or server-enforced WORM storage, and connector mutation still requires no approval.
+
+DVS pull approvals (D-N15o) add a human-in-the-loop gate in front of connector pulls. A
+registration with `pullApproval: 'required'` captures optional `pullApprovalQuorum`
+(`1`-`5`), `pullApprovalApprovers` (`1`-`64` unique principals) and `pullApprovalTtlMs`
+(`1000`-`86400000`); those three fields are rejected (`422 E_VIRTUALIZATION_BAD_REQUEST`)
+unless the policy is `required`, and quorum cannot exceed the allowlist size.
+`POST /control/connectors/{id}/pull` on such a connector without the
+`x-novadb-dvs-pull-approval` header records a pending approval (`dvspull-<n>`) for the
+requesting principal (resolved from `x-novadb-principal`, `x-nova-principal` or a Bearer
+token, defaulting to `root@platform`), connector and table, accepts an optional `reason`,
+and answers `202 {approval}` without touching the driver. Distinct principals approve
+the record through `POST /control/pull-approvals/{approvalId}/approve` until its quorum
+is reached; the requester is refused (`403 E_DVS_PULL_APPROVAL_FORBIDDEN`), as is any
+principal outside the effective allowlist, while a second approval by the same principal
+answers `409 E_DVS_PULL_APPROVAL_CONFLICT`, an expired record answers `410
+E_DVS_PULL_APPROVAL_EXPIRED`, and a decision on a record that is no longer pending
+answers `409` as well. The requester may `reject` or `withdraw`; only the requester can
+redeem an approved record, and only once, for the same connector and table, through the
+pull header, which returns the rows with an `approvalId` field. Approvals expire at
+`expiresAt` (pending records record `decidedAt = expiresAt`), listings page newest first
+with `state`, `connectorId`, `table`, `limit` and `offset`, and an approval is evicted
+only when the 128-record ledger is full and a terminal record exists (`409
+E_DVS_PULL_APPROVAL_LIMIT` otherwise). Every transition appends a SHA-256 hash-chained
+entry (`seq`, `at`, `approvalId`, `connectorId`, `connectorKind`, `table`, `event`,
+`state`, `actor`, `reason`, `prev`, `hash`) to a 512-entry bounded audit log with a
+`{seq, hash}` trimmed-prefix anchor; `GET /control/pull-approvals/audit` pages it
+(`approvalId`, `event`, `connectorId`, `after`, `limit`, `format=json|jsonl`) and `GET
+/control/pull-approvals/audit/verify` returns `{valid, checked, head, anchor, brokenAt,
+reason}`, reporting a stored log that was missing or malformed as invalid. The node host
+persists approvals atomically in `dvs-pull-approvals.json` through
+`DvsPullApprovalStore` and appends new audit entries to the immutable
+`dvs-pull-approval-audit.jsonl` archive with a `dvs-pull-approval-audit.anchor.json`
+head anchor, so pending and decided approvals survive restarts. Approvals are node-local
+(no notification or external approval system), `pullApproval` is not enforced on the AWS
+or GCP connector extensions, and DVS usage counters and pull decisions remain
+process-local.
 
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed

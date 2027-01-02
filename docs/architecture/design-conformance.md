@@ -18987,6 +18987,133 @@ document faces over committed ontology records, with an `ontology` startup block
   audit history for AWS, GCP or DVS; per-kind node policy matrices, tenant authorization
   on registry mutation and durable DVS usage/decisions remain open.
 
+## D-N15o corrections (DVS pull approval gate with quorum, allowlist and audit chain)
+
+- **Scope.** Close the D-N15n honest-remaining gap "connector mutation still requires no
+  approval (no HITL gate)" for the DVS connector data plane by gating `pull` behind a
+  persisted human-in-the-loop approval ledger with quorum, approver allowlist, TTL,
+  single-use redemption and a hash-chained audit trail. The gate is opt-in per connector
+  (`pullApproval: 'required'`), so existing registrations and pulls behave unchanged. No
+  new dependency, token or evaluation logic is introduced; the DVS package still does not
+  import node or another extension.
+- **Approval engine (`packages/extensions/dvs/src/pull-approvals.ts`).**
+  `createDvsPullApprovals({now?, ttlMs?, quorum?, approvers?, snapshot?, onChange?})`
+  returns a `DvsPullApprovalLedger` with `request`, `list`, `get`, `approve`, `reject`,
+  `withdraw`, `authorize`, `audit`, `verifyAudit` and `snapshot`. States are `pending`,
+  `approved`, `rejected`, `withdrawn`, `consumed` and `expired`; events are `requested`,
+  `approved`, `rejected`, `withdrawn`, `consumed` and `expired`. Records hold
+  `approvalId` (`dvspull-<n>`), `connectorId`, `connectorKind`, `table`, `requestedBy`,
+  `requestedAt`, `expiresAt`, `quorum` (`1`-`5`), `approvers` (per-approval override or
+  `null`), `reason`, `decisionReason`, `state`, `approvals` (distinct grant list),
+  `decidedBy`, `decidedAt`, `consumedAt` and a bounded 8-entry `history`. Defaults are
+  TTL 600000 ms (range 1000-86400000), quorum 1 and an empty allowlist that accepts every
+  principal; approver lists hold 1-64 unique non-empty strings of at most 128 characters,
+  actors at most 256 characters and reasons at most 512. Rules: the requester may not
+  approve, reject or redeem; only allowlisted principals and the requester may act; a
+  principal approves once per record and cannot approve after rejecting (`409
+  E_DVS_PULL_APPROVAL_CONFLICT`); reaching quorum moves the record to `approved`;
+  `reject` and `withdraw` require `pending`; `authorize` requires `approved`, the original
+  requester, and the exact connector and table, and consumes the record once. Pending and
+  approved records expire at `expiresAt` (pending records set `decidedAt = expiresAt`),
+  answering `410 E_DVS_PULL_APPROVAL_EXPIRED` to decisions and redemptions. The ledger
+  keeps at most 128 records, evicting the oldest terminal record and otherwise answering
+  `409 E_DVS_PULL_APPROVAL_LIMIT`. Unknown identifiers answer `404
+  E_DVS_PULL_APPROVAL_NOT_FOUND`; malformed inputs answer `422 E_DVS_BAD_APPROVAL`. Every
+  transition appends a SHA-256 hash-chained audit entry (`seq`, `at`, `approvalId`,
+  `connectorId`, `connectorKind`, `table`, `event`, `state`, `actor`, `reason`, `prev`,
+  `hash`) to a 512-entry bounded log whose trimmed prefix is represented by a `{seq,
+  hash}` anchor; `verifyDvsPullApprovalAudit(entries, anchor)` reports `{valid, checked,
+  head, anchor, brokenAt, reason}` with `audit sequence gap`, `previous digest mismatch`
+  or `digest mismatch`, and a stored snapshot whose audit section was missing or
+  malformed restores its records with `intact: false` and verifies invalid with `audit
+  log was missing or malformed in the stored snapshot`. The persisted snapshot is schema
+  1 `{schema: 1, nextSeq, approvals, audit}`; malformed containers restore as empty
+  ledgers. `formatDvsPullApprovalAuditJsonl` formats the JSONL export.
+- **Registry and policy fields (`packages/extensions/dvs/src/registry.ts`,
+  `connector-audit.ts`).** `DVS_PULL_APPROVAL_POLICIES` is `['none', 'required']` with
+  default `none`. `ConnectorRegistration` gains `pullApproval`,
+  `pullApprovalQuorum`, `pullApprovalApprovers` and `pullApprovalTtlMs` (the latter three
+  default to `null`); the closed `CONNECTOR_FIELDS` list accepts them, the registration
+  parser rejects the three overrides with `422 E_VIRTUALIZATION_BAD_REQUEST` unless the
+  policy is `required`, validates their ranges and requires quorum not to exceed the
+  approver list length. The connector audit subject carries the four fields when
+  present, so the registration digest changes when the policy changes.
+- **Gateway (`packages/extensions/dvs/src/gateway.ts`).**
+  `VirtualizationGatewayOptions` adds `pullApprovals`, `pullApprovalTtlMs`,
+  `pullApprovalQuorum`, `pullApprovalApprovers` and `now` (defaults applied to the created
+  ledger), and `VirtualizationGateway` exposes `pullApprovals`.
+  `VirtualizationHttpContext` accepts optional `principal` and `headers`.
+  `POST /control/connectors/:id/pull` now accepts an optional `reason` (non-empty string of
+  at most 512 characters, otherwise `422 E_VIRTUALIZATION_BAD_REQUEST`): on a gated
+  connector without the `x-novadb-dvs-pull-approval` header it opens a pending approval
+  with the connector's policy overrides and the request principal and answers `202
+  {approval}` without touching the driver; with the header it validates the `dvspull-<n>`
+  identifier (`422 E_DVS_BAD_APPROVAL` otherwise), redeems the approval and includes
+  `approvalId` in the `200` pull result. Seven new routes are registered:
+  `GET /control/pull-approvals` (closed `state`, `connectorId`, `table`, `limit`
+  1-200 default 50, `offset`), `GET /control/pull-approvals/audit` (closed `approvalId`,
+  `event`, `connectorId`, `after`, `limit` 1-200 default 100, `format` `json` or `jsonl`
+  answering `application/x-ndjson; charset=utf-8` with `content-disposition: attachment;
+  filename="dvs-pull-approval-audit.jsonl"` and `x-nova-applied`), `GET
+  /control/pull-approvals/audit/verify` (no query parameters), `POST
+  /control/pull-approvals/:approvalId/approve`, `reject` and `withdraw` (closed body
+  `{reason?}` with `422 E_DVS_BAD_APPROVAL` for extra keys or invalid reasons) and `GET
+  /control/pull-approvals/:approvalId` (no query parameters, `404
+  E_DVS_PULL_APPROVAL_NOT_FOUND` when absent). Unknown or malformed query parameters
+  answer `422 E_VIRTUALIZATION_BAD_REQUEST`. The six approval error codes are added to
+  `packages/extensions/dvs/src/errors.ts` and to the node `NovaError` union and catalogue
+  in `packages/node/src/errors.ts`.
+- **Node store and wiring (`packages/node/src/http/dvs-pull-approvals.ts`,
+  `packages/node/src/http/server.ts`).** `DvsPullApprovalStore` implements
+  `DvsPullApprovalLedger` over the extension ledger, persisting the schema-1 snapshot
+  atomically (temporary file plus rename, mode `0600`) in `dvs-pull-approvals.json`
+  (`DVS_PULL_APPROVAL_FILE`) and, after a successful rename, syncing new entries through
+  `ConnectorAuditArchive` into the immutable `dvs-pull-approval-audit.jsonl` archive
+  (`DVS_PULL_APPROVAL_AUDIT_ARCHIVE_FILE`) with the `dvs-pull-approval-audit.anchor.json`
+  head anchor (`DVS_PULL_APPROVAL_AUDIT_ANCHOR_FILE`); `archiveFilePath: null` or
+  `anchorFilePath: null` disables the archive, a failed snapshot write leaves it untouched,
+  and `filePath: null` keeps the store in memory. The server constructs the store under
+  `config.dataDir` whenever the virtualization extension is enabled, forwards the
+  configured `pullApprovalTtlMs`, `pullApprovalQuorum` and `pullApprovalApprovers`
+  defaults (an injected `pullApprovals` store takes precedence), passes it to
+  `createVirtualizationGateway`, and the DVS adapter forwards `ctx.principal` and
+  `ctx.headers` so the `x-novadb-principal`, `x-nova-principal`, Bearer token and
+  `x-novadb-dvs-pull-approval` headers reach the gateway.
+- **Verification.** New suite `packages/extensions/dvs/test/pull-approvals.test.ts`
+  covers constants and the error catalogue, option and input validation, the full
+  lifecycle (self-approval, allowlist, quorum, duplicate approver, redemption ownership
+  and mismatch, rejection, withdrawal, listing filters and paging), pending and approved
+  expiry, the 128-record ledger limit, 512-entry audit trimming with anchor continuation,
+  every verification failure mode, snapshot round-trips, malformed containers/records/
+  audit entries and missing-audit recovery;
+  `packages/extensions/dvs/test/dvs-gateway.test.ts` adds the gated pull flow over real
+  requests (202 pending, missing principal, malformed header, unknown id, self-approval
+  403, approval, listing and filters, single lookup, redemption with header, replay 409,
+  audit JSON and JSONL with headers, verification, malformed query rejections,
+  decision body and reason validation, reject, withdraw, ungated connector ignoring the
+  header) and the registry policy fields are covered in
+  `packages/extensions/dvs/test/virtualization.test.ts`; `packages/extensions/dvs/test/
+  dvs-drivers.test.ts` updates the registration fixture. `packages/node/test/
+  dvs-pull-approvals.test.ts` exercises the durable store (file mode `0600`, snapshot
+  shape, archive and anchor, restart continuation without duplicate sequence numbers,
+  custom and disabled paths, corrupt JSON, blocking paths, failed writes, in-memory mode
+  and configured policy defaults) and `packages/node/test/dvs-connectors-http.test.ts`
+  proves the gate, persistence, archive, verification and restart continuity across two
+  real node processes over real HTTP, plus forwarding of the virtualization policy
+  defaults to the durable store. The DVS source files keep four-dimension coverage at
+  100 percent (`pull-approvals.ts`) and all 280 measured source files remain at or above
+  95 percent per dimension under `npm run coverage`.
+- **Honest remaining.** Approvals are node-local: there is no notification delivery
+  (email, chat or webhook) and no integration with an external approval system; pending
+  approvals on records that are never decided simply expire. Audit entries are
+  append-only client-side evidence, not signed or server-enforced WORM storage, and
+  concurrent writers still use last-write-wins snapshots. The policy applies only to the
+  DVS connector extension: AWS connector mutation and push approvals and GCP connector
+  mutations still have no unified approval gate across extensions, and no per-kind node
+  policy matrix or tenant authorization on approval decisions exists yet. DVS usage
+  counters and pull decisions remain process-local in memory, and the Workbench does not
+  surface pull approvals or connector audit history.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
