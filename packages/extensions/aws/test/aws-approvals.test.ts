@@ -6,10 +6,13 @@ import {
   AWS_PUSH_APPROVAL_AUDIT_FORMATS,
   AWS_PUSH_APPROVAL_AUDIT_GENESIS,
   AWS_PUSH_APPROVAL_EVENTS,
+  AWS_PUSH_APPROVAL_GROUP_PATTERN,
   DEFAULT_AWS_PUSH_APPROVAL_AUDIT_LIMIT,
   DEFAULT_AWS_PUSH_APPROVAL_TTL_MS,
   MAX_AWS_PUSH_APPROVAL_AUDIT,
   MAX_AWS_PUSH_APPROVAL_AUDIT_LIMIT,
+  MAX_AWS_PUSH_APPROVAL_GROUP_MEMBERS,
+  MAX_AWS_PUSH_APPROVAL_GROUPS,
   MAX_AWS_PUSH_APPROVAL_HISTORY,
   MAX_AWS_PUSH_APPROVAL_QUORUM,
   MAX_AWS_PUSH_APPROVAL_TTL_MS,
@@ -227,7 +230,7 @@ test('push approval ledger validates inputs and separates request from decision'
   assert.equal(first.result, null);
   assert.equal(first.error, null);
   assert.equal(first.items.length, 2);
-  assert.equal(snapshots.at(-1)?.schema, 5);
+  assert.equal(snapshots.at(-1)?.schema, 6);
 
   const view = formatAwsPushApproval(first);
   assert.equal(view.itemCount, 2);
@@ -673,6 +676,7 @@ test('aws gateway gates connector pushes behind approval and executes on approva
       reason: 'sync',
       decisionReason: null,
       itemCount: 1,
+      groups: null,
       approvals: [],
       decidedBy: null,
       decidedAt: null,
@@ -1124,7 +1128,7 @@ test('push approval schema 2 snapshots validate expiry and history strictly', ()
     schema: number;
     approvals: Array<Record<string, unknown>>;
   };
-  assert.equal(raw.schema, 5);
+  assert.equal(raw.schema, 6);
   assert.equal(raw.approvals[0]?.['expiresAt'], 2000);
   const record = raw.approvals[0]!;
   const history = record['history'] as Array<Record<string, unknown>>;
@@ -1413,7 +1417,7 @@ test('push approval ledger enforces quorum and approver allowlists', () => {
     () => ledger.claim(stale.approvalId, 'bob@platform', null),
     approvalError('E_AWS_APPROVAL_EXPIRED', 410),
   );
-  assert.equal(snapshots.at(-1)?.schema, 5);
+  assert.equal(snapshots.at(-1)?.schema, 6);
 
   // Without an allowlist any distinct principal may decide.
   const openLedger = createAwsPushApprovals({ now: () => 5000, quorum: 2 });
@@ -1436,7 +1440,7 @@ test('push approval schema 3 snapshots validate quorum and grants strictly', () 
     nextSeq: number;
     approvals: Array<Record<string, unknown>>;
   };
-  assert.equal(raw.schema, 5);
+  assert.equal(raw.schema, 6);
   const pending = raw.approvals[0]!;
   assert.equal(pending['quorum'], 2);
   assert.deepEqual(pending['approvals'], [
@@ -1874,7 +1878,7 @@ test('push approval audit log detects tampering, trims and migrates older snapsh
     approvals: unknown[];
     audit: { anchor: unknown; entries: Array<Record<string, unknown>>; intact: boolean };
   };
-  assert.equal(snapshot.schema, 5);
+  assert.equal(snapshot.schema, 6);
   assert.equal(snapshot.audit.intact, true);
   assert.equal(snapshot.audit.entries.length, 3);
   assert.equal(snapshot.audit.anchor, null);
@@ -2166,7 +2170,7 @@ test('push approval audit log detects tampering, trims and migrates older snapsh
     nextSeq: 5,
     approvals: legacyApprovals,
   });
-  assert.equal(legacy.schema, 5);
+  assert.equal(legacy.schema, 6);
   assert.equal(legacy.audit.intact, true);
   assert.equal(legacy.audit.anchor, null);
   assert.deepEqual(
@@ -2536,7 +2540,7 @@ test('per-connector approvers persist in schema 5 snapshots and validate strictl
     approvers: ['ops@platform', 'sre@platform'],
   });
   const snapshot = ledger.snapshot();
-  assert.equal(snapshot.schema, 5);
+  assert.equal(snapshot.schema, 6);
   assert.deepEqual(snapshot.approvals[0]?.approvers, ['ops@platform', 'sre@platform']);
 
   const cloned = JSON.parse(JSON.stringify(snapshot)) as {
@@ -2776,4 +2780,255 @@ test('read-only snapshot observation keeps claims unsettled, expires due approva
   assert.deepEqual(empty.approvals, []);
   assert.equal(empty.audit.valid, true);
   assert.equal(empty.audit.checked, 0);
+});
+
+test('push approval groups gate decisions and persist in schema 6 snapshots', () => {
+  assert.equal(AWS_PUSH_APPROVAL_GROUP_PATTERN.test('release-approvers'), true);
+  assert.equal(AWS_PUSH_APPROVAL_GROUP_PATTERN.test('Release'), false);
+  let clock = 1_000;
+  const ledger = createAwsPushApprovals({
+    now: () => clock,
+    ttlMs: 60_000,
+    quorum: 2,
+    approvers: ['node-ops@platform'],
+    groups: [
+      { name: 'release-approvers', members: ['alice@platform', 'bob@platform'] },
+      { name: 'security-reviewers', members: ['carol@platform'] },
+    ],
+  });
+  const pending = ledger.request({
+    connectorId: 'orders-bucket',
+    connectorKind: 's3',
+    requestedBy: 'bob@platform',
+    reason: 'rotate',
+    items: [{ key: 'a' }],
+    groups: ['release-approvers', 'security-reviewers'],
+  });
+  assert.equal(pending.approvers, null);
+  assert.deepEqual(pending.groups, ['release-approvers', 'security-reviewers']);
+  assert.deepEqual(ledger.get(pending.approvalId)?.groups, [
+    'release-approvers',
+    'security-reviewers',
+  ]);
+  // The effective allowlist is the union of explicit approvers and group members.
+  assert.throws(
+    () => ledger.claim(pending.approvalId, 'dave@platform', null),
+    approvalError('E_AWS_APPROVAL_FORBIDDEN', 403),
+  );
+  // The requester still cannot approve their own request even as a group member.
+  assert.throws(
+    () => ledger.claim(pending.approvalId, 'bob@platform', null),
+    approvalError('E_AWS_APPROVAL_FORBIDDEN', 403),
+  );
+  assert.equal(ledger.claim(pending.approvalId, 'node-ops@platform', null).state, 'pending');
+  const approved = ledger.claim(pending.approvalId, 'alice@platform', 'looks good');
+  assert.equal(approved.state, 'approved');
+  assert.equal(approved.decidedBy, 'alice@platform');
+  assert.equal(
+    ledger.complete(pending.approvalId, { applied: 1, degraded: false }).state,
+    'completed',
+  );
+
+  // Rejection is gated by the same pool; per-request allowlists replace only the
+  // explicit principals while named groups still expand.
+  const guarded = ledger.request({
+    connectorId: 'orders-bucket',
+    connectorKind: 's3',
+    requestedBy: 'bob@platform',
+    reason: null,
+    items: [{ key: 'b' }],
+    quorum: 1,
+    approvers: ['ops@platform'],
+    groups: ['security-reviewers'],
+  });
+  assert.throws(
+    () => ledger.reject(guarded.approvalId, 'node-ops@platform', null),
+    approvalError('E_AWS_APPROVAL_FORBIDDEN', 403),
+  );
+  assert.equal(ledger.reject(guarded.approvalId, 'carol@platform', 'no').state, 'rejected');
+
+  // Schema 6 snapshots persist named groups and restore them through the group registry.
+  const roundTrip = createAwsPushApprovals({
+    now: () => clock,
+    ttlMs: 60_000,
+    quorum: 2,
+    approvers: ['node-ops@platform'],
+    groups: [{ name: 'release-approvers', members: ['alice@platform', 'bob@platform'] }],
+  });
+  const record = roundTrip.request({
+    connectorId: 'orders-bucket',
+    connectorKind: 's3',
+    requestedBy: 'dave@platform',
+    reason: null,
+    items: [{ key: 'c' }],
+    groups: ['release-approvers'],
+  });
+  const snapshot = roundTrip.snapshot();
+  assert.equal(snapshot.schema, 6);
+  assert.deepEqual(snapshot.approvals[0]?.groups, ['release-approvers']);
+  const restored = createAwsPushApprovals({
+    snapshot: JSON.parse(JSON.stringify(snapshot)) as unknown,
+    now: () => clock,
+    groups: [{ name: 'release-approvers', members: ['alice@platform', 'bob@platform'] }],
+  });
+  assert.deepEqual(restored.snapshot().approvals[0]?.groups, ['release-approvers']);
+  assert.throws(
+    () => restored.claim(record.approvalId, 'dave@platform', null),
+    approvalError('E_AWS_APPROVAL_FORBIDDEN', 403),
+  );
+  assert.equal(restored.claim(record.approvalId, 'alice@platform', null).state, 'pending');
+  assert.equal(restored.claim(record.approvalId, 'bob@platform', null).state, 'approved');
+
+  // Explicit principals that are also group members expand once, and a stored
+  // group removed from the registry contributes no members after restore.
+  const overlap = ledger.request({
+    connectorId: 'orders-bucket',
+    connectorKind: 's3',
+    requestedBy: 'dave@platform',
+    reason: null,
+    items: [{ key: 'e' }],
+    quorum: 1,
+    approvers: ['alice@platform'],
+    groups: ['release-approvers'],
+  });
+  assert.equal(ledger.claim(overlap.approvalId, 'alice@platform', null).state, 'approved');
+  const shrunk = createAwsPushApprovals({
+    snapshot: JSON.parse(JSON.stringify(snapshot)) as unknown,
+    now: () => clock,
+    approvers: ['alice@platform'],
+  });
+  assert.throws(
+    () => shrunk.claim(record.approvalId, 'bob@platform', null),
+    approvalError('E_AWS_APPROVAL_FORBIDDEN', 403),
+  );
+  assert.equal(shrunk.claim(record.approvalId, 'alice@platform', null).state, 'pending');
+
+  // Schema 5 snapshots load without groups and fall back to explicit approvers.
+  const legacy = JSON.parse(JSON.stringify(snapshot)) as {
+    schema: number;
+    approvals: Array<Record<string, unknown>>;
+  };
+  legacy.schema = 5;
+  delete legacy.approvals[0]!['groups'];
+  assert.equal(parseAwsPushApprovalSnapshot(legacy).approvals[0]?.groups, null);
+
+  // Request validation rejects unknown, malformed, duplicate and oversized groups.
+  const base = {
+    connectorId: 'orders-bucket',
+    connectorKind: 's3' as const,
+    requestedBy: 'bob@platform',
+    reason: null,
+    items: [{ key: 'd' }],
+  };
+  assert.throws(
+    () => ledger.request({ ...base, groups: ['missing-group'] }),
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === 'E_AWS_BAD_APPROVAL' &&
+      error.status === 422 &&
+      (error.context as Record<string, unknown> | undefined)?.['group'] === 'missing-group',
+  );
+  const invalidRequestGroups: unknown[] = [
+    'release-approvers',
+    [],
+    [7],
+    ['Release'],
+    ['a'.repeat(33)],
+    ['security-reviewers', 'security-reviewers'],
+    Array.from({ length: MAX_AWS_PUSH_APPROVAL_GROUPS + 1 }, () => 'security-reviewers'),
+  ];
+  for (const groups of invalidRequestGroups) {
+    assert.throws(
+      () => ledger.request({ ...base, groups } as never),
+      approvalError('E_AWS_BAD_APPROVAL', 422),
+      `must reject request groups ${JSON.stringify(groups)}`,
+    );
+  }
+  // A quorum larger than the combined allowlist is rejected before recording.
+  assert.throws(
+    () =>
+      ledger.request({
+        ...base,
+        quorum: 3,
+        approvers: ['ops@platform'],
+        groups: ['security-reviewers'],
+      }),
+    approvalError('E_AWS_BAD_APPROVAL', 422),
+  );
+
+  // The ledger validates the group registry itself.
+  const invalidRegistries: unknown[] = [
+    'not-an-array',
+    [7],
+    [null],
+    [{ members: ['alice@platform'] }],
+    [{ name: 'release-approvers', members: 'alice@platform' }],
+    [{ name: 'release-approvers', members: [7] }],
+    [{ name: 'Release', members: ['alice@platform'] }],
+    [{ name: 'release-approvers', members: [] }],
+    [{ name: 'release-approvers', members: [' '] }],
+    [{ name: 'release-approvers', members: ['alice@platform', 'alice@platform'] }],
+    [
+      {
+        name: 'release-approvers',
+        members: Array.from(
+          { length: MAX_AWS_PUSH_APPROVAL_GROUP_MEMBERS + 1 },
+          (_, index) => `p${index}`,
+        ),
+      },
+    ],
+    [{ name: 'release-approvers', members: ['alice@platform'], extra: true }],
+    [
+      { name: 'release-approvers', members: ['alice@platform'] },
+      { name: 'release-approvers', members: ['bob@platform'] },
+    ],
+    Array.from({ length: MAX_AWS_PUSH_APPROVAL_GROUPS + 1 }, (_, index) => ({
+      name: `group-${index}`,
+      members: ['alice@platform'],
+    })),
+  ];
+  for (const groups of invalidRegistries) {
+    assert.throws(
+      () => createAwsPushApprovals({ groups } as never),
+      approvalError('E_AWS_BAD_APPROVAL', 422),
+      `must reject group registry ${JSON.stringify(groups)}`,
+    );
+  }
+
+  // Schema 6 records carrying malformed or missing groups are skipped on restore.
+  const invalidStored: Array<[string, unknown]> = [
+    ['missing', undefined],
+    ['string', 'release-approvers'],
+    ['empty', []],
+    ['bad name', ['Release']],
+    ['non-string', [7]],
+    ['duplicate', ['release-approvers', 'release-approvers']],
+    [
+      'too many',
+      Array.from({ length: MAX_AWS_PUSH_APPROVAL_GROUPS + 1 }, (_, index) => `group-${index}`),
+    ],
+  ];
+  for (const [label, value] of invalidStored) {
+    const candidate = JSON.parse(JSON.stringify(snapshot)) as {
+      schema: number;
+      approvals: Array<Record<string, unknown>>;
+    };
+    if (value === undefined) delete candidate.approvals[0]!['groups'];
+    else candidate.approvals[0]!['groups'] = value;
+    assert.equal(parseAwsPushApprovalSnapshot(candidate).approvals.length, 0, label);
+  }
+
+  // A ledger without a group registry records group-free approvals and rejects
+  // any named group, while a registry alone leaves requests group-free.
+  const plain = createAwsPushApprovals({ now: () => clock });
+  assert.equal(plain.request(base).groups, null);
+  assert.throws(
+    () => plain.request({ ...base, groups: ['release-approvers'] }),
+    approvalError('E_AWS_BAD_APPROVAL', 422),
+  );
+  const registryOnly = createAwsPushApprovals({
+    now: () => clock,
+    groups: [{ name: 'release-approvers', members: ['alice@platform'] }],
+  });
+  assert.equal(registryOnly.request(base).groups, null);
 });

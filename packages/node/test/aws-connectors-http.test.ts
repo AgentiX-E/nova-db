@@ -150,6 +150,7 @@ test('aws configuration parses defaults, environment region and strict validatio
       pushApprovalTtlMs: 86_400_000,
       pushApprovalQuorum: 1,
       pushApprovers: [],
+      pushApprovalGroups: [],
     });
     const explicit = parseUserConfig({
       dataDir: '/tmp/novadb-aws-config',
@@ -160,6 +161,10 @@ test('aws configuration parses defaults, environment region and strict validatio
         pushApprovalTtlMs: 60000,
         pushApprovalQuorum: 3,
         pushApprovers: ['alice@platform', 'bob@platform'],
+        pushApprovalGroups: [
+          { name: 'release-approvers', members: ['alice@platform', 'bob@platform'] },
+          { name: 'security-reviewers', members: ['carol@platform'] },
+        ],
       },
     });
     assert.deepEqual(explicit.aws, {
@@ -169,6 +174,10 @@ test('aws configuration parses defaults, environment region and strict validatio
       pushApprovalTtlMs: 60000,
       pushApprovalQuorum: 3,
       pushApprovers: ['alice@platform', 'bob@platform'],
+      pushApprovalGroups: [
+        { name: 'release-approvers', members: ['alice@platform', 'bob@platform'] },
+        { name: 'security-reviewers', members: ['carol@platform'] },
+      ],
     });
     process.env['AWS_REGION'] = 'ap-southeast-2';
     assert.equal(parseUserConfig({ dataDir: '/tmp/novadb-aws-config' }).aws.region, 'ap-southeast-2');
@@ -206,6 +215,57 @@ test('aws configuration parses defaults, environment region and strict validatio
       { aws: { pushApprovers: ['a'.repeat(257)] } },
       { aws: { pushApprovers: ['alice@platform', 'alice@platform'] } },
       { aws: { pushApprovers: Array.from({ length: 65 }, (_, index) => `user-${index}`) } },
+      { aws: { pushApprovalGroups: 'release-approvers' } },
+      { aws: { pushApprovalGroups: {} } },
+      { aws: { pushApprovalGroups: [7] } },
+      { aws: { pushApprovalGroups: [{ name: 'Release', members: ['alice@platform'] }] } },
+      { aws: { pushApprovalGroups: [{ name: 'release-approvers', members: [] }] } },
+      { aws: { pushApprovalGroups: [{ name: 'release-approvers', members: [' '] }] } },
+      { aws: { pushApprovalGroups: [{ name: 'release-approvers', members: [7] }] } },
+      { aws: { pushApprovalGroups: [{ name: 'release-approvers', members: ['a'.repeat(257)] }] } },
+      {
+        aws: {
+          pushApprovalGroups: [
+            { name: 'release-approvers', members: ['alice@platform', 'alice@platform'] },
+          ],
+        },
+      },
+      { aws: { pushApprovalGroups: [{ name: 'release-approvers' }] } },
+      { aws: { pushApprovalGroups: [{ members: ['alice@platform'] }] } },
+      { aws: { pushApprovalGroups: [{ name: 'release-approvers', members: 'alice@platform' }] } },
+      {
+        aws: {
+          pushApprovalGroups: [
+            { name: 'release-approvers', members: ['alice@platform'], extra: true },
+          ],
+        },
+      },
+      {
+        aws: {
+          pushApprovalGroups: [
+            {
+              name: 'release-approvers',
+              members: Array.from({ length: 65 }, (_, index) => `user-${index}`),
+            },
+          ],
+        },
+      },
+      {
+        aws: {
+          pushApprovalGroups: [
+            { name: 'release-approvers', members: ['alice@platform'] },
+            { name: 'release-approvers', members: ['bob@platform'] },
+          ],
+        },
+      },
+      {
+        aws: {
+          pushApprovalGroups: Array.from({ length: 17 }, (_, index) => ({
+            name: `group-${index}`,
+            members: ['alice@platform'],
+          })),
+        },
+      },
     ];
     for (const entry of invalid) {
       assert.throws(
@@ -246,6 +306,7 @@ test('aws connector plane serves admin, pull, push and health routes over real H
         approval: 'none',
         approvalQuorum: null,
         approvalApprovers: null,
+        approvalGroups: null,
         approvalTtlMs: null,
       },
     });

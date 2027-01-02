@@ -453,6 +453,7 @@ test('connector registration validates the closed schema and applies defaults', 
     approval: 'none',
     approvalQuorum: null,
     approvalApprovers: null,
+    approvalGroups: null,
     approvalTtlMs: null,
   });
   assert.deepEqual(
@@ -472,6 +473,7 @@ test('connector registration validates the closed schema and applies defaults', 
       approval: 'none',
       approvalQuorum: null,
       approvalApprovers: null,
+      approvalGroups: null,
       approvalTtlMs: null,
     },
   );
@@ -491,6 +493,7 @@ test('connector registration validates the closed schema and applies defaults', 
       approval: 'required',
       approvalQuorum: null,
       approvalApprovers: null,
+      approvalGroups: null,
       approvalTtlMs: null,
     },
   );
@@ -515,6 +518,62 @@ test('connector registration validates the closed schema and applies defaults', 
     { id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders', priority: 1001 },
     { id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders', approval: 'always' },
     { id: 'orders', kind: 'dynamodb', location: 'dynamodb://orders', approval: true },
+    {
+      id: 'orders',
+      kind: 'dynamodb',
+      location: 'dynamodb://orders',
+      approval: 'required',
+      approvalGroups: 'release-approvers',
+    },
+    {
+      id: 'orders',
+      kind: 'dynamodb',
+      location: 'dynamodb://orders',
+      approval: 'required',
+      approvalGroups: [],
+    },
+    {
+      id: 'orders',
+      kind: 'dynamodb',
+      location: 'dynamodb://orders',
+      approval: 'required',
+      approvalGroups: [7],
+    },
+    {
+      id: 'orders',
+      kind: 'dynamodb',
+      location: 'dynamodb://orders',
+      approval: 'required',
+      approvalGroups: ['Release'],
+    },
+    {
+      id: 'orders',
+      kind: 'dynamodb',
+      location: 'dynamodb://orders',
+      approval: 'required',
+      approvalGroups: ['a'.repeat(33)],
+    },
+    {
+      id: 'orders',
+      kind: 'dynamodb',
+      location: 'dynamodb://orders',
+      approval: 'required',
+      approvalGroups: ['ops', 'ops'],
+    },
+    {
+      id: 'orders',
+      kind: 'dynamodb',
+      location: 'dynamodb://orders',
+      approval: 'required',
+      approvalGroups: Array.from({ length: 17 }, (_, index) => `group-${index}`),
+    },
+    {
+      id: 'orders',
+      kind: 'dynamodb',
+      location: 'dynamodb://orders',
+      approval: 'none',
+      approvalGroups: ['ops'],
+    },
   ];
   for (const body of invalid) {
     assert.throws(
@@ -533,6 +592,7 @@ test('connector registration accepts per-connector approval policy overrides', (
     approval: 'required',
     approvalQuorum: 2,
     approvalApprovers: ['ops@platform', 'sre@platform'],
+    approvalGroups: ['release-approvers', 'security-reviewers'],
     approvalTtlMs: 60000,
   });
   assert.deepEqual(full, {
@@ -544,9 +604,11 @@ test('connector registration accepts per-connector approval policy overrides', (
     approval: 'required',
     approvalQuorum: 2,
     approvalApprovers: ['ops@platform', 'sre@platform'],
+    approvalGroups: ['release-approvers', 'security-reviewers'],
     approvalTtlMs: 60000,
   });
   assert.equal(Object.isFrozen(full.approvalApprovers), true);
+  assert.equal(Object.isFrozen(full.approvalGroups), true);
   const quorumOnly = parseAwsConnectorRegistration({
     id: 'quorum-only',
     kind: 's3',
@@ -733,10 +795,10 @@ test('connector registry orders by kind, priority and id within its capacity', (
 });
 
 test('connector registry snapshots restore valid registrations and skip malformed entries', () => {
-  assert.equal(AWS_CONNECTOR_SNAPSHOT_SCHEMA, 2);
+  assert.equal(AWS_CONNECTOR_SNAPSHOT_SCHEMA, 3);
   const empty = createAwsConnectorRegistry();
   assert.deepEqual(empty.snapshot(), {
-    schema: 2,
+    schema: 3,
     connectors: [],
     audit: { anchor: null, entries: [], intact: true },
   });
@@ -754,17 +816,38 @@ test('connector registry snapshots restore valid registrations and skip malforme
     approval: 'required',
     approvalQuorum: 2,
     approvalApprovers: ['ops@platform', 'sre@platform'],
+    approvalGroups: ['release-approvers'],
     approvalTtlMs: 60000,
   });
   registry.register({ id: 'plain', kind: 's3', location: 's3://plain-bucket', priority: 200 });
   assert.equal(saved.length, 2);
   assert.deepEqual(saved[1], registry.snapshot());
-  assert.equal(saved[1]!.schema, 2);
+  assert.equal(saved[1]!.schema, 3);
   assert.deepEqual(
-    saved[1]!.connectors.map((entry) => [entry.id, entry.priority, entry.approvalQuorum, entry.approvalApprovers, entry.approvalTtlMs]),
+    saved[1]!.connectors.map((entry) => [
+      entry.id,
+      entry.priority,
+      entry.approvalQuorum,
+      entry.approvalApprovers,
+      entry.approvalGroups,
+      entry.approvalTtlMs,
+    ]),
     [
-      ['plain', 200, null, null, null],
-      ['guarded', 50, 2, ['ops@platform', 'sre@platform'], 60000],
+      ['plain', 200, null, null, null, null],
+      ['guarded', 50, 2, ['ops@platform', 'sre@platform'], ['release-approvers'], 60000],
+    ],
+  );
+  const legacyGroups = JSON.parse(JSON.stringify(saved[1])) as {
+    schema: number;
+    connectors: Array<Record<string, unknown>>;
+  };
+  legacyGroups.schema = 2;
+  for (const connector of legacyGroups.connectors) delete connector['approvalGroups'];
+  assert.deepEqual(
+    parseAwsConnectorSnapshot(legacyGroups).map((entry) => [entry.id, entry.approvalGroups]),
+    [
+      ['plain', null],
+      ['guarded', null],
     ],
   );
 
@@ -776,6 +859,7 @@ test('connector registry snapshots restore valid registrations and skip malforme
   assert.equal(restored.size(), 2);
   assert.deepEqual(restored.list(), registry.list());
   assert.deepEqual(restored.get('guarded').approvalApprovers, ['ops@platform', 'sre@platform']);
+  assert.deepEqual(restored.get('guarded').approvalGroups, ['release-approvers']);
   assert.throws(
     () => restored.register({ id: 'guarded', kind: 's3', location: 's3://other' }),
     (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_CONNECTOR_CONFLICT' && error.status === 409,
@@ -841,7 +925,7 @@ test('aws gateway restores and persists connector registrations through host per
   });
   assert.equal(created.status, 200);
   assert.equal(saves.length, 1);
-  assert.equal(saves[0]!.schema, 2);
+  assert.equal(saves[0]!.schema, 3);
   const persisted = JSON.parse(JSON.stringify(stored)) as unknown;
 
   const secondSaves: AwsConnectorSnapshot[] = [];
@@ -865,6 +949,7 @@ test('aws gateway restores and persists connector registrations through host per
       approval: 'required',
       approvalQuorum: 2,
       approvalApprovers: ['ops@platform', 'sre@platform'],
+      approvalGroups: null,
       approvalTtlMs: 60000,
       capabilities: ['batch-read', 'batch-write'],
     },

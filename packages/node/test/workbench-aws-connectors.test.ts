@@ -136,6 +136,7 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       approval: 'required',
       approvalQuorum: 2,
       approvalApprovers: ['ops@platform', 'sre@platform'],
+      approvalGroups: null,
       approvalTtlMs: 60000,
       capabilities: ['batch-read', 'batch-write'],
     },
@@ -226,6 +227,7 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       quorum: 1,
       reason: null,
       decisionReason: null,
+      groups: null,
       itemCount: 1,
       approvals: [],
       decidedBy: null,
@@ -245,6 +247,7 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       quorum: 1,
       reason: 'rollback',
       decisionReason: 'not needed',
+      groups: null,
       itemCount: 2,
       approvals: [],
       decidedBy: 'bob@platform',
@@ -267,6 +270,7 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       quorum: 1,
       reason: null,
       decisionReason: null,
+      groups: null,
       itemCount: 2,
       approvals: [{ actor: 'alice@platform', at: 1020, reason: null }],
       decidedBy: 'alice@platform',
@@ -295,6 +299,7 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       quorum: 1,
       reason: 'rotate values',
       decisionReason: 'looks good',
+      groups: null,
       itemCount: 2,
       approvals: [{ actor: 'alice@platform', at: 1010, reason: 'looks good' }],
       decidedBy: 'alice@platform',
@@ -1103,12 +1108,14 @@ test('observeAwsConnectorPlaneFiles reads the shared durable plane across writer
       approval: 'required',
       approvalQuorum: 2,
       approvalApprovers: ['ops@platform', 'sre@platform'],
+      approvalGroups: ['release-approvers'],
       approvalTtlMs: 60000,
     });
     let clock = 1000;
     const approvals = createAwsPushApprovals({
       now: () => clock,
       ttlMs: 60000,
+      groups: [{ name: 'release-approvers', members: ['alice@platform', 'bob@platform'] }],
       onChange: (snapshot) => {
         writeFileSync(approvalFile, `${JSON.stringify(snapshot)}\n`, 'utf8');
       },
@@ -1120,6 +1127,7 @@ test('observeAwsConnectorPlaneFiles reads the shared durable plane across writer
       requestedBy: 'bob@platform',
       reason: 'rotate',
       items: [{ key: 'a' }],
+      groups: ['release-approvers'],
     });
 
     const observed = observeAwsConnectorPlaneFiles({
@@ -1136,7 +1144,9 @@ test('observeAwsConnectorPlaneFiles reads the shared durable plane across writer
       observed.connectors[0]?.approvalApprovers,
       ['ops@platform', 'sre@platform'],
     );
+    assert.deepEqual(observed.connectors[0]?.approvalGroups, ['release-approvers']);
     assert.equal(observed.approvals.length, 1);
+    assert.deepEqual(observed.approvals[0]?.groups, ['release-approvers']);
     assert.equal(observed.approvals[0]?.approvalId, pending.approvalId);
     assert.equal(observed.approvals[0]?.state, 'pending');
     assert.equal(observed.approvals[0]?.quorum, 1);

@@ -327,7 +327,7 @@ test('aws connector registry records a verifiable audit chain across mutations a
   assert.equal(registry.verifyAudit().checked, 3);
 
   const snapshot = registry.snapshot();
-  assert.equal(snapshot.schema, 2);
+  assert.equal(snapshot.schema, 3);
   assert.equal(snapshot.audit.entries.length, 3);
   const restored = createAwsConnectorRegistry({ snapshot, now: () => 40 });
   assert.equal(restored.size(), 0);

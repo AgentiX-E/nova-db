@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 import { AWS_CONNECTOR_KINDS, type AwsConnectorKind } from './credentials.ts';
-import { AWS_CONNECTOR_ID_PATTERN } from './connectors.ts';
+import {
+  AWS_CONNECTOR_ID_PATTERN,
+  AWS_PUSH_APPROVAL_GROUP_PATTERN,
+  MAX_AWS_PUSH_APPROVAL_GROUP_MEMBERS,
+  MAX_AWS_PUSH_APPROVAL_GROUPS,
+} from './connectors.ts';
 import { NovaError } from './errors.ts';
 
 export const AWS_PUSH_APPROVAL_STATES = [
@@ -57,6 +62,12 @@ export interface AwsPushApprovalResult {
 export interface AwsPushApprovalFailure {
   readonly code: string;
   readonly detail: string;
+}
+
+/** One named approval group: a reusable pool of principals. */
+export interface AwsPushApprovalGroup {
+  readonly name: string;
+  readonly members: readonly string[];
 }
 
 /** One recorded step of an approval's lifecycle. */
@@ -145,6 +156,8 @@ export interface AwsPushApprovalRecord {
   readonly quorum: number;
   /** Per-approval approver allowlist override; null inherits the ledger allowlist. */
   readonly approvers: readonly string[] | null;
+  /** Named approval groups expanded from the ledger registry; null when none apply. */
+  readonly groups: readonly string[] | null;
   readonly reason: string | null;
   readonly decisionReason: string | null;
   readonly items: readonly unknown[];
@@ -169,6 +182,7 @@ export interface AwsPushApprovalView {
   readonly reason: string | null;
   readonly decisionReason: string | null;
   readonly itemCount: number;
+  readonly groups: readonly string[] | null;
   readonly approvals: readonly AwsPushApprovalGrant[];
   readonly decidedBy: string | null;
   readonly decidedAt: number | null;
@@ -187,6 +201,8 @@ export interface AwsPushApprovalCreateInput {
   readonly quorum?: number;
   /** Per-approval approver allowlist override; omitted inherits the ledger allowlist. */
   readonly approvers?: readonly string[];
+  /** Per-approval approval group names from the ledger registry; omitted applies none. */
+  readonly groups?: readonly string[];
   /** Per-approval lifetime override in milliseconds; defaults to the ledger TTL. */
   readonly ttlMs?: number;
 }
@@ -198,7 +214,7 @@ export interface AwsPushApprovalQuery {
 }
 
 export interface AwsPushApprovalSnapshot {
-  readonly schema: 5;
+  readonly schema: 6;
   readonly nextSeq: number;
   readonly approvals: readonly AwsPushApprovalRecord[];
   readonly audit: AwsPushApprovalAuditLog;
@@ -225,6 +241,8 @@ export interface CreateAwsPushApprovalsOptions {
   readonly quorum?: number;
   /** Optional approver allowlist; empty or omitted accepts every principal. */
   readonly approvers?: readonly string[];
+  /** Named approval groups connectors may reference by name. */
+  readonly groups?: readonly AwsPushApprovalGroup[];
   readonly snapshot?: unknown;
   readonly onChange?: (snapshot: AwsPushApprovalSnapshot) => void;
 }
@@ -402,9 +420,173 @@ function parseStoredApprovers(value: unknown): readonly string[] | null | undefi
   return Object.freeze(approvers);
 }
 
+function isGroupName(value: unknown): value is string {
+  return typeof value === 'string' && AWS_PUSH_APPROVAL_GROUP_PATTERN.test(value);
+}
+
+/** Validate the ledger's named approval group registry; groups are frozen in place. */
+function normalizeApprovalGroups(value: unknown): readonly AwsPushApprovalGroup[] {
+  if (value === undefined) return Object.freeze([]);
+  if (!Array.isArray(value) || value.length > MAX_AWS_PUSH_APPROVAL_GROUPS) {
+    throw new NovaError(
+      'E_AWS_BAD_APPROVAL',
+      `groups must be an array of at most ${MAX_AWS_PUSH_APPROVAL_GROUPS} approval groups`,
+      { field: 'groups' },
+    );
+  }
+  const groups: AwsPushApprovalGroup[] = [];
+  for (const raw of value) {
+    if (!isRecord(raw)) {
+      throw new NovaError(
+        'E_AWS_BAD_APPROVAL',
+        'each approval group must be an object with name and members',
+        { field: 'groups' },
+      );
+    }
+    for (const key of Object.keys(raw)) {
+      if (key !== 'name' && key !== 'members') {
+        throw new NovaError('E_AWS_BAD_APPROVAL', `approval group field ${key} is not declared`, {
+          field: 'groups',
+          group: key,
+        });
+      }
+    }
+    const name = raw['name'];
+    if (!isGroupName(name)) {
+      throw new NovaError(
+        'E_AWS_BAD_APPROVAL',
+        'approval group name must match [a-z][a-z0-9-]{0,31}',
+        { field: 'groups' },
+      );
+    }
+    if (groups.some((group) => group.name === name)) {
+      throw new NovaError('E_AWS_BAD_APPROVAL', `approval group ${name} is duplicated`, {
+        field: 'groups',
+        group: name,
+      });
+    }
+    const membersRaw = raw['members'];
+    if (
+      !Array.isArray(membersRaw) ||
+      membersRaw.length === 0 ||
+      membersRaw.length > MAX_AWS_PUSH_APPROVAL_GROUP_MEMBERS
+    ) {
+      throw new NovaError(
+        'E_AWS_BAD_APPROVAL',
+        `approval group ${name} members must be an array of between 1 and ${MAX_AWS_PUSH_APPROVAL_GROUP_MEMBERS} principals`,
+        { field: 'groups', group: name },
+      );
+    }
+    const members: string[] = [];
+    for (const member of membersRaw) {
+      if (
+        typeof member !== 'string' ||
+        member.trim().length === 0 ||
+        member.length > MAX_AWS_PUSH_APPROVAL_ACTOR
+      ) {
+        throw new NovaError(
+          'E_AWS_BAD_APPROVAL',
+          `approval group ${name} members must be non-empty strings of at most ${MAX_AWS_PUSH_APPROVAL_ACTOR} characters`,
+          { field: 'groups', group: name },
+        );
+      }
+      if (members.includes(member)) {
+        throw new NovaError(
+          'E_AWS_BAD_APPROVAL',
+          `approval group ${name} members must not contain duplicates`,
+          { field: 'groups', group: name },
+        );
+      }
+      members.push(member);
+    }
+    groups.push(Object.freeze({ name, members: Object.freeze(members) }));
+  }
+  return Object.freeze(groups);
+}
+
+/** Validate named groups requested for one approval against the ledger registry. */
+function normalizeRequestGroups(
+  value: unknown,
+  registry: readonly AwsPushApprovalGroup[],
+): readonly string[] | null {
+  if (value === undefined) return null;
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_AWS_PUSH_APPROVAL_GROUPS) {
+    throw new NovaError(
+      'E_AWS_BAD_APPROVAL',
+      `groups must be an array of between 1 and ${MAX_AWS_PUSH_APPROVAL_GROUPS} approval group names`,
+      { field: 'groups' },
+    );
+  }
+  const names: string[] = [];
+  for (const raw of value) {
+    if (!isGroupName(raw)) {
+      throw new NovaError(
+        'E_AWS_BAD_APPROVAL',
+        'approval group names must match [a-z][a-z0-9-]{0,31}',
+        { field: 'groups' },
+      );
+    }
+    if (names.includes(raw)) {
+      throw new NovaError(
+        'E_AWS_BAD_APPROVAL',
+        `approval group ${raw} is listed more than once`,
+        { field: 'groups', group: raw },
+      );
+    }
+    if (!registry.some((group) => group.name === raw)) {
+      throw new NovaError('E_AWS_BAD_APPROVAL', `approval group ${raw} is not defined`, {
+        field: 'groups',
+        group: raw,
+      });
+    }
+    names.push(raw);
+  }
+  return Object.freeze(names);
+}
+
+function parseStoredGroups(value: unknown): readonly string[] | null | undefined {
+  if (value === null) return null;
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > MAX_AWS_PUSH_APPROVAL_GROUPS
+  ) {
+    return undefined;
+  }
+  const names: string[] = [];
+  for (const raw of value) {
+    if (!isGroupName(raw)) return undefined;
+    if (names.includes(raw)) return undefined;
+    names.push(raw);
+  }
+  return Object.freeze(names);
+}
+
+/**
+ * Expand explicit approver principals and named groups into one allowlist. A
+ * stored group whose definition was removed from the registry contributes no
+ * members instead of invalidating the approval.
+ */
+function expandAllowlist(
+  explicit: readonly string[],
+  names: readonly string[] | null,
+  registry: readonly AwsPushApprovalGroup[],
+): readonly string[] {
+  if (names === null) return explicit;
+  const allowlist = [...explicit];
+  for (const name of names) {
+    const group = registry.find((entry) => entry.name === name);
+    if (group === undefined) continue;
+    for (const member of group.members) {
+      if (!allowlist.includes(member)) allowlist.push(member);
+    }
+  }
+  return allowlist;
+}
+
 function parseStoredRecord(
   value: unknown,
-  schema: 1 | 2 | 3 | 4 | 5,
+  schema: 1 | 2 | 3 | 4 | 5 | 6,
   settleInterrupted: boolean,
 ): AwsPushApprovalRecord | null {
   if (!isRecord(value)) return null;
@@ -454,6 +636,7 @@ function parseStoredRecord(
   let history: readonly AwsPushApprovalHistoryEntry[];
   let quorum = 1;
   let recordApprovers: readonly string[] | null = null;
+  let recordGroups: readonly string[] | null = null;
   let approvals: readonly AwsPushApprovalGrant[] | undefined;
   if (schema === 1) {
     expiresAt = requestedAt + DEFAULT_AWS_PUSH_APPROVAL_TTL_MS;
@@ -481,10 +664,15 @@ function parseStoredRecord(
       quorum = storedQuorum;
       approvals = storedGrants;
     }
-    if (schema === 5) {
+    if (schema >= 5) {
       const storedApprovers = parseStoredApprovers(value['approvers']);
       if (storedApprovers === undefined) return null;
       recordApprovers = storedApprovers;
+    }
+    if (schema === 6) {
+      const storedGroups = parseStoredGroups(value['groups']);
+      if (storedGroups === undefined) return null;
+      recordGroups = storedGroups;
     }
   }
   if (approvals === undefined) {
@@ -523,6 +711,7 @@ function parseStoredRecord(
     expiresAt,
     quorum,
     approvers: recordApprovers,
+    groups: recordGroups,
     reason,
     decisionReason,
     items: Object.freeze([...items]),
@@ -838,11 +1027,12 @@ export interface AwsPushApprovalSnapshotParseOptions {
 /**
  * Decode a persisted snapshot tolerantly: schema 1 snapshots are upgraded with
  * a default expiry and a rebuilt history, schema 1 to 3 snapshots gain an
- * audit chain synthesized from their histories, schema 4 and 5 keep their
+ * audit chain synthesized from their histories, schema 4 and later keep their
  * stored audit log, malformed records are skipped and an approval interrupted
  * between claim and completion settles as failed unless the caller asks to keep
  * the stored state for a read-only projection. Schema 5 adds the per-approval
- * approver allowlist override, which older schemas load as null.
+ * approver allowlist override and schema 6 adds the per-approval approval group
+ * names; older schemas load either field as null.
  */
 export function parseAwsPushApprovalSnapshot(
   snapshot: unknown,
@@ -855,10 +1045,11 @@ export function parseAwsPushApprovalSnapshot(
       snapshot['schema'] !== 2 &&
       snapshot['schema'] !== 3 &&
       snapshot['schema'] !== 4 &&
-      snapshot['schema'] !== 5)
+      snapshot['schema'] !== 5 &&
+      snapshot['schema'] !== 6)
   ) {
     return Object.freeze({
-      schema: 5,
+      schema: 6,
       nextSeq: 1,
       approvals: Object.freeze([]),
       audit: emptyAuditLog(),
@@ -883,7 +1074,7 @@ export function parseAwsPushApprovalSnapshot(
     schema >= 4
       ? parseStoredAuditLog(snapshot['audit'])
       : synthesizeAuditLog(approvals);
-  return Object.freeze({ schema: 5, nextSeq, approvals: Object.freeze(approvals), audit });
+  return Object.freeze({ schema: 6, nextSeq, approvals: Object.freeze(approvals), audit });
 }
 
 /** Normalise an optional reason field, rejecting non-strings and overlong text. */
@@ -917,6 +1108,7 @@ export function formatAwsPushApproval(record: AwsPushApprovalRecord): AwsPushApp
     reason: record.reason,
     decisionReason: record.decisionReason,
     itemCount: record.items.length,
+    groups: record.groups,
     approvals: record.approvals,
     decidedBy: record.decidedBy,
     decidedAt: record.decidedAt,
@@ -1010,6 +1202,7 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
   const ttlMs = validateTtlMs(options.ttlMs ?? DEFAULT_AWS_PUSH_APPROVAL_TTL_MS);
   const quorum = validateQuorum(options.quorum ?? MIN_AWS_PUSH_APPROVAL_QUORUM);
   const approvers = normalizeApprovers(options.approvers);
+  const groups = normalizeApprovalGroups(options.groups);
   const restored = parseAwsPushApprovalSnapshot(options.snapshot);
   let nextSeq = restored.nextSeq;
   let records: AwsPushApprovalRecord[] = [...restored.approvals];
@@ -1031,7 +1224,7 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
 
   const snapshot = (): AwsPushApprovalSnapshot => {
     return Object.freeze({
-      schema: 5,
+      schema: 6,
       nextSeq,
       approvals: Object.freeze([...records]),
       audit: auditLog(),
@@ -1158,7 +1351,7 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
       });
     }
     const checkedActor = validateActor(actor);
-    const allowlist = record.approvers ?? approvers;
+    const allowlist = expandAllowlist(record.approvers ?? approvers, record.groups, groups);
     if (allowlist.length > 0 && !allowlist.includes(checkedActor)) {
       throw new NovaError(
         'E_AWS_APPROVAL_FORBIDDEN',
@@ -1300,7 +1493,12 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
         input.quorum === undefined ? quorum : validateQuorum(input.quorum);
       const requestedApprovers =
         input.approvers === undefined ? null : normalizeApproverOverride(input.approvers);
-      const effectiveApprovers = requestedApprovers ?? approvers;
+      const requestedGroups = normalizeRequestGroups(input.groups, groups);
+      const effectiveApprovers = expandAllowlist(
+        requestedApprovers ?? approvers,
+        requestedGroups,
+        groups,
+      );
       if (effectiveApprovers.length > 0 && requestedQuorum > effectiveApprovers.length) {
         throw new NovaError(
           'E_AWS_BAD_APPROVAL',
@@ -1334,6 +1532,7 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
         expiresAt: current + requestedTtlMs,
         quorum: requestedQuorum,
         approvers: requestedApprovers,
+        groups: requestedGroups,
         reason: input.reason,
         decisionReason: null,
         items: Object.freeze([...input.items]),

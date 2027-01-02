@@ -55,7 +55,8 @@ npm install @agentix-e/novadb-extension-aws
   `connectorId` and `limit` (1-128, default 50). Reads settle due pending approvals as
   `expired` before answering.
 - `POST /aws/push-approvals/:approvalId/approve` - approve a pending push with a different
-  principal from the approver allowlist (self-approval or an unlisted principal answers
+  principal from the effective allowlist (explicit approvers plus members of the groups
+  the approval names; self-approval or an unlisted principal answers
   `403 E_AWS_APPROVAL_FORBIDDEN`), record a grant towards the approval's `quorum` and
   execute its stored items once when the quorum is reached. A grant below the quorum
   answers `200` with a still-`pending` approval and does not call the driver; a repeated
@@ -80,7 +81,14 @@ and `approvals` (one `{actor, at, reason}` entry per grant). A connector's
 for approvals requested on that connector: the record captures the quorum, the
 connector allowlist (which then replaces the node allowlist for its decisions) and the
 computed `expiresAt`. The ledger rejects malformed overrides or an effective quorum
-above the effective allowlist size with `422 E_AWS_BAD_APPROVAL`.
+above the effective allowlist size with `422 E_AWS_BAD_APPROVAL`. Named approval groups
+(`groups` ledger option, configured from `aws.pushApprovalGroups`, at most 16 unique
+names matching `^[a-z][a-z0-9-]{0,31}$` with 1-64 unique members each) let a connector's
+`approvalGroups` (1-16 registered names, `approval: "required"` only) and each approval
+name reusable approver sets. The effective allowlist is the explicit approvers followed by
+the deduplicated members of every named group; overlap counts once towards the quorum, an
+unknown group name answers `422 E_AWS_BAD_APPROVAL` with `context.group`, and a group
+removed from the registry contributes zero members on restore.
 - `GET /aws/push-approvals/audit` - page and filter the hash-chained approval audit log.
   Closed query keys: `approvalId`, `event` (`requested`, `approved`, `rejected`,
   `completed`, `failed` or `expired`), `after` (`0`-`9999999999`), `limit` (`1`-`200`,
@@ -102,24 +110,26 @@ at most 512 entries and trims the oldest into an anchor `{seq, digest}` that the
 entry chains to.
 
 The node host persists approval transitions atomically to `aws-connector-approvals.json`
-in the configured `dataDir` (schema 5:
+in the configured `dataDir` (schema 6:
 `{schema, nextSeq, approvals, audit: {anchor, entries, intact}}`, mode `0600`) and appends
 every new audit entry to the immutable `aws-push-approval-audit.jsonl` archive with an
 `aws-push-approval-audit.anchor.json` head anchor; omitted, the gateway keeps approvals in
-memory. Each schema 5 record carries an `approvers`
-override that is `null` when the node allowlist applies; loading a schema 1 snapshot
-derives `expiresAt` from `requestedAt + 24 hours` and rebuilds the history from the
-stored fields; schema 1 and 2 snapshots load with `quorum: 1`, grants derived from
-`decidedBy`, `decidedAt` and `decisionReason` and `approvers: null`; schema 1, 2 and 3
-snapshots load with an audit chain synthesized from their approval histories (schema 4
-and 5 keep their stored log, and a missing or malformed log marks verification
-`valid: false`); schema 4 snapshots load with `approvers: null`.
+memory. Each schema 6 record carries an `approvers`
+override that is `null` when the node allowlist applies and a `groups` list that is `null`
+when the approval names no groups (malformed schema 6 `groups` skip the record); loading
+a schema 1 snapshot derives `expiresAt` from `requestedAt + 24 hours` and rebuilds the
+history from the stored fields; schema 1 and 2 snapshots load with `quorum: 1`, grants
+derived from `decidedBy`, `decidedAt` and `decisionReason` and `approvers: null`; schema 1
+to 5 snapshots load with `groups: null`; schema 1, 2 and 3 snapshots load with an audit
+chain synthesized from their approval histories (schema 4, 5 and 6 keep their stored log,
+and a missing or malformed log marks verification `valid: false`); schema 4 snapshots load
+with `approvers: null`.
 
 Every accepted `register`, `update` and `remove` appends a hash-chained audit entry
 `{seq, at, action, connectorId, connectorKind, digest, prev, hash}`: `digest` is the
 SHA-256 of the canonical JSON of the stored registration (`id`, `kind`, `location`,
 `credentialsRef`, `priority`, `approval`, `approvalQuorum`, `approvalApprovers`,
-`approvalTtlMs`), `prev` chains to the previous entry hash (64 zeros at genesis) and
+`approvalGroups`, `approvalTtlMs`), `prev` chains to the previous entry hash (64 zeros at genesis) and
 `hash` is the SHA-256 of the canonical JSON of the entry without `hash`. The log keeps
 at most 512 entries and trims the oldest into a prefix anchor `{seq, hash}` that the next
 entry chains to; verification reports `audit sequence gap`, `previous digest mismatch` or
@@ -128,14 +138,15 @@ entry chains to; verification reports `audit sequence gap`, `previous digest mis
 
 Connector registrations persist through `AwsGatewayOptions.connectorPersistence`
 (`load(): unknown` and `save(snapshot: AwsConnectorSnapshot)`); the node host supplies a
-`AwsConnectorRegistryStore` that writes the snapshot `{schema: 2, connectors, audit}`
+`AwsConnectorRegistryStore` that writes the snapshot `{schema: 3, connectors, audit}`
 atomically to `aws-connectors.json` in the configured `dataDir` (mode `0600`).
 `createAwsConnectorRegistry` accepts `{snapshot?, onChange?, now?, auditCapacity?}`,
 `snapshot()` returns the registry sorted as listed plus the audit snapshot, `audit(query?)`
 and `verifyAudit()` expose the chain, and `parseAwsConnectorSnapshot` restores
 registrations while skipping malformed entries, duplicate ids, entries beyond 64
-connectors and snapshot containers that match neither schema 2 nor legacy schema 1;
-legacy schema 1 snapshots still load with an empty audit log marked `intact: false`. A
+connectors and snapshot containers that match neither schema 3, schema 2 nor legacy
+schema 1; schema 1 and 2 snapshots load with `approvalGroups: null` and legacy schema 1
+snapshots still load with an empty audit log marked `intact: false`. A
 missing, unreadable or corrupt file restores an empty registry; an id already restored
 answers `409 E_AWS_CONNECTOR_CONFLICT`. `update(id, body)` and `remove(id)` re-validate
 and mutate an existing registration (or answer `404 E_AWS_CONNECTOR_NOT_FOUND`) and fire

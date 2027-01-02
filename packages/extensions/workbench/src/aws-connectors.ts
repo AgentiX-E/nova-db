@@ -78,6 +78,8 @@ export interface WorkbenchAwsConnectorObservation {
   readonly approvalQuorum: number | null;
   /** Connector-level push approval allowlist override; null uses the node allowlist. */
   readonly approvalApprovers: readonly string[] | null;
+  /** Connector-level push approval groups; null uses none. */
+  readonly approvalGroups: readonly string[] | null;
   /** Connector-level push approval lifetime override; null uses the node TTL. */
   readonly approvalTtlMs: number | null;
   readonly capabilities: readonly string[];
@@ -123,6 +125,7 @@ export interface WorkbenchAwsPushApprovalObservation {
   readonly reason: string | null;
   readonly decisionReason: string | null;
   readonly itemCount: number;
+  readonly groups: readonly string[] | null;
   readonly approvals: readonly WorkbenchAwsPushApprovalGrantObservation[];
   readonly decidedBy: string | null;
   readonly decidedAt: number | null;

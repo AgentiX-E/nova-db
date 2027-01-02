@@ -602,6 +602,7 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
             ...(entry.approvalApprovers === null
               ? {}
               : { approvers: entry.approvalApprovers }),
+            ...(entry.approvalGroups === null ? {} : { groups: entry.approvalGroups }),
             ...(entry.approvalTtlMs === null ? {} : { ttlMs: entry.approvalTtlMs }),
           });
           return {

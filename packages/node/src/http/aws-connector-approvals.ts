@@ -9,6 +9,7 @@ import {
   type AwsPushApprovalAuditVerification,
   type AwsPushApprovalCreateInput,
   type AwsPushApprovalFailure,
+  type AwsPushApprovalGroup,
   type AwsPushApprovalLedger,
   type AwsPushApprovalQuery,
   type AwsPushApprovalRecord,
@@ -35,6 +36,8 @@ export interface AwsConnectorPushApprovalStoreOptions {
   readonly quorum?: number;
   /** Optional approver allowlist; empty or omitted accepts every principal. */
   readonly approvers?: readonly string[];
+  /** Named approval groups connectors may reference by name. */
+  readonly groups?: readonly AwsPushApprovalGroup[];
 }
 
 /**
@@ -69,6 +72,7 @@ export class AwsConnectorPushApprovalStore implements AwsPushApprovalLedger {
       ...(options.ttlMs === undefined ? {} : { ttlMs: options.ttlMs }),
       ...(options.quorum === undefined ? {} : { quorum: options.quorum }),
       ...(options.approvers === undefined ? {} : { approvers: options.approvers }),
+      ...(options.groups === undefined ? {} : { groups: options.groups }),
       snapshot: this.#readSnapshot(),
       onChange: (snapshot) => {
         this.#save(snapshot);

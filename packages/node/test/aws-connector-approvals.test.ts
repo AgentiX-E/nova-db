@@ -556,7 +556,7 @@ test('aws connector push approvals gate real HTTP pushes and survive a restart',
       schema: number;
       approvals: Array<Record<string, unknown>>;
     };
-    assert.equal(stored.schema, 5);
+    assert.equal(stored.schema, 6);
     assert.equal(stored.approvals.length, 2);
     assert.equal(stored.approvals[1]?.['state'], 'pending');
 
@@ -832,9 +832,149 @@ test('aws connector push approvals enforce quorum and approver allowlists over H
       schema: number;
       approvals: Array<{ quorum: number; approvals: unknown[] }>;
     };
-    assert.equal(stored.schema, 5);
+    assert.equal(stored.schema, 6);
     assert.equal(stored.approvals[0]?.quorum, 2);
     assert.equal(stored.approvals[0]?.approvals.length, 2);
+  } finally {
+    await app.close();
+    await protocol.close();
+    rmSync(dir, { recursive: true, force: true });
+    if (savedId === undefined) delete process.env['AWS_ACCESS_KEY_ID'];
+    else process.env['AWS_ACCESS_KEY_ID'] = savedId;
+    if (savedSecret === undefined) delete process.env['AWS_SECRET_ACCESS_KEY'];
+    else process.env['AWS_SECRET_ACCESS_KEY'] = savedSecret;
+  }
+});
+
+test('aws connector push approvals resolve grouped approvers over HTTP and across restarts', async () => {
+  const savedId = process.env['AWS_ACCESS_KEY_ID'];
+  const savedSecret = process.env['AWS_SECRET_ACCESS_KEY'];
+  process.env['AWS_ACCESS_KEY_ID'] = 'AKIAGROUP';
+  process.env['AWS_SECRET_ACCESS_KEY'] = 'group-secret';
+  const protocol = await startProtocolServer();
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-aws-group-http-'));
+  const config = {
+    aws: {
+      region: 'us-east-1',
+      endpoint: protocol.base,
+      requestTimeoutMs: 3000,
+      pushApprovalQuorum: 2,
+      pushApprovalGroups: [
+        { name: 'release-approvers', members: ['alice@platform', 'bob@platform'] },
+        { name: 'security-reviewers', members: ['carol@platform'] },
+      ],
+    },
+  };
+  let app = await startServerAt(dir, config);
+  try {
+    const created = await call(app.base, 'POST', '/admin/connectors', {
+      id: 's3-grouped',
+      kind: 's3',
+      location: 's3://grouped-bucket',
+      approval: 'required',
+      approvalGroups: ['release-approvers'],
+    });
+    assert.equal(created.status, 200, created.text);
+    const connector = (created.json?.['results'] as { connector: Record<string, unknown> }).connector;
+    assert.deepEqual(connector['approvalGroups'], ['release-approvers']);
+
+    const unknown = await call(app.base, 'POST', '/admin/connectors', {
+      id: 's3-unknown-group',
+      kind: 's3',
+      location: 's3://unknown-group-bucket',
+      approval: 'required',
+      approvalGroups: ['missing-group'],
+    });
+    assert.equal(unknown.status, 200, unknown.text);
+    const unknownPush = await call(
+      app.base,
+      'POST',
+      '/connectors/s3-unknown-group/push',
+      { items: [{ key: 'kv/u', body: 'unknown' }] },
+      { 'x-novadb-principal': 'dave@platform' },
+    );
+    assert.equal(unknownPush.status, 422, unknownPush.text);
+    assert.equal(unknownPush.json?.['code'], 'E_AWS_BAD_APPROVAL');
+
+    const requested = await call(
+      app.base,
+      'POST',
+      '/connectors/s3-grouped/push',
+      { items: [{ key: 'kv/g', body: 'group-body' }], reason: 'group test' },
+      { 'x-novadb-principal': 'dave@platform' },
+    );
+    assert.equal(requested.status, 202, requested.text);
+    const pending = (requested.json?.['results'] as { approval: Record<string, unknown> }).approval;
+    assert.equal(pending['quorum'], 2);
+    assert.deepEqual(pending['groups'], ['release-approvers']);
+    const approvalId = String(pending['approvalId']);
+
+    const outsider = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${approvalId}/approve`,
+      {},
+      { 'x-novadb-principal': 'mallory@platform' },
+    );
+    assert.equal(outsider.status, 403, outsider.text);
+    assert.equal(outsider.json?.['code'], 'E_AWS_APPROVAL_FORBIDDEN');
+    const outsiderReject = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${approvalId}/reject`,
+      {},
+      { 'x-novadb-principal': 'mallory@platform' },
+    );
+    assert.equal(outsiderReject.status, 403, outsiderReject.text);
+    assert.equal(outsiderReject.json?.['code'], 'E_AWS_APPROVAL_FORBIDDEN');
+
+    const first = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${approvalId}/approve`,
+      { reason: 'release' },
+      { 'x-novadb-principal': 'alice@platform' },
+    );
+    assert.equal(first.status, 200, first.text);
+    const afterFirst = (first.json?.['results'] as { approval: Record<string, unknown> }).approval;
+    assert.equal(afterFirst['state'], 'pending');
+    assert.equal((afterFirst['approvals'] as unknown[]).length, 1);
+    assert.equal(protocol.requests.length, 0);
+
+    await app.close();
+    app = await startServerAt(dir, config);
+    const listed = await call(app.base, 'GET', '/aws/push-approvals');
+    const storedPending = (listed.json?.['results'] as { approvals: Record<string, unknown>[] })
+      .approvals[0]!;
+    assert.equal(storedPending['state'], 'pending');
+    assert.deepEqual(storedPending['groups'], ['release-approvers']);
+    assert.equal((storedPending['approvals'] as unknown[]).length, 1);
+
+    const second = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${approvalId}/approve`,
+      { reason: 'second' },
+      { 'x-novadb-principal': 'bob@platform' },
+    );
+    assert.equal(second.status, 200, second.text);
+    const completed = (second.json?.['results'] as { approval: Record<string, unknown> }).approval;
+    assert.equal(completed['state'], 'completed');
+    assert.equal(completed['decidedBy'], 'bob@platform');
+    assert.deepEqual(completed['groups'], ['release-approvers']);
+    assert.deepEqual(completed['result'], { applied: 1, degraded: false });
+    assert.equal(protocol.requests.length, 1);
+    const put = protocol.requests[0]!;
+    assert.equal(put.method, 'PUT');
+    assert.ok(put.url.startsWith('/grouped-bucket/kv/g'), put.url);
+    assert.match(put.authorization, /^AWS4-HMAC-SHA256 Credential=AKIAGROUP\//);
+
+    const stored = JSON.parse(readFileSync(join(dir, AWS_CONNECTOR_APPROVAL_FILE), 'utf8')) as {
+      schema: number;
+      approvals: Array<{ groups: string[] | null }>;
+    };
+    assert.equal(stored.schema, 6);
+    assert.deepEqual(stored.approvals[0]?.groups, ['release-approvers']);
   } finally {
     await app.close();
     await protocol.close();
@@ -1015,7 +1155,7 @@ test('aws connector push approval audit exports and detects persisted tampering 
       schema: number;
       audit: { anchor: unknown; entries: Array<Record<string, unknown>>; intact: boolean };
     };
-    assert.equal(stored.schema, 5);
+    assert.equal(stored.schema, 6);
     assert.equal(stored.audit.intact, true);
     assert.equal(stored.audit.entries.length, 5);
 
@@ -1281,7 +1421,7 @@ test('aws connector push approval policies override node quorum, allowlist and T
       schema: number;
       approvals: Array<{ connectorId: string; approvers: string[] | null }>;
     };
-    assert.equal(stored.schema, 5);
+    assert.equal(stored.schema, 6);
     assert.deepEqual(
       stored.approvals.map((entry) => [entry.connectorId, entry.approvers]),
       [

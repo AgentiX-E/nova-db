@@ -7058,6 +7058,9 @@ function awsConnectorPolicyText(connector) {
   if (Array.isArray(connector.approvalApprovers) && connector.approvalApprovers.length > 0) {
     parts.push(`approvers ${connector.approvalApprovers.length}`);
   }
+  if (Array.isArray(connector.approvalGroups) && connector.approvalGroups.length > 0) {
+    parts.push(`groups ${connector.approvalGroups.join(', ')}`);
+  }
   if (typeof connector.approvalTtlMs === 'number') {
     parts.push(`ttl ${connector.approvalTtlMs}ms`);
   }
@@ -7118,7 +7121,7 @@ function renderAwsApprovalRows(approvals) {
   if (approvals.length === 0) {
     const row = document.createElement('tr');
     const cell = document.createElement('td');
-    cell.colSpan = 13;
+    cell.colSpan = 14;
     cell.textContent = 'No AWS push approvals.';
     row.append(cell);
     awsApprovalsBodyEl.replaceChildren(row);
@@ -7138,6 +7141,9 @@ function renderAwsApprovalRows(approvals) {
         approvalTimestamp(approval.requestedAt),
         approvalTimestamp(approval.expiresAt),
         approvalGrantsText(approval),
+        Array.isArray(approval.groups) && approval.groups.length > 0
+          ? approval.groups.join(', ')
+          : '-',
         approval.decidedBy ?? '-',
         awsApprovalOutcome(approval),
       ];

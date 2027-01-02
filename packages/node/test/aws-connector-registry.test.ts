@@ -119,13 +119,13 @@ test('aws connector registry store persists snapshots atomically and tolerates b
   try {
     const memory = new AwsConnectorRegistryStore();
     assert.equal(memory.load(), null);
-    memory.save({ schema: 2, connectors: [], audit: { anchor: null, entries: [], intact: true } });
+    memory.save({ schema: 3, connectors: [], audit: { anchor: null, entries: [], intact: true } });
 
     const filePath = join(dir, 'nested', 'state', AWS_CONNECTOR_REGISTRY_FILE);
     const store = new AwsConnectorRegistryStore({ filePath });
     assert.equal(store.load(), null);
     const snapshot = {
-      schema: 2 as const,
+      schema: 3 as const,
       connectors: [
         {
           id: 's3-main',
@@ -136,6 +136,7 @@ test('aws connector registry store persists snapshots atomically and tolerates b
           approval: 'required' as const,
           approvalQuorum: 2,
           approvalApprovers: ['ops@platform', 'sre@platform'],
+          approvalGroups: ['release-approvers'],
           approvalTtlMs: 60000,
         },
       ],
@@ -217,7 +218,7 @@ test('aws connector registrations persist across restarts over real HTTP', async
       schema: number;
       connectors: Array<Record<string, unknown>>;
     };
-    assert.equal(stored.schema, 2);
+    assert.equal(stored.schema, 3);
     assert.deepEqual(
       stored.connectors.map((entry) => [
         entry['id'],
@@ -226,11 +227,12 @@ test('aws connector registrations persist across restarts over real HTTP', async
         entry['approval'],
         entry['approvalQuorum'],
         entry['approvalApprovers'],
+        entry['approvalGroups'],
         entry['approvalTtlMs'],
       ]),
       [
-        ['s3-plain', 's3', 200, 'none', null, null, null],
-        ['s3-persisted', 's3', 50, 'required', 1, ['ops@platform'], 60000],
+        ['s3-plain', 's3', 200, 'none', null, null, null, null],
+        ['s3-persisted', 's3', 50, 'required', 1, ['ops@platform'], null, 60000],
       ],
     );
 
@@ -267,6 +269,7 @@ test('aws connector registrations persist across restarts over real HTTP', async
           approval: 'none',
           approvalQuorum: null,
           approvalApprovers: null,
+          approvalGroups: null,
           approvalTtlMs: null,
           capabilities: ['batch-read', 'batch-write'],
         },
@@ -279,6 +282,7 @@ test('aws connector registrations persist across restarts over real HTTP', async
           approval: 'required',
           approvalQuorum: 1,
           approvalApprovers: ['ops@platform'],
+          approvalGroups: null,
           approvalTtlMs: 60000,
           capabilities: ['batch-read', 'batch-write'],
         },

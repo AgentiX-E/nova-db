@@ -2,6 +2,7 @@ import { X509Certificate, createHash, createPrivateKey, randomBytes } from 'node
 import type {
   AiConfig,
   AwsConfig,
+  AwsPushApprovalGroupConfig,
   AiBudgetConfig,
   AiEmbeddingCacheConfig,
   AiPersistenceConfig,
@@ -1599,6 +1600,7 @@ const AWS_KEYS = new Set([
   'pushApprovalTtlMs',
   'pushApprovalQuorum',
   'pushApprovers',
+  'pushApprovalGroups',
 ]);
 const AWS_REGION = /^[a-z]{2}(?:-[a-z0-9]+)+-\d$/;
 const DEFAULT_AWS_REGION_FALLBACK = 'us-east-1';
@@ -1611,6 +1613,9 @@ const MIN_AWS_PUSH_APPROVAL_QUORUM = 1;
 const MAX_AWS_PUSH_APPROVAL_QUORUM = 5;
 const MAX_AWS_PUSH_APPROVERS = 64;
 const MAX_AWS_PUSH_APPROVER_LENGTH = 256;
+const MAX_AWS_PUSH_APPROVAL_GROUPS = 16;
+const MAX_AWS_PUSH_APPROVAL_GROUP_MEMBERS = 64;
+const AWS_PUSH_APPROVAL_GROUP_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 
 /** Parse the optional approver allowlist of the AWS connector push-approval policy. */
 function parseAwsPushApprovers(value: unknown): readonly string[] {
@@ -1635,6 +1640,75 @@ function parseAwsPushApprovers(value: unknown): readonly string[] {
     approvers.push(item);
   }
   return Object.freeze(approvers);
+}
+
+/** Parse named approval groups of the AWS push-approval policy, preserving declared order. */
+function parseAwsPushApprovalGroups(value: unknown): readonly AwsPushApprovalGroupConfig[] {
+  if (value === undefined) return Object.freeze([]);
+  if (!Array.isArray(value) || value.length > MAX_AWS_PUSH_APPROVAL_GROUPS) {
+    throw new ConfigError(
+      'aws.pushApprovalGroups',
+      `must be an array of at most ${MAX_AWS_PUSH_APPROVAL_GROUPS} approval groups`,
+    );
+  }
+  const groups: AwsPushApprovalGroupConfig[] = [];
+  for (const item of value) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new ConfigError(
+        'aws.pushApprovalGroups',
+        'must contain objects with name and members',
+      );
+    }
+    const entry = item as Record<string, unknown>;
+    for (const key of Object.keys(entry)) {
+      if (key !== 'name' && key !== 'members') {
+        throw new ConfigError('aws.pushApprovalGroups', `approval group field ${key} is not declared`);
+      }
+    }
+    const name = entry['name'];
+    if (typeof name !== 'string' || !AWS_PUSH_APPROVAL_GROUP_PATTERN.test(name)) {
+      throw new ConfigError(
+        'aws.pushApprovalGroups',
+        'approval group names must match [a-z][a-z0-9-]{0,31}',
+      );
+    }
+    if (groups.some((group) => group.name === name)) {
+      throw new ConfigError('aws.pushApprovalGroups', 'must not contain duplicate group names');
+    }
+    const membersRaw = entry['members'];
+    if (
+      !Array.isArray(membersRaw) ||
+      membersRaw.length === 0 ||
+      membersRaw.length > MAX_AWS_PUSH_APPROVAL_GROUP_MEMBERS
+    ) {
+      throw new ConfigError(
+        'aws.pushApprovalGroups',
+        `approval group ${name} members must be an array of between 1 and ${MAX_AWS_PUSH_APPROVAL_GROUP_MEMBERS} principals`,
+      );
+    }
+    const members: string[] = [];
+    for (const member of membersRaw) {
+      if (
+        typeof member !== 'string' ||
+        member.trim().length === 0 ||
+        member.length > MAX_AWS_PUSH_APPROVER_LENGTH
+      ) {
+        throw new ConfigError(
+          'aws.pushApprovalGroups',
+          `approval group ${name} members must be non-empty strings of at most ${MAX_AWS_PUSH_APPROVER_LENGTH} characters`,
+        );
+      }
+      if (members.includes(member)) {
+        throw new ConfigError(
+          'aws.pushApprovalGroups',
+          `approval group ${name} must not contain duplicate principals`,
+        );
+      }
+      members.push(member);
+    }
+    groups.push(Object.freeze({ name, members: Object.freeze(members) }));
+  }
+  return Object.freeze(groups);
 }
 
 function parseAws(value: unknown): AwsConfig {
@@ -1689,6 +1763,7 @@ function parseAws(value: unknown): AwsConfig {
           MAX_AWS_PUSH_APPROVAL_QUORUM,
         );
   const pushApprovers = parseAwsPushApprovers(raw.pushApprovers);
+  const pushApprovalGroups = parseAwsPushApprovalGroups(raw.pushApprovalGroups);
   return Object.freeze({
     region,
     endpoint: endpointRaw === null ? null : (endpointRaw as string),
@@ -1696,6 +1771,7 @@ function parseAws(value: unknown): AwsConfig {
     pushApprovalTtlMs,
     pushApprovalQuorum,
     pushApprovers,
+    pushApprovalGroups,
   });
 }
 

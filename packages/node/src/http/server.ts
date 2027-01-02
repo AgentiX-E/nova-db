@@ -4312,6 +4312,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         ttlMs: config.aws.pushApprovalTtlMs,
         quorum: config.aws.pushApprovalQuorum,
         approvers: config.aws.pushApprovers,
+        groups: config.aws.pushApprovalGroups,
       })
     : null;
   const awsGateway = config.extensions.aws

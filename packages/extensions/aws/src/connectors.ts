@@ -24,6 +24,12 @@ export const MAX_AWS_CONNECTOR_APPROVAL_APPROVERS = 64;
 export const MAX_AWS_CONNECTOR_APPROVAL_APPROVER_LENGTH = 256;
 export const MIN_AWS_CONNECTOR_APPROVAL_TTL_MS = 1000;
 export const MAX_AWS_CONNECTOR_APPROVAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** Most approval groups one request or connector may reference. */
+export const MAX_AWS_PUSH_APPROVAL_GROUPS = 16;
+/** Most principals one approval group may hold. */
+export const MAX_AWS_PUSH_APPROVAL_GROUP_MEMBERS = 64;
+/** Closed slug grammar of approval group names. */
+export const AWS_PUSH_APPROVAL_GROUP_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 
 const CONNECTOR_FIELDS: readonly string[] = [
   'id',
@@ -34,6 +40,7 @@ const CONNECTOR_FIELDS: readonly string[] = [
   'approval',
   'approvalQuorum',
   'approvalApprovers',
+  'approvalGroups',
   'approvalTtlMs',
 ];
 
@@ -57,6 +64,8 @@ export interface AwsConnectorRegistration {
   readonly approvalQuorum: number | null;
   /** Per-connector push approval allowlist override; null uses the node allowlist. */
   readonly approvalApprovers: readonly string[] | null;
+  /** Per-connector push approval groups from the node registry; null uses none. */
+  readonly approvalGroups: readonly string[] | null;
   /** Per-connector push approval lifetime override; null uses the node TTL. */
   readonly approvalTtlMs: number | null;
 }
@@ -208,6 +217,37 @@ function parseConnectorApprovers(value: unknown): readonly string[] {
   return Object.freeze(approvers);
 }
 
+function parseConnectorApprovalGroups(value: unknown): readonly string[] {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > MAX_AWS_PUSH_APPROVAL_GROUPS
+  ) {
+    throw new NovaError(
+      'E_AWS_BAD_CONNECTORS',
+      `approvalGroups must be an array of between 1 and ${MAX_AWS_PUSH_APPROVAL_GROUPS} group names`,
+      { field: 'approvalGroups' },
+    );
+  }
+  const groups: string[] = [];
+  for (const raw of value) {
+    if (typeof raw !== 'string' || !AWS_PUSH_APPROVAL_GROUP_PATTERN.test(raw)) {
+      throw new NovaError(
+        'E_AWS_BAD_CONNECTORS',
+        'approvalGroups must contain group names matching [a-z][a-z0-9-]{0,31}',
+        { field: 'approvalGroups' },
+      );
+    }
+    if (groups.includes(raw)) {
+      throw new NovaError('E_AWS_BAD_CONNECTORS', 'approvalGroups must not contain duplicates', {
+        field: 'approvalGroups',
+      });
+    }
+    groups.push(raw);
+  }
+  return Object.freeze(groups);
+}
+
 function readConnectorPolicyField(
   body: Record<string, unknown>,
   field: string,
@@ -301,6 +341,9 @@ export function parseAwsConnectorRegistration(body: unknown): AwsConnectorRegist
   const approversRaw = readConnectorPolicyField(body, 'approvalApprovers', approval);
   const approvalApprovers =
     approversRaw === undefined ? null : parseConnectorApprovers(approversRaw);
+  const groupsRaw = readConnectorPolicyField(body, 'approvalGroups', approval);
+  const approvalGroups =
+    groupsRaw === undefined ? null : parseConnectorApprovalGroups(groupsRaw);
   const ttlRaw = readConnectorPolicyField(body, 'approvalTtlMs', approval);
   let approvalTtlMs: number | null = null;
   if (ttlRaw !== undefined) {
@@ -338,11 +381,12 @@ export function parseAwsConnectorRegistration(body: unknown): AwsConnectorRegist
     approval,
     approvalQuorum,
     approvalApprovers,
+    approvalGroups,
     approvalTtlMs,
   });
 }
 
-export const AWS_CONNECTOR_SNAPSHOT_SCHEMA = 2;
+export const AWS_CONNECTOR_SNAPSHOT_SCHEMA = 3;
 export const AWS_CONNECTOR_SNAPSHOT_LEGACY_SCHEMA = 1;
 
 /** Audit log restored for legacy schema 1 snapshots that predate auditing. */
@@ -362,6 +406,7 @@ export interface AwsConnectorSnapshot {
 const SNAPSHOT_NULLABLE_POLICY_FIELDS: readonly string[] = [
   'approvalQuorum',
   'approvalApprovers',
+  'approvalGroups',
   'approvalTtlMs',
 ];
 
@@ -380,10 +425,14 @@ interface AwsConnectorState {
 }
 
 function parseAwsConnectorState(snapshot: unknown): AwsConnectorState {
-  const legacy = isRecord(snapshot) && snapshot['schema'] === AWS_CONNECTOR_SNAPSHOT_LEGACY_SCHEMA;
+  const schema = isRecord(snapshot) ? snapshot['schema'] : undefined;
+  const legacy = schema === AWS_CONNECTOR_SNAPSHOT_LEGACY_SCHEMA;
+  // Schema 2 introduced the audit log and stored it beside the connectors;
+  // schema 3 adds per-connector approval groups.
+  const auditedLegacy = schema === 2;
   if (
     !isRecord(snapshot) ||
-    (snapshot['schema'] !== AWS_CONNECTOR_SNAPSHOT_SCHEMA && !legacy) ||
+    (schema !== AWS_CONNECTOR_SNAPSHOT_SCHEMA && !legacy && !auditedLegacy) ||
     !Array.isArray(snapshot['connectors'])
   ) {
     return { connectors: Object.freeze([]), audit: undefined };

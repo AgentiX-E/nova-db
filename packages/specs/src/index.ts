@@ -44,6 +44,7 @@ export type {
   AuthConfig,
   AuthMode,
   AwsConfig,
+  AwsPushApprovalGroupConfig,
   ExtensionsConfig,
   LimitsConfig,
   ListenConfig,

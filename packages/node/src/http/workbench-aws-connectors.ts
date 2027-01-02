@@ -49,6 +49,7 @@ function projectConnector(entry: AwsConnectorListEntry): WorkbenchAwsConnectorOb
     approval: entry.approval,
     approvalQuorum: entry.approvalQuorum,
     approvalApprovers: entry.approvalApprovers === null ? null : [...entry.approvalApprovers],
+    approvalGroups: entry.approvalGroups === null ? null : [...entry.approvalGroups],
     approvalTtlMs: entry.approvalTtlMs,
     capabilities: [...entry.capabilities],
   };
@@ -67,6 +68,7 @@ function projectApproval(view: AwsPushApprovalView): WorkbenchAwsPushApprovalObs
     reason: view.reason,
     decisionReason: view.decisionReason,
     itemCount: view.itemCount,
+    groups: view.groups === null ? null : [...view.groups],
     approvals: view.approvals.map((grant) => ({
       actor: grant.actor,
       at: grant.at,

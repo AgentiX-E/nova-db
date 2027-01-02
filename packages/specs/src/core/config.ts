@@ -293,6 +293,12 @@ export interface ExtensionsConfig {
   readonly virtualization: boolean;
 }
 
+/** One named push-approval group mapping a slug name to member principals. */
+export interface AwsPushApprovalGroupConfig {
+  readonly name: string;
+  readonly members: readonly string[];
+}
+
 /** AWS connector plane settings shared by every AWS SDK client the extension builds. */
 export interface AwsConfig {
   readonly region: string;
@@ -304,6 +310,8 @@ export interface AwsConfig {
   readonly pushApprovalQuorum: number;
   /** Principals allowed to decide AWS connector push approvals; empty allows any principal. */
   readonly pushApprovers: readonly string[];
+  /** Named approval groups connectors reference by name to widen the approver pool. */
+  readonly pushApprovalGroups: readonly AwsPushApprovalGroupConfig[];
 }
 
 /** Entailment regime selectable for the third projection query face. */
