@@ -10,8 +10,13 @@ import {
   createVirtualizationGateway,
   isVirtualizationErrorCode,
   parseConnectorRegistration,
+  parseNovadbEndpoint,
 } from '../src/index.ts';
-import type { VirtualizationGatewayHost, VirtualizationHttpContext, VirtualizationHttpReply } from '../src/index.ts';
+import type {
+  VirtualizationGatewayHost,
+  VirtualizationHttpContext,
+  VirtualizationHttpReply,
+} from '../src/index.ts';
 
 test('virtualization manifest, catalogue and error problem statuses', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as Record<string, unknown>;
@@ -26,7 +31,17 @@ test('virtualization manifest, catalogue and error problem statuses', () => {
     'virtualization.federation',
   ]);
   assert.deepEqual([...BUILTIN_CONNECTOR_KINDS], ['novadb', 'postgres', 'mysql', 'duckdb', 'trino', 'aws-s3', 'gcp-gcs']);
-  assert.equal(isVirtualizationErrorCode('E_CONNECTOR_CONFLICT'), true);
+  for (const code of [
+    'E_CONNECTOR_CONFLICT',
+    'E_CONNECTOR_UNKNOWN',
+    'E_CAPABILITY_UNSUPPORTED',
+    'E_CONNECTOR_UNREACHABLE',
+    'E_PEER_REFUSED',
+    'E_PEER_PROTOCOL',
+    'E_DECISION_UNKNOWN',
+  ]) {
+    assert.equal(isVirtualizationErrorCode(code), true, code);
+  }
   assert.equal(isVirtualizationErrorCode('E_UNKNOWN'), false);
   const problem = new NovaError('E_CONNECTOR_KIND_UNKNOWN').toProblem();
   assert.equal(problem.status, 404);
@@ -36,6 +51,18 @@ test('virtualization manifest, catalogue and error problem statuses', () => {
   const detailed = new NovaError('E_VIRTUALIZATION_BAD_REQUEST', 'bad', { field: 'kind' }).toProblem();
   assert.equal(detailed.detail, 'bad');
   assert.deepEqual(detailed.context, { field: 'kind' });
+  const unreachable = new NovaError('E_CONNECTOR_UNREACHABLE').toProblem();
+  assert.equal(unreachable.status, 502);
+  assert.equal(unreachable.retryable, true);
+  const refused = new NovaError('E_PEER_REFUSED').toProblem();
+  assert.equal(refused.status, 502);
+  assert.equal(refused.retryable, true);
+  const protocol = new NovaError('E_PEER_PROTOCOL').toProblem();
+  assert.equal(protocol.status, 502);
+  assert.equal(protocol.retryable, true);
+  assert.equal(new NovaError('E_CONNECTOR_UNKNOWN').toProblem().status, 404);
+  assert.equal(new NovaError('E_CAPABILITY_UNSUPPORTED').toProblem().status, 409);
+  assert.equal(new NovaError('E_DECISION_UNKNOWN').toProblem().status, 404);
   const fallback = new NovaError('E_UNDECLARED');
   assert.equal(fallback.status, 500);
   assert.equal(fallback.retryable, true);
@@ -75,14 +102,52 @@ test('connector registrations validate fields, kinds, refs and priorities', () =
   assert.throws(() => parseConnectorRegistration({ ...base, priority: 1001 }), NovaError);
 });
 
+test('novadb connector locations accept only novadb://host[:port]', () => {
+  const registration = parseConnectorRegistration({
+    id: 'peer',
+    kind: 'novadb',
+    location: 'novadb://Peer.Local:8080',
+  });
+  assert.equal(registration.location, 'novadb://Peer.Local:8080');
+  assert.equal(parseNovadbEndpoint('novadb://Peer.Local:8080'), 'http://peer.local:8080');
+  assert.equal(parseNovadbEndpoint('novadb://peer-1'), 'http://peer-1');
+  assert.equal(parseNovadbEndpoint('novadb://127.0.0.1:65535'), 'http://127.0.0.1:65535');
+  for (const location of [
+    'http://peer:8080',
+    'novadb://',
+    'novadb:///path',
+    'novadb://peer/path',
+    'novadb://user@peer',
+    'novadb://peer:0',
+    'novadb://peer:65536',
+    'novadb://peer:abc',
+    'novadb://peer?x=1',
+    'novadb://peer#frag',
+    'novadb://-bad',
+  ]) {
+    assert.throws(
+      () => parseNovadbEndpoint(location),
+      (error: unknown) =>
+        error instanceof NovaError && error.code === 'E_VIRTUALIZATION_BAD_REQUEST' && error.status === 422,
+      location,
+    );
+  }
+  assert.throws(
+    () => parseConnectorRegistration({ id: 'peer', kind: 'novadb', location: 'novadb://peer/path' }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_VIRTUALIZATION_BAD_REQUEST',
+  );
+});
+
 test('connector registry resolves candidates by priority then id', () => {
   const registry = createConnectorRegistry();
   assert.deepEqual([...registry.list(undefined)], []);
+  assert.equal(registry.get('missing'), undefined);
   registry.register({ id: 'b-pg', kind: 'postgres', location: 'pg://b', priority: 100 });
   registry.register({ id: 'a-pg', kind: 'postgres', location: 'pg://a', priority: 100 });
   registry.register({ id: 'top-pg', kind: 'postgres', location: 'pg://t', priority: 200 });
   registry.register({ id: 's3', kind: 'aws-s3', location: 's3://bucket', priority: 150 });
   registry.register({ id: 'x1', kind: 'x-acme', location: 'acme://a', priority: 10 });
+  assert.equal(registry.get('a-pg')?.location, 'pg://a');
   const all = registry.list(undefined);
   assert.deepEqual(all.map((entry) => entry.id), ['s3', 'top-pg', 'a-pg', 'b-pg', 'x1']);
   assert.deepEqual(registry.list('postgres').map((entry) => entry.id), ['top-pg', 'a-pg', 'b-pg']);
@@ -104,10 +169,13 @@ test('connector registry resolves candidates by priority then id', () => {
   assert.throws(() => registry.resolve(''), NovaError);
 });
 
-test('virtualization gateway lists, registers and resolves connectors', () => {
+test('virtualization gateway lists redacted connectors, registers and resolves', async () => {
   const gateway = createVirtualizationGateway();
   assert.equal(gateway.capability, 'virtualization');
-  const routes = new Map<string, (ctx: VirtualizationHttpContext) => VirtualizationHttpReply>();
+  const routes = new Map<
+    string,
+    (ctx: VirtualizationHttpContext) => VirtualizationHttpReply | Promise<VirtualizationHttpReply>
+  >();
   const host: VirtualizationGatewayHost = {
     lsn: () => 21,
     add(method, pattern, handler) {
@@ -119,13 +187,20 @@ test('virtualization gateway lists, registers and resolves connectors', () => {
     'GET /control/connectors',
     'POST /control/connectors',
     'POST /control/connectors/resolve',
+    'POST /control/connectors/:id/health',
+    'POST /control/connectors/:id/pull',
+    'POST /control/connectors/:id/push',
+    'GET /control/usage',
+    'GET /control/decisions',
+    'GET /control/decisions/:id',
   ]);
-  const ctx = (body: unknown, url: string): VirtualizationHttpContext => ({
+  const ctx = (body: unknown, url: string, params: Record<string, string> = {}): VirtualizationHttpContext => ({
     tenant: 'acme',
     body,
     url: new URL(url),
+    params,
   });
-  const registered = routes.get('POST /control/connectors')!(
+  const registered = await routes.get('POST /control/connectors')!(
     ctx({ id: 'pg-1', kind: 'postgres', location: 'postgres://db1' }, 'http://localhost/control/connectors'),
   );
   assert.equal(registered.applied, 21);
@@ -136,29 +211,56 @@ test('virtualization gateway lists, registers and resolves connectors', () => {
     credentialsRef: null,
     priority: 100,
   });
-  routes.get('POST /control/connectors')!(
-    ctx({ id: 's3-1', kind: 'aws-s3', location: 's3://b' }, 'http://localhost/control/connectors'),
+  await routes.get('POST /control/connectors')!(
+    ctx(
+      { id: 's3-1', kind: 'aws-s3', location: 's3://b', credentialsRef: 'aws://archive' },
+      'http://localhost/control/connectors',
+    ),
   );
-  const listed = routes.get('GET /control/connectors')!(ctx(undefined, 'http://localhost/control/connectors'));
-  assert.equal((listed.results as { connectors: unknown[] }).connectors.length, 2);
-  const filtered = routes.get('GET /control/connectors')!(
+  const listed = await routes.get('GET /control/connectors')!(ctx(undefined, 'http://localhost/control/connectors'));
+  const entries = (listed.results as { connectors: Record<string, unknown>[] }).connectors;
+  assert.equal(entries.length, 2);
+  assert.deepEqual(entries[0], {
+    id: 's3-1',
+    kind: 'aws-s3',
+    location: '[redacted]',
+    credentialsRef: '[redacted]',
+    priority: 100,
+    capabilities: ['read', 'write'],
+  });
+  assert.deepEqual(entries[1], {
+    id: 'pg-1',
+    kind: 'postgres',
+    location: '[redacted]',
+    credentialsRef: null,
+    priority: 100,
+    capabilities: ['read', 'write'],
+  });
+  const filtered = await routes.get('GET /control/connectors')!(
     ctx(undefined, 'http://localhost/control/connectors?kind=postgres'),
   );
-  assert.equal((filtered.results as { connectors: unknown[] }).connectors.length, 1);
-  const resolved = routes.get('POST /control/connectors/resolve')!(
+  const filteredEntries = (filtered.results as { connectors: Record<string, unknown>[] }).connectors;
+  assert.equal(filteredEntries.length, 1);
+  assert.equal(filteredEntries[0]!.id, 'pg-1');
+  const resolved = await routes.get('POST /control/connectors/resolve')!(
     ctx({ kind: 'postgres' }, 'http://localhost/control/connectors/resolve'),
   );
   assert.equal((resolved.results as Record<string, unknown>)['selected'], 'pg-1');
-  assert.throws(
-    () => routes.get('POST /control/connectors/resolve')!(ctx(null, 'http://localhost/control/connectors/resolve')),
+  await assert.rejects(
+    async () =>
+      routes.get('POST /control/connectors/resolve')!(ctx(null, 'http://localhost/control/connectors/resolve')),
     NovaError,
   );
-  assert.throws(
-    () => routes.get('POST /control/connectors/resolve')!(ctx('bad', 'http://localhost/control/connectors/resolve')),
+  await assert.rejects(
+    async () =>
+      routes.get('POST /control/connectors/resolve')!(ctx('bad', 'http://localhost/control/connectors/resolve')),
     NovaError,
   );
-  assert.throws(
-    () => routes.get('POST /control/connectors/resolve')!(ctx({ kind: 'mysql' }, 'http://localhost/control/connectors/resolve')),
+  await assert.rejects(
+    async () =>
+      routes.get('POST /control/connectors/resolve')!(
+        ctx({ kind: 'mysql' }, 'http://localhost/control/connectors/resolve'),
+      ),
     NovaError,
   );
 });

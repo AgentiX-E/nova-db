@@ -1,3 +1,5 @@
+export * from './data-plane.ts';
+export * from './drivers.ts';
 export * from './errors.ts';
 export * from './gateway.ts';
 export * from './registry.ts';

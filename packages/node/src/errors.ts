@@ -296,6 +296,11 @@ export type NovaErrorCode =
   | 'E_VIRTUALIZATION_BAD_REQUEST'
   | 'E_CONNECTOR_KIND_UNKNOWN'
   | 'E_CONNECTOR_CONFLICT'
+  | 'E_CONNECTOR_UNKNOWN'
+  | 'E_CONNECTOR_UNREACHABLE'
+  | 'E_PEER_REFUSED'
+  | 'E_PEER_PROTOCOL'
+  | 'E_DECISION_UNKNOWN'
   | 'E_ONTOLOGY_BAD_QUERY'
   | 'E_ONTOLOGY_UNKNOWN_IRI'
   | 'E_ONTOLOGY_EPOCH_FENCED'
@@ -987,6 +992,11 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_VIRTUALIZATION_BAD_REQUEST: { status: 422, title: 'Virtualization request is malformed', retryable: false },
   E_CONNECTOR_KIND_UNKNOWN: { status: 404, title: 'Connector kind is unknown', retryable: false },
   E_CONNECTOR_CONFLICT: { status: 409, title: 'Connector id is already registered', retryable: false },
+  E_CONNECTOR_UNKNOWN: { status: 404, title: 'Connector is not registered', retryable: false },
+  E_CONNECTOR_UNREACHABLE: { status: 502, title: 'Connector backend is unreachable', retryable: true },
+  E_PEER_REFUSED: { status: 502, title: 'Federation peer refused the request', retryable: true },
+  E_PEER_PROTOCOL: { status: 502, title: 'Federation peer protocol error', retryable: true },
+  E_DECISION_UNKNOWN: { status: 404, title: 'Pull decision is not recorded', retryable: false },
   E_ONTOLOGY_BAD_QUERY: { status: 422, title: 'Ontology query or payload is malformed', retryable: false },
   E_ONTOLOGY_UNKNOWN_IRI: { status: 404, title: 'Ontology term is unknown', retryable: false },
   E_ONTOLOGY_EPOCH_FENCED: { status: 409, title: 'Ontology projection epoch is fenced', retryable: true },

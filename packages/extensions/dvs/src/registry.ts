@@ -13,6 +13,7 @@ export type BuiltinConnectorKind = (typeof BUILTIN_CONNECTOR_KINDS)[number];
 
 const THIRD_PARTY_KIND = /^x-[a-z0-9][a-z0-9-]{0,63}$/;
 const CONNECTOR_FIELDS = ['id', 'kind', 'location', 'credentialsRef', 'priority'] as const;
+const NOVADB_LOCATION = /^novadb:\/\/([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::([0-9]{1,5}))?$/;
 
 export interface ConnectorRegistration {
   readonly id: string;
@@ -34,6 +35,7 @@ export interface ConnectorResolution {
 
 export interface ConnectorRegistry {
   register(body: unknown): ConnectorRegistration;
+  get(id: string): ConnectorRegistration | undefined;
   list(kind: string | undefined): readonly ConnectorListEntry[];
   resolve(kind: string): ConnectorResolution;
 }
@@ -58,6 +60,33 @@ export function connectorCapabilities(kind: string): readonly string[] {
   return Object.freeze(['read', 'write']);
 }
 
+/**
+ * Parse a `novadb://host[:port]` connector location into the HTTP base URL of
+ * the peer node. Paths, query strings, userinfo and explicit schemes are not
+ * accepted so a connector cannot smuggle credentials or traversal segments
+ * into the location field.
+ */
+export function parseNovadbEndpoint(location: string): string {
+  const match = NOVADB_LOCATION.exec(location);
+  if (match === null) {
+    throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', `location ${location} is not a novadb://host[:port] URI`, {
+      location,
+    });
+  }
+  const host = match[1]!.toLowerCase();
+  const portText = match[2];
+  if (portText !== undefined) {
+    const port = Number(portText);
+    if (port < 1 || port > 65535) {
+      throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', `location ${location} has an out-of-range port`, {
+        location,
+      });
+    }
+    return `http://${host}:${port}`;
+  }
+  return `http://${host}`;
+}
+
 export function parseConnectorRegistration(body: unknown): ConnectorRegistration {
   if (!isRecord(body)) {
     throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', 'connector registration must be an object');
@@ -73,6 +102,7 @@ export function parseConnectorRegistration(body: unknown): ConnectorRegistration
     throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', `kind ${kind} is neither builtin nor an x-* extension kind`);
   }
   const location = requireNonEmpty(body['location'], 'location');
+  if (kind === 'novadb') parseNovadbEndpoint(location);
   const credentialsRefRaw = body['credentialsRef'];
   let credentialsRef: string | null = null;
   if (credentialsRefRaw !== undefined) {
@@ -106,6 +136,9 @@ export function createConnectorRegistry(): ConnectorRegistry {
       }
       registry.set(registration.id, registration);
       return registration;
+    },
+    get(id) {
+      return registry.get(id);
     },
     list(kind) {
       const entries = [...registry.values()].filter((entry) => kind === undefined || entry.kind === kind);

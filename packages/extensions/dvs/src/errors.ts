@@ -10,6 +10,12 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
   E_VIRTUALIZATION_BAD_REQUEST: { status: 422, title: 'Virtualization request is malformed', retryable: false },
   E_CONNECTOR_KIND_UNKNOWN: { status: 404, title: 'Connector kind is unknown', retryable: false },
   E_CONNECTOR_CONFLICT: { status: 409, title: 'Connector id is already registered', retryable: false },
+  E_CONNECTOR_UNKNOWN: { status: 404, title: 'Connector is not registered', retryable: false },
+  E_CAPABILITY_UNSUPPORTED: { status: 409, title: 'Connector capability is not supported', retryable: false },
+  E_CONNECTOR_UNREACHABLE: { status: 502, title: 'Connector backend is unreachable', retryable: true },
+  E_PEER_REFUSED: { status: 502, title: 'Federation peer refused the request', retryable: true },
+  E_PEER_PROTOCOL: { status: 502, title: 'Federation peer protocol error', retryable: true },
+  E_DECISION_UNKNOWN: { status: 404, title: 'Pull decision is not recorded', retryable: false },
 };
 
 const FALLBACK: ErrorSpec = { status: 500, title: 'Internal error', retryable: true };

@@ -501,6 +501,7 @@ import {
 } from '@agentix-e/novadb-extension-mqs';
 import {
   createVirtualizationGateway,
+  type VirtualizationGatewayOptions,
   type VirtualizationHttpContext,
 } from '@agentix-e/novadb-extension-dvs';
 import {
@@ -1296,6 +1297,13 @@ export interface NovaServerOptions {
    * in `gcp-connectors.json` unless a persistence override is supplied.
    */
   readonly gcp?: GcpGatewayOptions;
+  /**
+   * Virtualization extension options: connector driver overrides, an injected
+   * peer token source and the peer request timeout. Omitting them keeps the
+   * built-in `novadb` HTTP driver with a five second timeout and no
+   * authorization header.
+   */
+  readonly virtualization?: VirtualizationGatewayOptions;
   /**
    * Pluggable object store registry backing the `/admin/storage` control
    * routes. Registrations stay open until the first resolution freezes the
@@ -4673,7 +4681,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           governance: mqsGateway.governance,
         })
       : null;
-  const virtualizationGateway = config.extensions.virtualization ? createVirtualizationGateway() : null;
+  const virtualizationGateway = config.extensions.virtualization
+    ? createVirtualizationGateway(options.virtualization ?? {})
+    : null;
   const capabilities: readonly string[] = Object.freeze([
     ...BASE_CAPABILITIES,
     ...(config.ontology.projection.enabled ? ['ontology'] : []),
@@ -4901,8 +4911,13 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     virtualizationGateway.register({
       lsn,
       add(method, pattern, handler) {
-        router.add(method, pattern, async (_params, ctx) =>
-          handler(ctx as unknown as VirtualizationHttpContext) as unknown as Reply,
+        router.add(method, pattern, async (params, ctx) =>
+          (await handler({
+            tenant: ctx.tenant,
+            body: ctx.body,
+            url: ctx.url,
+            params,
+          } as unknown as VirtualizationHttpContext)) as unknown as Reply,
         );
       },
     });

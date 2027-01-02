@@ -1,0 +1,322 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { VirtualizationGatewayOptions } from '@agentix-e/novadb-extension-dvs';
+import { parseUserConfig } from '../src/config.ts';
+import { createNovaServer, type NovaServer } from '../src/http/server.ts';
+
+interface TestServer {
+  base: string;
+  dir: string;
+  server: NovaServer;
+  close(): Promise<void>;
+}
+
+interface HttpResult {
+  status: number;
+  json: Record<string, unknown> | null;
+  text: string;
+}
+
+async function start(
+  virtualization?: VirtualizationGatewayOptions,
+  configExtras: Record<string, unknown> = {},
+): Promise<TestServer> {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-dvs-http-'));
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+    ...configExtras,
+  });
+  const server = createNovaServer(
+    config,
+    virtualization === undefined ? {} : { virtualization },
+  );
+  const { host, port } = await server.listen();
+  return {
+    base: `http://${host}:${port}`,
+    dir,
+    server,
+    async close(): Promise<void> {
+      await server.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function call(
+  base: string,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<HttpResult> {
+  const init: RequestInit = { method, headers: {} };
+  if (body !== undefined) {
+    (init.headers as Record<string, string>)['content-type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  const response = await fetch(`${base}${path}`, init);
+  const text = await response.text();
+  let json: Record<string, unknown> | null = null;
+  if (text.length > 0) {
+    try {
+      json = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      json = null;
+    }
+  }
+  return { status: response.status, json, text };
+}
+
+function resultsOf(result: HttpResult): Record<string, unknown> {
+  assert.ok(result.json !== null);
+  const results = result.json['results'];
+  assert.ok(typeof results === 'object' && results !== null && !Array.isArray(results));
+  return results as Record<string, unknown>;
+}
+
+function assertProblem(result: HttpResult, status: number, code: string): Record<string, unknown> {
+  assert.equal(result.status, status, result.text);
+  assert.ok(result.json !== null);
+  assert.equal(result.json['code'], code);
+  assert.equal(result.json['engineWriteDelta'], 0);
+  return result.json;
+}
+
+async function seedPeer(peer: TestServer): Promise<void> {
+  const created = await call(peer.base, 'POST', '/tables', {
+    tableName: 'orders',
+    key: { partitionKey: 'id' },
+  });
+  assert.equal(created.status, 202);
+  const first = await call(peer.base, 'PUT', '/tables/orders/items/a', { customer: 'ann', amount: 10 });
+  assert.equal(first.status, 200);
+  const second = await call(peer.base, 'PUT', '/tables/orders/items/b', { customer: 'bob', amount: 5 });
+  assert.equal(second.status, 200);
+}
+
+interface FakePeer {
+  readonly base: string;
+  readonly port: number;
+  readonly requests: { url: string; authorization: string | undefined }[];
+  close(): Promise<void>;
+}
+
+async function startFakePeer(
+  handler: (req: IncomingMessage, res: ServerResponse) => void,
+): Promise<FakePeer> {
+  const requests: { url: string; authorization: string | undefined }[] = [];
+  const server = createServer((req, res) => {
+    res.on('error', () => undefined);
+    requests.push({ url: req.url ?? '', authorization: req.headers.authorization });
+    handler(req, res);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address !== null && typeof address === 'object');
+  return {
+    base: `http://127.0.0.1:${address.port}`,
+    port: address.port,
+    requests,
+    async close(): Promise<void> {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+test('two real nodes expose the DVS connector data plane over HTTP', async () => {
+  const peer = await start();
+  const local = await start({ requestTimeoutMs: 2000 });
+  try {
+    await seedPeer(peer);
+    const peerPort = new URL(peer.base).port;
+    const registered = await call(local.base, 'POST', '/control/connectors', {
+      id: 'peer-orders',
+      kind: 'novadb',
+      location: `novadb://127.0.0.1:${peerPort}`,
+    });
+    assert.equal(registered.status, 200);
+    assert.equal((resultsOf(registered)['connector'] as Record<string, unknown>)['id'], 'peer-orders');
+
+    const listed = await call(local.base, 'GET', '/control/connectors');
+    assert.equal(listed.status, 200);
+    const connectors = resultsOf(listed)['connectors'] as Record<string, unknown>[];
+    assert.equal(connectors.length, 1);
+    assert.equal(connectors[0]!['location'], '[redacted]');
+    assert.equal(connectors[0]!['credentialsRef'], null);
+
+    const health = await call(local.base, 'POST', '/control/connectors/peer-orders/health');
+    assert.equal(health.status, 200);
+    assert.deepEqual(resultsOf(health), {
+      id: 'peer-orders',
+      kind: 'novadb',
+      health: { state: 'up', ok: true },
+    });
+
+    const pull = await call(local.base, 'POST', '/control/connectors/peer-orders/pull', { table: 'orders' });
+    assert.equal(pull.status, 200);
+    const snapshot = resultsOf(pull);
+    assert.equal(snapshot['connectorId'], 'peer-orders');
+    assert.equal(snapshot['table'], 'orders');
+    const decisionId = String(snapshot['decisionId']);
+    assert.match(decisionId, /^dec-[0-9a-f]{16}$/);
+    assert.equal((snapshot['columns'] as unknown[]).length, 4);
+    const rows = snapshot['rows'] as unknown[][];
+    assert.deepEqual(
+      rows.map((row) => (row[0] as { partitionKey: string }).partitionKey),
+      ['a', 'b'],
+    );
+    assert.deepEqual(rows[0]![1], { customer: 'ann', amount: 10 });
+    assert.equal((snapshot['watermark'] as Record<string, unknown>)['groupId'], 'novadb');
+    assert.ok(typeof (snapshot['watermark'] as Record<string, unknown>)['lsn'] === 'number');
+    assert.match(String(snapshot['replayDigest']), /^[0-9a-f]{64}$/);
+
+    const repeat = await call(local.base, 'POST', '/control/connectors/peer-orders/pull', { table: 'orders' });
+    assert.equal(resultsOf(repeat)['decisionId'], decisionId);
+    assert.equal(resultsOf(repeat)['replayDigest'], snapshot['replayDigest']);
+
+    const decisions = await call(local.base, 'GET', '/control/decisions');
+    assert.equal(decisions.status, 200);
+    const decisionList = decisions.json?.['results'] as Record<string, unknown>[];
+    assert.equal(decisionList.length, 1);
+    assert.equal(decisionList[0]!['decisionId'], decisionId);
+    assert.equal(decisionList[0]!['operation'], 'pull');
+    const single = await call(local.base, 'GET', `/control/decisions/${decisionId}`);
+    assert.equal(single.status, 200);
+    assert.deepEqual(single.json?.['results'], decisionList[0]);
+    assertProblem(await call(local.base, 'GET', '/control/decisions/dec-missing'), 404, 'E_DECISION_UNKNOWN');
+
+    const usage = await call(local.base, 'GET', '/control/usage');
+    assert.equal(usage.status, 200);
+    assert.deepEqual(usage.json?.['results'], [
+      { connectorId: 'peer-orders', pull: 2, refusals: 0, lastDecisionId: decisionId },
+    ]);
+
+    assertProblem(
+      await call(local.base, 'POST', '/control/connectors/peer-orders/push', { items: [{ amount: 1 }] }),
+      409,
+      'E_CAPABILITY_UNSUPPORTED',
+    );
+    assertProblem(
+      await call(local.base, 'POST', '/control/connectors/missing/pull', { table: 'orders' }),
+      404,
+      'E_CONNECTOR_UNKNOWN',
+    );
+    assertProblem(
+      await call(local.base, 'POST', '/control/connectors/peer-orders/pull', { table: 'orders;DROP' }),
+      422,
+      'E_VIRTUALIZATION_BAD_REQUEST',
+    );
+    const missingTable = assertProblem(
+      await call(local.base, 'POST', '/control/connectors/peer-orders/pull', { table: 'missing' }),
+      502,
+      'E_PEER_REFUSED',
+    );
+    assert.equal(missingTable['retryable'], true);
+    assertProblem(
+      await call(local.base, 'POST', '/control/connectors', {
+        id: 'bad-peer',
+        kind: 'novadb',
+        location: 'novadb://127.0.0.1/path',
+      }),
+      422,
+      'E_VIRTUALIZATION_BAD_REQUEST',
+    );
+    assertProblem(
+      await call(local.base, 'POST', '/control/connectors', {
+        id: 'peer-orders',
+        kind: 'novadb',
+        location: `novadb://127.0.0.1:${peerPort}`,
+      }),
+      409,
+      'E_CONNECTOR_CONFLICT',
+    );
+
+    await peer.close();
+    const downHealth = await call(local.base, 'POST', '/control/connectors/peer-orders/health');
+    assert.equal(downHealth.status, 200);
+    const down = resultsOf(downHealth)['health'] as Record<string, unknown>;
+    assert.equal(down['state'], 'down');
+    assert.equal(down['ok'], false);
+    assert.ok(typeof down['reason'] === 'string');
+    assertProblem(
+      await call(local.base, 'POST', '/control/connectors/peer-orders/pull', { table: 'orders' }),
+      502,
+      'E_CONNECTOR_UNREACHABLE',
+    );
+  } finally {
+    await local.close();
+    try {
+      await peer.close();
+    } catch {
+      // The peer may already be closed by the assertion flow.
+    }
+  }
+});
+
+test('node forwards virtualization token source and timeout options to the gateway', async () => {
+  const fake = await startFakePeer((req, res) => {
+    if (req.url === '/capabilities') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ results: { profile: 'test', capabilities: ['query'] }, applied: 1 }));
+      return;
+    }
+    if (req.url?.startsWith('/tables/slow/items')) {
+      setTimeout(() => {
+        if (!res.destroyed && !res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ results: { rows: [], nextCursor: null }, applied: 1 }));
+        }
+      }, 100);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        results: {
+          rows: [{ key: 'k', value: { ok: true }, version: 1, lsn: 4 }],
+          nextCursor: null,
+        },
+        applied: 4,
+      }),
+    );
+  });
+  const local = await start({
+    requestTimeoutMs: 30,
+    tokenSource: {
+      getAccessToken(registration) {
+        return `token-${registration.id}`;
+      },
+    },
+  });
+  try {
+    const registered = await call(local.base, 'POST', '/control/connectors', {
+      id: 'fake-peer',
+      kind: 'novadb',
+      location: `novadb://127.0.0.1:${fake.port}`,
+    });
+    assert.equal(registered.status, 200);
+    const pull = await call(local.base, 'POST', '/control/connectors/fake-peer/pull', { table: 'orders' });
+    assert.equal(pull.status, 200);
+    assert.equal(resultsOf(pull)['replayDigest'] !== undefined, true);
+    assert.deepEqual(
+      fake.requests.map((request) => request.authorization),
+      ['Bearer token-fake-peer'],
+    );
+    const slow = assertProblem(
+      await call(local.base, 'POST', '/control/connectors/fake-peer/pull', { table: 'slow' }),
+      502,
+      'E_CONNECTOR_UNREACHABLE',
+    );
+    assert.equal(slow['retryable'], true);
+  } finally {
+    await local.close();
+    await fake.close();
+  }
+});
