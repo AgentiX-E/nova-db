@@ -2639,6 +2639,12 @@ The single-node CLI loads a JSON configuration object from `--config <file>` or
 path, unreadable file, non-object JSON document or missing `dataDir` exits with code 2 and
 a `configuration: ...` error on stderr.
 
+The same binary exposes the offline archive verifier as `novadb verify-audit --data-dir
+<path>` (or `NOVADB_DATA_DIR`): it recomputes every connector and approval audit archive in
+that directory without starting a listener, writes the JSON report described in section 7.7
+to stdout and exits `0` when every archive verifies, `1` when any archive is invalid and `2`
+for a missing directory, dangling `--data-dir` value or unknown argument.
+
 ## 9. Operational surface
 
 - `GET /cluster` — group topology, leadership, and per-group status. The single-node build
@@ -3894,6 +3900,70 @@ The reference page's **DVS connectors** panel now shows a `Data plane: <pulls> p
 summary, a four-column **Data-plane usage** table (`Connector`, `Pulls`, `Refusals`, `Last
 decision`) and a five-column **Recent pull decisions** table (`Decision`, `Connector`,
 `Kind`, `Table`, `Priority`), both refreshed with the panel's five-second poll.
+
+AWS push-approval audit archive and cross-process archive verification (D-N15u) complete the
+immutable archive coverage: every connector and approval audit chain the node writes now has
+an append-only JSONL archive and a head anchor. `AwsConnectorPushApprovalStore` appends each
+new push approval audit entry to `aws-push-approval-audit.jsonl` (mode `0600`) and atomically
+writes the `{schema: 1, seq, hash}` head anchor to `aws-push-approval-audit.anchor.json` next
+to `aws-connector-approvals.json`; `archiveFilePath` and `anchorFilePath` override those
+paths and either may be `null` to disable the archive. Archived lines are the complete audit
+entries (`seq`, `at`, `approvalId`, `connectorId`, `connectorKind`, `event`, `state`,
+`actor`, `reason`, `prev`, `digest`), entries already archived are never rewritten and a
+snapshot write that fails never advances the archive. `ConnectorAuditArchive` now takes a
+mandatory `digestOf` accessor so chains whose digest field is named `digest` reuse the same
+archive implementation.
+
+`novadb verify-audit --data-dir <path>` (or `NOVADB_DATA_DIR`) verifies all five archives
+from a separate process without starting a server and prints one JSON report to stdout.
+Exit code `0` means every archive verified, `1` means at least one archive is invalid and
+`2` reports a usage error on stderr.
+
+| Chain | Archive and anchor files | Entry digest rule |
+|---|---|---|
+| `aws-connector-audit` | `aws-connector-audit.jsonl`, `aws-connector-audit.anchor.json` | `hash` over the canonical JSON of the entry without `hash` |
+| `gcp-connector-audit` | `gcp-connector-audit.jsonl`, `gcp-connector-audit.anchor.json` | same rule recomputed by the GCP extension hash |
+| `dvs-connector-audit` | `dvs-connector-audit.jsonl`, `dvs-connector-audit.anchor.json` | same rule recomputed by the DVS extension hash |
+| `dvs-pull-approval-audit` | `dvs-pull-approval-audit.jsonl`, `dvs-pull-approval-audit.anchor.json` | same rule recomputed by the DVS pull approval hash |
+| `aws-push-approval-audit` | `aws-push-approval-audit.jsonl`, `aws-push-approval-audit.anchor.json` | `digest` over the fixed ten-field JSON array of the entry |
+
+Each archive is verified independently from the genesis digest (64 zeros): sequence numbers
+must start at 1 and stay contiguous, every `prev` must equal the previous recomputed digest,
+every stored digest must equal the recomputed digest and the archive head must equal the
+stored anchor. The report shape is:
+
+```json
+{
+  "dataDir": "/var/lib/novadb",
+  "ok": true,
+  "verified": 5,
+  "invalid": 0,
+  "archives": [
+    {
+      "chain": "aws-push-approval-audit",
+      "archiveFile": "aws-push-approval-audit.jsonl",
+      "anchorFile": "aws-push-approval-audit.anchor.json",
+      "present": true,
+      "valid": true,
+      "checked": 6,
+      "head": { "seq": 6, "hash": "..." },
+      "anchor": { "seq": 6, "hash": "..." },
+      "brokenAt": null,
+      "reason": null
+    }
+  ]
+}
+```
+
+`checked` counts the entries whose chain verified before any break and `brokenAt` names the
+first sequence that failed when it is known. `reason` is one of `malformed archive entry at
+line <n>`, `archive sequence gap`, `previous digest mismatch`, `digest mismatch`, `anchor
+file is malformed`, `anchor is missing`, `anchor sequence mismatch`, `anchor digest
+mismatch`, `anchor present without archive entry` or `archive is unreadable`. An absent
+archive with an absent anchor verifies trivially (`present: false`, `valid: true`), while an
+anchor without any archived entry, an empty archive with an anchor, or an archive path that
+cannot be read is invalid. The verifier only reads files: it never appends, repairs or
+rewrites an archive, and no HTTP route exposes it.
 
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed

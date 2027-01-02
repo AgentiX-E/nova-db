@@ -19509,6 +19509,76 @@ document faces over committed ontology records, with an `ontology` startup block
   authorization, AWS location visibility asymmetry and AWS push-approval audit archival
   remains open.
 
+## D-N15u corrections (AWS push-approval audit archive and cross-process archive verification)
+
+**Scope.** D-N15r and D-N15t left the AWS push approval ledger as the only connector or
+approval chain whose audit log had no immutable node-side archive, the archive writer was
+typed to a hard-coded `hash` field, and archive verification had no cross-process entry
+point. D-N15u makes the archive generic over the chain digest field, gives the AWS push
+approval ledger the same archive and head anchor as the connector registries and the DVS
+pull approval ledger, and verifies every archive in a separate process.
+
+- **Generic archive** (`packages/node/src/http/connector-audit-archive.ts`).
+  `ConnectorAuditArchive<T extends {seq: number}>` takes a required `digestOf` accessor so
+  chains whose digest field is named `digest` reuse the archive, and
+  `parseConnectorAuditArchiveAnchor` validates one stored anchor document (schema 1,
+  positive integer `seq`, 64 lowercase hex `hash`) for both watermark recovery and
+  verification. The AWS, GCP and DVS connector registries and the DVS pull approval store
+  pass `(entry) => entry.hash`.
+- **AWS push approval archive** (`packages/node/src/http/aws-connector-approvals.ts`).
+  `AwsConnectorPushApprovalStore` gains `archiveFilePath` and `anchorFilePath` options
+  (either may be `null` to disable the archive) and appends new audit entries to
+  `aws-push-approval-audit.jsonl` with an `aws-push-approval-audit.anchor.json` head anchor
+  after each atomic snapshot rename; a failed snapshot write returns before touching the
+  archive, and chains whose digest field is `digest` are archived unchanged.
+- **Verification** (`packages/node/src/http/audit-archive-verify.ts`,
+  `packages/node/bin/novadb.ts`). `verifyAuditArchive(chain, dataDir)` parses the JSONL
+  archive, recomputes each entry digest with the owning extension's digest function
+  (`awsConnectorAuditEntryHash`, `gcpConnectorAuditEntryHash`, `dvsConnectorAuditEntryHash`,
+  `dvsPullApprovalAuditEntryHash`, `awsPushApprovalAuditDigest`), requires contiguous
+  sequence numbers from 1, `prev` links from the genesis digest and stored digests equal to
+  the recomputed digest, then compares the verified head with the anchor (`anchor is
+  missing`, `anchor sequence mismatch`, `anchor digest mismatch`, `anchor present without
+  archive entry`, `anchor file is malformed`). `verifyAuditArchives(dataDir)` aggregates the
+  five chains into `{dataDir, ok, verified, invalid, archives}`. `novadb verify-audit
+  --data-dir <path>` prints that report and exits `0` (valid), `1` (invalid) or `2` (usage).
+- **Reference documentation** (`docs/guides/user-manual.md`, `docs/architecture/overview.md`,
+  `packages/extensions/aws/README.md`, `packages/node/README.md`). The user manual documents
+  the archive files, the five digest rules, the report schema, the reason vocabulary and the
+  CLI exit codes.
+- **Verification.** New and extended cases: `audit-archive-verify.test.ts` (eight tests:
+  every archive written by the real extension chain factories and stores verifies with exact
+  checked counts, an empty data directory verifies trivially, tampered, reordered and gapped
+  entries fail with `digest mismatch`, `previous digest mismatch` and `archive sequence gap`,
+  seven malformed line shapes fail with `malformed archive entry at line 3`, seven anchor
+  mismatch shapes and a missing anchor fail with the exact reason, empty, missing, orphan
+  and unreadable archives, report aggregation and real cross-process CLI runs over valid and
+  tampered directories, and CLI usage refusals), `aws-connector-approvals.test.ts` (a store
+  test for archive growth, `0600` files, anchor equality across restarts, no duplicate lines,
+  custom paths, disabled archives and a failed snapshot write, plus a cross-process
+  `verify-audit` run appended to the real HTTP push approval flow),
+  `connector-audit-archive.test.ts` (strict anchor parser matrix and a custom `digest`
+  field chain) and `cli.test.ts` unchanged but re-run with the extended usage text. `npm
+  run verify` is green: 2873 Node tests (2872 pass, 1 `psql`-dependent skip, 0 failures),
+  coverage gate measured 286 source files with every dimension at or above 95% and 238
+  files at 100% in all four dimensions (overall 99.87% statements, 99.45% branches, 99.96%
+  functions, 99.87% lines; lowest branches 96.15%), `audit-archive-verify.ts`,
+  `connector-audit-archive.ts`, `aws-connector-approvals.ts` and `dvs-pull-approvals.ts` at
+  100/100/100/100, lint 670 modules clean, layout-gate 11 documented packages 0 known
+  deviations, release-gate 11 packages checked, 0 violations, total tarball 1895663 bytes.
+- **Honest remaining.** Verification is CLI-only with no HTTP route, Workbench view,
+  scheduled check or alert. Archive files are unbounded and never rotate, compact, gzip or
+  expire, and there is no AWS push approval archive export route (the extension audit
+  export pages retained snapshot entries only). The anchor file has no external timestamp
+  or signature, so a rewrite of both archive and anchor yields a self-consistent chain; the
+  archive and anchor writes are atomic but not locked across concurrent node processes that
+  share one data directory. A torn trailing JSONL line makes the archive invalid until
+  repaired externally. AWS push approvals still have only a flat approver allowlist with no
+  approver groups or roles, connector registration changes have no HITL approval gate, and
+  the DVS data-plane snapshot still has no immutable archive. Earlier-recorded open items
+  such as audit export and independent verification HTTP routes, query authorization and the
+  AWS location visibility asymmetry remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

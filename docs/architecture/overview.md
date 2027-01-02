@@ -1299,6 +1299,16 @@ it to `DvsDataPlaneStore` (`dvs-data-plane.json`). The Workbench DVS connector p
 (`GET /workbench/dvs/usage` and `GET /workbench/dvs/decisions`) expose them; the reference
 page renders both tables beside the connector and approval panels.
 
+AWS push-approval audit archival and cross-process archive verification (D-N15u) give every
+connector and approval audit chain the same append-only JSONL archive plus `{seq, hash}`
+head anchor. `ConnectorAuditArchive` is generic over an entry type with a `digestOf`
+accessor (`packages/node/src/http/connector-audit-archive.ts`), `AwsConnectorPushApprovalStore`
+appends each push-approval audit transition to `aws-push-approval-audit.jsonl` and rewrites
+`aws-push-approval-audit.anchor.json` after the snapshot rename succeeds, and
+`packages/node/src/http/audit-archive-verify.ts` verifies every known archive from the
+genesis digest with the owning extension's digest rule and the head anchor, exposed as the
+`novadb verify-audit --data-dir <path>` subcommand.
+
 Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
 `E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node
 `NovaError` catalogue and `config.extensions` parser include the matching codes and switches.
