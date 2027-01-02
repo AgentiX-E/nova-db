@@ -1074,6 +1074,15 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   list, a repeated grant answers `409 E_AWS_APPROVAL_CONFLICT`, snapshots persist
   schema 3 (upgrading schema 1 and 2 with `quorum: 1`), and the Workbench table shows
   an `Approvals` column rendered as `n/quorum`.
+  Since D-N15d every ledger transition also appends a hash-chained audit entry
+  (`seq`, `at`, `approvalId`, `connectorId`, `connectorKind`, `event`, `state`, `actor`,
+  `reason`, `prev`, `digest`) where `digest` is the SHA-256 of the JSON array of the
+  preceding ten fields and `prev` chains to the previous digest (64 zeros at genesis);
+  the chain is bounded to 512 entries with a trimmed-prefix anchor, snapshots persist
+  schema 4 (schema 1-3 load with a synthesized chain), `GET /aws/push-approvals/audit`
+  pages and filters entries as JSON, JSONL or CSV, `GET /aws/push-approvals/audit/verify`
+  recomputes the chain, and the Workbench connector plane projects `audit`
+  (`{entries, head, anchor, valid}`) for an `Audit:` summary line.
 - **GCP (`packages/extensions/gcp`, `@agentix-e/novadb-extension-gcp`).** Mirrors the AWS
   control-plane shape for `GET`/`POST /admin/gcp/credentials` with its own provider set
   (`default`, `environment`, `service-account`, `metadata`), refuses embedded private keys or

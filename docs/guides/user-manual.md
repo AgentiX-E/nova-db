@@ -3495,6 +3495,33 @@ approvals** table gains an **Approvals** column rendered as
 | `POST /aws/push-approvals/{approvalId}/reject` | Approvers outside the allowlist answer `403 E_AWS_APPROVAL_FORBIDDEN`; an allowed rejection settles the approval as `rejected` |
 | `POST /workbench/aws/push-approvals/{approvalId}/approve` / `/reject` | Same quorum and allowlist behavior through the Workbench decision routes |
 
+Push approval audit chain and history export (D-N15d) close the "approval audit export
+and tamper-evident chain" gap. Every ledger transition appends a frozen
+`{seq, at, approvalId, connectorId, connectorKind, event, state, actor, reason, prev, digest}`
+entry: `seq` starts at 1 (or continues after the persisted anchor), `prev` is the
+previous entry's digest or 64 zeros at genesis, and `digest` is the lowercase hex
+SHA-256 of the JSON array
+`[prev, seq, at, approvalId, connectorId, connectorKind, event, state, actor, reason]`.
+Events are `requested`, `approved`, `rejected`, `completed`, `failed` and `expired`; a
+grant below the quorum records `approved` with state `pending`, settlement records the
+history reason or the error code, and expiry uses `expiresAt` as `at`. The ledger keeps
+at most 512 entries and trims the oldest into a prefix anchor `{seq, digest}` that the
+next entry chains to. The persisted snapshot moves to schema 4
+(`{schema, nextSeq, approvals, audit: {anchor, entries, intact}}`); schema 1, 2 and 3
+snapshots load with a verified audit chain synthesized from their approval histories,
+while a missing or malformed audit log sets `intact` to false and makes verification
+answer `valid: false` without blocking further appends. The Workbench
+`GET /workbench/aws/connectors` response adds
+`audit: {entries, head, anchor, valid}` (`entries: 0` and `valid: true` when AWS is
+disabled) and the panel renders
+`Audit: <n> entries | head #<seq> <12 hex> | chain verified` or `chain broken` on its
+`#aws-audit` line (`Audit: unavailable` when AWS is disabled).
+
+| Route | Behavior |
+|---|---|
+| `GET /aws/push-approvals/audit` | Closed query keys `approvalId`, `event` (one of the six events), `after` (`0`-`9999999999`), `limit` (`1`-`200`, default `100`) and `format` (`json`, `jsonl` or `csv`, default `json`); any other key or bad value answers `422 E_AWS_BAD_APPROVAL`. Answers `{audit: {entries, nextAfter, matched, head, anchor, intact}}` as JSON, or the page's entries as `application/x-ndjson` or `text/csv` with a `content-disposition: attachment; filename="aws-push-approval-audit.<jsonl|csv>"` header and the applied sequence header |
+| `GET /aws/push-approvals/audit/verify` | No query keys (any key answers `422 E_AWS_BAD_APPROVAL`); answers `{verification: {valid, checked, head, anchor, brokenAt, reason}}`, where `brokenAt` is the offending entry's `seq` and `reason` is `audit sequence gap`, `previous digest mismatch`, `digest mismatch` or `audit log was missing or malformed in the stored snapshot` |
+
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
 observation snapshots. The Workbench extension still never imports the node package:

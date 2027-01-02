@@ -18202,6 +18202,84 @@ document faces over committed ontology records, with an `ontology` startup block
   registry persistence and per-connector approval policies remain open. No npm
   publication, linking, API key or evaluation logic was introduced.
 
+## D-N15d corrections (tamper-evident push approval audit chain and history export)
+
+- **Scope.** Close the D-N15c honest-remaining gap "approval audit export and
+  tamper-evident chain": every push approval transition is recorded in a hash-chained
+  audit log that can be paged, filtered, exported as JSONL or CSV and independently
+  verified, and the Workbench panel surfaces the chain head and verdict.
+- **Ledger audit chain (`packages/extensions/aws/src/approvals.ts`).**
+  `MAX_AWS_PUSH_APPROVAL_AUDIT` is 512, `DEFAULT_AWS_PUSH_APPROVAL_AUDIT_LIMIT` is 100,
+  `MAX_AWS_PUSH_APPROVAL_AUDIT_LIMIT` is 200 and `AWS_PUSH_APPROVAL_AUDIT_GENESIS` is 64
+  zeros. `awsPushApprovalAuditDigest` hashes the JSON array
+  `[prev, seq, at, approvalId, connectorId, connectorKind, event, state, actor, reason]`
+  with SHA-256 to a 64-character lowercase hex digest. `appendAudit` records
+  `requested`, `approved` (state `pending` or `approved` depending on whether the quorum
+  is reached), `rejected`, `completed`, `failed` (with the error code as `reason`) and
+  `expired` (with `expiresAt` as `at`) entries, chaining `prev` to the previous digest
+  or the trimmed-prefix anchor, incrementing `seq` monotonically and trimming the oldest
+  entry into `anchor = {seq, digest}` beyond 512 entries. `verifyAwsPushApprovalAudit`
+  recomputes the chain from an optional anchor and reports
+  `{valid, checked, head, anchor, brokenAt, reason}` with reasons `audit sequence gap`,
+  `previous digest mismatch` and `digest mismatch`. `audit(query)` validates
+  `approvalId`, `event`, `after` and `limit` (422 `E_AWS_BAD_APPROVAL` otherwise) and
+  returns `{entries, nextAfter, matched, head, anchor, intact}`; `formatAwsPushApprovalAuditJsonl`
+  renders one entry per line and `formatAwsPushApprovalAuditCsv` renders RFC 4180 CSV
+  with the header `seq,at,approvalId,connectorId,connectorKind,event,state,actor,reason,prev,digest`
+  and quoted fields where needed. `verifyAudit()` returns `valid: false` with reason
+  `audit log was missing or malformed in the stored snapshot` when the loaded log was
+  marked not intact, even if later appends form a locally consistent chain.
+- **Gateway (`gateway.ts`).** `GET /aws/push-approvals/audit` accepts the closed query
+  keys `approvalId`, `event`, `after`, `limit` and `format` and answers
+  `{audit: page}` for `json`, or the page's entries as `application/x-ndjson;
+  charset=utf-8` (`jsonl`) or `text/csv; charset=utf-8` (`csv`) with a
+  `content-disposition: attachment; filename="aws-push-approval-audit.<jsonl|csv>"`
+  header and the applied sequence header. `GET /aws/push-approvals/audit/verify`
+  accepts no query keys and answers `{verification}`. Unknown keys and malformed values
+  answer `422 E_AWS_BAD_APPROVAL`. Both routes are registered in the extension route
+  table tested by `aws-extension.test.ts`.
+- **Persistence schema 4 (`approvals.ts`).** `AwsPushApprovalSnapshot` is
+  `{schema: 4, nextSeq, approvals, audit: {anchor, entries, intact}}`. Schema 1, 2 and 3
+  snapshots load with an audit chain synthesized from their approval histories by
+  `synthesizeAuditLog` (ordered by `at`, approval position and history index, with
+  quorum grants replayed through the state machine) and `intact: true`; schema 4 loads
+  its stored log through strict anchor and entry validation, skipping malformed entries
+  and marking `intact: false` on a malformed container, and a missing log marks the
+  snapshot not intact. `nextAuditSeq` resumes from the last retained entry or the anchor.
+- **Host and Workbench observation (`packages/node/src/http/aws-connector-approvals.ts`,
+  `workbench-aws-connectors.ts`, `packages/extensions/workbench/src/aws-connectors.ts`,
+  `gateway.ts`).** The node store forwards `audit(query)` and `verifyAudit()` to the
+  ledger. The connector-plane observation adds
+  `audit: {entries, head, anchor, valid}` computed from `verifyAudit()` (zero entries
+  and `valid: true` when no ledger exists), and `GET /workbench/aws/connectors` returns
+  the same shape (`{entries: 0, head: null, anchor: null, valid: true}` when AWS is
+  disabled).
+- **Reference page (`packages/extensions/workbench/ui/`).** The AWS connectors panel
+  adds an `#aws-audit` line rendered as
+  `Audit: <n> entries | head #<seq> <12 hex> | chain verified` or `chain broken`, and
+  `Audit: unavailable` when AWS is disabled; it refreshes with the connector plane on
+  load, manual refresh and SSE `change` frames.
+- **Verification.** `packages/extensions/aws/test/aws-approvals.test.ts` covers the empty
+  audit log, chained lifecycle entries and digests, quorum grants and expiry events,
+  filters and cursor paging, query validation, exact JSONL/CSV output including CSV
+  escaping, independent chain verification failures, tampering, entry deletion and
+  duplication, 26 malformed entry shapes and 7 malformed containers, recovery appends on
+  a broken log, trimming at 512 entries with anchor continuation across restart,
+  schema 3 synthesis from out-of-order histories and schema 1/2 migration, plus the
+  gateway route table. `packages/node/test/aws-connector-approvals.test.ts` drives a
+  real HTTP server and SigV4 S3 protocol server through request, approval, rejection,
+  paginated and filtered audit reads, 422 query errors, raw JSONL/CSV downloads with
+  headers, verification, and on-disk tampering and log removal followed by restart.
+  `packages/node/test/workbench-aws-connectors.test.ts` proves the projected `audit`
+  summary through the real Workbench gateway; `packages/node/test/workbench-aws-connectors-browser.test.ts`
+  asserts the `#aws-audit` line across initial load, SSE refresh and inline decisions
+  with zero axe violations; `packages/extensions/workbench/test/aws-connectors.test.ts`
+  covers the projection shape and disabled default.
+- **Honest remaining.** Per-kind write pre-validation, cross-process SSE push with
+  `Last-Event-ID` resume, connector registry persistence and per-connector approval
+  policies remain open. No npm publication, linking, API key or evaluation logic was
+  introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

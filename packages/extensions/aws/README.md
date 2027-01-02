@@ -54,23 +54,46 @@ many distinct grants an approval needs, and `approvers` (ledger option, default 
 configured from `aws.pushApprovers`, at most 64 unique principals) restricts approvals
 and rejections to listed principals. Every approval projection also carries `quorum`
 and `approvals` (one `{actor, at, reason}` entry per grant).
+- `GET /aws/push-approvals/audit` - page and filter the hash-chained approval audit log.
+  Closed query keys: `approvalId`, `event` (`requested`, `approved`, `rejected`,
+  `completed`, `failed` or `expired`), `after` (`0`-`9999999999`), `limit` (`1`-`200`,
+  default `100`) and `format` (`json`, `jsonl` or `csv`, default `json`); unknown keys or
+  bad values answer `422 E_AWS_BAD_APPROVAL`. JSON answers
+  `{audit: {entries, nextAfter, matched, head, anchor, intact}}`; `jsonl` and `csv`
+  answer the page's entries as `application/x-ndjson` or `text/csv` with an attachment
+  filename.
+- `GET /aws/push-approvals/audit/verify` - recompute the chain from its anchor and answer
+  `{verification: {valid, checked, head, anchor, brokenAt, reason}}` (no query keys; any
+  key answers `422 E_AWS_BAD_APPROVAL`).
 - `GET /connectors/:id/health` - probe the backing service and answer `{ok, message}`.
 
+Every approval transition appends a frozen audit entry
+`{seq, at, approvalId, connectorId, connectorKind, event, state, actor, reason, prev, digest}`:
+`prev` is the previous digest (64 zeros at genesis) and `digest` is the lowercase hex
+SHA-256 of the JSON array of the ten fields before `digest` in that order. The log keeps
+at most 512 entries and trims the oldest into an anchor `{seq, digest}` that the next
+entry chains to.
+
 The node host persists approval transitions atomically to `aws-connector-approvals.json`
-in the configured `dataDir` (schema 3, mode `0600`); omitted, the gateway keeps approvals
-in memory. Loading a schema 1 snapshot derives `expiresAt` from `requestedAt + 24 hours`
-and rebuilds the history from the stored fields; schema 1 and 2 snapshots load with
-`quorum: 1` and grants derived from `decidedBy`, `decidedAt` and `decisionReason`.
+in the configured `dataDir` (schema 4: `{schema, nextSeq, approvals, audit: {anchor, entries, intact}}`,
+mode `0600`); omitted, the gateway keeps approvals in memory. Loading a schema 1
+snapshot derives `expiresAt` from `requestedAt + 24 hours` and rebuilds the history from
+the stored fields; schema 1 and 2 snapshots load with `quorum: 1` and grants derived
+from `decidedBy`, `decidedAt` and `decisionReason`; schema 1, 2 and 3 snapshots load
+with an audit chain synthesized from their approval histories (schema 4 keeps its stored
+log, and a missing or malformed log marks verification `valid: false`).
 
 The node host also exposes the connector plane through the Workbench extension:
 `GET /workbench/aws/connectors` and `GET /workbench/aws/push-approvals` list registered
 connectors and projected approvals, while `POST /workbench/aws/push-approvals/:approvalId/approve`
 and `/reject` apply decisions through `AwsGateway.approvePush` and `rejectPush`. The
-Workbench page renders the tables (including the `Approvals` column shown as
-`n/quorum`) and inline Approve/Reject buttons in its AWS connectors panel and follows
-changes through `GET /workbench/aws/connectors/stream`, an SSE stream that emits a
-`ready` frame and digest-gated `change` frames. The Workbench package never
-imports this package; the node composition root wires both observation and decisions.
+connector listing also carries `audit: {entries, head, anchor, valid}` from the approval
+ledger's chain verification. The Workbench page renders the tables (including the
+`Approvals` column shown as `n/quorum`), inline Approve/Reject buttons and an `Audit:`
+summary line in its AWS connectors panel, and follows changes through
+`GET /workbench/aws/connectors/stream`, an SSE stream that emits a `ready` frame and
+digest-gated `change` frames. The Workbench package never imports this package; the node
+composition root wires both observation and decisions.
 
 ## Connector kinds and locations
 
