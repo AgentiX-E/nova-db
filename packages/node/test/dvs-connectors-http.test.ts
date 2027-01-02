@@ -98,8 +98,9 @@ async function call(
   method: string,
   path: string,
   body?: unknown,
+  headers: Record<string, string> = {},
 ): Promise<HttpResult> {
-  const init: RequestInit = { method, headers: {} };
+  const init: RequestInit = { method, headers: { ...headers } };
   if (body !== undefined) {
     (init.headers as Record<string, string>)['content-type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -618,5 +619,251 @@ test('dvs gateway accepts an injected persistence override and ignores a supplie
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('dvs pull approvals gate real HTTP pulls, persist and survive node restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-dvs-pull-http-'));
+  const peer = await start();
+  let local: TestServer | null = null;
+  let restarted: TestServer | null = null;
+  try {
+    await seedPeer(peer);
+    local = await startIn(dir, {});
+    const peerPort = new URL(peer.base).port;
+    const registered = await call(local.base, 'POST', '/control/connectors', {
+      id: 'peer-orders',
+      kind: 'novadb',
+      location: `novadb://127.0.0.1:${peerPort}`,
+      pullApproval: 'required',
+      pullApprovalQuorum: 1,
+      pullApprovalApprovers: ['bob'],
+      pullApprovalTtlMs: 60_000,
+    });
+    assert.equal(registered.status, 200);
+    const connector = resultsOf(registered)['connector'] as Record<string, unknown>;
+    assert.equal(connector['pullApproval'], 'required');
+    assert.equal(connector['pullApprovalQuorum'], 1);
+    assert.deepEqual(connector['pullApprovalApprovers'], ['bob']);
+    assert.equal(connector['pullApprovalTtlMs'], 60_000);
+
+    const pending = await call(
+      local.base,
+      'POST',
+      '/control/connectors/peer-orders/pull',
+      { table: 'orders', reason: 'monthly close' },
+      { 'x-novadb-principal': 'alice' },
+    );
+    assert.equal(pending.status, 202);
+    const pendingApproval = resultsOf(pending)['approval'] as Record<string, unknown>;
+    assert.equal(pendingApproval['approvalId'], 'dvspull-1');
+    assert.equal(pendingApproval['state'], 'pending');
+    assert.equal(pendingApproval['requestedBy'], 'alice');
+    assert.equal(pendingApproval['reason'], 'monthly close');
+
+    const selfApproval = await call(
+      local.base,
+      'POST',
+      '/control/pull-approvals/dvspull-1/approve',
+      { reason: 'self' },
+      { 'x-novadb-principal': 'alice' },
+    );
+    assertProblem(selfApproval, 403, 'E_DVS_PULL_APPROVAL_FORBIDDEN');
+    const approved = await call(
+      local.base,
+      'POST',
+      '/control/pull-approvals/dvspull-1/approve',
+      { reason: 'approved' },
+      { 'x-novadb-principal': 'bob' },
+    );
+    assert.equal(approved.status, 200);
+    assert.equal((resultsOf(approved)['approval'] as Record<string, unknown>)['state'], 'approved');
+
+    const listed = await call(local.base, 'GET', '/control/pull-approvals?state=approved');
+    assert.equal(listed.status, 200);
+    assert.equal(resultsOf(listed)['total'], 1);
+    const fetched = await call(local.base, 'GET', '/control/pull-approvals/dvspull-1');
+    assert.equal(fetched.status, 200);
+    assert.equal(
+      (resultsOf(fetched)['approval'] as Record<string, unknown>)['approvalId'],
+      'dvspull-1',
+    );
+
+    const pulled = await call(
+      local.base,
+      'POST',
+      '/control/connectors/peer-orders/pull',
+      { table: 'orders' },
+      { 'x-novadb-principal': 'alice', 'x-novadb-dvs-pull-approval': 'dvspull-1' },
+    );
+    assert.equal(pulled.status, 200);
+    const snapshot = resultsOf(pulled);
+    assert.equal(snapshot['approvalId'], 'dvspull-1');
+    assert.equal(snapshot['connectorId'], 'peer-orders');
+    assert.equal((snapshot['rows'] as unknown[]).length, 2);
+    assert.match(String(snapshot['replayDigest']), /^[0-9a-f]{64}$/);
+
+    const replay = await call(
+      local.base,
+      'POST',
+      '/control/connectors/peer-orders/pull',
+      { table: 'orders' },
+      { 'x-novadb-principal': 'alice', 'x-novadb-dvs-pull-approval': 'dvspull-1' },
+    );
+    assertProblem(replay, 409, 'E_DVS_PULL_APPROVAL_CONFLICT');
+    const consumed = await call(local.base, 'GET', '/control/pull-approvals?state=consumed');
+    assert.equal(resultsOf(consumed)['total'], 1);
+    const verified = await call(local.base, 'GET', '/control/pull-approvals/audit/verify');
+    assert.equal((resultsOf(verified)['verification'] as { valid: boolean }).valid, true);
+    const auditJson = await call(
+      local.base,
+      'GET',
+      '/control/pull-approvals/audit?approvalId=dvspull-1',
+    );
+    assert.equal((resultsOf(auditJson)['audit'] as { matched: number }).matched, 3);
+
+    const auditJsonl = await fetch(`${local.base}/control/pull-approvals/audit?format=jsonl`);
+    assert.equal(auditJsonl.status, 200);
+    assert.match(auditJsonl.headers.get('content-type') ?? '', /^application\/x-ndjson/);
+    assert.equal(
+      auditJsonl.headers.get('content-disposition'),
+      'attachment; filename="dvs-pull-approval-audit.jsonl"',
+    );
+    const auditLines = (await auditJsonl.text()).trimEnd().split('\n');
+    assert.equal(auditLines.length, 3);
+    assert.equal((JSON.parse(auditLines[2]!) as { event: string }).event, 'consumed');
+
+    const approvalFile = join(dir, 'dvs-pull-approvals.json');
+    const archiveFile = join(dir, 'dvs-pull-approval-audit.jsonl');
+    const anchorFile = join(dir, 'dvs-pull-approval-audit.anchor.json');
+    assert.equal(statSync(approvalFile).mode & 0o777, 0o600);
+    assert.equal(statSync(archiveFile).mode & 0o777, 0o600);
+    assert.equal(statSync(anchorFile).mode & 0o777, 0o600);
+    assert.equal(readFileSync(archiveFile, 'utf8').trimEnd().split('\n').length, 3);
+    const firstSnapshot = JSON.parse(readFileSync(approvalFile, 'utf8')) as {
+      schema: number;
+      approvals: { approvalId: string; state: string }[];
+    };
+    assert.equal(firstSnapshot.schema, 1);
+    assert.equal(firstSnapshot.approvals[0]?.state, 'consumed');
+    assert.deepEqual(JSON.parse(readFileSync(anchorFile, 'utf8')), {
+      schema: 1,
+      seq: 3,
+      hash: (JSON.parse(auditLines[2]!) as { hash: string }).hash,
+    });
+    const badQuery = await call(local.base, 'GET', '/control/pull-approvals?extra=1');
+    assertProblem(badQuery, 422, 'E_VIRTUALIZATION_BAD_REQUEST');
+    await local.close();
+    local = null;
+
+    restarted = await startIn(dir, {});
+    const restoredList = await call(restarted.base, 'GET', '/control/pull-approvals');
+    assert.equal(resultsOf(restoredList)['total'], 1);
+    const restoredApproval = (resultsOf(restoredList)['approvals'] as Record<string, unknown>[])[0]!;
+    assert.equal(restoredApproval['state'], 'consumed');
+    const restoredVerify = await call(restarted.base, 'GET', '/control/pull-approvals/audit/verify');
+    assert.equal((resultsOf(restoredVerify)['verification'] as { valid: boolean }).valid, true);
+
+    const secondPending = await call(
+      restarted.base,
+      'POST',
+      '/control/connectors/peer-orders/pull',
+      { table: 'orders' },
+      { 'x-novadb-principal': 'alice' },
+    );
+    assert.equal(secondPending.status, 202);
+    assert.equal(
+      (resultsOf(secondPending)['approval'] as Record<string, unknown>)['approvalId'],
+      'dvspull-2',
+    );
+    const secondApproved = await call(
+      restarted.base,
+      'POST',
+      '/control/pull-approvals/dvspull-2/approve',
+      {},
+      { 'x-novadb-principal': 'bob' },
+    );
+    assert.equal(secondApproved.status, 200);
+    const secondPull = await call(
+      restarted.base,
+      'POST',
+      '/control/connectors/peer-orders/pull',
+      { table: 'orders' },
+      { 'x-novadb-principal': 'alice', 'x-novadb-dvs-pull-approval': 'dvspull-2' },
+    );
+    assert.equal(secondPull.status, 200);
+    assert.equal(resultsOf(secondPull)['approvalId'], 'dvspull-2');
+    assert.equal(readFileSync(archiveFile, 'utf8').trimEnd().split('\n').length, 6);
+    assert.deepEqual(JSON.parse(readFileSync(anchorFile, 'utf8')), {
+      schema: 1,
+      seq: 6,
+      hash: (JSON.parse(readFileSync(archiveFile, 'utf8').trimEnd().split('\n')[5]!) as { hash: string })
+        .hash,
+    });
+    const finalVerify = await call(restarted.base, 'GET', '/control/pull-approvals/audit/verify');
+    assert.equal((resultsOf(finalVerify)['verification'] as { valid: boolean }).valid, true);
+  } finally {
+    if (local !== null) await local.close();
+    if (restarted !== null) await restarted.close();
+    await peer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('node forwards virtualization pull approval defaults to the durable approval store', async () => {
+  const server = await start({
+    pullApprovalQuorum: 2,
+    pullApprovalTtlMs: 45_000,
+    pullApprovalApprovers: ['bob', 'carol'],
+  });
+  try {
+    const registered = await call(server.base, 'POST', '/control/connectors', {
+      id: 'peer',
+      kind: 'novadb',
+      location: 'novadb://127.0.0.1:1',
+      pullApproval: 'required',
+    });
+    assert.equal(registered.status, 200);
+    const requested = await call(
+      server.base,
+      'POST',
+      '/control/connectors/peer/pull',
+      { table: 'orders' },
+      { 'x-novadb-principal': 'alice' },
+    );
+    assert.equal(requested.status, 202);
+    const approval = resultsOf(requested)['approval'] as Record<string, unknown>;
+    assert.equal(approval['quorum'], 2);
+    const requestedAt = approval['requestedAt'] as number;
+    const expiresAt = approval['expiresAt'] as number;
+    assert.equal(expiresAt - requestedAt, 45_000);
+    const first = await call(
+      server.base,
+      'POST',
+      `/control/pull-approvals/${String(approval['approvalId'])}/approve`,
+      { reason: 'first' },
+      { 'x-novadb-principal': 'bob' },
+    );
+    assert.equal(first.status, 200);
+    assert.equal((resultsOf(first)['approval'] as Record<string, unknown>)['state'], 'pending');
+    const outsider = await call(
+      server.base,
+      'POST',
+      `/control/pull-approvals/${String(approval['approvalId'])}/approve`,
+      {},
+      { 'x-novadb-principal': 'mallory' },
+    );
+    assertProblem(outsider, 403, 'E_DVS_PULL_APPROVAL_FORBIDDEN');
+    const second = await call(
+      server.base,
+      'POST',
+      `/control/pull-approvals/${String(approval['approvalId'])}/approve`,
+      {},
+      { 'x-novadb-principal': 'carol' },
+    );
+    assert.equal(second.status, 200);
+    assert.equal((resultsOf(second)['approval'] as Record<string, unknown>)['state'], 'approved');
+  } finally {
+    await server.close();
   }
 });

@@ -17,7 +17,11 @@ npm install @agentix-e/novadb-extension-dvs
 The extension owns a deterministic connector registry and a port-based connector data
 plane. Built-in kinds are `novadb`, `postgres`, `mysql`, `duckdb`, `trino`, `aws-s3` and
 `gcp-gcs`, plus `x-*` third-party kinds. Registrations accept the closed fields `id`,
-`kind`, `location`, `credentialsRef` and `priority`; `novadb` locations use
+`kind`, `location`, `credentialsRef`, `priority`, `pullApproval` (`none` or `required`,
+default `none`) and the optional policy overrides `pullApprovalQuorum` (`1`-`5`),
+`pullApprovalApprovers` (`1`-`64` unique principals of at most 128 characters) and
+`pullApprovalTtlMs` (`1000`-`86400000`), which are accepted only when `pullApproval` is
+`required` and stored on the registration; `novadb` locations use
 `novadb://host[:port]`.
 
 Routes registered by `createVirtualizationGateway`:
@@ -29,8 +33,25 @@ Routes registered by `createVirtualizationGateway`:
 - `PUT` / `DELETE /control/connectors/:id` replace (`{connector}`) or remove (`{id,
   removed: true}`) a registration before the registry freezes; absent ids answer `404
   E_CONNECTOR_UNKNOWN`.
-- `POST /control/connectors/:id/health`, `POST /control/connectors/:id/pull` (`{table}`)
-  and `POST /control/connectors/:id/push` (`{items}`) run the connector data plane.
+- `POST /control/connectors/:id/health`, `POST /control/connectors/:id/pull` (`{table,
+  reason?}`) and `POST /control/connectors/:id/push` (`{items}`) run the connector data
+  plane. When the connector carries `pullApproval: 'required'`, a pull without the
+  `x-novadb-dvs-pull-approval` header answers `202 {approval}` with a pending approval
+  instead of touching the driver, and a pull carrying the header redeems an approved
+  approval once for the same connector, table and requester, returning `approvalId`
+  beside the rows.
+- `GET /control/pull-approvals` pages records newest first with the closed query
+  `state`, `connectorId`, `table`, `limit` and `offset`; `GET
+  /control/pull-approvals/:approvalId` reads one record; `POST
+  /control/pull-approvals/:approvalId/approve`, `reject` and `withdraw` decide it with a
+  closed `{reason?}` body. Approvals require distinct principals (never the requester),
+  honor quorum and an approver allowlist, expire after their TTL, are redeemed exactly
+  once by the requester, and transition `pending`, `approved`, `rejected`, `withdrawn`,
+  `consumed` or `expired`.
+- `GET /control/pull-approvals/audit` pages the hash-chained approval lifecycle log
+  (`approvalId`, `event`, `connectorId`, `after`, `limit`, `format=json` or `jsonl`) and
+  `GET /control/pull-approvals/audit/verify` verifies the chain and its trimmed-prefix
+  anchor.
 - `GET /control/usage`, `GET /control/decisions` and `GET /control/decisions/:id` expose
   per-connector counters and deterministic pull decisions.
 - `GET /control/connectors/audit` pages the connector mutation audit chain (`action`,
@@ -40,14 +61,25 @@ Routes registered by `createVirtualizationGateway`:
 `createDvsDrivers(overrides)` supplies the built-in `novadb` driver (a read-only HTTP
 peer driver with paginated table pulls, canonical replay digests and health probes) and
 accepts driver overrides per kind. `createVirtualizationGateway` accepts
-`{registry?, drivers?, tokenSource?, requestTimeoutMs?, connectorPersistence?}`;
+`{registry?, drivers?, tokenSource?, requestTimeoutMs?, connectorPersistence?,
+pullApprovals?, pullApprovalTtlMs?, pullApprovalQuorum?, pullApprovalApprovers?, now?}`;
 embedders inject a `DvsTokenSource` to attach `Authorization: Bearer` tokens without
-persisting them. The registry exports a schema-1 snapshot `{schema, frozen, connectors,
-audit}` restored through `createConnectorRegistry({snapshot, onChange})`, and the node
+persisting them. `createDvsPullApprovals({now?, ttlMs?, quorum?, approvers?, snapshot?,
+onChange?})` exposes the same pull approval ledger without a gateway, persisting its
+schema-1 snapshot `{schema, nextSeq, approvals, audit}` where every lifecycle transition
+appends a SHA-256 hash-chained audit entry (bounded at 512 entries with a `{seq, hash}`
+anchor) and error codes `E_DVS_BAD_APPROVAL` (422), `E_DVS_PULL_APPROVAL_NOT_FOUND`
+(404), `E_DVS_PULL_APPROVAL_CONFLICT` (409), `E_DVS_PULL_APPROVAL_FORBIDDEN` (403),
+`E_DVS_PULL_APPROVAL_LIMIT` (409) and `E_DVS_PULL_APPROVAL_EXPIRED` (410). The registry
+exports a schema-1 snapshot `{schema, frozen, connectors, audit}` restored through
+`createConnectorRegistry({snapshot, onChange})`, and the node
 host persists it atomically in `dvs-connectors.json` plus an immutable audit archive
 (`dvs-connector-audit.jsonl`) and head anchor (`dvs-connector-audit.anchor.json`) through
-`DvsConnectorRegistryStore` injected as `connectorPersistence`. Registry mutations,
-freeze state and the audit chain therefore survive restarts. Usage counters and decisions
+`DvsConnectorRegistryStore` injected as `connectorPersistence`. Pull approvals are
+persisted by `DvsPullApprovalStore` in `dvs-pull-approvals.json` with an immutable
+`dvs-pull-approval-audit.jsonl` archive and `dvs-pull-approval-audit.anchor.json` head
+anchor, injected as `pullApprovals`. Registry mutations, freeze state, pending approvals
+and both audit chains therefore survive restarts. Usage counters and decisions
 remain process-local in-memory state.
 
 ## Requirements

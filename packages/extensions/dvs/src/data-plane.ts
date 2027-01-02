@@ -4,6 +4,7 @@ import { connectorCapabilities } from './registry.ts';
 import type { ConnectorRegistration, ConnectorRegistry } from './registry.ts';
 import { DEFAULT_DVS_REQUEST_TIMEOUT_MS } from './drivers.ts';
 import type {
+  DvsConnectorDriver,
   DvsConnectorDrivers,
   DvsConnectorHealth,
   DvsDriverContext,
@@ -43,6 +44,8 @@ export interface DvsDataPlaneOptions {
 }
 
 export interface DvsDataPlane {
+  /** Validate that a connector exists and supports pull without touching its driver. */
+  assertPull(connectorId: string): ConnectorRegistration;
   pull(connectorId: string, table: string): Promise<{ readonly snapshot: DvsSnapshot; readonly decision: DvsDecision }>;
   push(connectorId: string, items: readonly unknown[]): Promise<{ readonly applied: number }>;
   health(connectorId: string): Promise<DvsHealthResult>;
@@ -129,13 +132,24 @@ export function createConnectorDataPlane(options: DvsDataPlaneOptions): DvsDataP
     }
   };
 
+  const resolvePull = (
+    connectorId: string,
+  ): { readonly connector: ConnectorRegistration; readonly pull: NonNullable<DvsConnectorDriver['pull']> } => {
+    const connector = requireConnector(connectorId);
+    const driver = drivers.get(connector.kind);
+    if (driver?.pull === undefined) {
+      throw refuse(connector, 'pull', `connector ${connector.id} (${connector.kind}) does not implement pull`);
+    }
+    return { connector, pull: driver.pull };
+  };
+
+  const assertPull = (connectorId: string): ConnectorRegistration => resolvePull(connectorId).connector;
+
   return {
+    assertPull,
+
     async pull(connectorId, table) {
-      const connector = requireConnector(connectorId);
-      const driver = drivers.get(connector.kind);
-      if (driver?.pull === undefined) {
-        throw refuse(connector, 'pull', `connector ${connector.id} (${connector.kind}) does not implement pull`);
-      }
+      const { connector, pull } = resolvePull(connectorId);
       const decision: DvsDecision = Object.freeze({
         decisionId: decisionIdFor(connector, table),
         operation: 'pull',
@@ -150,7 +164,7 @@ export function createConnectorDataPlane(options: DvsDataPlaneOptions): DvsDataP
       counters.lastDecisionId = decision.decisionId;
       let snapshot: DvsSnapshot;
       try {
-        snapshot = await driver.pull(connector, table, context);
+        snapshot = await pull(connector, table, context);
       } catch (error) {
         throw normalizeDriverFailure(error, connector.id);
       }

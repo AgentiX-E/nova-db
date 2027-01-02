@@ -19,6 +19,11 @@ export interface DvsConnectorAuditSubject {
   readonly location: string;
   readonly credentialsRef: string | null;
   readonly priority: number;
+  /** Pull approval policy fields are digested when the registry provides them. */
+  readonly pullApproval?: 'none' | 'required';
+  readonly pullApprovalQuorum?: number | null;
+  readonly pullApprovalApprovers?: readonly string[] | null;
+  readonly pullApprovalTtlMs?: number | null;
 }
 
 /** Chain link identifying the newest audit entry, including trimmed entries. */

@@ -80,6 +80,10 @@ test('connector registrations validate fields, kinds, refs and priorities', () =
     location: 'postgres://host/db',
     credentialsRef: null,
     priority: 100,
+    pullApproval: 'none',
+    pullApprovalQuorum: null,
+    pullApprovalApprovers: null,
+    pullApprovalTtlMs: null,
   });
   const full = parseConnectorRegistration({ ...base, credentialsRef: 'pg://default', priority: 50 });
   assert.equal(full.credentialsRef, 'pg://default');
@@ -245,6 +249,13 @@ test('virtualization gateway lists redacted connectors, registers and resolves',
     'POST /control/connectors/:id/push',
     'GET /control/connectors/audit',
     'GET /control/connectors/audit/verify',
+    'GET /control/pull-approvals',
+    'GET /control/pull-approvals/audit',
+    'GET /control/pull-approvals/audit/verify',
+    'POST /control/pull-approvals/:approvalId/approve',
+    'POST /control/pull-approvals/:approvalId/reject',
+    'POST /control/pull-approvals/:approvalId/withdraw',
+    'GET /control/pull-approvals/:approvalId',
     'GET /control/usage',
     'GET /control/decisions',
     'GET /control/decisions/:id',
@@ -265,6 +276,10 @@ test('virtualization gateway lists redacted connectors, registers and resolves',
     location: 'postgres://db1',
     credentialsRef: null,
     priority: 100,
+    pullApproval: 'none',
+    pullApprovalQuorum: null,
+    pullApprovalApprovers: null,
+    pullApprovalTtlMs: null,
   });
   await routes.get('POST /control/connectors')!(
     ctx(
@@ -281,6 +296,10 @@ test('virtualization gateway lists redacted connectors, registers and resolves',
     location: '[redacted]',
     credentialsRef: '[redacted]',
     priority: 100,
+    pullApproval: 'none',
+    pullApprovalQuorum: null,
+    pullApprovalApprovers: null,
+    pullApprovalTtlMs: null,
     capabilities: ['read', 'write'],
   });
   assert.deepEqual(entries[1], {
@@ -289,6 +308,10 @@ test('virtualization gateway lists redacted connectors, registers and resolves',
     location: '[redacted]',
     credentialsRef: null,
     priority: 100,
+    pullApproval: 'none',
+    pullApprovalQuorum: null,
+    pullApprovalApprovers: null,
+    pullApprovalTtlMs: null,
     capabilities: ['read', 'write'],
   });
   const filtered = await routes.get('GET /control/connectors')!(
@@ -341,4 +364,98 @@ test('virtualization gateway lists redacted connectors, registers and resolves',
       ),
     (error: unknown) => error instanceof NovaError && error.code === 'E_REGISTRY_FROZEN',
   );
+});
+
+test('connector registrations validate pull approval policy fields', () => {
+  const base = { id: 'pg', kind: 'postgres', location: 'postgres://db1' };
+  const full = parseConnectorRegistration({
+    ...base,
+    pullApproval: 'required',
+    pullApprovalQuorum: 2,
+    pullApprovalApprovers: ['bob', 'carol'],
+    pullApprovalTtlMs: 30_000,
+  });
+  assert.equal(full.pullApproval, 'required');
+  assert.equal(full.pullApprovalQuorum, 2);
+  assert.deepEqual(full.pullApprovalApprovers, ['bob', 'carol']);
+  assert.equal(full.pullApprovalTtlMs, 30_000);
+  const explicitNone = parseConnectorRegistration({
+    ...base,
+    pullApproval: 'none',
+    pullApprovalQuorum: null,
+    pullApprovalApprovers: null,
+    pullApprovalTtlMs: null,
+  });
+  assert.equal(explicitNone.pullApproval, 'none');
+  assert.equal(explicitNone.pullApprovalQuorum, null);
+
+  const invalid: [Record<string, unknown>, string][] = [
+    [{ ...base, pullApproval: 'always' }, 'pullApproval'],
+    [{ ...base, pullApproval: 7 }, 'pullApproval'],
+    [{ ...base, pullApproval: 'none', pullApprovalQuorum: 1 }, 'pullApprovalQuorum'],
+    [{ ...base, pullApproval: 'none', pullApprovalApprovers: ['bob'] }, 'pullApprovalApprovers'],
+    [{ ...base, pullApproval: 'none', pullApprovalTtlMs: 5_000 }, 'pullApprovalTtlMs'],
+    [{ ...base, pullApproval: 'required', pullApprovalQuorum: 0 }, 'pullApprovalQuorum'],
+    [{ ...base, pullApproval: 'required', pullApprovalQuorum: 6 }, 'pullApprovalQuorum'],
+    [{ ...base, pullApproval: 'required', pullApprovalQuorum: 1.5 }, 'pullApprovalQuorum'],
+    [{ ...base, pullApproval: 'required', pullApprovalQuorum: '1' }, 'pullApprovalQuorum'],
+    [{ ...base, pullApproval: 'required', pullApprovalApprovers: 'bob' }, 'pullApprovalApprovers'],
+    [{ ...base, pullApproval: 'required', pullApprovalApprovers: [] }, 'pullApprovalApprovers'],
+    [
+      {
+        ...base,
+        pullApproval: 'required',
+        pullApprovalApprovers: Array.from({ length: 65 }, (_, index) => `user-${index}`),
+      },
+      'pullApprovalApprovers',
+    ],
+    [{ ...base, pullApproval: 'required', pullApprovalApprovers: [''] }, 'pullApprovalApprovers'],
+    [{ ...base, pullApproval: 'required', pullApprovalApprovers: [' '] }, 'pullApprovalApprovers'],
+    [
+      { ...base, pullApproval: 'required', pullApprovalApprovers: ['x'.repeat(129)] },
+      'pullApprovalApprovers',
+    ],
+    [{ ...base, pullApproval: 'required', pullApprovalApprovers: [7] }, 'pullApprovalApprovers'],
+    [
+      { ...base, pullApproval: 'required', pullApprovalApprovers: ['bob', 'bob'] },
+      'pullApprovalApprovers',
+    ],
+    [{ ...base, pullApproval: 'required', pullApprovalTtlMs: 999 }, 'pullApprovalTtlMs'],
+    [
+      { ...base, pullApproval: 'required', pullApprovalTtlMs: 86_400_001 },
+      'pullApprovalTtlMs',
+    ],
+    [{ ...base, pullApproval: 'required', pullApprovalTtlMs: 1.5 }, 'pullApprovalTtlMs'],
+    [
+      {
+        ...base,
+        pullApproval: 'required',
+        pullApprovalQuorum: 2,
+        pullApprovalApprovers: ['bob'],
+      },
+      'pullApprovalQuorum',
+    ],
+  ];
+  for (const [body, field] of invalid) {
+    assert.throws(
+      () => parseConnectorRegistration(body),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_VIRTUALIZATION_BAD_REQUEST' &&
+        error.status === 422 &&
+        error.context?.['field'] === field,
+      field,
+    );
+  }
+
+  const registry = createConnectorRegistry({ now: () => 100 });
+  registry.register({ ...base, pullApproval: 'required', pullApprovalApprovers: ['bob'] });
+  const updated = registry.update('pg', {
+    ...base,
+    pullApproval: 'none',
+    priority: 200,
+  });
+  assert.equal(updated.pullApproval, 'none');
+  assert.equal(registry.verifyAudit().valid, true);
+  assert.equal(registry.audit().matched, 2);
 });

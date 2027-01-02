@@ -175,6 +175,10 @@ test('gateway exposes connector lifecycle, data plane and decision routes over r
         location: '[redacted]',
         credentialsRef: null,
         priority: 100,
+        pullApproval: 'none',
+        pullApprovalQuorum: null,
+        pullApprovalApprovers: null,
+        pullApprovalTtlMs: null,
         capabilities: ['read'],
       },
       {
@@ -183,6 +187,10 @@ test('gateway exposes connector lifecycle, data plane and decision routes over r
         location: '[redacted]',
         credentialsRef: '[redacted]',
         priority: 100,
+        pullApproval: 'none',
+        pullApprovalQuorum: null,
+        pullApprovalApprovers: null,
+        pullApprovalTtlMs: null,
         capabilities: ['read', 'write'],
       },
     ]);
@@ -688,4 +696,499 @@ test('virtualization gateway restores connectors, freeze state and audit from pe
   });
   assert.equal(invalid.registry.list(undefined).length, 0);
   assert.equal(invalid.registry.verifyAudit().valid, true);
+});
+
+test('pull approval routes gate connector pulls and expose listing, audit and decisions', async () => {
+  let pulls = 0;
+  let tick = 1_000;
+  const driver: DvsConnectorDriver = {
+    kind: 'postgres',
+    async pull(_registration, table) {
+      pulls += 1;
+      return {
+        table,
+        columns: [{ name: 'id', type: 'bigint' }],
+        rows: [[7]],
+        watermark: { groupId: 'pg', lsn: pulls },
+        replayDigest: 'a'.repeat(64),
+      };
+    },
+    async push(_registration, items) {
+      return { applied: items.length };
+    },
+    async health() {
+      return { state: 'up', ok: true };
+    },
+  };
+  const gateway = createVirtualizationGateway({
+    now: () => tick,
+    drivers: new Map([['postgres', driver]]),
+    pullApprovalTtlMs: 5_000,
+    pullApprovalQuorum: 1,
+    pullApprovalApprovers: ['bob'],
+  });
+  const routes = new Map<string, RouteHandler>();
+  gateway.register({
+    lsn: () => 55,
+    add(method, pattern, handler) {
+      routes.set(`${method} ${pattern}`, handler);
+    },
+  });
+  const ctx = (
+    body: unknown,
+    url: string,
+    params: Readonly<Record<string, string>> = {},
+    principal?: string,
+    headers?: Readonly<Record<string, string | string[] | undefined>>,
+  ): VirtualizationHttpContext => ({
+    tenant: 'acme',
+    body,
+    url: new URL(url),
+    params,
+    ...(principal === undefined ? {} : { principal }),
+    ...(headers === undefined ? {} : { headers }),
+  });
+  const registered = await invoke(
+    routes,
+    'POST',
+    '/control/connectors',
+    ctx(
+      {
+        id: 'pg',
+        kind: 'postgres',
+        location: 'postgres://db1',
+        pullApproval: 'required',
+        pullApprovalQuorum: 1,
+        pullApprovalApprovers: ['bob'],
+        pullApprovalTtlMs: 5_000,
+      },
+      'http://localhost/control/connectors',
+    ),
+  );
+  assert.equal(registered.status, 200);
+  const missingPrincipal = await rejectionCode(() =>
+    invoke(
+      routes,
+      'POST',
+      '/control/connectors/:id/pull',
+      ctx({ table: 'orders' }, 'http://localhost/control/connectors/pg/pull', { id: 'pg' }),
+    ),
+  );
+  assert.equal(missingPrincipal.code, 'E_DVS_BAD_APPROVAL');
+  assert.equal(missingPrincipal.status, 422);
+  assert.equal(pulls, 0);
+
+  const requested = await invoke(
+    routes,
+    'POST',
+    '/control/connectors/:id/pull',
+    ctx(
+      { table: 'orders', reason: 'monthly close' },
+      'http://localhost/control/connectors/pg/pull',
+      { id: 'pg' },
+      'alice',
+    ),
+  );
+  assert.equal(requested.status, 202);
+  assert.equal(pulls, 0);
+  const pending = (requested.results as { approval: Record<string, unknown> }).approval;
+  assert.equal(pending['approvalId'], 'dvspull-1');
+  assert.equal(pending['state'], 'pending');
+  assert.equal(pending['reason'], 'monthly close');
+  assert.equal(pending['connectorId'], 'pg');
+  assert.equal(pending['connectorKind'], 'postgres');
+  assert.equal(pending['table'], 'orders');
+  assert.equal(pending['quorum'], 1);
+  assert.equal(pending['requestedBy'], 'alice');
+
+  const invalidHeader = await rejectionCode(() =>
+    invoke(
+      routes,
+      'POST',
+      '/control/connectors/:id/pull',
+      ctx(
+        { table: 'orders' },
+        'http://localhost/control/connectors/pg/pull',
+        { id: 'pg' },
+        'alice',
+        { 'x-novadb-dvs-pull-approval': 'bad' },
+      ),
+    ),
+  );
+  assert.equal(invalidHeader.code, 'E_DVS_BAD_APPROVAL');
+  const missingApproval = await rejectionCode(() =>
+    invoke(
+      routes,
+      'POST',
+      '/control/connectors/:id/pull',
+      ctx(
+        { table: 'orders' },
+        'http://localhost/control/connectors/pg/pull',
+        { id: 'pg' },
+        'alice',
+        { 'x-novadb-dvs-pull-approval': 'dvspull-99' },
+      ),
+    ),
+  );
+  assert.equal(missingApproval.code, 'E_DVS_PULL_APPROVAL_NOT_FOUND');
+  assert.equal(missingApproval.status, 404);
+
+  const missingDecisionPrincipal = await rejectionCode(() =>
+    invoke(
+      routes,
+      'POST',
+      '/control/pull-approvals/:approvalId/approve',
+      ctx(null, 'http://localhost/control/pull-approvals/dvspull-1/approve', {
+        approvalId: 'dvspull-1',
+      }),
+    ),
+  );
+  assert.equal(missingDecisionPrincipal.code, 'E_DVS_BAD_APPROVAL');
+  const selfApproval = await rejectionCode(() =>
+    invoke(
+      routes,
+      'POST',
+      '/control/pull-approvals/:approvalId/approve',
+      ctx({ reason: 'mine' }, 'http://localhost/control/pull-approvals/dvspull-1/approve', {
+        approvalId: 'dvspull-1',
+      }, 'alice'),
+    ),
+  );
+  assert.equal(selfApproval.code, 'E_DVS_PULL_APPROVAL_FORBIDDEN');
+  assert.equal(selfApproval.status, 403);
+
+  const approved = await invoke(
+    routes,
+    'POST',
+    '/control/pull-approvals/:approvalId/approve',
+    ctx({ reason: 'approved' }, 'http://localhost/control/pull-approvals/dvspull-1/approve', {
+      approvalId: 'dvspull-1',
+    }, 'bob'),
+  );
+  assert.equal(approved.status, 200);
+  assert.equal((approved.results as { approval: { state: string } }).approval.state, 'approved');
+
+  const listed = await invoke(
+    routes,
+    'GET',
+    '/control/pull-approvals',
+    ctx(
+      undefined,
+      'http://localhost/control/pull-approvals?state=approved&connectorId=pg&table=orders&limit=10&offset=0',
+    ),
+  );
+  assert.equal(listed.status, 200);
+  const listedAll = await invoke(
+    routes,
+    'GET',
+    '/control/pull-approvals',
+    ctx(undefined, 'http://localhost/control/pull-approvals'),
+  );
+  assert.equal((listedAll.results as { total: number }).total, 1);
+  const page = listed.results as {
+    approvals: Record<string, unknown>[];
+    total: number;
+    limit: number;
+    offset: number;
+  };
+  assert.equal(page.total, 1);
+  assert.equal(page.limit, 10);
+  assert.equal(page.offset, 0);
+  assert.equal(page.approvals[0]?.['approvalId'], 'dvspull-1');
+  const fetched = await invoke(
+    routes,
+    'GET',
+    '/control/pull-approvals/:approvalId',
+    ctx(undefined, 'http://localhost/control/pull-approvals/dvspull-1', {
+      approvalId: 'dvspull-1',
+    }),
+  );
+  assert.equal(
+    (fetched.results as { approval: { approvalId: string } }).approval.approvalId,
+    'dvspull-1',
+  );
+  const missingGet = await rejectionCode(() =>
+    invoke(
+      routes,
+      'GET',
+      '/control/pull-approvals/:approvalId',
+      ctx(undefined, 'http://localhost/control/pull-approvals/dvspull-99', {
+        approvalId: 'dvspull-99',
+      }),
+    ),
+  );
+  assert.equal(missingGet.code, 'E_DVS_PULL_APPROVAL_NOT_FOUND');
+
+  const pulled = await invoke(
+    routes,
+    'POST',
+    '/control/connectors/:id/pull',
+    ctx(
+      { table: 'orders' },
+      'http://localhost/control/connectors/pg/pull',
+      { id: 'pg' },
+      'alice',
+      { 'x-other': '1', 'X-NovaDB-DVS-Pull-Approval': ['dvspull-1'] },
+    ),
+  );
+  assert.equal(pulled.status, 200);
+  assert.equal(pulls, 1);
+  const pulledResults = pulled.results as Record<string, unknown>;
+  assert.equal(pulledResults['approvalId'], 'dvspull-1');
+  assert.deepEqual(pulledResults['rows'], [[7]]);
+  const replay = await rejectionCode(() =>
+    invoke(
+      routes,
+      'POST',
+      '/control/connectors/:id/pull',
+      ctx(
+        { table: 'orders' },
+        'http://localhost/control/connectors/pg/pull',
+        { id: 'pg' },
+        'alice',
+        { 'x-novadb-dvs-pull-approval': 'dvspull-1' },
+      ),
+    ),
+  );
+  assert.equal(replay.code, 'E_DVS_PULL_APPROVAL_CONFLICT');
+  assert.equal(pulls, 1);
+
+  const auditWindow = await invoke(
+    routes,
+    'GET',
+    '/control/pull-approvals/audit',
+    ctx(undefined, 'http://localhost/control/pull-approvals/audit?after=1&limit=1&connectorId=pg'),
+  );
+  assert.equal(
+    (auditWindow.results as { audit: { entries: Record<string, unknown>[] } }).audit.entries[0]?.['seq'],
+    2,
+  );
+  const auditJson = await invoke(
+    routes,
+    'GET',
+    '/control/pull-approvals/audit',
+    ctx(
+      undefined,
+      'http://localhost/control/pull-approvals/audit?approvalId=dvspull-1&event=consumed&limit=10',
+    ),
+  );
+  const auditPage = (auditJson.results as { audit: { entries: Record<string, unknown>[]; matched: number } })
+    .audit;
+  assert.equal(auditPage.matched, 1);
+  assert.equal(auditPage.entries[0]?.['event'], 'consumed');
+  assert.equal(auditPage.entries[0]?.['state'], 'consumed');
+  const auditJsonl = await invoke(
+    routes,
+    'GET',
+    '/control/pull-approvals/audit',
+    ctx(undefined, 'http://localhost/control/pull-approvals/audit?format=jsonl'),
+  );
+  assert.equal(auditJsonl.status, 200);
+  assert.equal(auditJsonl.results, null);
+  assert.equal(auditJsonl.raw?.contentType, 'application/x-ndjson; charset=utf-8');
+  assert.equal(
+    auditJsonl.raw?.headers?.['content-disposition'],
+    'attachment; filename="dvs-pull-approval-audit.jsonl"',
+  );
+  assert.equal(auditJsonl.raw?.headers?.['x-nova-applied'], '55');
+  assert.equal(auditJsonl.raw?.body.trimEnd().split('\n').length, 3);
+  const verified = await invoke(
+    routes,
+    'GET',
+    '/control/pull-approvals/audit/verify',
+    ctx(undefined, 'http://localhost/control/pull-approvals/audit/verify'),
+  );
+  assert.equal((verified.results as { verification: { valid: boolean } }).verification.valid, true);
+
+  for (const url of [
+    '/control/pull-approvals?extra=1',
+    '/control/pull-approvals?state=bad',
+    '/control/pull-approvals?connectorId=',
+    `/control/pull-approvals?connectorId=${'x'.repeat(257)}`,
+    '/control/pull-approvals?table=bad%20name',
+    '/control/pull-approvals?limit=0',
+    '/control/pull-approvals?limit=201',
+    '/control/pull-approvals?limit=x',
+    '/control/pull-approvals?offset=-1',
+    '/control/pull-approvals?offset=12345678901',
+    '/control/pull-approvals/audit?extra=1',
+    '/control/pull-approvals/audit?approvalId=bad',
+    '/control/pull-approvals/audit?event=bad',
+    '/control/pull-approvals/audit?connectorId=',
+    '/control/pull-approvals/audit?connectorId=' + 'x'.repeat(257),
+    '/control/pull-approvals/audit?after=-1',
+    '/control/pull-approvals/audit?after=12345678901',
+    '/control/pull-approvals/audit?limit=0',
+    '/control/pull-approvals/audit?limit=201',
+    '/control/pull-approvals/audit?limit=x',
+    '/control/pull-approvals/audit?format=csv',
+    '/control/pull-approvals/audit/verify?extra=1',
+    '/control/pull-approvals/dvspull-1?extra=1',
+  ]) {
+    const pathname = new URL(url, 'http://localhost').pathname;
+    const pattern = pathname === '/control/pull-approvals/dvspull-1'
+      ? '/control/pull-approvals/:approvalId'
+      : pathname;
+    const params = pattern === '/control/pull-approvals/:approvalId'
+      ? { approvalId: 'dvspull-1' }
+      : {};
+    const failure = await rejectionCode(() =>
+      invoke(routes, 'GET', pattern, ctx(undefined, `http://localhost${url}`, params)),
+    );
+    assert.equal(failure.code, 'E_VIRTUALIZATION_BAD_REQUEST', url);
+    assert.equal(failure.status, 422, url);
+  }
+
+  for (const [body, detail] of [
+    ['bad', 'approval decision body must be an object'],
+    [{ reason: 'ok', extra: 1 }, 'approval decision field extra is not declared'],
+    [{ reason: '' }, 'reason must be a non-empty string of at most 512 characters'],
+    [{ reason: 'x'.repeat(513) }, 'reason must be a non-empty string of at most 512 characters'],
+  ] as const) {
+    const failure = await rejectionCode(() =>
+      invoke(
+        routes,
+        'POST',
+        '/control/pull-approvals/:approvalId/approve',
+        ctx(body, 'http://localhost/control/pull-approvals/dvspull-1/approve', {
+          approvalId: 'dvspull-1',
+        }, 'bob'),
+      ),
+    );
+    assert.equal(failure.code, 'E_DVS_BAD_APPROVAL');
+    assert.equal(failure.detail, detail);
+  }
+  const blankReason = await rejectionCode(() =>
+    invoke(
+      routes,
+      'POST',
+      '/control/pull-approvals/:approvalId/reject',
+      ctx({ reason: 7 }, 'http://localhost/control/pull-approvals/dvspull-1/reject', {
+        approvalId: 'dvspull-1',
+      }, 'bob'),
+    ),
+  );
+  assert.equal(blankReason.code, 'E_DVS_BAD_APPROVAL');
+
+  for (const [body, detail] of [
+    [{ table: 'orders', reason: 7 }, 'reason must be a non-empty string of at most 512 characters'],
+    [{ table: 'orders', reason: '' }, 'reason must be a non-empty string of at most 512 characters'],
+    [
+      { table: 'orders', reason: 'x'.repeat(513) },
+      'reason must be a non-empty string of at most 512 characters',
+    ],
+  ] as const) {
+    const failure = await rejectionCode(() =>
+      invoke(
+        routes,
+        'POST',
+        '/control/connectors/:id/pull',
+        ctx(body, 'http://localhost/control/connectors/pg/pull', { id: 'pg' }, 'alice'),
+      ),
+    );
+    assert.equal(failure.code, 'E_VIRTUALIZATION_BAD_REQUEST');
+    assert.equal(failure.detail, detail);
+  }
+
+  const simplified = await invoke(
+    routes,
+    'PUT',
+    '/control/connectors/:id',
+    ctx(
+      { kind: 'postgres', location: 'postgres://db1', pullApproval: 'required' },
+      'http://localhost/control/connectors/pg',
+      { id: 'pg' },
+    ),
+  );
+  assert.equal(simplified.status, 200);
+  const second = await invoke(
+    routes,
+    'POST',
+    '/control/connectors/:id/pull',
+    ctx(
+      { table: 'orders' },
+      'http://localhost/control/connectors/pg/pull',
+      { id: 'pg' },
+      'alice',
+      { 'x-other': '1' },
+    ),
+  );
+  assert.equal(second.status, 202);
+  assert.equal((second.results as { approval: { approvalId: string } }).approval.approvalId, 'dvspull-2');
+  const rejected = await invoke(
+    routes,
+    'POST',
+    '/control/pull-approvals/:approvalId/reject',
+    ctx({ reason: null }, 'http://localhost/control/pull-approvals/dvspull-2/reject', {
+      approvalId: 'dvspull-2',
+    }, 'bob'),
+  );
+  assert.equal((rejected.results as { approval: { state: string } }).approval.state, 'rejected');
+  const rejectedPull = await rejectionCode(() =>
+    invoke(
+      routes,
+      'POST',
+      '/control/connectors/:id/pull',
+      ctx(
+        { table: 'orders' },
+        'http://localhost/control/connectors/pg/pull',
+        { id: 'pg' },
+        'alice',
+        { 'x-novadb-dvs-pull-approval': 'dvspull-2' },
+      ),
+    ),
+  );
+  assert.equal(rejectedPull.code, 'E_DVS_PULL_APPROVAL_CONFLICT');
+
+  const third = await invoke(
+    routes,
+    'POST',
+    '/control/connectors/:id/pull',
+    ctx(
+      { table: 'orders' },
+      'http://localhost/control/connectors/pg/pull',
+      { id: 'pg' },
+      'alice',
+      { 'x-novadb-dvs-pull-approval': undefined },
+    ),
+  );
+  assert.equal((third.results as { approval: { approvalId: string } }).approval.approvalId, 'dvspull-3');
+  const withdrawn = await invoke(
+    routes,
+    'POST',
+    '/control/pull-approvals/:approvalId/withdraw',
+    ctx({}, 'http://localhost/control/pull-approvals/dvspull-3/withdraw', {
+      approvalId: 'dvspull-3',
+    }, 'alice'),
+  );
+  assert.equal((withdrawn.results as { approval: { state: string } }).approval.state, 'withdrawn');
+
+  const policyNone = await invoke(
+    routes,
+    'POST',
+    '/control/connectors',
+    ctx(
+      { id: 'pg-plain', kind: 'postgres', location: 'postgres://db2' },
+      'http://localhost/control/connectors',
+    ),
+  );
+  assert.equal(policyNone.status, 200);
+  const plainPull = await invoke(
+    routes,
+    'POST',
+    '/control/connectors/:id/pull',
+    ctx(
+      { table: 'orders', reason: null },
+      'http://localhost/control/connectors/pg-plain/pull',
+      { id: 'pg-plain' },
+      'alice',
+      { 'x-novadb-dvs-pull-approval': undefined },
+    ),
+  );
+  assert.equal(plainPull.status, 200);
+  assert.equal((plainPull.results as Record<string, unknown>)['approvalId'], undefined);
+  assert.equal(pulls, 2);
+
+  tick += 10;
+  assert.equal(gateway.pullApprovals.list().total, 3);
 });

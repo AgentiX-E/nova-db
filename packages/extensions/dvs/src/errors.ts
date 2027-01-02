@@ -18,6 +18,12 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
   E_PEER_REFUSED: { status: 502, title: 'Federation peer refused the request', retryable: true },
   E_PEER_PROTOCOL: { status: 502, title: 'Federation peer protocol error', retryable: true },
   E_DECISION_UNKNOWN: { status: 404, title: 'Pull decision is not recorded', retryable: false },
+  E_DVS_BAD_APPROVAL: { status: 422, title: 'DVS pull approval request is malformed', retryable: false },
+  E_DVS_PULL_APPROVAL_NOT_FOUND: { status: 404, title: 'DVS pull approval is not recorded', retryable: false },
+  E_DVS_PULL_APPROVAL_CONFLICT: { status: 409, title: 'DVS pull approval is not in the required state', retryable: false },
+  E_DVS_PULL_APPROVAL_FORBIDDEN: { status: 403, title: 'DVS pull approval cannot be decided by this principal', retryable: false },
+  E_DVS_PULL_APPROVAL_LIMIT: { status: 409, title: 'DVS pull approval ledger is full', retryable: false },
+  E_DVS_PULL_APPROVAL_EXPIRED: { status: 410, title: 'DVS pull approval has expired', retryable: false },
 };
 
 const FALLBACK: ErrorSpec = { status: 500, title: 'Internal error', retryable: true };

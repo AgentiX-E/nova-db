@@ -6,6 +6,14 @@ import {
   type DvsConnectorAuditVerification,
 } from './connector-audit.ts';
 import { NovaError } from './errors.ts';
+import {
+  MAX_DVS_PULL_APPROVAL_QUORUM,
+  MAX_DVS_PULL_APPROVERS,
+  MAX_DVS_PULL_APPROVER_LENGTH,
+  MAX_DVS_PULL_APPROVAL_TTL_MS,
+  MIN_DVS_PULL_APPROVAL_QUORUM,
+  MIN_DVS_PULL_APPROVAL_TTL_MS,
+} from './pull-approvals.ts';
 
 export const VIRTUALIZATION_CAPABILITIES = [
   'virtualization.connectors',
@@ -18,8 +26,22 @@ export const VIRTUALIZATION_CAPABILITIES = [
 export const BUILTIN_CONNECTOR_KINDS = ['novadb', 'postgres', 'mysql', 'duckdb', 'trino', 'aws-s3', 'gcp-gcs'] as const;
 export type BuiltinConnectorKind = (typeof BUILTIN_CONNECTOR_KINDS)[number];
 
+export const DVS_PULL_APPROVAL_POLICIES = ['none', 'required'] as const;
+export type DvsPullApprovalPolicy = (typeof DVS_PULL_APPROVAL_POLICIES)[number];
+export const DEFAULT_DVS_PULL_APPROVAL_POLICY: DvsPullApprovalPolicy = 'none';
+
 const THIRD_PARTY_KIND = /^x-[a-z0-9][a-z0-9-]{0,63}$/;
-const CONNECTOR_FIELDS = ['id', 'kind', 'location', 'credentialsRef', 'priority'] as const;
+const CONNECTOR_FIELDS = [
+  'id',
+  'kind',
+  'location',
+  'credentialsRef',
+  'priority',
+  'pullApproval',
+  'pullApprovalQuorum',
+  'pullApprovalApprovers',
+  'pullApprovalTtlMs',
+] as const;
 const NOVADB_LOCATION = /^novadb:\/\/([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::([0-9]{1,5}))?$/;
 
 export interface ConnectorRegistration {
@@ -28,6 +50,14 @@ export interface ConnectorRegistration {
   readonly location: string;
   readonly credentialsRef: string | null;
   readonly priority: number;
+  /** Whether a pull through this connector requires a human approval first. */
+  readonly pullApproval: DvsPullApprovalPolicy;
+  /** Per-connector pull approval quorum override; null uses the node default. */
+  readonly pullApprovalQuorum: number | null;
+  /** Per-connector pull approval allowlist override; null uses the node default. */
+  readonly pullApprovalApprovers: readonly string[] | null;
+  /** Per-connector pull approval lifetime override; null uses the node default. */
+  readonly pullApprovalTtlMs: number | null;
 }
 
 export interface ConnectorListEntry extends ConnectorRegistration {
@@ -172,7 +202,125 @@ export function parseConnectorRegistration(body: unknown): ConnectorRegistration
   if (typeof priorityRaw !== 'number' || !Number.isInteger(priorityRaw) || priorityRaw < 0 || priorityRaw > 1000) {
     throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', 'priority must be an integer between 0 and 1000');
   }
-  return Object.freeze({ id, kind, location, credentialsRef, priority: priorityRaw });
+  const pullApprovalRaw = body['pullApproval'] === undefined ? DEFAULT_DVS_PULL_APPROVAL_POLICY : body['pullApproval'];
+  if (
+    typeof pullApprovalRaw !== 'string' ||
+    !(DVS_PULL_APPROVAL_POLICIES as readonly string[]).includes(pullApprovalRaw)
+  ) {
+    throw new NovaError(
+      'E_VIRTUALIZATION_BAD_REQUEST',
+      `pullApproval must be one of ${DVS_PULL_APPROVAL_POLICIES.join(', ')}`,
+      { field: 'pullApproval' },
+    );
+  }
+  const pullApproval = pullApprovalRaw as DvsPullApprovalPolicy;
+  const quorumRaw = readPullApprovalPolicyField(body, 'pullApprovalQuorum', pullApproval);
+  let pullApprovalQuorum: number | null = null;
+  if (quorumRaw !== null) {
+    if (
+      typeof quorumRaw !== 'number' ||
+      !Number.isInteger(quorumRaw) ||
+      quorumRaw < MIN_DVS_PULL_APPROVAL_QUORUM ||
+      quorumRaw > MAX_DVS_PULL_APPROVAL_QUORUM
+    ) {
+      throw new NovaError(
+        'E_VIRTUALIZATION_BAD_REQUEST',
+        `pullApprovalQuorum must be an integer between ${MIN_DVS_PULL_APPROVAL_QUORUM} and ${MAX_DVS_PULL_APPROVAL_QUORUM}`,
+        { field: 'pullApprovalQuorum' },
+      );
+    }
+    pullApprovalQuorum = quorumRaw;
+  }
+  const approversRaw = readPullApprovalPolicyField(body, 'pullApprovalApprovers', pullApproval);
+  const pullApprovalApprovers = parsePullApprovalApprovers(approversRaw);
+  const ttlRaw = readPullApprovalPolicyField(body, 'pullApprovalTtlMs', pullApproval);
+  let pullApprovalTtlMs: number | null = null;
+  if (ttlRaw !== null) {
+    if (
+      typeof ttlRaw !== 'number' ||
+      !Number.isInteger(ttlRaw) ||
+      ttlRaw < MIN_DVS_PULL_APPROVAL_TTL_MS ||
+      ttlRaw > MAX_DVS_PULL_APPROVAL_TTL_MS
+    ) {
+      throw new NovaError(
+        'E_VIRTUALIZATION_BAD_REQUEST',
+        `pullApprovalTtlMs must be an integer between ${MIN_DVS_PULL_APPROVAL_TTL_MS} and ${MAX_DVS_PULL_APPROVAL_TTL_MS}`,
+        { field: 'pullApprovalTtlMs' },
+      );
+    }
+    pullApprovalTtlMs = ttlRaw;
+  }
+  if (
+    pullApprovalQuorum !== null &&
+    pullApprovalApprovers !== null &&
+    pullApprovalQuorum > pullApprovalApprovers.length
+  ) {
+    throw new NovaError(
+      'E_VIRTUALIZATION_BAD_REQUEST',
+      'pullApprovalQuorum cannot exceed the number of pullApprovalApprovers',
+      { field: 'pullApprovalQuorum' },
+    );
+  }
+  return Object.freeze({
+    id,
+    kind,
+    location,
+    credentialsRef,
+    priority: priorityRaw,
+    pullApproval,
+    pullApprovalQuorum,
+    pullApprovalApprovers,
+    pullApprovalTtlMs,
+  });
+}
+
+function readPullApprovalPolicyField(
+  body: Record<string, unknown>,
+  field: 'pullApprovalQuorum' | 'pullApprovalApprovers' | 'pullApprovalTtlMs',
+  policy: DvsPullApprovalPolicy,
+): unknown {
+  const value = body[field];
+  if (value === undefined || value === null) return null;
+  if (policy !== 'required') {
+    throw new NovaError(
+      'E_VIRTUALIZATION_BAD_REQUEST',
+      `${field} is only allowed when pullApproval is required`,
+      { field },
+    );
+  }
+  return value;
+}
+
+function parsePullApprovalApprovers(value: unknown): readonly string[] | null {
+  if (value === null) return null;
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_DVS_PULL_APPROVERS) {
+    throw new NovaError(
+      'E_VIRTUALIZATION_BAD_REQUEST',
+      `pullApprovalApprovers must be an array of 1 to ${MAX_DVS_PULL_APPROVERS} principals`,
+      { field: 'pullApprovalApprovers' },
+    );
+  }
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (
+      typeof entry !== 'string' ||
+      entry.trim().length === 0 ||
+      entry.length > MAX_DVS_PULL_APPROVER_LENGTH
+    ) {
+      throw new NovaError(
+        'E_VIRTUALIZATION_BAD_REQUEST',
+        `pullApprovalApprovers must contain non-empty strings of at most ${MAX_DVS_PULL_APPROVER_LENGTH} characters`,
+        { field: 'pullApprovalApprovers' },
+      );
+    }
+    if (seen.has(entry)) {
+      throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', 'pullApprovalApprovers must not contain duplicates', {
+        field: 'pullApprovalApprovers',
+      });
+    }
+    seen.add(entry);
+  }
+  return Object.freeze([...value] as string[]);
 }
 
 export function createConnectorRegistry(options: ConnectorRegistryOptions = {}): ConnectorRegistry {

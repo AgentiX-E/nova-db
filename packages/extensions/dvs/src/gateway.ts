@@ -11,6 +11,22 @@ import { createConnectorDataPlane } from './data-plane.ts';
 import { createDvsDrivers, isValidDvsTableName } from './drivers.ts';
 import type { DvsConnectorDriver, DvsTokenSource } from './drivers.ts';
 import { NovaError } from './errors.ts';
+import {
+  DVS_PULL_APPROVAL_AUDIT_FORMATS,
+  DVS_PULL_APPROVAL_EVENTS,
+  DVS_PULL_APPROVAL_HEADER,
+  DVS_PULL_APPROVAL_ID_PATTERN,
+  DVS_PULL_APPROVAL_STATES,
+  MAX_DVS_PULL_APPROVAL_AUDIT_LIMIT,
+  MAX_DVS_PULL_APPROVAL_LIST_LIMIT,
+  MAX_DVS_PULL_APPROVAL_REASON,
+  createDvsPullApprovals,
+  formatDvsPullApprovalAuditJsonl,
+  type DvsPullApprovalAuditFormat,
+  type DvsPullApprovalAuditQuery,
+  type DvsPullApprovalLedger,
+  type DvsPullApprovalQuery,
+} from './pull-approvals.ts';
 import { createConnectorRegistry } from './registry.ts';
 import type { ConnectorRegistry, ConnectorSnapshot } from './registry.ts';
 
@@ -21,6 +37,10 @@ export interface VirtualizationHttpContext {
   readonly body: unknown;
   readonly url: URL;
   readonly params: Readonly<Record<string, string>>;
+  /** Resolved request principal; the node host supplies it for approval gates. */
+  readonly principal?: string;
+  /** Request headers exposed for approval redemption tokens. */
+  readonly headers?: Readonly<Record<string, string | string[] | undefined>>;
 }
 
 export interface VirtualizationHttpRawReply {
@@ -58,14 +78,26 @@ export interface VirtualizationGatewayOptions {
   readonly registry?: ConnectorRegistry;
   /** Durable connector registry used when `registry` is omitted. */
   readonly connectorPersistence?: DvsConnectorPersistence;
+  /** Durable pull approval ledger supplied by the host; omitted keeps approvals in memory. */
+  readonly pullApprovals?: DvsPullApprovalLedger;
+  /** Default pull approval lifetime used when the ledger is created in memory. */
+  readonly pullApprovalTtlMs?: number;
+  /** Default distinct pull approvals required when the ledger is created in memory. */
+  readonly pullApprovalQuorum?: number;
+  /** Default pull approver allowlist when the ledger is created in memory. */
+  readonly pullApprovalApprovers?: readonly string[];
   readonly drivers?: ReadonlyMap<string, DvsConnectorDriver>;
   readonly tokenSource?: DvsTokenSource | null;
   readonly requestTimeoutMs?: number;
+  /** Clock used by the in-memory registry and pull approval ledger defaults. */
+  readonly now?: () => number;
 }
 
 export interface VirtualizationGateway {
   readonly capability: 'virtualization';
   readonly registry: ConnectorRegistry;
+  /** Human-in-the-loop pull approval ledger backing the approval routes. */
+  readonly pullApprovals: DvsPullApprovalLedger;
   register(host: VirtualizationGatewayHost): void;
 }
 
@@ -73,12 +105,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function parsePullBody(body: unknown): { readonly table: string } {
+function parsePullBody(body: unknown): { readonly table: string; readonly reason: string | null } {
   if (!isRecord(body)) {
     throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', 'pull body must be an object');
   }
   for (const key of Object.keys(body)) {
-    if (key !== 'table') {
+    if (key !== 'table' && key !== 'reason') {
       throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', `pull body field ${key} is not declared`, { field: key });
     }
   }
@@ -86,7 +118,23 @@ function parsePullBody(body: unknown): { readonly table: string } {
   if (typeof table !== 'string' || !isValidDvsTableName(table)) {
     throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', 'table must be a simple identifier');
   }
-  return { table };
+  const reasonRaw = body['reason'];
+  let reason: string | null = null;
+  if (reasonRaw !== undefined && reasonRaw !== null) {
+    if (
+      typeof reasonRaw !== 'string' ||
+      reasonRaw.trim().length === 0 ||
+      reasonRaw.length > MAX_DVS_PULL_APPROVAL_REASON
+    ) {
+      throw new NovaError(
+        'E_VIRTUALIZATION_BAD_REQUEST',
+        `reason must be a non-empty string of at most ${MAX_DVS_PULL_APPROVAL_REASON} characters`,
+        { field: 'reason' },
+      );
+    }
+    reason = reasonRaw;
+  }
+  return { table, reason };
 }
 
 function parsePushBody(body: unknown): readonly unknown[] {
@@ -180,18 +228,234 @@ function parseAuditQuery(url: URL): ParsedAuditQuery {
   };
 }
 
+const PULL_APPROVAL_LIST_QUERY_KEYS = new Set(['state', 'connectorId', 'table', 'limit', 'offset']);
+const PULL_APPROVAL_AUDIT_QUERY_KEYS = new Set([
+  'approvalId',
+  'event',
+  'connectorId',
+  'after',
+  'limit',
+  'format',
+]);
+
+function parsePullApprovalListQuery(url: URL): DvsPullApprovalQuery {
+  for (const key of url.searchParams.keys()) {
+    if (!PULL_APPROVAL_LIST_QUERY_KEYS.has(key)) {
+      throw badAuditQuery(`pull approval query parameter ${key} is not declared`, key);
+    }
+  }
+  const stateRaw = url.searchParams.get('state');
+  let state: DvsPullApprovalQuery['state'];
+  if (stateRaw !== null) {
+    if (!(DVS_PULL_APPROVAL_STATES as readonly string[]).includes(stateRaw)) {
+      throw badAuditQuery(`state must be one of ${DVS_PULL_APPROVAL_STATES.join(', ')}`, 'state');
+    }
+    state = stateRaw as DvsPullApprovalQuery['state'];
+  }
+  const connectorIdRaw = url.searchParams.get('connectorId');
+  let connectorId: string | undefined;
+  if (connectorIdRaw !== null) {
+    if (connectorIdRaw.length === 0 || connectorIdRaw.length > 256) {
+      throw badAuditQuery('connectorId must be a non-empty string of at most 256 characters', 'connectorId');
+    }
+    connectorId = connectorIdRaw;
+  }
+  const tableRaw = url.searchParams.get('table');
+  let table: string | undefined;
+  if (tableRaw !== null) {
+    if (!isValidDvsTableName(tableRaw)) {
+      throw badAuditQuery('table must be a simple identifier', 'table');
+    }
+    table = tableRaw;
+  }
+  const limitRaw = url.searchParams.get('limit');
+  let limit: number | undefined;
+  if (limitRaw !== null) {
+    if (!/^\d{1,3}$/.test(limitRaw)) {
+      throw badAuditQuery(
+        `limit must be an integer between 1 and ${MAX_DVS_PULL_APPROVAL_LIST_LIMIT}`,
+        'limit',
+      );
+    }
+    const parsed = Number(limitRaw);
+    if (parsed < 1 || parsed > MAX_DVS_PULL_APPROVAL_LIST_LIMIT) {
+      throw badAuditQuery(
+        `limit must be an integer between 1 and ${MAX_DVS_PULL_APPROVAL_LIST_LIMIT}`,
+        'limit',
+      );
+    }
+    limit = parsed;
+  }
+  const offsetRaw = url.searchParams.get('offset');
+  let offset: number | undefined;
+  if (offsetRaw !== null) {
+    if (!/^\d{1,10}$/.test(offsetRaw)) {
+      throw badAuditQuery('offset must be a non-negative integer of at most 10 digits', 'offset');
+    }
+    offset = Number(offsetRaw);
+  }
+  return {
+    ...(state === undefined ? {} : { state }),
+    ...(connectorId === undefined ? {} : { connectorId }),
+    ...(table === undefined ? {} : { table }),
+    ...(limit === undefined ? {} : { limit }),
+    ...(offset === undefined ? {} : { offset }),
+  };
+}
+
+function parsePullApprovalAuditQuery(url: URL): {
+  readonly query: DvsPullApprovalAuditQuery;
+  readonly format: DvsPullApprovalAuditFormat;
+} {
+  for (const key of url.searchParams.keys()) {
+    if (!PULL_APPROVAL_AUDIT_QUERY_KEYS.has(key)) {
+      throw badAuditQuery(`pull approval audit query parameter ${key} is not declared`, key);
+    }
+  }
+  const approvalIdRaw = url.searchParams.get('approvalId');
+  let approvalId: string | undefined;
+  if (approvalIdRaw !== null) {
+    if (!DVS_PULL_APPROVAL_ID_PATTERN.test(approvalIdRaw)) {
+      throw badAuditQuery('approvalId must be a pull approval identifier', 'approvalId');
+    }
+    approvalId = approvalIdRaw;
+  }
+  const eventRaw = url.searchParams.get('event');
+  let event: DvsPullApprovalAuditQuery['event'];
+  if (eventRaw !== null) {
+    if (!(DVS_PULL_APPROVAL_EVENTS as readonly string[]).includes(eventRaw)) {
+      throw badAuditQuery(`event must be one of ${DVS_PULL_APPROVAL_EVENTS.join(', ')}`, 'event');
+    }
+    event = eventRaw as DvsPullApprovalAuditQuery['event'];
+  }
+  const connectorIdRaw = url.searchParams.get('connectorId');
+  let connectorId: string | undefined;
+  if (connectorIdRaw !== null) {
+    if (connectorIdRaw.length === 0 || connectorIdRaw.length > 256) {
+      throw badAuditQuery('connectorId must be a non-empty string of at most 256 characters', 'connectorId');
+    }
+    connectorId = connectorIdRaw;
+  }
+  const afterRaw = url.searchParams.get('after');
+  let after: number | undefined;
+  if (afterRaw !== null) {
+    if (!/^\d{1,10}$/.test(afterRaw)) {
+      throw badAuditQuery('after must be a non-negative integer of at most 10 digits', 'after');
+    }
+    after = Number(afterRaw);
+  }
+  const limitRaw = url.searchParams.get('limit');
+  let limit: number | undefined;
+  if (limitRaw !== null) {
+    if (!/^\d{1,3}$/.test(limitRaw)) {
+      throw badAuditQuery(
+        `limit must be an integer between 1 and ${MAX_DVS_PULL_APPROVAL_AUDIT_LIMIT}`,
+        'limit',
+      );
+    }
+    const parsed = Number(limitRaw);
+    if (parsed < 1 || parsed > MAX_DVS_PULL_APPROVAL_AUDIT_LIMIT) {
+      throw badAuditQuery(
+        `limit must be an integer between 1 and ${MAX_DVS_PULL_APPROVAL_AUDIT_LIMIT}`,
+        'limit',
+      );
+    }
+    limit = parsed;
+  }
+  const formatRaw = url.searchParams.get('format');
+  let format: DvsPullApprovalAuditFormat = 'json';
+  if (formatRaw !== null) {
+    if (!(DVS_PULL_APPROVAL_AUDIT_FORMATS as readonly string[]).includes(formatRaw)) {
+      throw badAuditQuery(
+        `format must be one of ${DVS_PULL_APPROVAL_AUDIT_FORMATS.join(', ')}`,
+        'format',
+      );
+    }
+    format = formatRaw as DvsPullApprovalAuditFormat;
+  }
+  return {
+    query: {
+      ...(approvalId === undefined ? {} : { approvalId }),
+      ...(event === undefined ? {} : { event }),
+      ...(connectorId === undefined ? {} : { connectorId }),
+      ...(after === undefined ? {} : { after }),
+      ...(limit === undefined ? {} : { limit }),
+    },
+    format,
+  };
+}
+
+function parseApprovalDecisionBody(body: unknown): string | null {
+  if (body === undefined || body === null) return null;
+  if (!isRecord(body)) {
+    throw new NovaError('E_DVS_BAD_APPROVAL', 'approval decision body must be an object');
+  }
+  for (const key of Object.keys(body)) {
+    if (key !== 'reason') {
+      throw new NovaError('E_DVS_BAD_APPROVAL', `approval decision field ${key} is not declared`, { field: key });
+    }
+  }
+  const reason = body['reason'];
+  if (reason === undefined || reason === null) return null;
+  if (
+    typeof reason !== 'string' ||
+    reason.trim().length === 0 ||
+    reason.length > MAX_DVS_PULL_APPROVAL_REASON
+  ) {
+    throw new NovaError(
+      'E_DVS_BAD_APPROVAL',
+      `reason must be a non-empty string of at most ${MAX_DVS_PULL_APPROVAL_REASON} characters`,
+      { field: 'reason' },
+    );
+  }
+  return reason;
+}
+
+function contextHeader(ctx: VirtualizationHttpContext, name: string): string | undefined {
+  const headers = ctx.headers;
+  if (headers === undefined) return undefined;
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== name) continue;
+    if (typeof value === 'string') return value;
+    if (Array.isArray(value)) return value[0];
+    return undefined;
+  }
+  return undefined;
+}
+
+function principalOf(ctx: VirtualizationHttpContext): string {
+  return typeof ctx.principal === 'string' ? ctx.principal : '';
+}
+
+function rejectQueryParameters(url: URL, action: string): void {
+  for (const key of url.searchParams.keys()) {
+    throw badAuditQuery(`${action} does not take query parameter ${key}`, key);
+  }
+}
+
 export function createVirtualizationGateway(options: VirtualizationGatewayOptions = {}): VirtualizationGateway {
   const persistence = options.connectorPersistence;
   const registry =
     options.registry ??
-    createConnectorRegistry(
-      persistence === undefined
+    createConnectorRegistry({
+      ...(options.now === undefined ? {} : { now: options.now }),
+      ...(persistence === undefined
         ? {}
         : {
             snapshot: persistence.load(),
-            onChange: (snapshot) => persistence.save(snapshot),
-          },
-    );
+            onChange: (snapshot: ConnectorSnapshot) => persistence.save(snapshot),
+          }),
+    });
+  const pullApprovals =
+    options.pullApprovals ??
+    createDvsPullApprovals({
+      ...(options.now === undefined ? {} : { now: options.now }),
+      ...(options.pullApprovalTtlMs === undefined ? {} : { ttlMs: options.pullApprovalTtlMs }),
+      ...(options.pullApprovalQuorum === undefined ? {} : { quorum: options.pullApprovalQuorum }),
+      ...(options.pullApprovalApprovers === undefined
+        ? {}
+        : { approvers: options.pullApprovalApprovers }),
+    });
   const drivers = createDvsDrivers(options.drivers);
   const plane = createConnectorDataPlane({
     registry,
@@ -203,6 +467,7 @@ export function createVirtualizationGateway(options: VirtualizationGatewayOption
   return {
     capability: 'virtualization',
     registry,
+    pullApprovals,
     register(host: VirtualizationGatewayHost): void {
       host.add('GET', '/control/connectors', (ctx) => {
         const kindParam = ctx.url.searchParams.get('kind');
@@ -239,8 +504,46 @@ export function createVirtualizationGateway(options: VirtualizationGatewayOption
         applied: host.lsn(),
       }));
       host.add('POST', '/control/connectors/:id/pull', async (ctx) => {
-        const { table } = parsePullBody(ctx.body);
-        const { snapshot, decision } = await plane.pull(String(ctx.params['id']), table);
+        const { table, reason } = parsePullBody(ctx.body);
+        const id = String(ctx.params['id']);
+        const connector = plane.assertPull(id);
+        let approvalId: string | undefined;
+        if (connector.pullApproval === 'required') {
+          const rawApproval = contextHeader(ctx, DVS_PULL_APPROVAL_HEADER);
+          if (rawApproval === undefined) {
+            const approval = pullApprovals.request({
+              connectorId: connector.id,
+              connectorKind: connector.kind,
+              table,
+              requestedBy: principalOf(ctx),
+              reason,
+              ...(connector.pullApprovalQuorum === null
+                ? {}
+                : { quorum: connector.pullApprovalQuorum }),
+              ...(connector.pullApprovalApprovers === null
+                ? {}
+                : { approvers: connector.pullApprovalApprovers }),
+              ...(connector.pullApprovalTtlMs === null
+                ? {}
+                : { ttlMs: connector.pullApprovalTtlMs }),
+            });
+            return {
+              status: 202,
+              results: { approval },
+              applied: host.lsn(),
+            };
+          }
+          approvalId = rawApproval.trim();
+          if (!DVS_PULL_APPROVAL_ID_PATTERN.test(approvalId)) {
+            throw new NovaError(
+              'E_DVS_BAD_APPROVAL',
+              `${DVS_PULL_APPROVAL_HEADER} must carry a pull approval identifier`,
+              { field: DVS_PULL_APPROVAL_HEADER },
+            );
+          }
+          pullApprovals.authorize(approvalId, id, table, principalOf(ctx));
+        }
+        const { snapshot, decision } = await plane.pull(id, table);
         return {
           status: 200,
           results: {
@@ -251,6 +554,7 @@ export function createVirtualizationGateway(options: VirtualizationGatewayOption
             rows: snapshot.rows,
             watermark: snapshot.watermark,
             replayDigest: snapshot.replayDigest,
+            ...(approvalId === undefined ? {} : { approvalId }),
           },
           applied: host.lsn(),
         };
@@ -295,6 +599,83 @@ export function createVirtualizationGateway(options: VirtualizationGatewayOption
           results: { verification: registry.verifyAudit() },
           applied: host.lsn(),
         };
+      });
+      host.add('GET', '/control/pull-approvals', (ctx) => {
+        const query = parsePullApprovalListQuery(ctx.url);
+        return {
+          status: 200,
+          results: pullApprovals.list(query),
+          applied: host.lsn(),
+        };
+      });
+      host.add('GET', '/control/pull-approvals/audit', (ctx) => {
+        const { query, format } = parsePullApprovalAuditQuery(ctx.url);
+        const page = pullApprovals.audit(query);
+        if (format === 'json') {
+          return { status: 200, results: { audit: page }, applied: host.lsn() };
+        }
+        return {
+          status: 200,
+          results: null,
+          applied: host.lsn(),
+          raw: {
+            status: 200,
+            contentType: 'application/x-ndjson; charset=utf-8',
+            headers: {
+              'content-disposition': 'attachment; filename="dvs-pull-approval-audit.jsonl"',
+              'x-nova-applied': String(host.lsn()),
+            },
+            body: formatDvsPullApprovalAuditJsonl(page.entries),
+          },
+        };
+      });
+      host.add('GET', '/control/pull-approvals/audit/verify', (ctx) => {
+        rejectQueryParameters(ctx.url, 'pull approval audit verification');
+        return {
+          status: 200,
+          results: { verification: pullApprovals.verifyAudit() },
+          applied: host.lsn(),
+        };
+      });
+      host.add('POST', '/control/pull-approvals/:approvalId/approve', (ctx) => {
+        const reason = parseApprovalDecisionBody(ctx.body);
+        const approval = pullApprovals.approve(
+          String(ctx.params['approvalId']),
+          principalOf(ctx),
+          reason,
+        );
+        return { status: 200, results: { approval }, applied: host.lsn() };
+      });
+      host.add('POST', '/control/pull-approvals/:approvalId/reject', (ctx) => {
+        const reason = parseApprovalDecisionBody(ctx.body);
+        const approval = pullApprovals.reject(
+          String(ctx.params['approvalId']),
+          principalOf(ctx),
+          reason,
+        );
+        return { status: 200, results: { approval }, applied: host.lsn() };
+      });
+      host.add('POST', '/control/pull-approvals/:approvalId/withdraw', (ctx) => {
+        const reason = parseApprovalDecisionBody(ctx.body);
+        const approval = pullApprovals.withdraw(
+          String(ctx.params['approvalId']),
+          principalOf(ctx),
+          reason,
+        );
+        return { status: 200, results: { approval }, applied: host.lsn() };
+      });
+      host.add('GET', '/control/pull-approvals/:approvalId', (ctx) => {
+        rejectQueryParameters(ctx.url, 'pull approval lookup');
+        const approvalId = String(ctx.params['approvalId']);
+        const approval = pullApprovals.get(approvalId);
+        if (approval === null) {
+          throw new NovaError(
+            'E_DVS_PULL_APPROVAL_NOT_FOUND',
+            `DVS pull approval ${approvalId} is not recorded`,
+            { approvalId },
+          );
+        }
+        return { status: 200, results: { approval }, applied: host.lsn() };
       });
       host.add('GET', '/control/usage', () => ({
         status: 200,

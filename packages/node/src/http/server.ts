@@ -641,6 +641,10 @@ import {
   DvsConnectorRegistryStore,
 } from './dvs-connector-registry.ts';
 import {
+  DVS_PULL_APPROVAL_FILE,
+  DvsPullApprovalStore,
+} from './dvs-pull-approvals.ts';
+import {
   WORKBENCH_AWS_STREAM_JOURNAL_FILE,
   WorkbenchAwsStreamJournalStore,
 } from './workbench-aws-stream.ts';
@@ -4685,6 +4689,21 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           governance: mqsGateway.governance,
         })
       : null;
+  const dvsPullApprovals = config.extensions.virtualization
+    ? (options.virtualization?.pullApprovals ??
+      new DvsPullApprovalStore({
+        filePath: join(config.dataDir, DVS_PULL_APPROVAL_FILE),
+        ...(options.virtualization?.pullApprovalTtlMs === undefined
+          ? {}
+          : { ttlMs: options.virtualization.pullApprovalTtlMs }),
+        ...(options.virtualization?.pullApprovalQuorum === undefined
+          ? {}
+          : { quorum: options.virtualization.pullApprovalQuorum }),
+        ...(options.virtualization?.pullApprovalApprovers === undefined
+          ? {}
+          : { approvers: options.virtualization.pullApprovalApprovers }),
+      }))
+    : null;
   const virtualizationGateway = config.extensions.virtualization
     ? createVirtualizationGateway({
         ...(options.virtualization ?? {}),
@@ -4695,6 +4714,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
               }),
             }
           : {}),
+        ...(dvsPullApprovals === null ? {} : { pullApprovals: dvsPullApprovals }),
       })
     : null;
   const capabilities: readonly string[] = Object.freeze([
@@ -4935,6 +4955,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             body: ctx.body,
             url: ctx.url,
             params,
+            principal: ctx.principal,
+            headers: ctx.headers,
           } as unknown as VirtualizationHttpContext)) as unknown as Reply,
         );
       },

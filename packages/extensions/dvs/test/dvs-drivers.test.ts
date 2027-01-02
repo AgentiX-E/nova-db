@@ -67,6 +67,10 @@ function registrationFor(peer: FakePeer): ConnectorRegistration {
     location: `novadb://127.0.0.1:${peer.port}`,
     credentialsRef: null,
     priority: 100,
+    pullApproval: 'none',
+    pullApprovalQuorum: null,
+    pullApprovalApprovers: null,
+    pullApprovalTtlMs: null,
   });
 }
 
