@@ -31,8 +31,9 @@ import {
   type DvsPullApprovalLedger,
   type DvsPullApprovalQuery,
 } from './pull-approvals.ts';
-import { createConnectorRegistry } from './registry.ts';
-import type { ConnectorRegistry, ConnectorSnapshot } from './registry.ts';
+import { createDvsPolicyMatrix, type DvsPolicyMatrix } from './policy.ts';
+import { createConnectorRegistry, isConnectorVisibleTo } from './registry.ts';
+import type { ConnectorRegistration, ConnectorRegistry, ConnectorSnapshot } from './registry.ts';
 
 export const MAX_DVS_PUSH_ITEMS = 100;
 
@@ -95,6 +96,8 @@ export interface VirtualizationGatewayOptions {
   readonly drivers?: ReadonlyMap<string, DvsConnectorDriver>;
   readonly tokenSource?: DvsTokenSource | null;
   readonly requestTimeoutMs?: number;
+  /** Node-level pull approval policy matrix rules, validated at gateway creation. */
+  readonly policyMatrix?: unknown;
   /** Clock used by the in-memory registry and pull approval ledger defaults. */
   readonly now?: () => number;
 }
@@ -104,6 +107,8 @@ export interface VirtualizationGateway {
   readonly registry: ConnectorRegistry;
   /** Human-in-the-loop pull approval ledger backing the approval routes. */
   readonly pullApprovals: DvsPullApprovalLedger;
+  /** Node-level pull approval policy matrix keyed by tenant and kind. */
+  readonly policyMatrix: DvsPolicyMatrix;
   register(host: VirtualizationGatewayHost): void;
 }
 
@@ -464,6 +469,7 @@ export function createVirtualizationGateway(options: VirtualizationGatewayOption
     });
   const drivers = createDvsDrivers(options.drivers);
   const dataPlanePersistence = options.dataPlanePersistence;
+  const policyMatrix = createDvsPolicyMatrix(options.policyMatrix);
   const plane = createConnectorDataPlane({
     registry,
     drivers,
@@ -477,51 +483,110 @@ export function createVirtualizationGateway(options: VirtualizationGatewayOption
         }),
   });
 
+  const requireConnector = (id: string, tenant: string): ConnectorRegistration => {
+    const connector = registry.get(id);
+    if (connector === undefined) {
+      throw new NovaError('E_CONNECTOR_UNKNOWN', `connector ${id} is not registered`, { id });
+    }
+    if (!isConnectorVisibleTo(connector, tenant)) {
+      throw new NovaError(
+        'E_DVS_TENANT_FORBIDDEN',
+        `connector ${id} is scoped to another tenant`,
+        { id, tenant },
+      );
+    }
+    return connector;
+  };
+
   return {
     capability: 'virtualization',
     registry,
     pullApprovals,
+    policyMatrix,
     register(host: VirtualizationGatewayHost): void {
       host.add('GET', '/control/connectors', (ctx) => {
         const kindParam = ctx.url.searchParams.get('kind');
         const kind = kindParam === null ? undefined : kindParam;
-        const connectors = registry.list(kind).map((entry) => ({
+        const connectors = registry.list(kind, ctx.tenant).map((entry) => ({
           ...entry,
           location: '[redacted]',
           credentialsRef: entry.credentialsRef === null ? null : '[redacted]',
         }));
         return { status: 200, results: { connectors }, applied: host.lsn() };
       });
+      host.add('GET', '/control/policy-matrix', (ctx) => {
+        rejectQueryParameters(ctx.url, 'policy matrix lookup');
+        const rules = policyMatrix.rules.map((rule) => ({
+          ...rule,
+          pullApprovalApprovers:
+            rule.pullApprovalApprovers === null ? null : [...rule.pullApprovalApprovers],
+        }));
+        return { status: 200, results: { rules }, applied: host.lsn() };
+      });
+      host.add('GET', '/control/connectors/:id/policy', (ctx) => {
+        rejectQueryParameters(ctx.url, 'connector policy lookup');
+        const tenant = ctx.tenant;
+        const connector = requireConnector(String(ctx.params['id']), tenant);
+        const effective = policyMatrix.resolve(connector, tenant);
+        return {
+          status: 200,
+          results: {
+            connectorId: connector.id,
+            kind: connector.kind,
+            tenant,
+            connectorTenant: connector.tenant,
+            pullApproval: effective.pullApproval,
+            pullApprovalQuorum: effective.pullApprovalQuorum,
+            pullApprovalApprovers:
+              effective.pullApprovalApprovers === null ? null : [...effective.pullApprovalApprovers],
+            pullApprovalTtlMs: effective.pullApprovalTtlMs,
+            matchedRule:
+              effective.rule === null
+                ? null
+                : { tenant: effective.rule.tenant, kind: effective.rule.kind },
+          },
+          applied: host.lsn(),
+        };
+      });
       host.add('POST', '/control/connectors', (ctx) => {
-        const registration = registry.register(ctx.body);
+        const registration = registry.register(ctx.body, ctx.tenant);
         return { status: 200, results: { connector: registration }, applied: host.lsn() };
       });
       host.add('PUT', '/control/connectors/:id', (ctx) => {
         const id = String(ctx.params['id']);
-        const connector = registry.update(id, ctx.body);
+        requireConnector(id, ctx.tenant);
+        const connector = registry.update(id, ctx.body, ctx.tenant);
         return { status: 200, results: { connector }, applied: host.lsn() };
       });
       host.add('DELETE', '/control/connectors/:id', (ctx) => {
         const id = String(ctx.params['id']);
+        requireConnector(id, ctx.tenant);
         registry.remove(id);
         return { status: 200, results: { id, removed: true }, applied: host.lsn() };
       });
       host.add('POST', '/control/connectors/resolve', (ctx) => {
         const body = ctx.body as { kind?: unknown } | null;
         const kind = typeof body === 'object' && body !== null ? body.kind : undefined;
-        return { status: 200, results: registry.resolve(String(kind ?? '')), applied: host.lsn() };
+        return {
+          status: 200,
+          results: registry.resolve(String(kind ?? ''), ctx.tenant),
+          applied: host.lsn(),
+        };
       });
-      host.add('POST', '/control/connectors/:id/health', async (ctx) => ({
-        status: 200,
-        results: await plane.health(String(ctx.params['id'])),
-        applied: host.lsn(),
-      }));
+      host.add('POST', '/control/connectors/:id/health', async (ctx) => {
+        const id = String(ctx.params['id']);
+        requireConnector(id, ctx.tenant);
+        return { status: 200, results: await plane.health(id), applied: host.lsn() };
+      });
       host.add('POST', '/control/connectors/:id/pull', async (ctx) => {
         const { table, reason } = parsePullBody(ctx.body);
         const id = String(ctx.params['id']);
+        const tenant = ctx.tenant;
+        requireConnector(id, tenant);
         const connector = plane.assertPull(id);
+        const effective = policyMatrix.resolve(connector, tenant);
         let approvalId: string | undefined;
-        if (connector.pullApproval === 'required') {
+        if (effective.pullApproval === 'required') {
           const rawApproval = contextHeader(ctx, DVS_PULL_APPROVAL_HEADER);
           if (rawApproval === undefined) {
             const approval = pullApprovals.request({
@@ -530,15 +595,15 @@ export function createVirtualizationGateway(options: VirtualizationGatewayOption
               table,
               requestedBy: principalOf(ctx),
               reason,
-              ...(connector.pullApprovalQuorum === null
+              ...(effective.pullApprovalQuorum === null
                 ? {}
-                : { quorum: connector.pullApprovalQuorum }),
-              ...(connector.pullApprovalApprovers === null
+                : { quorum: effective.pullApprovalQuorum }),
+              ...(effective.pullApprovalApprovers === null
                 ? {}
-                : { approvers: connector.pullApprovalApprovers }),
-              ...(connector.pullApprovalTtlMs === null
+                : { approvers: effective.pullApprovalApprovers }),
+              ...(effective.pullApprovalTtlMs === null
                 ? {}
-                : { ttlMs: connector.pullApprovalTtlMs }),
+                : { ttlMs: effective.pullApprovalTtlMs }),
             });
             return {
               status: 202,
@@ -575,6 +640,7 @@ export function createVirtualizationGateway(options: VirtualizationGatewayOption
       host.add('POST', '/control/connectors/:id/push', async (ctx) => {
         const items = parsePushBody(ctx.body);
         const id = String(ctx.params['id']);
+        requireConnector(id, ctx.tenant);
         const result = await plane.push(id, items);
         return {
           status: 200,

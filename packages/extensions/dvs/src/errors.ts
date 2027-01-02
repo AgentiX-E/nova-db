@@ -24,6 +24,8 @@ const CATALOG: Readonly<Record<string, ErrorSpec>> = {
   E_DVS_PULL_APPROVAL_FORBIDDEN: { status: 403, title: 'DVS pull approval cannot be decided by this principal', retryable: false },
   E_DVS_PULL_APPROVAL_LIMIT: { status: 409, title: 'DVS pull approval ledger is full', retryable: false },
   E_DVS_PULL_APPROVAL_EXPIRED: { status: 410, title: 'DVS pull approval has expired', retryable: false },
+  E_DVS_POLICY_CONFLICT: { status: 409, title: 'DVS pull policy layers conflict', retryable: false },
+  E_DVS_TENANT_FORBIDDEN: { status: 403, title: 'Connector is outside the requesting tenant scope', retryable: false },
 };
 
 const FALLBACK: ErrorSpec = { status: 500, title: 'Internal error', retryable: true };

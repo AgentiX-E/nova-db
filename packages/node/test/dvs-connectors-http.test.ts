@@ -981,3 +981,250 @@ test('dvs data-plane usage and decisions survive node restarts over real HTTP', 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('dvs tenant scoping and policy matrix gate real HTTP pulls and survive restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-dvs-policy-http-'));
+  const peer = await start();
+  let local: TestServer | null = null;
+  let restarted: TestServer | null = null;
+  const policyMatrix = [
+    {
+      tenant: '*',
+      kind: 'novadb',
+      pullApproval: 'required',
+      pullApprovalQuorum: 2,
+      pullApprovalApprovers: ['bob', 'carol'],
+      pullApprovalTtlMs: 60_000,
+    },
+    { tenant: 'acme', kind: 'novadb', pullApproval: 'none' },
+  ];
+  try {
+    await seedPeer(peer);
+    const peerPort = new URL(peer.base).port;
+    const location = `novadb://127.0.0.1:${peerPort}`;
+    local = await startIn(dir, { requestTimeoutMs: 2000, policyMatrix });
+    const registered = await call(local.base, 'POST', '/control/connectors', {
+      id: 'shared-orders',
+      kind: 'novadb',
+      location,
+    });
+    assert.equal(registered.status, 200);
+    assert.equal((resultsOf(registered)['connector'] as Record<string, unknown>)['tenant'], '*');
+    const scoped = await call(
+      local.base,
+      'POST',
+      '/control/connectors',
+      {
+        id: 'acme-orders',
+        kind: 'novadb',
+        location,
+        tenant: 'acme',
+        priority: 200,
+      },
+      { 'x-nova-tenant': 'acme' },
+    );
+    assert.equal(scoped.status, 200);
+    assert.equal((resultsOf(scoped)['connector'] as Record<string, unknown>)['tenant'], 'acme');
+
+    const bravoList = await call(local.base, 'GET', '/control/connectors', undefined, {
+      'x-nova-tenant': 'bravo',
+    });
+    assert.deepEqual(
+      (resultsOf(bravoList)['connectors'] as Record<string, unknown>[]).map((entry) => entry['id']),
+      ['shared-orders'],
+    );
+    const acmeList = await call(local.base, 'GET', '/control/connectors', undefined, {
+      'x-nova-tenant': 'acme',
+    });
+    assert.deepEqual(
+      (resultsOf(acmeList)['connectors'] as Record<string, unknown>[]).map((entry) => entry['id']),
+      ['acme-orders', 'shared-orders'],
+    );
+
+    const matrix = await call(local.base, 'GET', '/control/policy-matrix');
+    assert.equal(matrix.status, 200);
+    const rules = resultsOf(matrix)['rules'] as Record<string, unknown>[];
+    assert.equal(rules.length, 2);
+    assert.deepEqual(rules[0]!['pullApprovalApprovers'], ['bob', 'carol']);
+
+    const sharedPolicy = await call(local.base, 'GET', '/control/connectors/shared-orders/policy', undefined, {
+      'x-nova-tenant': 'bravo',
+    });
+    assert.equal(sharedPolicy.status, 200);
+    assert.deepEqual(resultsOf(sharedPolicy), {
+      connectorId: 'shared-orders',
+      kind: 'novadb',
+      tenant: 'bravo',
+      connectorTenant: '*',
+      pullApproval: 'required',
+      pullApprovalQuorum: 2,
+      pullApprovalApprovers: ['bob', 'carol'],
+      pullApprovalTtlMs: 60_000,
+      matchedRule: { tenant: '*', kind: 'novadb' },
+    });
+    const acmePolicy = await call(local.base, 'GET', '/control/connectors/acme-orders/policy', undefined, {
+      'x-nova-tenant': 'acme',
+    });
+    assert.equal(acmePolicy.status, 200);
+    assert.equal(resultsOf(acmePolicy)['pullApproval'], 'none');
+    assert.deepEqual(resultsOf(acmePolicy)['matchedRule'], { tenant: 'acme', kind: 'novadb' });
+
+    assertProblem(
+      await call(local.base, 'GET', '/control/connectors/acme-orders/policy', undefined, {
+        'x-nova-tenant': 'bravo',
+      }),
+      403,
+      'E_DVS_TENANT_FORBIDDEN',
+    );
+    assertProblem(
+      await call(local.base, 'POST', '/control/connectors/acme-orders/health', undefined, {
+        'x-nova-tenant': 'bravo',
+      }),
+      403,
+      'E_DVS_TENANT_FORBIDDEN',
+    );
+    assertProblem(
+      await call(local.base, 'POST', '/control/connectors/acme-orders/pull', { table: 'orders' }, {
+        'x-nova-tenant': 'bravo',
+      }),
+      403,
+      'E_DVS_TENANT_FORBIDDEN',
+    );
+    assertProblem(
+      await call(local.base, 'POST', '/control/connectors/acme-orders/push', { items: [{ amount: 1 }] }, {
+        'x-nova-tenant': 'bravo',
+      }),
+      403,
+      'E_DVS_TENANT_FORBIDDEN',
+    );
+    assertProblem(
+      await call(local.base, 'PUT', '/control/connectors/acme-orders', { kind: 'novadb', location }, {
+        'x-nova-tenant': 'bravo',
+      }),
+      403,
+      'E_DVS_TENANT_FORBIDDEN',
+    );
+    assertProblem(
+      await call(local.base, 'DELETE', '/control/connectors/acme-orders', undefined, {
+        'x-nova-tenant': 'bravo',
+      }),
+      403,
+      'E_DVS_TENANT_FORBIDDEN',
+    );
+    const resolved = await call(
+      local.base,
+      'POST',
+      '/control/connectors/resolve',
+      { kind: 'novadb' },
+      { 'x-nova-tenant': 'acme' },
+    );
+    assert.equal(resolved.status, 200);
+    assert.deepEqual(resultsOf(resolved), {
+      selected: 'acme-orders',
+      reason: 'priority=200',
+      candidates: ['acme-orders', 'shared-orders'],
+    });
+
+    const pending = await call(
+      local.base,
+      'POST',
+      '/control/connectors/shared-orders/pull',
+      { table: 'orders', reason: 'policy matrix close' },
+      { 'x-nova-tenant': 'bravo', 'x-novadb-principal': 'alice' },
+    );
+    assert.equal(pending.status, 202);
+    const pendingApproval = resultsOf(pending)['approval'] as Record<string, unknown>;
+    assert.equal(pendingApproval['approvalId'], 'dvspull-1');
+    assert.equal(pendingApproval['state'], 'pending');
+    assert.equal(pendingApproval['quorum'], 2);
+    assert.deepEqual(pendingApproval['approvers'], ['bob', 'carol']);
+    const firstGrant = await call(
+      local.base,
+      'POST',
+      '/control/pull-approvals/dvspull-1/approve',
+      { reason: 'first' },
+      { 'x-nova-tenant': 'bravo', 'x-novadb-principal': 'bob' },
+    );
+    assert.equal(firstGrant.status, 200);
+    assert.equal((resultsOf(firstGrant)['approval'] as Record<string, unknown>)['state'], 'pending');
+    const secondGrant = await call(
+      local.base,
+      'POST',
+      '/control/pull-approvals/dvspull-1/approve',
+      { reason: 'second' },
+      { 'x-nova-tenant': 'bravo', 'x-novadb-principal': 'carol' },
+    );
+    assert.equal(secondGrant.status, 200);
+    assert.equal((resultsOf(secondGrant)['approval'] as Record<string, unknown>)['state'], 'approved');
+    const redeemed = await call(
+      local.base,
+      'POST',
+      '/control/connectors/shared-orders/pull',
+      { table: 'orders' },
+      {
+        'x-nova-tenant': 'bravo',
+        'x-novadb-principal': 'alice',
+        'x-novadb-dvs-pull-approval': 'dvspull-1',
+      },
+    );
+    assert.equal(redeemed.status, 200);
+    assert.equal(resultsOf(redeemed)['approvalId'], 'dvspull-1');
+    assert.equal((resultsOf(redeemed)['rows'] as unknown[]).length, 2);
+
+    const direct = await call(
+      local.base,
+      'POST',
+      '/control/connectors/acme-orders/pull',
+      { table: 'orders' },
+      { 'x-nova-tenant': 'acme', 'x-novadb-principal': 'alice' },
+    );
+    assert.equal(direct.status, 200);
+    assert.equal(resultsOf(direct)['approvalId'], undefined);
+    assert.equal((resultsOf(direct)['rows'] as unknown[]).length, 2);
+    assert.match(
+      readFileSync(join(dir, DVS_CONNECTOR_REGISTRY_FILE), 'utf8'),
+      /"tenant":"acme"/,
+    );
+    await local.close();
+    local = null;
+
+    restarted = await startIn(dir, { requestTimeoutMs: 2000, policyMatrix });
+    const restoredBravo = await call(restarted.base, 'GET', '/control/connectors', undefined, {
+      'x-nova-tenant': 'bravo',
+    });
+    assert.deepEqual(
+      (resultsOf(restoredBravo)['connectors'] as Record<string, unknown>[]).map((entry) => entry['id']),
+      ['shared-orders'],
+    );
+    const restoredAcme = await call(restarted.base, 'GET', '/control/connectors', undefined, {
+      'x-nova-tenant': 'acme',
+    });
+    assert.deepEqual(
+      (resultsOf(restoredAcme)['connectors'] as Record<string, unknown>[]).map((entry) => entry['id']),
+      ['acme-orders', 'shared-orders'],
+    );
+    const restoredPolicy = await call(
+      restarted.base,
+      'GET',
+      '/control/connectors/shared-orders/policy',
+      undefined,
+      { 'x-nova-tenant': 'bravo' },
+    );
+    assert.equal(resultsOf(restoredPolicy)['pullApproval'], 'required');
+    assert.deepEqual(resultsOf(restoredPolicy)['matchedRule'], { tenant: '*', kind: 'novadb' });
+    const restoredScopedPull = await call(
+      restarted.base,
+      'POST',
+      '/control/connectors/acme-orders/pull',
+      { table: 'orders' },
+      { 'x-nova-tenant': 'acme', 'x-novadb-principal': 'alice' },
+    );
+    assert.equal(restoredScopedPull.status, 200);
+    assert.equal((resultsOf(restoredScopedPull)['rows'] as unknown[]).length, 2);
+  } finally {
+    if (local !== null) await local.close();
+    if (restarted !== null) await restarted.close();
+    await peer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

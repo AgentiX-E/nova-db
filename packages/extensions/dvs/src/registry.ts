@@ -30,11 +30,17 @@ export const DVS_PULL_APPROVAL_POLICIES = ['none', 'required'] as const;
 export type DvsPullApprovalPolicy = (typeof DVS_PULL_APPROVAL_POLICIES)[number];
 export const DEFAULT_DVS_PULL_APPROVAL_POLICY: DvsPullApprovalPolicy = 'none';
 
+/** Tenant scope shared by every tenant. */
+export const DVS_TENANT_WILDCARD = '*';
+/** Tenant scope grammar for connector registrations and policy rules. */
+export const DVS_TENANT_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
 const THIRD_PARTY_KIND = /^x-[a-z0-9][a-z0-9-]{0,63}$/;
 const CONNECTOR_FIELDS = [
   'id',
   'kind',
   'location',
+  'tenant',
   'credentialsRef',
   'priority',
   'pullApproval',
@@ -48,6 +54,8 @@ export interface ConnectorRegistration {
   readonly id: string;
   readonly kind: string;
   readonly location: string;
+  /** Tenant scope owning this connector; `*` shares it with every tenant. */
+  readonly tenant: string;
   readonly credentialsRef: string | null;
   readonly priority: number;
   /** Whether a pull through this connector requires a human approval first. */
@@ -91,12 +99,12 @@ export interface ConnectorRegistryOptions {
 }
 
 export interface ConnectorRegistry {
-  register(body: unknown): ConnectorRegistration;
-  update(id: string, body: unknown): ConnectorRegistration;
+  register(body: unknown, tenant?: string): ConnectorRegistration;
+  update(id: string, body: unknown, tenant?: string): ConnectorRegistration;
   remove(id: string): ConnectorRegistration;
   get(id: string): ConnectorRegistration | undefined;
-  list(kind: string | undefined): readonly ConnectorListEntry[];
-  resolve(kind: string): ConnectorResolution;
+  list(kind: string | undefined, tenant?: string): readonly ConnectorListEntry[];
+  resolve(kind: string, tenant?: string): ConnectorResolution;
   audit(query?: DvsConnectorAuditQuery): DvsConnectorAuditPage;
   verifyAudit(): DvsConnectorAuditVerification;
   snapshot(): ConnectorSnapshot;
@@ -141,67 +149,37 @@ function requireNonEmpty(value: unknown, label: string): string {
   return value;
 }
 
-function isValidKind(kind: string): boolean {
+export function isValidConnectorKind(kind: string): boolean {
   return (BUILTIN_CONNECTOR_KINDS as readonly string[]).includes(kind) || THIRD_PARTY_KIND.test(kind);
 }
 
-export function connectorCapabilities(kind: string): readonly string[] {
-  if (kind === 'novadb') return Object.freeze(['read']);
-  return Object.freeze(['read', 'write']);
+/** Whether a tenant value is the shared wildcard or a valid tenant name. */
+export function isValidDvsTenantScope(value: string): boolean {
+  return value === DVS_TENANT_WILDCARD || DVS_TENANT_PATTERN.test(value);
+}
+
+/** Whether a connector scoped to `connectorTenant` is visible to `tenant`. */
+export function isConnectorVisibleTo(
+  connector: Pick<ConnectorRegistration, 'tenant'>,
+  tenant: string,
+): boolean {
+  return connector.tenant === DVS_TENANT_WILDCARD || connector.tenant === tenant;
+}
+
+export interface DvsPullApprovalPolicyFields {
+  readonly pullApproval: DvsPullApprovalPolicy;
+  readonly pullApprovalQuorum: number | null;
+  readonly pullApprovalApprovers: readonly string[] | null;
+  readonly pullApprovalTtlMs: number | null;
 }
 
 /**
- * Parse a `novadb://host[:port]` connector location into the HTTP base URL of
- * the peer node. Paths, query strings, userinfo and explicit schemes are not
- * accepted so a connector cannot smuggle credentials or traversal segments
- * into the location field.
+ * Validate the closed pull approval policy fields shared by connector
+ * registrations and policy matrix rules. Overrides are accepted only when the
+ * policy is `required`, bounds are enforced and the allowlist must be able to
+ * satisfy the quorum.
  */
-export function parseNovadbEndpoint(location: string): string {
-  const match = NOVADB_LOCATION.exec(location);
-  if (match === null) {
-    throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', `location ${location} is not a novadb://host[:port] URI`, {
-      location,
-    });
-  }
-  const host = match[1]!.toLowerCase();
-  const portText = match[2];
-  if (portText !== undefined) {
-    const port = Number(portText);
-    if (port < 1 || port > 65535) {
-      throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', `location ${location} has an out-of-range port`, {
-        location,
-      });
-    }
-    return `http://${host}:${port}`;
-  }
-  return `http://${host}`;
-}
-
-export function parseConnectorRegistration(body: unknown): ConnectorRegistration {
-  if (!isRecord(body)) {
-    throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', 'connector registration must be an object');
-  }
-  for (const field of Object.keys(body)) {
-    if (!(CONNECTOR_FIELDS as readonly string[]).includes(field)) {
-      throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', `connector field ${field} is not declared`, { field });
-    }
-  }
-  const id = requireNonEmpty(body['id'], 'id');
-  const kind = requireNonEmpty(body['kind'], 'kind');
-  if (!isValidKind(kind)) {
-    throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', `kind ${kind} is neither builtin nor an x-* extension kind`);
-  }
-  const location = requireNonEmpty(body['location'], 'location');
-  if (kind === 'novadb') parseNovadbEndpoint(location);
-  const credentialsRefRaw = body['credentialsRef'];
-  let credentialsRef: string | null = null;
-  if (credentialsRefRaw !== undefined && credentialsRefRaw !== null) {
-    credentialsRef = requireNonEmpty(credentialsRefRaw, 'credentialsRef');
-  }
-  const priorityRaw = body['priority'] === undefined ? 100 : body['priority'];
-  if (typeof priorityRaw !== 'number' || !Number.isInteger(priorityRaw) || priorityRaw < 0 || priorityRaw > 1000) {
-    throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', 'priority must be an integer between 0 and 1000');
-  }
+export function parseDvsPullApprovalPolicyFields(body: Record<string, unknown>): DvsPullApprovalPolicyFields {
   const pullApprovalRaw = body['pullApproval'] === undefined ? DEFAULT_DVS_PULL_APPROVAL_POLICY : body['pullApproval'];
   if (
     typeof pullApprovalRaw !== 'string' ||
@@ -261,16 +239,82 @@ export function parseConnectorRegistration(body: unknown): ConnectorRegistration
       { field: 'pullApprovalQuorum' },
     );
   }
+  return { pullApproval, pullApprovalQuorum, pullApprovalApprovers, pullApprovalTtlMs };
+}
+
+export function connectorCapabilities(kind: string): readonly string[] {
+  if (kind === 'novadb') return Object.freeze(['read']);
+  return Object.freeze(['read', 'write']);
+}
+
+/**
+ * Parse a `novadb://host[:port]` connector location into the HTTP base URL of
+ * the peer node. Paths, query strings, userinfo and explicit schemes are not
+ * accepted so a connector cannot smuggle credentials or traversal segments
+ * into the location field.
+ */
+export function parseNovadbEndpoint(location: string): string {
+  const match = NOVADB_LOCATION.exec(location);
+  if (match === null) {
+    throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', `location ${location} is not a novadb://host[:port] URI`, {
+      location,
+    });
+  }
+  const host = match[1]!.toLowerCase();
+  const portText = match[2];
+  if (portText !== undefined) {
+    const port = Number(portText);
+    if (port < 1 || port > 65535) {
+      throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', `location ${location} has an out-of-range port`, {
+        location,
+      });
+    }
+    return `http://${host}:${port}`;
+  }
+  return `http://${host}`;
+}
+
+export function parseConnectorRegistration(body: unknown): ConnectorRegistration {
+  if (!isRecord(body)) {
+    throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', 'connector registration must be an object');
+  }
+  for (const field of Object.keys(body)) {
+    if (!(CONNECTOR_FIELDS as readonly string[]).includes(field)) {
+      throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', `connector field ${field} is not declared`, { field });
+    }
+  }
+  const id = requireNonEmpty(body['id'], 'id');
+  const kind = requireNonEmpty(body['kind'], 'kind');
+  if (!isValidConnectorKind(kind)) {
+    throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', `kind ${kind} is neither builtin nor an x-* extension kind`);
+  }
+  const location = requireNonEmpty(body['location'], 'location');
+  if (kind === 'novadb') parseNovadbEndpoint(location);
+  const tenantRaw = body['tenant'] === undefined ? DVS_TENANT_WILDCARD : body['tenant'];
+  if (typeof tenantRaw !== 'string' || !isValidDvsTenantScope(tenantRaw)) {
+    throw new NovaError(
+      'E_VIRTUALIZATION_BAD_REQUEST',
+      `tenant must be ${DVS_TENANT_WILDCARD} or a tenant name matching ${DVS_TENANT_PATTERN.source}`,
+      { field: 'tenant' },
+    );
+  }
+  const credentialsRefRaw = body['credentialsRef'];
+  let credentialsRef: string | null = null;
+  if (credentialsRefRaw !== undefined && credentialsRefRaw !== null) {
+    credentialsRef = requireNonEmpty(credentialsRefRaw, 'credentialsRef');
+  }
+  const priorityRaw = body['priority'] === undefined ? 100 : body['priority'];
+  if (typeof priorityRaw !== 'number' || !Number.isInteger(priorityRaw) || priorityRaw < 0 || priorityRaw > 1000) {
+    throw new NovaError('E_VIRTUALIZATION_BAD_REQUEST', 'priority must be an integer between 0 and 1000');
+  }
   return Object.freeze({
     id,
     kind,
     location,
+    tenant: tenantRaw,
     credentialsRef,
     priority: priorityRaw,
-    pullApproval,
-    pullApprovalQuorum,
-    pullApprovalApprovers,
-    pullApprovalTtlMs,
+    ...parseDvsPullApprovalPolicyFields(body),
   });
 }
 
@@ -364,9 +408,16 @@ export function createConnectorRegistry(options: ConnectorRegistryOptions = {}):
   };
 
   return {
-    register(body) {
+    register(body, tenant) {
       ensureMutable();
       const registration = parseConnectorRegistration(body);
+      if (tenant !== undefined && !isConnectorVisibleTo(registration, tenant)) {
+        throw new NovaError(
+          'E_DVS_TENANT_FORBIDDEN',
+          `connector ${registration.id} cannot be scoped to another tenant`,
+          { id: registration.id, tenant },
+        );
+      }
       if (registry.has(registration.id)) {
         throw new NovaError('E_CONNECTOR_CONFLICT', `connector ${registration.id} is already registered`, {
           id: registration.id,
@@ -377,7 +428,7 @@ export function createConnectorRegistry(options: ConnectorRegistryOptions = {}):
       notify();
       return registration;
     },
-    update(id, body) {
+    update(id, body, tenant) {
       ensureMutable();
       if (!registry.has(id)) {
         throw new NovaError('E_CONNECTOR_UNKNOWN', `connector ${id} is not registered`, { id });
@@ -393,6 +444,13 @@ export function createConnectorRegistry(options: ConnectorRegistryOptions = {}):
         );
       }
       const registration = parseConnectorRegistration({ ...body, id });
+      if (tenant !== undefined && !isConnectorVisibleTo(registration, tenant)) {
+        throw new NovaError(
+          'E_DVS_TENANT_FORBIDDEN',
+          `connector ${id} cannot be scoped to another tenant`,
+          { id, tenant },
+        );
+      }
       registry.set(id, registration);
       auditLog.append('update', registration);
       notify();
@@ -412,17 +470,30 @@ export function createConnectorRegistry(options: ConnectorRegistryOptions = {}):
     get(id) {
       return registry.get(id);
     },
-    list(kind) {
-      const entries = [...registry.values()].filter((entry) => kind === undefined || entry.kind === kind);
+    list(kind, tenant) {
+      const entries = [...registry.values()].filter(
+        (entry) =>
+          (kind === undefined || entry.kind === kind) &&
+          (tenant === undefined || isConnectorVisibleTo(entry, tenant)),
+      );
       return Object.freeze(
         sorted(entries).map((entry) => Object.freeze({ ...entry, capabilities: connectorCapabilities(entry.kind) })),
       );
     },
-    resolve(kind) {
+    resolve(kind, tenant) {
       const requested = requireNonEmpty(kind, 'kind');
-      const candidates = sorted([...registry.values()].filter((entry) => entry.kind === requested));
+      const ofKind = sorted([...registry.values()].filter((entry) => entry.kind === requested));
+      const candidates =
+        tenant === undefined ? ofKind : ofKind.filter((entry) => isConnectorVisibleTo(entry, tenant));
       const selected = candidates[0];
       if (selected === undefined) {
+        if (ofKind.length > 0 && tenant !== undefined) {
+          throw new NovaError(
+            'E_DVS_TENANT_FORBIDDEN',
+            `connectors of kind ${requested} are not visible to tenant ${tenant}`,
+            { kind: requested, tenant },
+          );
+        }
         throw new NovaError('E_CONNECTOR_KIND_UNKNOWN', `no connector is registered for kind ${requested}`, {
           kind: requested,
         });

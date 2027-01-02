@@ -65,6 +65,7 @@ function registrationFor(peer: FakePeer): ConnectorRegistration {
     id: 'peer-orders',
     kind: 'novadb',
     location: `novadb://127.0.0.1:${peer.port}`,
+    tenant: '*',
     credentialsRef: null,
     priority: 100,
     pullApproval: 'none',

@@ -307,6 +307,8 @@ export type NovaErrorCode =
   | 'E_DVS_PULL_APPROVAL_FORBIDDEN'
   | 'E_DVS_PULL_APPROVAL_LIMIT'
   | 'E_DVS_PULL_APPROVAL_EXPIRED'
+  | 'E_DVS_POLICY_CONFLICT'
+  | 'E_DVS_TENANT_FORBIDDEN'
   | 'E_ONTOLOGY_BAD_QUERY'
   | 'E_ONTOLOGY_UNKNOWN_IRI'
   | 'E_ONTOLOGY_EPOCH_FENCED'
@@ -1009,6 +1011,8 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_DVS_PULL_APPROVAL_FORBIDDEN: { status: 403, title: 'DVS pull approval cannot be decided by this principal', retryable: false },
   E_DVS_PULL_APPROVAL_LIMIT: { status: 409, title: 'DVS pull approval ledger is full', retryable: false },
   E_DVS_PULL_APPROVAL_EXPIRED: { status: 410, title: 'DVS pull approval has expired', retryable: false },
+  E_DVS_POLICY_CONFLICT: { status: 409, title: 'DVS pull policy layers conflict', retryable: false },
+  E_DVS_TENANT_FORBIDDEN: { status: 403, title: 'Connector is outside the requesting tenant scope', retryable: false },
   E_ONTOLOGY_BAD_QUERY: { status: 422, title: 'Ontology query or payload is malformed', retryable: false },
   E_ONTOLOGY_UNKNOWN_IRI: { status: 404, title: 'Ontology term is unknown', retryable: false },
   E_ONTOLOGY_EPOCH_FENCED: { status: 409, title: 'Ontology projection epoch is fenced', retryable: true },

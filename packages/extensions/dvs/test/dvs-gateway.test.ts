@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  DVS_PULL_APPROVAL_HEADER,
   MAX_DVS_PUSH_ITEMS,
   NovaError,
   createConnectorRegistry,
@@ -174,6 +175,7 @@ test('gateway exposes connector lifecycle, data plane and decision routes over r
         id: 'peer-orders',
         kind: 'novadb',
         location: '[redacted]',
+        tenant: '*',
         credentialsRef: null,
         priority: 100,
         pullApproval: 'none',
@@ -186,6 +188,7 @@ test('gateway exposes connector lifecycle, data plane and decision routes over r
         id: 'pg-1',
         kind: 'postgres',
         location: '[redacted]',
+        tenant: '*',
         credentialsRef: '[redacted]',
         priority: 100,
         pullApproval: 'none',
@@ -1313,4 +1316,424 @@ test('virtualization gateway persists data-plane usage and decisions across rest
     dataPlanePersistence: { load: () => ({ schema: 99 }), save: () => undefined },
   });
   assert.equal(malformed.registry.list(undefined).length, 1);
+});
+
+test('gateway scopes connectors by tenant and enforces the policy matrix over a real HTTP peer', async () => {
+  const peer = await startPeer();
+  try {
+    peer.setHandler((req, res) => {
+      if (req.url === '/capabilities') {
+        sendJson(res, { results: { profile: 'full', capabilities: ['query'] }, applied: 1 });
+        return;
+      }
+      if (req.url?.startsWith('/tables/orders/items')) {
+        sendJson(res, {
+          results: {
+            rows: [{ key: 'k1', value: { amount: 10 }, version: 1, lsn: 2 }],
+            nextCursor: null,
+          },
+          applied: 2,
+        });
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end('{"code":"E_TABLE_NOT_FOUND"}');
+    });
+    const gateway = createVirtualizationGateway({
+      now: () => 1000,
+      policyMatrix: [
+        {
+          tenant: '*',
+          kind: 'novadb',
+          pullApproval: 'required',
+          pullApprovalQuorum: 2,
+          pullApprovalApprovers: ['bob', 'carol'],
+          pullApprovalTtlMs: 30_000,
+        },
+        { tenant: 'acme', kind: 'novadb', pullApproval: 'none' },
+        { tenant: 'charlie', kind: 'novadb', pullApproval: 'required' },
+      ],
+    });
+    const routes = new Map<string, RouteHandler>();
+    gateway.register({
+      lsn: () => 9,
+      add(method, pattern, handler) {
+        routes.set(`${method} ${pattern}`, handler);
+      },
+    });
+    const ctx = (
+      tenant: string,
+      body: unknown,
+      url: string,
+      params: Readonly<Record<string, string>> = {},
+      principal?: string,
+      headers?: Readonly<Record<string, string | string[] | undefined>>,
+    ): VirtualizationHttpContext => ({
+      tenant,
+      body,
+      url: new URL(url),
+      params,
+      ...(principal === undefined ? {} : { principal }),
+      ...(headers === undefined ? {} : { headers }),
+    });
+    const location = `novadb://127.0.0.1:${peer.port}`;
+    const pullUrl = (id: string): string => `http://localhost/control/connectors/${id}/pull`;
+    const policyUrl = (id: string): string => `http://localhost/control/connectors/${id}/policy`;
+    const register = async (tenant: string, body: Record<string, unknown>): Promise<void> => {
+      const reply = await invoke(
+        routes,
+        'POST',
+        '/control/connectors',
+        ctx(tenant, body, 'http://localhost/control/connectors'),
+      );
+      assert.equal(reply.status, 200);
+    };
+    const crossRegister = await rejectionCode(() =>
+      invoke(
+        routes,
+        'POST',
+        '/control/connectors',
+        ctx('bravo', { id: 'bravo-pg', kind: 'postgres', location: 'postgres://b', tenant: 'acme' }, 'http://localhost/control/connectors'),
+      ),
+    );
+    assert.equal(crossRegister.code, 'E_DVS_TENANT_FORBIDDEN');
+    await register('acme', { id: 'shared', kind: 'novadb', location });
+    await register('acme', { id: 'acme-only', kind: 'novadb', location, tenant: 'acme', priority: 200 });
+    await register('acme', { id: 'pg-acme', kind: 'postgres', location: 'postgres://db', tenant: 'acme' });
+
+    const listed = async (tenant: string, query = ''): Promise<string[]> => {
+      const reply = await invoke(
+        routes,
+        'GET',
+        '/control/connectors',
+        ctx(tenant, undefined, `http://localhost/control/connectors${query}`),
+      );
+      const connectors = (reply.results as { connectors: Record<string, unknown>[] }).connectors;
+      return connectors.map((entry) => String(entry['id']));
+    };
+    assert.deepEqual(await listed('bravo'), ['shared']);
+    assert.deepEqual(await listed('charlie'), ['shared']);
+    assert.deepEqual(await listed('acme'), ['acme-only', 'shared', 'pg-acme']);
+    assert.deepEqual(await listed('bravo', '?kind=postgres'), []);
+    assert.deepEqual(await listed('acme', '?kind=postgres'), ['pg-acme']);
+
+    const matrixReply = await invoke(
+      routes,
+      'GET',
+      '/control/policy-matrix',
+      ctx('bravo', undefined, 'http://localhost/control/policy-matrix'),
+    );
+    const matrixRules = (matrixReply.results as { rules: Record<string, unknown>[] }).rules;
+    assert.equal(matrixRules.length, 3);
+    assert.deepEqual(matrixRules[0]!['pullApprovalApprovers'], ['bob', 'carol']);
+    assert.equal(matrixRules[0]!['pullApprovalQuorum'], 2);
+    const matrixQuery = await rejectionCode(() =>
+      invoke(
+        routes,
+        'GET',
+        '/control/policy-matrix',
+        ctx('bravo', undefined, 'http://localhost/control/policy-matrix?tenant=acme'),
+      ),
+    );
+    assert.equal(matrixQuery.code, 'E_VIRTUALIZATION_BAD_REQUEST');
+
+    const sharedPolicy = await invoke(
+      routes,
+      'GET',
+      '/control/connectors/:id/policy',
+      ctx('bravo', undefined, policyUrl('shared'), { id: 'shared' }),
+    );
+    assert.deepEqual(sharedPolicy.results, {
+      connectorId: 'shared',
+      kind: 'novadb',
+      tenant: 'bravo',
+      connectorTenant: '*',
+      pullApproval: 'required',
+      pullApprovalQuorum: 2,
+      pullApprovalApprovers: ['bob', 'carol'],
+      pullApprovalTtlMs: 30_000,
+      matchedRule: { tenant: '*', kind: 'novadb' },
+    });
+    const acmePolicy = await invoke(
+      routes,
+      'GET',
+      '/control/connectors/:id/policy',
+      ctx('acme', undefined, policyUrl('acme-only'), { id: 'acme-only' }),
+    );
+    assert.deepEqual(acmePolicy.results, {
+      connectorId: 'acme-only',
+      kind: 'novadb',
+      tenant: 'acme',
+      connectorTenant: 'acme',
+      pullApproval: 'none',
+      pullApprovalQuorum: null,
+      pullApprovalApprovers: null,
+      pullApprovalTtlMs: null,
+      matchedRule: { tenant: 'acme', kind: 'novadb' },
+    });
+    const unmatchedPolicy = await invoke(
+      routes,
+      'GET',
+      '/control/connectors/:id/policy',
+      ctx('acme', undefined, policyUrl('pg-acme'), { id: 'pg-acme' }),
+    );
+    assert.equal((unmatchedPolicy.results as Record<string, unknown>)['pullApproval'], 'none');
+    assert.equal((unmatchedPolicy.results as Record<string, unknown>)['matchedRule'], null);
+    const missingPolicy = await rejectionCode(() =>
+      invoke(
+        routes,
+        'GET',
+        '/control/connectors/:id/policy',
+        ctx('acme', undefined, policyUrl('missing'), { id: 'missing' }),
+      ),
+    );
+    assert.equal(missingPolicy.code, 'E_CONNECTOR_UNKNOWN');
+    const policyQuery = await rejectionCode(() =>
+      invoke(
+        routes,
+        'GET',
+        '/control/connectors/:id/policy',
+        ctx('acme', undefined, `${policyUrl('acme-only')}?x=1`, { id: 'acme-only' }),
+      ),
+    );
+    assert.equal(policyQuery.code, 'E_VIRTUALIZATION_BAD_REQUEST');
+
+    const peerRequestsBefore = peer.requests.length;
+    const crossPolicy = await rejectionCode(() =>
+      invoke(
+        routes,
+        'GET',
+        '/control/connectors/:id/policy',
+        ctx('bravo', undefined, policyUrl('acme-only'), { id: 'acme-only' }),
+      ),
+    );
+    assert.equal(crossPolicy.code, 'E_DVS_TENANT_FORBIDDEN');
+    assert.equal(crossPolicy.status, 403);
+    const crossHealth = await rejectionCode(() =>
+      invoke(
+        routes,
+        'POST',
+        '/control/connectors/:id/health',
+        ctx('bravo', undefined, 'http://localhost/control/connectors/acme-only/health', { id: 'acme-only' }),
+      ),
+    );
+    assert.equal(crossHealth.code, 'E_DVS_TENANT_FORBIDDEN');
+    const crossPull = await rejectionCode(() =>
+      invoke(
+        routes,
+        'POST',
+        '/control/connectors/:id/pull',
+        ctx('bravo', { table: 'orders' }, pullUrl('acme-only'), { id: 'acme-only' }),
+      ),
+    );
+    assert.equal(crossPull.code, 'E_DVS_TENANT_FORBIDDEN');
+    const crossPush = await rejectionCode(() =>
+      invoke(
+        routes,
+        'POST',
+        '/control/connectors/:id/push',
+        ctx('bravo', { items: [1] }, 'http://localhost/control/connectors/acme-only/push', {
+          id: 'acme-only',
+        }),
+      ),
+    );
+    assert.equal(crossPush.code, 'E_DVS_TENANT_FORBIDDEN');
+    const crossUpdate = await rejectionCode(() =>
+      invoke(
+        routes,
+        'PUT',
+        '/control/connectors/:id',
+        ctx('bravo', { kind: 'novadb', location }, 'http://localhost/control/connectors/acme-only', {
+          id: 'acme-only',
+        }),
+      ),
+    );
+    assert.equal(crossUpdate.code, 'E_DVS_TENANT_FORBIDDEN');
+    const crossDelete = await rejectionCode(() =>
+      invoke(
+        routes,
+        'DELETE',
+        '/control/connectors/:id',
+        ctx('bravo', undefined, 'http://localhost/control/connectors/acme-only', { id: 'acme-only' }),
+      ),
+    );
+    assert.equal(crossDelete.code, 'E_DVS_TENANT_FORBIDDEN');
+    assert.equal(peer.requests.length, peerRequestsBefore);
+
+    const pending = await invoke(
+      routes,
+      'POST',
+      '/control/connectors/:id/pull',
+      ctx(
+        'bravo',
+        { table: 'orders', reason: 'policy matrix close' },
+        pullUrl('shared'),
+        { id: 'shared' },
+        'alice',
+      ),
+    );
+    assert.equal(pending.status, 202);
+    const approval = (pending.results as { approval: Record<string, unknown> }).approval;
+    assert.equal(approval['approvalId'], 'dvspull-1');
+    assert.equal(approval['quorum'], 2);
+    assert.deepEqual(approval['approvers'], ['bob', 'carol']);
+    assert.equal(approval['expiresAt'], 31_000);
+    const firstGrant = await invoke(
+      routes,
+      'POST',
+      '/control/pull-approvals/:approvalId/approve',
+      ctx('bravo', { reason: 'ok' }, 'http://localhost/control/pull-approvals/dvspull-1/approve', {
+        approvalId: 'dvspull-1',
+      }, 'bob'),
+    );
+    assert.equal((firstGrant.results as { approval: { state: string } }).approval.state, 'pending');
+    const secondGrant = await invoke(
+      routes,
+      'POST',
+      '/control/pull-approvals/:approvalId/approve',
+      ctx('bravo', {}, 'http://localhost/control/pull-approvals/dvspull-1/approve', {
+        approvalId: 'dvspull-1',
+      }, 'carol'),
+    );
+    assert.equal((secondGrant.results as { approval: { state: string } }).approval.state, 'approved');
+    const redeemed = await invoke(
+      routes,
+      'POST',
+      '/control/connectors/:id/pull',
+      ctx(
+        'bravo',
+        { table: 'orders' },
+        pullUrl('shared'),
+        { id: 'shared' },
+        'alice',
+        { [DVS_PULL_APPROVAL_HEADER]: 'dvspull-1' },
+      ),
+    );
+    assert.equal(redeemed.status, 200);
+    const rows = (redeemed.results as { rows: unknown[][] }).rows;
+    assert.equal(rows.length, 1);
+    assert.equal((redeemed.results as { approvalId: string }).approvalId, 'dvspull-1');
+    const replay = await rejectionCode(() =>
+      invoke(
+        routes,
+        'POST',
+        '/control/connectors/:id/pull',
+        ctx(
+          'bravo',
+          { table: 'orders' },
+          pullUrl('shared'),
+          { id: 'shared' },
+          'alice',
+          { [DVS_PULL_APPROVAL_HEADER]: 'dvspull-1' },
+        ),
+      ),
+    );
+    assert.equal(replay.code, 'E_DVS_PULL_APPROVAL_CONFLICT');
+
+    const defaulted = await invoke(
+      routes,
+      'POST',
+      '/control/connectors/:id/pull',
+      ctx('charlie', { table: 'orders' }, pullUrl('shared'), { id: 'shared' }, 'alice'),
+    );
+    assert.equal(defaulted.status, 202);
+    const defaultedApproval = (defaulted.results as { approval: Record<string, unknown> }).approval;
+    assert.equal(defaultedApproval['quorum'], 1);
+    assert.equal(defaultedApproval['approvers'], null);
+    assert.equal(defaultedApproval['expiresAt'], 601_000);
+
+    const direct = await invoke(
+      routes,
+      'POST',
+      '/control/connectors/:id/pull',
+      ctx('acme', { table: 'orders' }, pullUrl('acme-only'), { id: 'acme-only' }, 'alice'),
+    );
+    assert.equal(direct.status, 200);
+    assert.equal((direct.results as { approvalId?: string }).approvalId, undefined);
+    assert.equal((direct.results as { rows: unknown[][] }).rows.length, 1);
+
+    const crossRescope = await rejectionCode(() =>
+      invoke(
+        routes,
+        'PUT',
+        '/control/connectors/:id',
+        ctx(
+          'acme',
+          { kind: 'novadb', location, tenant: 'bravo' },
+          'http://localhost/control/connectors/acme-only',
+          { id: 'acme-only' },
+        ),
+      ),
+    );
+    assert.equal(crossRescope.code, 'E_DVS_TENANT_FORBIDDEN');
+    const updated = await invoke(
+      routes,
+      'PUT',
+      '/control/connectors/:id',
+      ctx('acme', { kind: 'novadb', location }, 'http://localhost/control/connectors/acme-only', {
+        id: 'acme-only',
+      }),
+    );
+    assert.equal((updated.results as { connector: Record<string, unknown> }).connector['tenant'], '*');
+    assert.deepEqual(await listed('bravo'), ['acme-only', 'shared']);
+
+    const bravoResolve = await rejectionCode(() =>
+      invoke(
+        routes,
+        'POST',
+        '/control/connectors/resolve',
+        ctx('bravo', { kind: 'postgres' }, 'http://localhost/control/connectors/resolve'),
+      ),
+    );
+    assert.equal(bravoResolve.code, 'E_DVS_TENANT_FORBIDDEN');
+    const acmeResolve = await invoke(
+      routes,
+      'POST',
+      '/control/connectors/resolve',
+      ctx('acme', { kind: 'postgres' }, 'http://localhost/control/connectors/resolve'),
+    );
+    assert.deepEqual(acmeResolve.results, {
+      selected: 'pg-acme',
+      reason: 'priority=100',
+      candidates: ['pg-acme'],
+    });
+    const frozenVisible = await rejectionCode(() =>
+      invoke(
+        routes,
+        'PUT',
+        '/control/connectors/:id',
+        ctx('bravo', { kind: 'novadb', location }, 'http://localhost/control/connectors/shared', {
+          id: 'shared',
+        }),
+      ),
+    );
+    assert.equal(frozenVisible.code, 'E_REGISTRY_FROZEN');
+    const frozenHidden = await rejectionCode(() =>
+      invoke(
+        routes,
+        'DELETE',
+        '/control/connectors/:id',
+        ctx('bravo', undefined, 'http://localhost/control/connectors/pg-acme', { id: 'pg-acme' }),
+      ),
+    );
+    assert.equal(frozenHidden.code, 'E_DVS_TENANT_FORBIDDEN');
+    const frozenOwn = await rejectionCode(() =>
+      invoke(
+        routes,
+        'DELETE',
+        '/control/connectors/:id',
+        ctx('acme', undefined, 'http://localhost/control/connectors/pg-acme', { id: 'pg-acme' }),
+      ),
+    );
+    assert.equal(frozenOwn.code, 'E_REGISTRY_FROZEN');
+    const afterFreeze = await invoke(
+      routes,
+      'POST',
+      '/control/connectors/:id/pull',
+      ctx('acme', { table: 'orders' }, pullUrl('acme-only'), { id: 'acme-only' }, 'alice'),
+    );
+    assert.equal(afterFreeze.status, 200);
+  } finally {
+    await peer.close();
+  }
 });
