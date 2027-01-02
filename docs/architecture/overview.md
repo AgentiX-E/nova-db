@@ -1309,6 +1309,19 @@ appends each push-approval audit transition to `aws-push-approval-audit.jsonl` a
 genesis digest with the owning extension's digest rule and the head anchor, exposed as the
 `novadb verify-audit --data-dir <path>` subcommand.
 
+AWS push-approval groups (D-N15v) add named approver sets to the push approval policy.
+`aws.pushApprovalGroups` (`packages/specs` `AwsPushApprovalGroupConfig`, validated by
+`packages/node/src/config.ts`) registers up to 16 `{name, members}` groups; connectors
+carry an optional `approvalGroups` list (`E_AWS_BAD_CONNECTORS`, connector snapshot schema
+3), and the approval ledger (`packages/extensions/aws/src/approvals.ts`) stores per-approval
+`groups` (snapshot schema 6) and expands them into the effective allowlist in
+`expandAllowlist`, after any explicit `approvers` base, deduplicating overlap and counting
+members only once towards the quorum. Unknown group names answer `422 E_AWS_BAD_APPROVAL`
+with `context.group`, a deleted group contributes zero members on restore, and self-approval
+remains forbidden. The Workbench connector and approval projections add `approvalGroups`
+and `groups`, the connector **Policy** text appends `groups <names>`, and the **Push
+approvals** table gains a **Groups** column (14 columns).
+
 Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
 `E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node
 `NovaError` catalogue and `config.extensions` parser include the matching codes and switches.

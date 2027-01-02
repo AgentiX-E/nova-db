@@ -19579,6 +19579,86 @@ pull approval ledger, and verifies every archive in a separate process.
   such as audit export and independent verification HTTP routes, query authorization and the
   AWS location visibility asymmetry remain open.
 
+## D-N15v corrections (AWS push-approval groups and roles)
+
+**Scope.** D-N15u recorded that AWS push approvals still had only a flat approver allowlist
+with no approver groups or roles. Operators therefore had to repeat principals in
+`aws.pushApprovers` or in every connector's `approvalApprovers`, and no approval could name
+a reusable set such as release approvers or security reviewers. D-N15v adds named approval
+groups to the node configuration, per-connector group bindings, per-approval group
+storage and effective-allowlist expansion.
+
+- **Group registry** (`packages/specs/src/core/config.ts`,
+  `packages/node/src/config.ts`). `AwsConfig.pushApprovalGroups` holds up to 16
+  `{name, members}` entries; `name` matches `^[a-z][a-z0-9-]{0,31}$` and is unique,
+  `members` holds `1`-`64` unique non-empty principals of at most 256 characters. Missing
+  fields, extra fields, duplicate names or members, empty groups and over-limit values all
+  raise `ConfigError('aws.pushApprovalGroups', ...)`, and the parsed array is frozen.
+- **Connector policy** (`packages/extensions/aws/src/connectors.ts`).
+  `AwsConnectorRegistration.approvalGroups` is `readonly string[] | null` parsed by
+  `parseConnectorApprovalGroups` (`1`-`16` unique names matching the group grammar),
+  accepted only when `approval` is `required` (otherwise
+  `422 E_AWS_BAD_CONNECTORS`). The connector snapshot moves to schema 3; schema 1 and 2
+  snapshots load with `approvalGroups: null`.
+- **Approval ledger** (`packages/extensions/aws/src/approvals.ts`). The ledger takes the
+  configured groups (`CreateAwsPushApprovalsOptions.groups`), validates them with
+  `normalizeApprovalGroups` (closed `{name, members}` objects, duplicate or unknown fields
+  rejected with `422 E_AWS_BAD_APPROVAL`), records per-approval `groups` names
+  (`normalizeRequestGroups`, unknown names carry `context.group`) and resolves the
+  effective allowlist with `expandAllowlist(explicit, names, registry)`: explicit
+  approvers first, then deduplicated members of each named group, and zero members for a
+  group no longer in the registry. Quorum, duplicate-grant, rejection, expiry, self-approval
+  and audit rules are unchanged; the quorum is checked against the merged allowlist size
+  and a principal listed both explicitly and through a group counts once. The approval
+  snapshot moves to schema 6 with strict `groups` validation; schema 1 to 5 load with
+  `groups: null`, and malformed schema 6 `groups` skip the record. `gateway.ts` forwards
+  the connector's `approvalGroups` into each gated push request.
+- **Projection and UI** (`packages/extensions/workbench/src/aws-connectors.ts`,
+  `packages/node/src/http/workbench-aws-connectors.ts`,
+  `packages/extensions/workbench/ui/index.html`,
+  `packages/extensions/workbench/ui/app.mjs`). Connector observations add
+  `approvalGroups`, approval observations add `groups`, the **Registered connectors**
+  **Policy** text appends `groups <name>, ...` after the approver count and before the TTL,
+  and the **Push approvals** table gains a **Groups** column (14 columns) rendering the
+  joined names or `-`.
+- **Reference documentation** (`docs/guides/user-manual.md`, `docs/architecture/overview.md`,
+  `packages/extensions/aws/README.md`, `packages/node/README.md`). The user manual adds
+  `aws.pushApprovalGroups` to the configuration table and documents the group registry,
+  connector binding, effective-allowlist and snapshot rules, Workbench projection and
+  routes.
+- **Verification.** New and extended cases: `aws-approvals.test.ts` (group registry
+  validation matrix, unknown group `422` with `context.group`, union allowlist, forbidden
+  self-approval, progressive quorum across group members, request-level `approvers`
+  override expanded by groups, schema 6 round trip, overlap counted once, deleted group
+  zero members on restore, schema 5 `groups: null` load, invalid request groups matrix,
+  quorum above merged allowlist, invalid registry matrix, malformed schema 6 `groups`
+  skip and no-registry rejection),
+  `aws-connector-approvals.test.ts` (a grouped HTTP flow across a restart: configured
+  `pushApprovalGroups`, connector `approvalGroups`, unknown group `422`, outsider
+  `403` approve/reject, first group member keeps the approval `pending` without touching
+  the driver, second member completes the PUT, schema 6 snapshot persists),
+  `aws-connectors.test.ts` (schema 3 registration, invalid `approvalGroups` matrix,
+  schema 2 snapshot load with `null`), `workbench-aws-connectors.test.ts`,
+  `workbench-aws-connectors-browser.test.ts` (real Chromium: **Groups** header and
+  cell values, **Policy** text with `groups`), `aws-connectors-http.test.ts`,
+  `aws-connector-registry.test.ts` and `aws-connector-approvals.test.ts` (schema 6,
+  `pushApprovalGroups` validation and projection expectations). `npm run verify` is green:
+  2875 Node tests (2874 pass, 1 `psql`-dependent skip, 0 failures), coverage gate measured
+  286 source files with every dimension at or above 95% and 238 files at 100% in all four
+  dimensions (overall 99.87% statements, 99.45% branches, 99.96% functions, 99.87% lines;
+  lowest branches 96.15%), lint 670 modules clean, layout-gate 11 documented packages 0
+  known deviations, release-gate 11 packages checked, 0 violations, total tarball 1898011
+  bytes.
+- **Honest remaining.** Groups are a flat set of principals: there is no nesting, role
+  inheritance, per-group quorum, exclusions or external directory sync, and removing a
+  member from the registry does not revise already-requested approvals beyond evaluating
+  the allowlist at decision time. Approvals always exclude self-approval, so a group can
+  still leave its requesting member unable to grant and no substitution rule exists. The
+  groups are not visible in the audit row payload beyond the record's stored `groups`, and
+  no HTTP route exposes the registry. Connector registration changes still have no HITL
+  approval gate, no AWS push approval archive export route exists, and the AWS location
+  visibility asymmetry remains open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
