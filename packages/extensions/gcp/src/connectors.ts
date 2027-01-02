@@ -1,3 +1,11 @@
+import {
+  createGcpConnectorAuditLog,
+  type GcpConnectorAuditEntry,
+  type GcpConnectorAuditLog,
+  type GcpConnectorAuditPage,
+  type GcpConnectorAuditQuery,
+  type GcpConnectorAuditVerification,
+} from './connector-audit.ts';
 import { GCP_CONNECTOR_KINDS, connectorCapabilities, type GcpConnectorKind } from './credentials.ts';
 import { NovaError } from './errors.ts';
 
@@ -47,8 +55,9 @@ export interface GcpConnectorResolution {
 }
 
 export interface GcpConnectorSnapshot {
-  readonly schema: 1;
+  readonly schema: 2;
   readonly connectors: readonly GcpConnectorRegistration[];
+  readonly audit: GcpConnectorAuditLog;
 }
 
 export interface GcpConnectorRegistryOptions {
@@ -56,6 +65,10 @@ export interface GcpConnectorRegistryOptions {
   readonly snapshot?: unknown;
   /** Called with the full snapshot after every accepted registration. */
   readonly onChange?: (snapshot: GcpConnectorSnapshot) => void;
+  /** Clock used to stamp audit entries; defaults to the wall clock. */
+  readonly now?: () => number;
+  /** Retained connector audit entries before trimming into the prefix anchor. */
+  readonly auditCapacity?: number;
 }
 
 export interface GcpConnectorRegistry {
@@ -65,6 +78,8 @@ export interface GcpConnectorRegistry {
   list(): readonly GcpConnectorListEntry[];
   get(id: string): GcpConnectorListEntry;
   resolve(kind: string): GcpConnectorResolution;
+  audit(query?: GcpConnectorAuditQuery): GcpConnectorAuditPage;
+  verifyAudit(): GcpConnectorAuditVerification;
   snapshot(): GcpConnectorSnapshot;
   size(): number;
 }
@@ -225,21 +240,29 @@ export function parseGcpConnectorResolve(body: unknown): string {
   return kind;
 }
 
-export const GCP_CONNECTOR_SNAPSHOT_SCHEMA = 1;
+export const GCP_CONNECTOR_SNAPSHOT_SCHEMA = 2;
+export const GCP_CONNECTOR_SNAPSHOT_LEGACY_SCHEMA = 1;
 
-/**
- * Restore a persisted registry snapshot. Malformed entries, duplicate ids and
- * entries beyond the registry capacity are skipped so one bad record never
- * discards the rest of the registry; container shapes that do not match schema
- * 1 restore nothing.
- */
-export function parseGcpConnectorSnapshot(snapshot: unknown): readonly GcpConnectorRegistration[] {
+/** Audit log restored for legacy schema 1 snapshots that predate auditing. */
+const LEGACY_AUDIT_LOG: GcpConnectorAuditLog = Object.freeze({
+  anchor: null,
+  entries: Object.freeze([]),
+  intact: false,
+});
+
+interface GcpConnectorState {
+  readonly connectors: readonly GcpConnectorRegistration[];
+  readonly audit: unknown;
+}
+
+function parseGcpConnectorState(snapshot: unknown): GcpConnectorState {
+  const legacy = isRecord(snapshot) && snapshot['schema'] === GCP_CONNECTOR_SNAPSHOT_LEGACY_SCHEMA;
   if (
     !isRecord(snapshot) ||
-    snapshot['schema'] !== GCP_CONNECTOR_SNAPSHOT_SCHEMA ||
+    (snapshot['schema'] !== GCP_CONNECTOR_SNAPSHOT_SCHEMA && !legacy) ||
     !Array.isArray(snapshot['connectors'])
   ) {
-    return Object.freeze([]);
+    return { connectors: Object.freeze([]), audit: undefined };
   }
   const connectors: GcpConnectorRegistration[] = [];
   for (const raw of snapshot['connectors']) {
@@ -253,7 +276,20 @@ export function parseGcpConnectorSnapshot(snapshot: unknown): readonly GcpConnec
     if (connectors.some((entry) => entry.id === registration.id)) continue;
     connectors.push(registration);
   }
-  return Object.freeze(connectors);
+  return {
+    connectors: Object.freeze(connectors),
+    audit: legacy ? LEGACY_AUDIT_LOG : snapshot['audit'],
+  };
+}
+
+/**
+ * Restore a persisted registry snapshot. Malformed entries, duplicate ids and
+ * entries beyond the registry capacity are skipped so one bad record never
+ * discards the rest of the registry; container shapes that match neither the
+ * current schema nor legacy schema 1 restore nothing.
+ */
+export function parseGcpConnectorSnapshot(snapshot: unknown): readonly GcpConnectorRegistration[] {
+  return parseGcpConnectorState(snapshot).connectors;
 }
 
 export function createGcpConnectorRegistry(
@@ -261,6 +297,12 @@ export function createGcpConnectorRegistry(
 ): GcpConnectorRegistry {
   const entries = new Map<string, GcpConnectorRegistration>();
   const onChange = options.onChange;
+  const state = parseGcpConnectorState(options.snapshot);
+  const auditLog = createGcpConnectorAuditLog({
+    ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.auditCapacity === undefined ? {} : { capacity: options.auditCapacity }),
+    ...(state.audit === undefined ? {} : { snapshot: state.audit }),
+  });
 
   const sorted = (source: readonly GcpConnectorRegistration[]): GcpConnectorRegistration[] => {
     return [...source].sort((left, right) => {
@@ -278,10 +320,11 @@ export function createGcpConnectorRegistry(
     return Object.freeze({
       schema: GCP_CONNECTOR_SNAPSHOT_SCHEMA,
       connectors: Object.freeze(sorted([...entries.values()])),
+      audit: auditLog.snapshot(),
     });
   };
 
-  for (const registration of parseGcpConnectorSnapshot(options.snapshot)) {
+  for (const registration of state.connectors) {
     entries.set(registration.id, registration);
   }
 
@@ -302,6 +345,7 @@ export function createGcpConnectorRegistry(
         );
       }
       entries.set(registration.id, registration);
+      auditLog.append('register', registration);
       if (onChange !== undefined) onChange(takeSnapshot());
       return registration;
     },
@@ -325,6 +369,7 @@ export function createGcpConnectorRegistry(
       }
       const registration = parseGcpConnectorRegistration({ ...body, id });
       entries.set(id, registration);
+      auditLog.append('update', registration);
       if (onChange !== undefined) onChange(takeSnapshot());
       return registration;
     },
@@ -338,6 +383,7 @@ export function createGcpConnectorRegistry(
         );
       }
       entries.delete(id);
+      auditLog.append('remove', entry);
       if (onChange !== undefined) onChange(takeSnapshot());
       return entry;
     },
@@ -384,6 +430,12 @@ export function createGcpConnectorRegistry(
         reason: `priority=${selected.priority}`,
         candidates: Object.freeze(candidates.map((entry) => entry.id)),
       });
+    },
+    audit(query) {
+      return auditLog.page(query);
+    },
+    verifyAudit() {
+      return auditLog.verify();
     },
     snapshot() {
       return takeSnapshot();

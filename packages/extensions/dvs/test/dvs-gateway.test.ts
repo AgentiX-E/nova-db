@@ -10,6 +10,7 @@ import {
 } from '../src/index.ts';
 import type {
   ConnectorRegistration,
+  ConnectorSnapshot,
   DvsConnectorDriver,
   VirtualizationGatewayHost,
   VirtualizationHttpContext,
@@ -556,4 +557,135 @@ test('gateway supports injected drivers, push success, registry option and timeo
   } finally {
     await slowPeer.close();
   }
+});
+
+test('virtualization gateway exposes connector audit pages, jsonl export and verification', async () => {
+  const gateway = createVirtualizationGateway();
+  const routes = new Map<string, RouteHandler>();
+  gateway.register({
+    lsn: () => 44,
+    add(method, pattern, handler) {
+      routes.set(`${method} ${pattern}`, handler);
+    },
+  });
+  await invoke(routes, 'POST', '/control/connectors', contextOf(
+    { id: 'pg-1', kind: 'postgres', location: 'pg://a' },
+    'http://localhost/control/connectors',
+  ));
+  await invoke(routes, 'PUT', '/control/connectors/:id', contextOf(
+    { kind: 'postgres', location: 'pg://b', priority: 150 },
+    'http://localhost/control/connectors/pg-1',
+    { id: 'pg-1' },
+  ));
+  await invoke(routes, 'POST', '/control/connectors', contextOf(
+    { id: 's3-1', kind: 'aws-s3', location: 's3://bucket' },
+    'http://localhost/control/connectors',
+  ));
+  await invoke(routes, 'DELETE', '/control/connectors/:id', contextOf(
+    undefined,
+    'http://localhost/control/connectors/s3-1',
+    { id: 's3-1' },
+  ));
+
+  const listed = await invoke(routes, 'GET', '/control/connectors/audit', contextOf(
+    undefined,
+    'http://localhost/control/connectors/audit?limit=2',
+  ));
+  const audit = (listed.results as { audit: Record<string, unknown> }).audit;
+  assert.equal(audit['matched'], 4);
+  assert.equal((audit['entries'] as unknown[]).length, 2);
+  assert.equal(audit['nextAfter'], 2);
+  assert.equal((audit['head'] as { seq: number }).seq, 4);
+  assert.equal(audit['intact'], true);
+
+  const filtered = await invoke(routes, 'GET', '/control/connectors/audit', contextOf(
+    undefined,
+    'http://localhost/control/connectors/audit?action=remove&connectorId=s3-1&after=2',
+  ));
+  const entries = (filtered.results as { audit: { entries: Array<Record<string, unknown>> } }).audit.entries;
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0]!['action'], 'remove');
+  assert.equal(entries[0]!['connectorId'], 's3-1');
+
+  const jsonl = await invoke(routes, 'GET', '/control/connectors/audit', contextOf(
+    undefined,
+    'http://localhost/control/connectors/audit?format=jsonl&limit=1',
+  ));
+  assert.equal(jsonl.status, 200);
+  assert.equal(jsonl.results, null);
+  assert.equal(jsonl.raw?.contentType, 'application/x-ndjson; charset=utf-8');
+  assert.equal(
+    jsonl.raw?.headers?.['content-disposition'],
+    'attachment; filename="dvs-connector-audit.jsonl"',
+  );
+  assert.equal(jsonl.raw?.headers?.['x-nova-applied'], '44');
+  assert.equal((JSON.parse(jsonl.raw!.body.trim()) as { seq: number }).seq, 1);
+
+  const verified = await invoke(routes, 'GET', '/control/connectors/audit/verify', contextOf(
+    undefined,
+    'http://localhost/control/connectors/audit/verify',
+  ));
+  const verification = (verified.results as { verification: Record<string, unknown> }).verification;
+  assert.equal(verification['valid'], true);
+  assert.equal(verification['checked'], 4);
+  assert.equal((verification['head'] as { seq: number }).seq, 4);
+
+  const badUrls = [
+    'http://localhost/control/connectors/audit?unknown=1',
+    'http://localhost/control/connectors/audit?action=drop',
+    'http://localhost/control/connectors/audit?connectorId=',
+    `http://localhost/control/connectors/audit?connectorId=${'x'.repeat(129)}`,
+    'http://localhost/control/connectors/audit?after=-1',
+    'http://localhost/control/connectors/audit?after=12345678901',
+    'http://localhost/control/connectors/audit?limit=abc',
+    'http://localhost/control/connectors/audit?limit=0',
+    'http://localhost/control/connectors/audit?limit=201',
+    'http://localhost/control/connectors/audit?format=xml',
+    'http://localhost/control/connectors/audit/verify?limit=1',
+  ];
+  for (const url of badUrls) {
+    const key = url.includes('/verify')
+      ? 'GET /control/connectors/audit/verify'
+      : 'GET /control/connectors/audit';
+    const rejection = await rejectionCode(() => invoke(routes, 'GET', key.slice(4), contextOf(undefined, url)));
+    assert.equal(rejection.code, 'E_VIRTUALIZATION_BAD_REQUEST', url);
+    assert.equal(rejection.status, 422, url);
+  }
+});
+
+test('virtualization gateway restores connectors, freeze state and audit from persistence', async () => {
+  let stored: unknown = null;
+  const saves: ConnectorSnapshot[] = [];
+  const persistence = {
+    load: () => stored,
+    save: (snapshot: ConnectorSnapshot) => {
+      saves.push(snapshot);
+      stored = snapshot;
+    },
+  };
+  const firstGateway = createVirtualizationGateway({ connectorPersistence: persistence });
+  assert.equal(firstGateway.registry.list(undefined).length, 0);
+  firstGateway.registry.register({ id: 'pg', kind: 'postgres', location: 'pg://a' });
+  assert.equal(saves.length, 1);
+  firstGateway.registry.resolve('postgres');
+  assert.equal(saves.length, 2);
+  assert.equal(saves[1]!.frozen, true);
+  assert.equal(saves[1]!.connectors.length, 1);
+  assert.equal(saves[1]!.audit.entries.length, 1);
+
+  const secondGateway = createVirtualizationGateway({ connectorPersistence: persistence });
+  assert.equal(secondGateway.registry.list(undefined).length, 1);
+  assert.equal(secondGateway.registry.verifyAudit().valid, true);
+  assert.throws(
+    () => secondGateway.registry.remove('pg'),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_REGISTRY_FROZEN',
+  );
+  assert.equal(saves.length, 2);
+  assert.equal(saves[1]!.audit.entries.length, 1);
+
+  const invalid = createVirtualizationGateway({
+    connectorPersistence: { load: () => ({ schema: 2 }), save: () => undefined },
+  });
+  assert.equal(invalid.registry.list(undefined).length, 0);
+  assert.equal(invalid.registry.verifyAudit().valid, true);
 });

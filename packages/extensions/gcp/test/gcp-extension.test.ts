@@ -107,11 +107,18 @@ test('gcp error catalogue and gateway credential endpoints', async () => {
     'PUT /admin/gcp/connectors/:id',
     'DELETE /admin/gcp/connectors/:id',
     'POST /admin/gcp/connectors/resolve',
+    'GET /admin/gcp/connectors/audit',
+    'GET /admin/gcp/connectors/audit/verify',
     'POST /gcp/connectors/:id/pull',
     'POST /gcp/connectors/:id/push',
     'GET /gcp/connectors/:id/health',
   ]);
-  const ctx = (body: unknown): GcpHttpContext => ({ tenant: 'acme', body, params: {} });
+  const ctx = (body: unknown): GcpHttpContext => ({
+    tenant: 'acme',
+    body,
+    params: {},
+    url: new URL('http://localhost/'),
+  });
   const initial = await routes.get('GET /admin/gcp/credentials')!(ctx(undefined));
   assert.equal(initial.applied, 9);
   assert.deepEqual(initial.results, gcpCredentialDescriptor(DEFAULT_GCP_CREDENTIALS));

@@ -1,3 +1,4 @@
+export * from './connector-audit.ts';
 export * from './credentials.ts';
 export * from './connectors.ts';
 export * from './drivers.ts';

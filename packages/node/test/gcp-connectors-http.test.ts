@@ -13,9 +13,15 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { GcpConnectorSnapshot, GcpGatewayOptions } from '@agentix-e/novadb-extension-gcp';
+import {
+  createGcpConnectorRegistry,
+  type GcpConnectorSnapshot,
+  type GcpGatewayOptions,
+} from '@agentix-e/novadb-extension-gcp';
 import { parseUserConfig } from '../src/config.ts';
 import {
+  GCP_CONNECTOR_AUDIT_ANCHOR_FILE,
+  GCP_CONNECTOR_AUDIT_ARCHIVE_FILE,
   GCP_CONNECTOR_REGISTRY_FILE,
   GcpConnectorRegistryStore,
 } from '../src/http/gcp-connector-registry.ts';
@@ -165,18 +171,25 @@ async function call(
   return { status: response.status, json, text };
 }
 
+function resultsOf(result: HttpResult): Record<string, unknown> {
+  assert.ok(result.json !== null);
+  const results = result.json['results'];
+  assert.ok(typeof results === 'object' && results !== null && !Array.isArray(results));
+  return results as Record<string, unknown>;
+}
+
 test('gcp connector registry store persists snapshots atomically and tolerates bad files', () => {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-gcp-registry-store-'));
   try {
     const memory = new GcpConnectorRegistryStore();
     assert.equal(memory.load(), null);
-    memory.save({ schema: 1, connectors: [] });
+    memory.save({ schema: 2, connectors: [], audit: { anchor: null, entries: [], intact: true } });
 
     const filePath = join(dir, 'nested', 'state', GCP_CONNECTOR_REGISTRY_FILE);
     const store = new GcpConnectorRegistryStore({ filePath });
     assert.equal(store.load(), null);
     const snapshot: GcpConnectorSnapshot = {
-      schema: 1,
+      schema: 2,
       connectors: [
         {
           id: 'lake',
@@ -186,6 +199,7 @@ test('gcp connector registry store persists snapshots atomically and tolerates b
           priority: 100,
         },
       ],
+      audit: { anchor: null, entries: [], intact: true },
     };
     store.save(snapshot);
     assert.equal(existsSync(filePath), true);
@@ -403,7 +417,7 @@ test('gcp connectors persist across restarts and tolerate corrupt files', async 
     const stored = JSON.parse(
       readFileSync(join(dir, GCP_CONNECTOR_REGISTRY_FILE), 'utf8'),
     ) as GcpConnectorSnapshot;
-    assert.equal(stored.schema, 1);
+    assert.equal(stored.schema, 2);
     assert.deepEqual(stored.connectors.map((entry) => entry.id), ['lake']);
     await first.close();
 
@@ -476,5 +490,167 @@ test('gcp extension honours injected persistence and stays absent when disabled'
   } finally {
     await disabled.close();
     rmSync(disabledDir, { recursive: true, force: true });
+  }
+});
+
+
+test('gcp connector registry store appends the immutable audit archive and anchor', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-gcp-store-archive-'));
+  try {
+    const filePath = join(dir, 'state', GCP_CONNECTOR_REGISTRY_FILE);
+    const store = new GcpConnectorRegistryStore({ filePath });
+    const registry = createGcpConnectorRegistry({ now: () => 1000 });
+    registry.register({ id: 'lake', kind: 'gcs', location: 'gs://acme-lake' });
+    const first = registry.snapshot();
+    assert.equal(first.audit.entries.length, 1);
+    store.save(first);
+    const archivePath = join(dir, 'state', GCP_CONNECTOR_AUDIT_ARCHIVE_FILE);
+    const anchorPath = join(dir, 'state', GCP_CONNECTOR_AUDIT_ANCHOR_FILE);
+    assert.equal(statSync(archivePath).mode & 0o777, 0o600);
+    assert.equal(statSync(anchorPath).mode & 0o777, 0o600);
+    const firstLines = readFileSync(archivePath, 'utf8').trimEnd().split('\n');
+    assert.equal(firstLines.length, 1);
+    assert.deepEqual(JSON.parse(firstLines[0]!), first.audit.entries[0]);
+    assert.deepEqual(JSON.parse(readFileSync(anchorPath, 'utf8')), {
+      schema: 1,
+      seq: 1,
+      hash: first.audit.entries[0]!.hash,
+    });
+
+    registry.update('lake', { id: 'lake', kind: 'gcs', location: 'gs://acme-lake/next/' });
+    const second = registry.snapshot();
+    store.save(second);
+    const secondLines = readFileSync(archivePath, 'utf8').trimEnd().split('\n');
+    assert.equal(secondLines.length, 2);
+    assert.deepEqual(JSON.parse(secondLines[1]!), second.audit.entries[1]);
+    assert.deepEqual(JSON.parse(readFileSync(anchorPath, 'utf8')), {
+      schema: 1,
+      seq: 2,
+      hash: second.audit.entries[1]!.hash,
+    });
+
+    const restarted = new GcpConnectorRegistryStore({ filePath });
+    restarted.save(second);
+    assert.equal(readFileSync(archivePath, 'utf8').trimEnd().split('\n').length, 2);
+
+    const customStore = new GcpConnectorRegistryStore({
+      filePath: join(dir, 'other.json'),
+      archiveFilePath: join(dir, 'custom', 'audit.jsonl'),
+      anchorFilePath: join(dir, 'custom', 'audit.anchor.json'),
+    });
+    customStore.save(second);
+    assert.equal(existsSync(join(dir, 'custom', 'audit.jsonl')), true);
+    assert.equal(existsSync(join(dir, 'custom', 'audit.anchor.json')), true);
+
+    const noArchive = new GcpConnectorRegistryStore({
+      filePath: join(dir, 'plain.json'),
+      archiveFilePath: null,
+    });
+    noArchive.save(second);
+    assert.equal(existsSync(join(dir, GCP_CONNECTOR_AUDIT_ARCHIVE_FILE)), false);
+    const noAnchor = new GcpConnectorRegistryStore({
+      filePath: join(dir, 'plain-anchor.json'),
+      anchorFilePath: null,
+    });
+    noAnchor.save(second);
+    assert.equal(existsSync(join(dir, GCP_CONNECTOR_AUDIT_ANCHOR_FILE)), false);
+
+    const directoryTarget = join(dir, 'target-dir');
+    mkdirSync(directoryTarget, { recursive: true });
+    const failedSave = new GcpConnectorRegistryStore({
+      filePath: directoryTarget,
+      archiveFilePath: join(dir, 'failed', 'audit.jsonl'),
+      anchorFilePath: join(dir, 'failed', 'audit.anchor.json'),
+    });
+    failedSave.save(second);
+    assert.equal(existsSync(join(dir, 'failed', 'audit.jsonl')), false);
+
+    const memory = new GcpConnectorRegistryStore();
+    memory.save(second);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('gcp connectors audit route and archive continue across restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-gcp-http-audit-'));
+  let first: TestServer | null = null;
+  let second: TestServer | null = null;
+  try {
+    first = await startServerAt(dir, {}, { gcp: {} });
+    const created = await call(first.base, 'POST', '/admin/gcp/connectors', {
+      id: 'lake',
+      kind: 'gcs',
+      location: 'gs://acme-lake',
+    });
+    assert.equal(created.status, 200);
+    const updated = await call(first.base, 'PUT', '/admin/gcp/connectors/lake', {
+      kind: 'gcs',
+      location: 'gs://acme-lake/next/',
+    });
+    assert.equal(updated.status, 200);
+    const removed = await call(first.base, 'POST', '/admin/gcp/connectors', {
+      id: 'events',
+      kind: 'pubsub',
+      location: 'pubsub://acme-analytics/orders-events',
+    });
+    assert.equal(removed.status, 200);
+    assert.equal((await call(first.base, 'DELETE', '/admin/gcp/connectors/events')).status, 200);
+
+    const listed = await call(first.base, 'GET', '/admin/gcp/connectors/audit?action=update');
+    const audit = resultsOf(listed)['audit'] as {
+      entries: Array<Record<string, unknown>>;
+      matched: number;
+    };
+    assert.equal(audit.matched, 1);
+    assert.equal(audit.entries[0]!['action'], 'update');
+    assert.equal(audit.entries[0]!['connectorId'], 'lake');
+
+    const jsonl = await call(first.base, 'GET', '/admin/gcp/connectors/audit?format=jsonl');
+    assert.equal(jsonl.status, 200);
+    assert.equal(jsonl.json, null);
+    assert.equal(jsonl.text.trimEnd().split('\n').length, 4);
+    const verified = await call(first.base, 'GET', '/admin/gcp/connectors/audit/verify');
+    const verification = resultsOf(verified)['verification'] as { valid: boolean; checked: number };
+    assert.equal(verification.valid, true);
+    assert.equal(verification.checked, 4);
+    await first.close();
+    first = null;
+
+    second = await startServerAt(dir, {}, { gcp: {} });
+    const restored = await call(second.base, 'GET', '/admin/gcp/connectors/audit');
+    const restoredAudit = resultsOf(restored)['audit'] as { matched: number; head: { seq: number } };
+    assert.equal(restoredAudit.matched, 4);
+    assert.equal(restoredAudit.head.seq, 4);
+    const recreated = await call(second.base, 'POST', '/admin/gcp/connectors', {
+      id: 'events',
+      kind: 'pubsub',
+      location: 'pubsub://acme-analytics/orders-events',
+    });
+    assert.equal(recreated.status, 200);
+    const continued = await call(second.base, 'GET', '/admin/gcp/connectors/audit');
+    const continuedAudit = resultsOf(continued)['audit'] as {
+      matched: number;
+      head: { seq: number; hash: string };
+    };
+    assert.equal(continuedAudit.matched, 5);
+    assert.equal(continuedAudit.head.seq, 5);
+    const archiveLines = readFileSync(
+      join(dir, GCP_CONNECTOR_AUDIT_ARCHIVE_FILE),
+      'utf8',
+    ).trimEnd().split('\n');
+    assert.equal(archiveLines.length, 5);
+    assert.deepEqual(
+      JSON.parse(readFileSync(join(dir, GCP_CONNECTOR_AUDIT_ANCHOR_FILE), 'utf8')),
+      { schema: 1, seq: 5, hash: continuedAudit.head.hash },
+    );
+    const verifiedAgain = await call(second.base, 'GET', '/admin/gcp/connectors/audit/verify');
+    assert.equal((resultsOf(verifiedAgain)['verification'] as { valid: boolean }).valid, true);
+    await second.close();
+    second = null;
+  } finally {
+    if (first !== null) await first.close();
+    if (second !== null) await second.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

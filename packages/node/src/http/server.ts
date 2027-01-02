@@ -637,6 +637,10 @@ import {
   GcpConnectorRegistryStore,
 } from './gcp-connector-registry.ts';
 import {
+  DVS_CONNECTOR_REGISTRY_FILE,
+  DvsConnectorRegistryStore,
+} from './dvs-connector-registry.ts';
+import {
   WORKBENCH_AWS_STREAM_JOURNAL_FILE,
   WorkbenchAwsStreamJournalStore,
 } from './workbench-aws-stream.ts';
@@ -4682,7 +4686,16 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         })
       : null;
   const virtualizationGateway = config.extensions.virtualization
-    ? createVirtualizationGateway(options.virtualization ?? {})
+    ? createVirtualizationGateway({
+        ...(options.virtualization ?? {}),
+        ...(options.virtualization?.connectorPersistence === undefined
+          ? {
+              connectorPersistence: new DvsConnectorRegistryStore({
+                filePath: join(config.dataDir, DVS_CONNECTOR_REGISTRY_FILE),
+              }),
+            }
+          : {}),
+      })
     : null;
   const capabilities: readonly string[] = Object.freeze([
     ...BASE_CAPABILITIES,
@@ -4892,7 +4905,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       lsn,
       add(method, pattern, handler) {
         router.add(method, pattern, async (params, ctx) =>
-          (await handler({ tenant: ctx.tenant, body: ctx.body, params })) as unknown as Reply,
+          (await handler({
+            tenant: ctx.tenant,
+            body: ctx.body,
+            url: ctx.url,
+            params,
+          })) as unknown as Reply,
         );
       },
     });

@@ -2,11 +2,29 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { VirtualizationGatewayOptions } from '@agentix-e/novadb-extension-dvs';
+import {
+  createConnectorRegistry,
+  type ConnectorSnapshot,
+  type VirtualizationGatewayOptions,
+} from '@agentix-e/novadb-extension-dvs';
 import { parseUserConfig } from '../src/config.ts';
+import {
+  DVS_CONNECTOR_AUDIT_ANCHOR_FILE,
+  DVS_CONNECTOR_AUDIT_ARCHIVE_FILE,
+  DVS_CONNECTOR_REGISTRY_FILE,
+  DvsConnectorRegistryStore,
+} from '../src/http/dvs-connector-registry.ts';
 import { createNovaServer, type NovaServer } from '../src/http/server.ts';
 
 interface TestServer {
@@ -45,6 +63,32 @@ async function start(
     async close(): Promise<void> {
       await server.close();
       rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function startIn(
+  dir: string,
+  virtualization?: VirtualizationGatewayOptions,
+  configExtras: Record<string, unknown> = {},
+): Promise<TestServer> {
+  const config = parseUserConfig({
+    dataDir: dir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+    ...configExtras,
+  });
+  const server = createNovaServer(
+    config,
+    virtualization === undefined ? {} : { virtualization },
+  );
+  const { host, port } = await server.listen();
+  return {
+    base: `http://${host}:${port}`,
+    dir,
+    server,
+    async close(): Promise<void> {
+      await server.close();
     },
   };
 }
@@ -343,5 +387,236 @@ test('node forwards virtualization token source and timeout options to the gatew
   } finally {
     await local.close();
     await fake.close();
+  }
+});
+
+
+test('dvs connector registry store persists snapshots atomically and appends the audit archive', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-dvs-store-'));
+  try {
+    const filePath = join(dir, 'nested', DVS_CONNECTOR_REGISTRY_FILE);
+    const store = new DvsConnectorRegistryStore({ filePath });
+    assert.equal(store.load(), null);
+    const registry = createConnectorRegistry({ now: () => 1000 });
+    registry.register({ id: 'pg', kind: 'postgres', location: 'pg://a' });
+    const first = registry.snapshot();
+    store.save(first);
+    assert.equal(existsSync(filePath), true);
+    assert.equal(statSync(filePath).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(readFileSync(filePath, 'utf8')), first);
+    assert.deepEqual(store.load(), first);
+
+    const archivePath = join(dir, 'nested', DVS_CONNECTOR_AUDIT_ARCHIVE_FILE);
+    const anchorPath = join(dir, 'nested', DVS_CONNECTOR_AUDIT_ANCHOR_FILE);
+    assert.equal(statSync(archivePath).mode & 0o777, 0o600);
+    assert.equal(statSync(anchorPath).mode & 0o777, 0o600);
+    const firstLines = readFileSync(archivePath, 'utf8').trimEnd().split('\n');
+    assert.equal(firstLines.length, 1);
+    assert.deepEqual(JSON.parse(firstLines[0]!), first.audit.entries[0]);
+    assert.deepEqual(JSON.parse(readFileSync(anchorPath, 'utf8')), {
+      schema: 1,
+      seq: 1,
+      hash: first.audit.entries[0]!.hash,
+    });
+
+    registry.update('pg', { id: 'pg', kind: 'postgres', location: 'pg://b', priority: 150 });
+    const second = registry.snapshot();
+    store.save(second);
+    const secondLines = readFileSync(archivePath, 'utf8').trimEnd().split('\n');
+    assert.equal(secondLines.length, 2);
+    assert.deepEqual(JSON.parse(secondLines[1]!), second.audit.entries[1]);
+    assert.deepEqual(JSON.parse(readFileSync(anchorPath, 'utf8')), {
+      schema: 1,
+      seq: 2,
+      hash: second.audit.entries[1]!.hash,
+    });
+
+    const restarted = new DvsConnectorRegistryStore({ filePath });
+    restarted.save(second);
+    assert.equal(readFileSync(archivePath, 'utf8').trimEnd().split('\n').length, 2);
+
+    const custom = new DvsConnectorRegistryStore({
+      filePath: join(dir, 'other.json'),
+      archiveFilePath: join(dir, 'custom', 'audit.jsonl'),
+      anchorFilePath: join(dir, 'custom', 'audit.anchor.json'),
+    });
+    custom.save(second);
+    assert.equal(existsSync(join(dir, 'custom', 'audit.jsonl')), true);
+    assert.equal(existsSync(join(dir, 'custom', 'audit.anchor.json')), true);
+
+    const noArchive = new DvsConnectorRegistryStore({
+      filePath: join(dir, 'plain.json'),
+      archiveFilePath: null,
+    });
+    noArchive.save(second);
+    assert.equal(existsSync(join(dir, DVS_CONNECTOR_AUDIT_ARCHIVE_FILE)), false);
+    const noAnchor = new DvsConnectorRegistryStore({
+      filePath: join(dir, 'plain-anchor.json'),
+      anchorFilePath: null,
+    });
+    noAnchor.save(second);
+    assert.equal(existsSync(join(dir, DVS_CONNECTOR_AUDIT_ANCHOR_FILE)), false);
+
+    const corruptPath = join(dir, 'corrupt.json');
+    writeFileSync(corruptPath, '{not json', 'utf8');
+    assert.equal(new DvsConnectorRegistryStore({ filePath: corruptPath }).load(), null);
+
+    const blocker = join(dir, 'blocker');
+    writeFileSync(blocker, 'file', 'utf8');
+    const blocked = new DvsConnectorRegistryStore({ filePath: join(blocker, DVS_CONNECTOR_REGISTRY_FILE) });
+    blocked.save(second);
+    assert.equal(blocked.load(), null);
+
+    const directoryTarget = join(dir, 'target-dir');
+    mkdirSync(directoryTarget, { recursive: true });
+    const failedSave = new DvsConnectorRegistryStore({
+      filePath: directoryTarget,
+      archiveFilePath: join(dir, 'failed', 'audit.jsonl'),
+      anchorFilePath: join(dir, 'failed', 'audit.anchor.json'),
+    });
+    failedSave.save(second);
+    assert.equal(existsSync(join(dir, 'failed', 'audit.jsonl')), false);
+
+    const anchorOnly = new DvsConnectorRegistryStore({ filePath: join(dir, 'anchor-only.json') });
+    anchorOnly.save({
+      schema: 1,
+      frozen: false,
+      connectors: [],
+      audit: {
+        entries: [],
+        anchor: { seq: 3, hash: 'a'.repeat(64) },
+        intact: true,
+      },
+    });
+    assert.deepEqual(
+      JSON.parse(readFileSync(join(dir, DVS_CONNECTOR_AUDIT_ANCHOR_FILE), 'utf8')),
+      { schema: 1, seq: 3, hash: 'a'.repeat(64) },
+    );
+
+    const memory = new DvsConnectorRegistryStore();
+    assert.equal(memory.load(), null);
+    memory.save(second);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('dvs connectors persist registry, freeze state and audit across node restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-dvs-restart-'));
+  let first: TestServer | null = null;
+  let second: TestServer | null = null;
+  try {
+    first = await startIn(dir, {});
+    assert.equal(
+      (await call(first.base, 'POST', '/control/connectors', {
+        id: 'pg',
+        kind: 'postgres',
+        location: 'pg://a',
+      })).status,
+      200,
+    );
+    assert.equal(
+      (await call(first.base, 'PUT', '/control/connectors/pg', {
+        kind: 'postgres',
+        location: 'pg://b',
+        priority: 150,
+      })).status,
+      200,
+    );
+    const beforeFreeze = await call(first.base, 'GET', '/control/connectors/audit');
+    const beforeAudit = resultsOf(beforeFreeze)['audit'] as { matched: number };
+    assert.equal(beforeAudit.matched, 2);
+    const resolved = await call(first.base, 'POST', '/control/connectors/resolve', { kind: 'postgres' });
+    assert.equal(resolved.status, 200);
+    assert.equal((resultsOf(resolved)['selected'] as string), 'pg');
+    const blockedBefore = await call(first.base, 'PUT', '/control/connectors/pg', {
+      kind: 'postgres',
+      location: 'pg://c',
+    });
+    assertProblem(blockedBefore, 409, 'E_REGISTRY_FROZEN');
+    const jsonl = await call(first.base, 'GET', '/control/connectors/audit?format=jsonl');
+    assert.equal(jsonl.status, 200);
+    assert.equal(jsonl.json, null);
+    assert.equal(jsonl.text.trimEnd().split('\n').length, 2);
+    const verified = await call(first.base, 'GET', '/control/connectors/audit/verify');
+    assert.equal((resultsOf(verified)['verification'] as { valid: boolean }).valid, true);
+    await first.close();
+    first = null;
+
+    second = await startIn(dir, {});
+    const listed = await call(second.base, 'GET', '/control/connectors');
+    const connectors = resultsOf(listed)['connectors'] as Array<{ id: string; location: string }>;
+    assert.deepEqual(connectors.map((entry) => entry.id), ['pg']);
+    assert.equal(connectors[0]!.location, '[redacted]');
+    const blockedAfter = await call(second.base, 'PUT', '/control/connectors/pg', {
+      kind: 'postgres',
+      location: 'pg://c',
+    });
+    assertProblem(blockedAfter, 409, 'E_REGISTRY_FROZEN');
+    const restored = await call(second.base, 'GET', '/control/connectors/audit');
+    const restoredAudit = resultsOf(restored)['audit'] as {
+      matched: number;
+      head: { seq: number; hash: string };
+      intact: boolean;
+    };
+    assert.equal(restoredAudit.matched, 2);
+    assert.equal(restoredAudit.intact, true);
+    assert.equal(restoredAudit.head.seq, 2);
+    assert.deepEqual(
+      JSON.parse(readFileSync(join(dir, DVS_CONNECTOR_AUDIT_ANCHOR_FILE), 'utf8')),
+      { schema: 1, seq: 2, hash: restoredAudit.head.hash },
+    );
+    assert.equal(
+      readFileSync(join(dir, DVS_CONNECTOR_AUDIT_ARCHIVE_FILE), 'utf8').trimEnd().split('\n').length,
+      2,
+    );
+    const verifiedAgain = await call(second.base, 'GET', '/control/connectors/audit/verify');
+    assert.equal((resultsOf(verifiedAgain)['verification'] as { valid: boolean }).valid, true);
+    await second.close();
+    second = null;
+
+    writeFileSync(join(dir, DVS_CONNECTOR_REGISTRY_FILE), '{broken', 'utf8');
+    const third = await startIn(dir, {});
+    const empty = await call(third.base, 'GET', '/control/connectors');
+    assert.deepEqual(resultsOf(empty)['connectors'], []);
+    await third.close();
+  } finally {
+    if (first !== null) await first.close();
+    if (second !== null) await second.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('dvs gateway accepts an injected persistence override and ignores a supplied registry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-dvs-persist-override-'));
+  try {
+    const snapshot: ConnectorSnapshot = {
+      schema: 1,
+      frozen: false,
+      connectors: [],
+      audit: { anchor: null, entries: [], intact: true },
+    };
+    const saved: ConnectorSnapshot[] = [];
+    const server = await start({
+      connectorPersistence: {
+        load: () => snapshot,
+        save: (next) => saved.push(next),
+      },
+    });
+    try {
+      const created = await call(server.base, 'POST', '/control/connectors', {
+        id: 'pg',
+        kind: 'postgres',
+        location: 'pg://a',
+      });
+      assert.equal(created.status, 200);
+      assert.equal(saved.length, 1);
+      assert.equal(saved[0]!.audit.entries.length, 1);
+      assert.equal(existsSync(join(server.dir, DVS_CONNECTOR_REGISTRY_FILE)), false);
+    } finally {
+      await server.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

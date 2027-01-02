@@ -6,6 +6,15 @@ import {
   type GcpCredentialsConfig,
 } from './credentials.ts';
 import {
+  GCP_CONNECTOR_AUDIT_ACTIONS,
+  GCP_CONNECTOR_AUDIT_FORMATS,
+  MAX_GCP_CONNECTOR_AUDIT_LIMIT,
+  formatGcpConnectorAuditJsonl,
+  type GcpConnectorAuditAction,
+  type GcpConnectorAuditFormat,
+  type GcpConnectorAuditQuery,
+} from './connector-audit.ts';
+import {
   createGcpConnectorRegistry,
   parseGcpConnectorLocation,
   parseGcpConnectorResolve,
@@ -25,13 +34,22 @@ import { NovaError } from './errors.ts';
 export interface GcpHttpContext {
   readonly tenant: string;
   readonly body: unknown;
+  readonly url: URL;
   readonly params: Readonly<Record<string, string>>;
+}
+
+export interface GcpHttpRawReply {
+  readonly status: number;
+  readonly contentType: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body: string;
 }
 
 export interface GcpHttpReply {
   readonly status: number;
   readonly results: unknown;
   readonly applied: number;
+  readonly raw?: GcpHttpRawReply;
 }
 
 export interface GcpGatewayHost {
@@ -108,6 +126,78 @@ function parsePullBody(body: unknown): { readonly query: unknown; readonly curso
   return { query, cursor: cursorRaw === undefined ? null : (cursorRaw as string) };
 }
 
+const AUDIT_QUERY_KEYS = new Set(['action', 'connectorId', 'after', 'limit', 'format']);
+
+interface ParsedAuditQuery {
+  readonly query: GcpConnectorAuditQuery;
+  readonly format: GcpConnectorAuditFormat;
+}
+
+function badAuditQuery(detail: string, field: string): NovaError {
+  return new NovaError('E_GCP_BAD_CONNECTORS', detail, { field });
+}
+
+function parseAuditQuery(url: URL): ParsedAuditQuery {
+  for (const key of url.searchParams.keys()) {
+    if (!AUDIT_QUERY_KEYS.has(key)) {
+      throw badAuditQuery(`audit query parameter ${key} is not declared`, key);
+    }
+  }
+  const actionRaw = url.searchParams.get('action');
+  let action: GcpConnectorAuditAction | undefined;
+  if (actionRaw !== null) {
+    if (!(GCP_CONNECTOR_AUDIT_ACTIONS as readonly string[]).includes(actionRaw)) {
+      throw badAuditQuery(`action must be one of ${GCP_CONNECTOR_AUDIT_ACTIONS.join(', ')}`, 'action');
+    }
+    action = actionRaw as GcpConnectorAuditAction;
+  }
+  const connectorIdRaw = url.searchParams.get('connectorId');
+  let connectorId: string | undefined;
+  if (connectorIdRaw !== null) {
+    if (connectorIdRaw.length === 0 || connectorIdRaw.length > 64) {
+      throw badAuditQuery('connectorId must be a non-empty string of at most 64 characters', 'connectorId');
+    }
+    connectorId = connectorIdRaw;
+  }
+  const afterRaw = url.searchParams.get('after');
+  let after: number | undefined;
+  if (afterRaw !== null) {
+    if (!/^\d{1,10}$/.test(afterRaw)) {
+      throw badAuditQuery('after must be a non-negative integer of at most 10 digits', 'after');
+    }
+    after = Number(afterRaw);
+  }
+  const limitRaw = url.searchParams.get('limit');
+  let limit: number | undefined;
+  if (limitRaw !== null) {
+    if (!/^\d{1,3}$/.test(limitRaw)) {
+      throw badAuditQuery('limit must be an integer between 1 and 200', 'limit');
+    }
+    const parsed = Number(limitRaw);
+    if (parsed < 1 || parsed > MAX_GCP_CONNECTOR_AUDIT_LIMIT) {
+      throw badAuditQuery('limit must be an integer between 1 and 200', 'limit');
+    }
+    limit = parsed;
+  }
+  const formatRaw = url.searchParams.get('format');
+  let format: GcpConnectorAuditFormat = 'json';
+  if (formatRaw !== null) {
+    if (!(GCP_CONNECTOR_AUDIT_FORMATS as readonly string[]).includes(formatRaw)) {
+      throw badAuditQuery(`format must be one of ${GCP_CONNECTOR_AUDIT_FORMATS.join(', ')}`, 'format');
+    }
+    format = formatRaw as GcpConnectorAuditFormat;
+  }
+  return {
+    query: {
+      ...(action === undefined ? {} : { action }),
+      ...(connectorId === undefined ? {} : { connectorId }),
+      ...(after === undefined ? {} : { after }),
+      ...(limit === undefined ? {} : { limit }),
+    },
+    format,
+  };
+}
+
 function parsePushBody(body: unknown): unknown {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) {
     throw new NovaError('E_GCP_BAD_QUERY', 'push request body must be an object');
@@ -180,6 +270,37 @@ export function createGcpGateway(options: GcpGatewayOptions = {}): GcpGateway {
       host.add('POST', '/admin/gcp/connectors/resolve', (ctx) => {
         const kind = parseGcpConnectorResolve(ctx.body);
         return { status: 200, results: registry.resolve(kind), applied: host.lsn() };
+      });
+      host.add('GET', '/admin/gcp/connectors/audit', (ctx) => {
+        const { query, format } = parseAuditQuery(ctx.url);
+        const page = registry.audit(query);
+        if (format === 'json') {
+          return { status: 200, results: { audit: page }, applied: host.lsn() };
+        }
+        return {
+          status: 200,
+          results: null,
+          applied: host.lsn(),
+          raw: {
+            status: 200,
+            contentType: 'application/x-ndjson; charset=utf-8',
+            headers: {
+              'content-disposition': 'attachment; filename="gcp-connector-audit.jsonl"',
+              'x-nova-applied': String(host.lsn()),
+            },
+            body: formatGcpConnectorAuditJsonl(page.entries),
+          },
+        };
+      });
+      host.add('GET', '/admin/gcp/connectors/audit/verify', (ctx) => {
+        for (const key of ctx.url.searchParams.keys()) {
+          throw badAuditQuery(`audit verification does not take query parameter ${key}`, key);
+        }
+        return {
+          status: 200,
+          results: { verification: registry.verifyAudit() },
+          applied: host.lsn(),
+        };
       });
       host.add('POST', '/gcp/connectors/:id/pull', async (ctx) => {
         const entry = registry.get(String(ctx.params['id']));

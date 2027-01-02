@@ -1,3 +1,10 @@
+import {
+  createDvsConnectorAuditLog,
+  type DvsConnectorAuditLog,
+  type DvsConnectorAuditPage,
+  type DvsConnectorAuditQuery,
+  type DvsConnectorAuditVerification,
+} from './connector-audit.ts';
 import { NovaError } from './errors.ts';
 
 export const VIRTUALIZATION_CAPABILITIES = [
@@ -33,6 +40,26 @@ export interface ConnectorResolution {
   readonly candidates: readonly string[];
 }
 
+export const DVS_CONNECTOR_SNAPSHOT_SCHEMA = 1;
+
+export interface ConnectorSnapshot {
+  readonly schema: typeof DVS_CONNECTOR_SNAPSHOT_SCHEMA;
+  readonly frozen: boolean;
+  readonly connectors: readonly ConnectorRegistration[];
+  readonly audit: DvsConnectorAuditLog;
+}
+
+export interface ConnectorRegistryOptions {
+  /** Persisted snapshot restored before any registration is accepted. */
+  readonly snapshot?: unknown;
+  /** Called with the full snapshot after every accepted mutation. */
+  readonly onChange?: (snapshot: ConnectorSnapshot) => void;
+  /** Clock used to stamp audit entries; defaults to the wall clock. */
+  readonly now?: () => number;
+  /** Retained audit entries before trimming into the prefix anchor. */
+  readonly auditCapacity?: number;
+}
+
 export interface ConnectorRegistry {
   register(body: unknown): ConnectorRegistration;
   update(id: string, body: unknown): ConnectorRegistration;
@@ -40,6 +67,37 @@ export interface ConnectorRegistry {
   get(id: string): ConnectorRegistration | undefined;
   list(kind: string | undefined): readonly ConnectorListEntry[];
   resolve(kind: string): ConnectorResolution;
+  audit(query?: DvsConnectorAuditQuery): DvsConnectorAuditPage;
+  verifyAudit(): DvsConnectorAuditVerification;
+  snapshot(): ConnectorSnapshot;
+}
+
+interface RestoredConnectorState {
+  readonly connectors: readonly ConnectorRegistration[];
+  readonly frozen: boolean;
+  readonly audit: unknown;
+}
+
+function restoreConnectorState(snapshot: unknown): RestoredConnectorState {
+  if (!isRecord(snapshot) || snapshot['schema'] !== DVS_CONNECTOR_SNAPSHOT_SCHEMA || !Array.isArray(snapshot['connectors'])) {
+    return { connectors: Object.freeze([]), frozen: false, audit: undefined };
+  }
+  const connectors: ConnectorRegistration[] = [];
+  for (const raw of snapshot['connectors']) {
+    let registration: ConnectorRegistration;
+    try {
+      registration = parseConnectorRegistration(raw);
+    } catch {
+      continue;
+    }
+    if (connectors.some((entry) => entry.id === registration.id)) continue;
+    connectors.push(registration);
+  }
+  return {
+    connectors: Object.freeze(connectors),
+    frozen: snapshot['frozen'] === true,
+    audit: snapshot['audit'],
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -107,7 +165,7 @@ export function parseConnectorRegistration(body: unknown): ConnectorRegistration
   if (kind === 'novadb') parseNovadbEndpoint(location);
   const credentialsRefRaw = body['credentialsRef'];
   let credentialsRef: string | null = null;
-  if (credentialsRefRaw !== undefined) {
+  if (credentialsRefRaw !== undefined && credentialsRefRaw !== null) {
     credentialsRef = requireNonEmpty(credentialsRefRaw, 'credentialsRef');
   }
   const priorityRaw = body['priority'] === undefined ? 100 : body['priority'];
@@ -117,9 +175,19 @@ export function parseConnectorRegistration(body: unknown): ConnectorRegistration
   return Object.freeze({ id, kind, location, credentialsRef, priority: priorityRaw });
 }
 
-export function createConnectorRegistry(): ConnectorRegistry {
+export function createConnectorRegistry(options: ConnectorRegistryOptions = {}): ConnectorRegistry {
   const registry = new Map<string, ConnectorRegistration>();
-  let frozen = false;
+  const onChange = options.onChange;
+  const restored = restoreConnectorState(options.snapshot);
+  let frozen = restored.frozen;
+  const auditLog = createDvsConnectorAuditLog({
+    ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.auditCapacity === undefined ? {} : { capacity: options.auditCapacity }),
+    ...(restored.audit === undefined ? {} : { snapshot: restored.audit }),
+  });
+  for (const registration of restored.connectors) {
+    registry.set(registration.id, registration);
+  }
 
   const ensureMutable = (): void => {
     if (frozen) {
@@ -135,6 +203,18 @@ export function createConnectorRegistry(): ConnectorRegistry {
     });
   };
 
+  const snapshot = (): ConnectorSnapshot =>
+    Object.freeze({
+      schema: DVS_CONNECTOR_SNAPSHOT_SCHEMA,
+      frozen,
+      connectors: Object.freeze(sorted([...registry.values()])),
+      audit: auditLog.snapshot(),
+    });
+
+  const notify = (): void => {
+    if (onChange !== undefined) onChange(snapshot());
+  };
+
   return {
     register(body) {
       ensureMutable();
@@ -145,6 +225,8 @@ export function createConnectorRegistry(): ConnectorRegistry {
         });
       }
       registry.set(registration.id, registration);
+      auditLog.append('register', registration);
+      notify();
       return registration;
     },
     update(id, body) {
@@ -164,6 +246,8 @@ export function createConnectorRegistry(): ConnectorRegistry {
       }
       const registration = parseConnectorRegistration({ ...body, id });
       registry.set(id, registration);
+      auditLog.append('update', registration);
+      notify();
       return registration;
     },
     remove(id) {
@@ -173,6 +257,8 @@ export function createConnectorRegistry(): ConnectorRegistry {
         throw new NovaError('E_CONNECTOR_UNKNOWN', `connector ${id} is not registered`, { id });
       }
       registry.delete(id);
+      auditLog.append('remove', entry);
+      notify();
       return entry;
     },
     get(id) {
@@ -202,11 +288,19 @@ export function createConnectorRegistry(): ConnectorRegistry {
         );
       }
       frozen = true;
+      notify();
       return Object.freeze({
         selected: selected.id,
         reason: `priority=${selected.priority}`,
         candidates: Object.freeze(candidates.map((entry) => entry.id)),
       });
     },
+    audit(query) {
+      return auditLog.page(query);
+    },
+    verifyAudit() {
+      return auditLog.verify();
+    },
+    snapshot,
   };
 }

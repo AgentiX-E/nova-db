@@ -20,6 +20,7 @@ interface RouteCapture {
     key: string,
     body: unknown,
     params?: Readonly<Record<string, string>>,
+    url?: string,
   ): Promise<GcpHttpReply>;
 }
 
@@ -37,8 +38,8 @@ function capture(gateway: GcpGateway, lsn = 31): RouteCapture {
   gateway.register(host);
   return {
     routes,
-    async call(key, body, params = {}) {
-      return routes.get(key)!({ tenant: 'acme', body, params });
+    async call(key, body, params = {}, url = 'http://localhost/') {
+      return routes.get(key)!({ tenant: 'acme', body, params, url: new URL(url) });
     },
   };
 }
@@ -160,7 +161,7 @@ test('gateway registers, lists, resolves and persists connectors', async () => {
   assert.equal(connector['id'], 'orders');
   assert.equal(connector['kind'], 'bigquery');
   assert.equal(saved.length, 1);
-  assert.equal(saved[0]!.schema, 1);
+  assert.equal(saved[0]!.schema, 2);
   assert.deepEqual(saved[0]!.connectors.map((entry) => entry.id), ['orders', 'lake']);
 
   await assert.rejects(
@@ -472,5 +473,107 @@ test('gateway extension hooks override drivers, wrap tokens and report refusals'
     assert.equal(seenBases[1], null);
   } finally {
     await fake.close();
+  }
+});
+
+test('gateway exposes connector audit pages, jsonl export and verification', async () => {
+  const gateway = createGcpGateway();
+  const host = capture(gateway);
+  await host.call('POST /admin/gcp/connectors', {
+    id: 'lake',
+    kind: 'gcs',
+    location: 'gs://acme-lake',
+  });
+  await host.call(
+    'PUT /admin/gcp/connectors/:id',
+    { kind: 'gcs', location: 'gs://acme-lake/next/', priority: 150 },
+    { id: 'lake' },
+  );
+  await host.call('POST /admin/gcp/connectors', {
+    id: 'events',
+    kind: 'pubsub',
+    location: 'pubsub://acme-analytics/orders-events',
+  });
+  await host.call('DELETE /admin/gcp/connectors/:id', undefined, { id: 'events' });
+
+  const listed = await host.call(
+    'GET /admin/gcp/connectors/audit',
+    undefined,
+    {},
+    'http://localhost/admin/gcp/connectors/audit?limit=2',
+  );
+  const audit = (listed.results as { audit: Record<string, unknown> }).audit;
+  assert.equal(audit['matched'], 4);
+  assert.equal((audit['entries'] as unknown[]).length, 2);
+  assert.equal(audit['nextAfter'], 2);
+  const auditHead = audit['head'] as { seq: number; hash: string };
+  assert.equal(auditHead.seq, 4);
+  assert.match(auditHead.hash, /^[0-9a-f]{64}$/);
+  assert.equal(audit['intact'], true);
+
+  const filtered = await host.call(
+    'GET /admin/gcp/connectors/audit',
+    undefined,
+    {},
+    'http://localhost/admin/gcp/connectors/audit?action=remove&connectorId=events&after=2',
+  );
+  const filteredAudit = (filtered.results as { audit: { entries: Array<Record<string, unknown>> } }).audit;
+  assert.equal(filteredAudit.entries.length, 1);
+  assert.equal(filteredAudit.entries[0]!['action'], 'remove');
+  assert.equal(filteredAudit.entries[0]!['connectorId'], 'events');
+
+  const jsonl = await host.call(
+    'GET /admin/gcp/connectors/audit',
+    undefined,
+    {},
+    'http://localhost/admin/gcp/connectors/audit?format=jsonl&limit=1',
+  );
+  assert.equal(jsonl.status, 200);
+  assert.equal(jsonl.results, null);
+  assert.equal(jsonl.raw?.contentType, 'application/x-ndjson; charset=utf-8');
+  assert.equal(
+    jsonl.raw?.headers?.['content-disposition'],
+    'attachment; filename="gcp-connector-audit.jsonl"',
+  );
+  assert.equal(jsonl.raw?.headers?.['x-nova-applied'], '31');
+  assert.equal(jsonl.raw?.body.trimEnd().split('\n').length, 1);
+  assert.equal((JSON.parse(jsonl.raw!.body.trim()) as { seq: number }).seq, 1);
+
+  const verified = await host.call(
+    'GET /admin/gcp/connectors/audit/verify',
+    undefined,
+    {},
+    'http://localhost/admin/gcp/connectors/audit/verify',
+  );
+  const verification = (verified.results as { verification: Record<string, unknown> }).verification;
+  assert.equal(verification['valid'], true);
+  assert.equal(verification['checked'], 4);
+  assert.equal((verification['head'] as { seq: number }).seq, 4);
+
+  const badUrls = [
+    'http://localhost/admin/gcp/connectors/audit?unknown=1',
+    'http://localhost/admin/gcp/connectors/audit?action=drop',
+    'http://localhost/admin/gcp/connectors/audit?connectorId=',
+    `http://localhost/admin/gcp/connectors/audit?connectorId=${'x'.repeat(65)}`,
+    'http://localhost/admin/gcp/connectors/audit?after=-1',
+    'http://localhost/admin/gcp/connectors/audit?after=12345678901',
+    'http://localhost/admin/gcp/connectors/audit?limit=abc',
+    'http://localhost/admin/gcp/connectors/audit?limit=0',
+    'http://localhost/admin/gcp/connectors/audit?limit=201',
+    'http://localhost/admin/gcp/connectors/audit?format=xml',
+    'http://localhost/admin/gcp/connectors/audit/verify?limit=1',
+  ];
+  for (const url of badUrls) {
+    const key = url.includes('/verify')
+      ? 'GET /admin/gcp/connectors/audit/verify'
+      : 'GET /admin/gcp/connectors/audit';
+    await assert.rejects(
+      () => host.call(key, undefined, {}, url),
+      (error: unknown) =>
+        error instanceof NovaError &&
+        error.code === 'E_GCP_BAD_CONNECTORS' &&
+        error.status === 422,
+      url,
+    );
   }
 });
