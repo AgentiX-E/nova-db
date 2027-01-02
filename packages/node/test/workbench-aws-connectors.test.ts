@@ -303,7 +303,7 @@ test('workbench observes real AWS connectors and push approvals across a restart
       running.base,
       'POST',
       '/connectors/orders-bucket/push',
-      { items: [{ key: 'kv/a' }], reason: 'rotate values' },
+      { items: [{ key: 'kv/a', body: 'a-payload' }], reason: 'rotate values' },
       { 'x-novadb-principal': 'bob@platform' },
     );
     assert.equal(pending.status, 202, pending.text);
@@ -316,7 +316,7 @@ test('workbench observes real AWS connectors and push approvals across a restart
       running.base,
       'POST',
       '/connectors/orders-bucket/push',
-      { items: [{ key: 'kv/b' }, { key: 'kv/c' }] },
+      { items: [{ key: 'kv/b', body: 'b-payload' }, { key: 'kv/c', body: 'c-payload' }] },
       { 'x-novadb-principal': 'bob@platform' },
     );
     assert.equal(second.status, 202, second.text);

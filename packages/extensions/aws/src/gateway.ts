@@ -388,6 +388,20 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
     decisionReason: string | null,
   ): AwsPushApprovalView => approvals.reject(approvalId, actor, decisionReason);
 
+  const validatePushBatch = (
+    driver: AwsConnectorDriver,
+    items: readonly unknown[],
+    context: AwsDriverContext,
+    entry: AwsConnectorRegistration,
+  ): void => {
+    if (driver.validatePush === undefined) return;
+    try {
+      driver.validatePush(items, context);
+    } catch (error) {
+      throw connectorFailure(entry.id, entry.kind, error);
+    }
+  };
+
   return {
     capability: 'aws',
     connectors: AWS_CONNECTOR_KINDS,
@@ -448,6 +462,7 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
         }
         const body = parsePushBody(ctx.body);
         const items = validatePushItems(body.items);
+        validatePushBatch(driver, items, contextFor(entry), entry);
         if (entry.approval === 'required') {
           const approval = approvals.request({
             connectorId: entry.id,

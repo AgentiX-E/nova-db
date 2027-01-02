@@ -2349,7 +2349,7 @@ test('aws gateway exposes chained push approval audit routes', async () => {
   });
   assert.equal(orphanRegister.status, 200);
   const orphanPush = await orphanGateway.call('POST', '/connectors/orders/push', {
-    body: { items: [{ key: 'kv/orphan' }] },
+    body: { items: [{ key: 'kv/orphan', body: 'orphan-payload' }] },
   });
   assert.equal(orphanPush.status, 202);
   const orphanId = (orphanPush.results as { approval: { approvalId: string } }).approval
@@ -2632,4 +2632,47 @@ test('per-connector approvers persist in schema 5 snapshots and validate strictl
   const parsedGrant = parseAwsPushApprovalSnapshot(acceptedGrant);
   assert.equal(parsedGrant.approvals.length, 1);
   assert.deepEqual(parsedGrant.approvals[0]?.approvers, ['ops@platform']);
+});
+
+test('push approval requests validate the batch deeply before recording an approval', async () => {
+  const ledger = createAwsPushApprovals({ now: () => 1000 });
+  const h = harness({ approvals: ledger, endpoint: 'http://127.0.0.1:1' });
+  await h.call('POST', '/admin/connectors', {
+    body: { id: 'bucket', kind: 's3', location: 's3://approval-bucket', approval: 'required' },
+  });
+  await h.call('POST', '/admin/connectors', {
+    body: { id: 'log-group', kind: 'cloudwatch-logs', location: 'cloudwatch-logs://novadb', approval: 'required' },
+  });
+  const invalidBodies: ReadonlyArray<{ readonly id: string; readonly body: unknown }> = [
+    { id: 'bucket', body: { items: [{ key: 'k' }] } },
+    { id: 'bucket', body: { items: [{ key: 'k', body: 'v' }, { key: 'k2' }] } },
+    { id: 'bucket', body: { items: [{ key: 7, body: 'v' }] } },
+    { id: 'log-group', body: { items: [{ message: 'm' }] } },
+  ];
+  for (const { id, body } of invalidBodies) {
+    await rejectsCode(() => h.call('POST', `/connectors/${id}/push`, { body }), 'E_AWS_BAD_QUERY', 422);
+  }
+  assert.deepEqual(ledger.list(), []);
+  assert.deepEqual(ledger.audit().entries, []);
+  const accepted = await h.call('POST', '/connectors/bucket/push', {
+    body: { items: [{ key: 'k', body: 'v' }] },
+  });
+  assert.equal(accepted.status, 202);
+  const approval = (accepted.results as { readonly approval: { readonly approvalId: string } }).approval;
+  assert.equal(approval.approvalId, 'awspush-1');
+
+  const legacy = ledger.request({
+    connectorId: 'bucket',
+    connectorKind: 's3',
+    requestedBy: 'alice@platform',
+    reason: null,
+    items: [{ key: 'legacy-only' }],
+  });
+  await rejectsCode(
+    () => h.gateway.approvePush(legacy.approvalId, 'bob@platform', null),
+    'E_AWS_BAD_QUERY',
+    422,
+  );
+  assert.equal(ledger.get(legacy.approvalId)?.state, 'failed');
+  assert.equal(ledger.get(legacy.approvalId)?.error?.code, 'E_AWS_BAD_QUERY');
 });

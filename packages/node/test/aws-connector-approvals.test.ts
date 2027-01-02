@@ -484,7 +484,7 @@ test('aws connector push approvals gate real HTTP pushes and survive a restart',
       app.base,
       'POST',
       '/connectors/s3-gated/push',
-      { items: [{ key: 'kv/empty' }] },
+      { items: [{ key: 'kv/empty', body: 'empty-payload' }] },
       { 'x-novadb-principal': 'alice@platform' },
     );
     assert.equal(direct.status, 202, direct.text);

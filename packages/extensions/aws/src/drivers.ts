@@ -48,6 +48,13 @@ export interface AwsConnectorDriver {
   readonly kind: AwsConnectorKind;
   pull?(query: unknown, cursor: string | null, context: AwsDriverContext): Promise<AwsConnectorPullResult>;
   push?(items: unknown, context: AwsDriverContext): Promise<AwsConnectorPushResult>;
+  /**
+   * Deep, side-effect-free validation of a complete push batch against this
+   * kind's item schema and connector target. Called before an approval is
+   * recorded or any item is sent so a malformed batch never consumes an
+   * approval or partially writes earlier items. Throws `E_AWS_BAD_QUERY`.
+   */
+  validatePush?(items: unknown, context: AwsDriverContext): void;
   health(context: AwsDriverContext): Promise<AwsConnectorHealth>;
 }
 
@@ -144,6 +151,20 @@ function itemObjects(items: unknown): Record<string, unknown>[] {
 // S3 connector: GetObject pull and PutObject push over the bucket in location.
 // ---------------------------------------------------------------------------
 
+interface S3PushEntry {
+  readonly key: string;
+  readonly body: string;
+  readonly contentType: string | undefined;
+}
+
+function parseS3PushItems(items: unknown): readonly S3PushEntry[] {
+  return itemObjects(items).map((entry) => ({
+    key: requireString(entry, 'key'),
+    body: requireString(entry, 'body'),
+    contentType: optionalString(entry, 'contentType'),
+  }));
+}
+
 const s3Driver: AwsConnectorDriver = {
   kind: 's3',
   async pull(query, _cursor, context) {
@@ -160,22 +181,22 @@ const s3Driver: AwsConnectorDriver = {
       degraded: false,
     };
   },
+  validatePush(items) {
+    parseS3PushItems(items);
+  },
   async push(items, context) {
     const target = context.target as Extract<AwsConnectorTarget, { kind: 's3' }>;
-    const entries = itemObjects(items);
+    const entries = parseS3PushItems(items);
     const { S3Client, PutObjectCommand } = await import('@aws-sdk/client-s3');
     const client = new S3Client(sdkOptions<S3ClientConfigType>(context));
     for (const entry of entries) {
-      const key = requireString(entry, 'key');
-      const body = requireString(entry, 'body');
-      const contentType = optionalString(entry, 'contentType');
       await client.send(
         new PutObjectCommand(
           input({
             Bucket: target.bucket,
-            Key: key,
-            Body: body,
-            ...(contentType === undefined ? {} : { ContentType: contentType }),
+            Key: entry.key,
+            Body: entry.body,
+            ...(entry.contentType === undefined ? {} : { ContentType: entry.contentType }),
           }),
         ),
       );
@@ -194,6 +215,18 @@ const s3Driver: AwsConnectorDriver = {
 // ---------------------------------------------------------------------------
 // SQS connector: ReceiveMessage pull and SendMessage push against the queue URL.
 // ---------------------------------------------------------------------------
+
+interface SqsPushEntry {
+  readonly body: string;
+  readonly delaySeconds: number | undefined;
+}
+
+function parseSqsPushItems(items: unknown): readonly SqsPushEntry[] {
+  return itemObjects(items).map((entry) => ({
+    body: requireString(entry, 'body'),
+    delaySeconds: optionalInteger(entry, 'delaySeconds', 0, 900),
+  }));
+}
 
 const sqsDriver: AwsConnectorDriver = {
   kind: 'sqs',
@@ -228,20 +261,21 @@ const sqsDriver: AwsConnectorDriver = {
       degraded: false,
     };
   },
+  validatePush(items) {
+    parseSqsPushItems(items);
+  },
   async push(items, context) {
     const target = context.target as Extract<AwsConnectorTarget, { kind: 'sqs' }>;
-    const entries = itemObjects(items);
+    const entries = parseSqsPushItems(items);
     const { SQSClient, SendMessageCommand } = await import('@aws-sdk/client-sqs');
     const client = new SQSClient(sdkOptions<SQSClientConfigType>(context));
     for (const entry of entries) {
-      const body = requireString(entry, 'body');
-      const delaySeconds = optionalInteger(entry, 'delaySeconds', 0, 900);
       await client.send(
         new SendMessageCommand(
           input({
             QueueUrl: target.queueUrl,
-            MessageBody: body,
-            ...(delaySeconds === undefined ? {} : { DelaySeconds: delaySeconds }),
+            MessageBody: entry.body,
+            ...(entry.delaySeconds === undefined ? {} : { DelaySeconds: entry.delaySeconds }),
           }),
         ),
       );
@@ -263,22 +297,35 @@ const sqsDriver: AwsConnectorDriver = {
 // SNS connector: write-only Publish to the topic ARN in location.
 // ---------------------------------------------------------------------------
 
+interface SnsPushEntry {
+  readonly message: string;
+  readonly subject: string | undefined;
+}
+
+function parseSnsPushItems(items: unknown): readonly SnsPushEntry[] {
+  return itemObjects(items).map((entry) => ({
+    message: requireString(entry, 'message'),
+    subject: optionalString(entry, 'subject'),
+  }));
+}
+
 const snsDriver: AwsConnectorDriver = {
   kind: 'sns',
+  validatePush(items) {
+    parseSnsPushItems(items);
+  },
   async push(items, context) {
     const target = context.target as Extract<AwsConnectorTarget, { kind: 'sns' }>;
-    const entries = itemObjects(items);
+    const entries = parseSnsPushItems(items);
     const { SNSClient, PublishCommand } = await import('@aws-sdk/client-sns');
     const client = new SNSClient(sdkOptions<SNSClientConfigType>(context));
     for (const entry of entries) {
-      const message = requireString(entry, 'message');
-      const subject = optionalString(entry, 'subject');
       await client.send(
         new PublishCommand(
           input({
             TopicArn: target.topicArn,
-            Message: message,
-            ...(subject === undefined ? {} : { Subject: subject }),
+            Message: entry.message,
+            ...(entry.subject === undefined ? {} : { Subject: entry.subject }),
           }),
         ),
       );
@@ -298,6 +345,10 @@ const snsDriver: AwsConnectorDriver = {
 // DynamoDB connector: GetItem pull and PutItem push in DynamoDB JSON form.
 // ---------------------------------------------------------------------------
 
+function parseDynamoDbPushItems(items: unknown): readonly Record<string, unknown>[] {
+  return itemObjects(items).map((entry) => requireRecord(entry, 'item'));
+}
+
 const dynamodbDriver: AwsConnectorDriver = {
   kind: 'dynamodb',
   async pull(query, _cursor, context) {
@@ -313,16 +364,18 @@ const dynamodbDriver: AwsConnectorDriver = {
       degraded: false,
     };
   },
+  validatePush(items) {
+    parseDynamoDbPushItems(items);
+  },
   async push(items, context) {
     const target = context.target as Extract<AwsConnectorTarget, { kind: 'dynamodb' }>;
-    const entries = itemObjects(items);
+    const itemsToWrite = parseDynamoDbPushItems(items);
     const { DynamoDBClient, PutItemCommand } = await import('@aws-sdk/client-dynamodb');
     const client = new DynamoDBClient(sdkOptions<DynamoDBClientConfigType>(context));
-    for (const entry of entries) {
-      const item = requireRecord(entry, 'item');
+    for (const item of itemsToWrite) {
       await client.send(new PutItemCommand(input({ TableName: target.tableName, Item: item })));
     }
-    return { applied: entries.length, degraded: false };
+    return { applied: itemsToWrite.length, degraded: false };
   },
   async health(context) {
     const target = context.target as Extract<AwsConnectorTarget, { kind: 'dynamodb' }>;
@@ -336,6 +389,18 @@ const dynamodbDriver: AwsConnectorDriver = {
 // ---------------------------------------------------------------------------
 // Kinesis connector: shard iterator plus GetRecords pull, PutRecord push.
 // ---------------------------------------------------------------------------
+
+interface KinesisPushEntry {
+  readonly partitionKey: string;
+  readonly data: string;
+}
+
+function parseKinesisPushItems(items: unknown): readonly KinesisPushEntry[] {
+  return itemObjects(items).map((entry) => ({
+    partitionKey: requireString(entry, 'partitionKey'),
+    data: requireString(entry, 'data'),
+  }));
+}
 
 const kinesisDriver: AwsConnectorDriver = {
   kind: 'kinesis',
@@ -382,20 +447,21 @@ const kinesisDriver: AwsConnectorDriver = {
       degraded: false,
     };
   },
+  validatePush(items) {
+    parseKinesisPushItems(items);
+  },
   async push(items, context) {
     const target = context.target as Extract<AwsConnectorTarget, { kind: 'kinesis' }>;
-    const entries = itemObjects(items);
+    const entries = parseKinesisPushItems(items);
     const { KinesisClient, PutRecordCommand } = await import('@aws-sdk/client-kinesis');
     const client = new KinesisClient(sdkOptions<KinesisClientConfigType>(context));
     for (const entry of entries) {
-      const partitionKey = requireString(entry, 'partitionKey');
-      const data = requireString(entry, 'data');
       await client.send(
         new PutRecordCommand(
           input({
             StreamName: target.streamName,
-            PartitionKey: partitionKey,
-            Data: Buffer.from(data, 'utf8'),
+            PartitionKey: entry.partitionKey,
+            Data: Buffer.from(entry.data, 'utf8'),
           }),
         ),
       );
@@ -418,6 +484,22 @@ const kinesisDriver: AwsConnectorDriver = {
 interface CloudWatchMetricDataResult {
   readonly Timestamps: readonly Date[];
   readonly Values: readonly number[];
+}
+
+interface CloudWatchMetricEntry {
+  readonly metricName: string;
+  readonly value: number;
+  readonly unit: string | undefined;
+  readonly timestamp: number | undefined;
+}
+
+function parseCloudWatchMetricPushItems(items: unknown): readonly CloudWatchMetricEntry[] {
+  return itemObjects(items).map((entry) => ({
+    metricName: requireString(entry, 'metricName'),
+    value: requireNumber(entry, 'value'),
+    unit: optionalString(entry, 'unit'),
+    timestamp: optionalNumber(entry, 'timestamp'),
+  }));
 }
 
 const cloudwatchMetricsDriver: AwsConnectorDriver = {
@@ -454,23 +536,20 @@ const cloudwatchMetricsDriver: AwsConnectorDriver = {
     }
     return { rows, nextCursor: out.NextToken ?? null, degraded: false };
   },
+  validatePush(items) {
+    parseCloudWatchMetricPushItems(items);
+  },
   async push(items, context) {
     const target = context.target as Extract<AwsConnectorTarget, { kind: 'cloudwatch-metrics' }>;
-    const entries = itemObjects(items);
+    const entries = parseCloudWatchMetricPushItems(items);
     const { CloudWatchClient, PutMetricDataCommand } = await import('@aws-sdk/client-cloudwatch');
     const client = new CloudWatchClient(sdkOptions<CloudWatchClientConfigType>(context));
-    const metricData = entries.map((entry) => {
-      const metricName = requireString(entry, 'metricName');
-      const value = requireNumber(entry, 'value');
-      const unit = optionalString(entry, 'unit');
-      const timestamp = optionalNumber(entry, 'timestamp');
-      return {
-        MetricName: metricName,
-        Value: value,
-        ...(unit === undefined ? {} : { Unit: unit }),
-        ...(timestamp === undefined ? {} : { Timestamp: new Date(timestamp) }),
-      };
-    });
+    const metricData = entries.map((entry) => ({
+      MetricName: entry.metricName,
+      Value: entry.value,
+      ...(entry.unit === undefined ? {} : { Unit: entry.unit }),
+      ...(entry.timestamp === undefined ? {} : { Timestamp: new Date(entry.timestamp) }),
+    }));
     await client.send(new PutMetricDataCommand(input({ Namespace: target.namespace, MetricData: metricData })));
     return { applied: entries.length, degraded: false };
   },
@@ -492,6 +571,27 @@ interface CloudWatchLogEvent {
   readonly message: string;
   readonly logStreamName: string;
   readonly ingestionTime: number;
+}
+
+interface CloudWatchLogPushEntry {
+  readonly message: string;
+  readonly timestamp: number | undefined;
+}
+
+function requireCloudWatchLogStream(
+  target: Extract<AwsConnectorTarget, { kind: 'cloudwatch-logs' }>,
+): string {
+  if (target.logStreamName === null) {
+    throw new NovaError('E_AWS_BAD_QUERY', 'cloudwatch-logs push requires a log stream in the connector location');
+  }
+  return target.logStreamName;
+}
+
+function parseCloudWatchLogPushItems(items: unknown): readonly CloudWatchLogPushEntry[] {
+  return itemObjects(items).map((entry) => ({
+    message: requireString(entry, 'message'),
+    timestamp: optionalNumber(entry, 'timestamp'),
+  }));
 }
 
 const cloudwatchLogsDriver: AwsConnectorDriver = {
@@ -525,24 +625,26 @@ const cloudwatchLogsDriver: AwsConnectorDriver = {
       degraded: false,
     };
   },
+  validatePush(items, context) {
+    const target = context.target as Extract<AwsConnectorTarget, { kind: 'cloudwatch-logs' }>;
+    requireCloudWatchLogStream(target);
+    parseCloudWatchLogPushItems(items);
+  },
   async push(items, context) {
     const target = context.target as Extract<AwsConnectorTarget, { kind: 'cloudwatch-logs' }>;
-    if (target.logStreamName === null) {
-      throw new NovaError('E_AWS_BAD_QUERY', 'cloudwatch-logs push requires a log stream in the connector location');
-    }
-    const entries = itemObjects(items);
+    const logStreamName = requireCloudWatchLogStream(target);
+    const entries = parseCloudWatchLogPushItems(items);
     const { CloudWatchLogsClient, PutLogEventsCommand } = await import('@aws-sdk/client-cloudwatch-logs');
     const client = new CloudWatchLogsClient(sdkOptions<CloudWatchLogsClientConfigType>(context));
-    const logEvents = entries.map((entry) => {
-      const message = requireString(entry, 'message');
-      const timestamp = optionalNumber(entry, 'timestamp');
-      return { message, timestamp: timestamp === undefined ? Date.now() : timestamp };
-    });
+    const logEvents = entries.map((entry) => ({
+      message: entry.message,
+      timestamp: entry.timestamp === undefined ? Date.now() : entry.timestamp,
+    }));
     await client.send(
       new PutLogEventsCommand(
         input({
           logGroupName: target.logGroupName,
-          logStreamName: target.logStreamName,
+          logStreamName,
           logEvents,
         }),
       ),
@@ -581,6 +683,18 @@ function auroraFieldValue(field: AwsRdsField): unknown {
   return null;
 }
 
+interface AuroraPushEntry {
+  readonly sql: string;
+  readonly parameters: unknown;
+}
+
+function parseAuroraPushItems(items: unknown): readonly AuroraPushEntry[] {
+  return itemObjects(items).map((entry) => ({
+    sql: requireString(entry, 'sql'),
+    parameters: entry['parameters'],
+  }));
+}
+
 const auroraDriver: AwsConnectorDriver = {
   kind: 'aurora',
   async pull(query, _cursor, context) {
@@ -612,22 +726,23 @@ const auroraDriver: AwsConnectorDriver = {
     });
     return { rows, nextCursor: null, degraded: false };
   },
+  validatePush(items) {
+    parseAuroraPushItems(items);
+  },
   async push(items, context) {
     const target = context.target as Extract<AwsConnectorTarget, { kind: 'aurora' }>;
-    const entries = itemObjects(items);
+    const entries = parseAuroraPushItems(items);
     const { RDSDataClient, ExecuteStatementCommand } = await import('@aws-sdk/client-rds-data');
     const client = new RDSDataClient(sdkOptions<RDSDataClientConfigType>(context));
     for (const entry of entries) {
-      const sql = requireString(entry, 'sql');
-      const parameters = entry['parameters'];
       await client.send(
         new ExecuteStatementCommand(
           input({
             resourceArn: target.resourceArn,
             secretArn: target.secretArn,
             database: target.database,
-            sql,
-            ...(parameters === undefined ? {} : { parameters }),
+            sql: entry.sql,
+            ...(entry.parameters === undefined ? {} : { parameters: entry.parameters }),
           }),
         ),
       );
@@ -690,6 +805,18 @@ async function openSearchClient(context: AwsDriverContext, endpoint: string): Pr
   return new Client(options as unknown as ConstructorParameters<typeof Client>[0]) as unknown as OpenSearchClientLike;
 }
 
+interface OpenSearchPushEntry {
+  readonly document: Record<string, unknown>;
+  readonly id: string | undefined;
+}
+
+function parseOpenSearchPushItems(items: unknown): readonly OpenSearchPushEntry[] {
+  return itemObjects(items).map((entry) => ({
+    document: requireRecord(entry, 'document'),
+    id: optionalString(entry, 'id'),
+  }));
+}
+
 const opensearchDriver: AwsConnectorDriver = {
   kind: 'opensearch',
   async pull(query, _cursor, context) {
@@ -715,14 +842,19 @@ const opensearchDriver: AwsConnectorDriver = {
       degraded: false,
     };
   },
+  validatePush(items) {
+    parseOpenSearchPushItems(items);
+  },
   async push(items, context) {
     const target = context.target as Extract<AwsConnectorTarget, { kind: 'opensearch' }>;
-    const entries = itemObjects(items);
+    const entries = parseOpenSearchPushItems(items);
     const client = await openSearchClient(context, target.endpoint);
     for (const entry of entries) {
-      const document = requireRecord(entry, 'document');
-      const id = optionalString(entry, 'id');
-      await client.index({ index: target.index, body: document, ...(id === undefined ? {} : { id }) });
+      await client.index({
+        index: target.index,
+        body: entry.document,
+        ...(entry.id === undefined ? {} : { id: entry.id }),
+      });
     }
     return { applied: entries.length, degraded: false };
   },

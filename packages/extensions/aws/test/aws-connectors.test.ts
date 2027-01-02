@@ -9,6 +9,7 @@ import {
   AWS_CREDENTIALS_REF_PATTERN,
   DEFAULT_AWS_CONNECTOR_PRIORITY,
   DEFAULT_AWS_CREDENTIALS_REF,
+  DEFAULT_AWS_DRIVERS,
   DEFAULT_AWS_REGION,
   MAX_AWS_CONNECTORS,
   MAX_AWS_CONNECTOR_ITEMS,
@@ -1415,4 +1416,278 @@ test('aws extension overrides replace drivers, gate missing capabilities and wra
     if (saved.secret === undefined) delete process.env['AWS_SECRET_ACCESS_KEY'];
     else process.env['AWS_SECRET_ACCESS_KEY'] = saved.secret;
   }
+});
+
+
+test('aws gateway validates the complete push batch before any item is written', async () => {
+  const saved = {
+    id: process.env['AWS_ACCESS_KEY_ID'],
+    secret: process.env['AWS_SECRET_ACCESS_KEY'],
+  };
+  process.env['AWS_ACCESS_KEY_ID'] = 'AKIAATOMIC';
+  process.env['AWS_SECRET_ACCESS_KEY'] = 'atomic-secret';
+  const server = await startProtocolServer();
+  try {
+    const gateway = harness({ endpoint: server.base, requestTimeoutMs: 3000 });
+    await gateway.call('POST', '/admin/connectors', {
+      id: 's3-atomic',
+      kind: 's3',
+      location: 's3://atomic-bucket',
+    });
+    await assert.rejects(
+      () =>
+        gateway.call('POST', '/connectors/s3-atomic/push', {
+          items: [
+            { key: 'kv/first', body: 'valid-first' },
+            { key: 'kv/second' },
+          ],
+        }),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY',
+    );
+    assert.equal(server.requests.length, 0);
+    const accepted = await gateway.call('POST', '/connectors/s3-atomic/push', {
+      items: [{ key: 'kv/first', body: 'valid-first' }],
+    });
+    assert.deepEqual(accepted.results, { applied: 1, degraded: false });
+    assert.equal(server.requests.filter((request) => request.method === 'PUT').length, 1);
+  } finally {
+    await server.close();
+    if (saved.id === undefined) delete process.env['AWS_ACCESS_KEY_ID'];
+    else process.env['AWS_ACCESS_KEY_ID'] = saved.id;
+    if (saved.secret === undefined) delete process.env['AWS_SECRET_ACCESS_KEY'];
+    else process.env['AWS_SECRET_ACCESS_KEY'] = saved.secret;
+  }
+});
+
+test('aws default drivers validate push batches without side effects', async () => {
+  const locations: Readonly<Record<AwsConnectorKind, string>> = {
+    s3: 's3://driver-bucket',
+    sqs: 'http://127.0.0.1:1/123456789012/driver-queue',
+    sns: 'arn:aws:sns:us-east-1:123456789012:driver-topic',
+    dynamodb: 'dynamodb://driver-table',
+    kinesis: 'kinesis://driver-stream',
+    'cloudwatch-metrics': 'cloudwatch://NovaDB',
+    'cloudwatch-logs': 'cloudwatch-logs://driver-group:driver-stream',
+    aurora:
+      'aurora://driverdb/arn:aws:rds:us-east-1:123456789012:cluster:driver/arn:aws:secretsmanager:us-east-1:123456789012:secret:driver/abc',
+    opensearch: 'http://127.0.0.1:1/driver-index',
+  };
+  const validItems: Readonly<Record<AwsConnectorKind, readonly unknown[]>> = {
+    s3: [{ key: 'k', body: 'b' }],
+    sqs: [{ body: 'b' }],
+    sns: [{ message: 'm' }],
+    dynamodb: [{ item: { id: { S: '1' } } }],
+    kinesis: [{ partitionKey: 'p', data: 'd' }],
+    'cloudwatch-metrics': [{ metricName: 'm', value: 1 }],
+    'cloudwatch-logs': [{ message: 'm' }],
+    aurora: [{ sql: 'SELECT 1' }],
+    opensearch: [{ document: { a: 1 } }],
+  };
+  const contextFor = (location: string, kind: AwsConnectorKind) =>
+    ({
+      region: 'us-east-1',
+      endpoint: null,
+      requestTimeoutMs: 1000,
+      credentials: async () => ({ accessKeyId: 'AKIADRIVER', secretAccessKey: 'driver-secret' }),
+      target: parseAwsConnectorLocation(kind, location),
+    });
+  const isBadQuery = (error: unknown): boolean =>
+    error instanceof NovaError && error.code === 'E_AWS_BAD_QUERY';
+  const badBatches: readonly unknown[] = [
+    [],
+    'x',
+    [null],
+    [7],
+    new Array(MAX_AWS_CONNECTOR_ITEMS + 1).fill({}),
+    [{}],
+  ];
+  assert.equal(DEFAULT_AWS_DRIVERS.length, 9);
+  for (const driver of DEFAULT_AWS_DRIVERS) {
+    assert.equal(typeof driver.validatePush, 'function', driver.kind);
+    assert.equal(typeof driver.push, 'function', driver.kind);
+    const context = contextFor(locations[driver.kind], driver.kind);
+    driver.validatePush!(validItems[driver.kind], context);
+    for (const batch of badBatches) {
+      assert.throws(() => driver.validatePush!(batch, context), isBadQuery, driver.kind);
+      await assert.rejects(() => driver.push!(batch, context), isBadQuery, driver.kind);
+    }
+  }
+  const logs = DEFAULT_AWS_DRIVERS.find((driver) => driver.kind === 'cloudwatch-logs');
+  assert.ok(logs?.validatePush !== undefined && logs.push !== undefined);
+  const streamless = contextFor('cloudwatch-logs://driver-group', 'cloudwatch-logs');
+  assert.throws(
+    () => logs.validatePush!([{ message: 'm' }], streamless),
+    isBadQuery,
+  );
+  await assert.rejects(
+    () => logs.push!([{ message: 'm' }], streamless),
+    isBadQuery,
+  );
+});
+
+test('aws gateway delegates push validation to overridden drivers', async () => {
+  const seen: unknown[] = [];
+  const validating = harness({
+    extension: defineAwsExtension({
+      overrides: {
+        s3: {
+          kind: 's3',
+          validatePush(items) {
+            seen.push(items);
+            const first = Array.isArray(items) ? (items[0] as Record<string, unknown>) : {};
+            if (first['custom'] !== true) {
+              throw new NovaError('E_AWS_BAD_QUERY', 'custom item schema');
+            }
+          },
+          async push(items) {
+            return { applied: Array.isArray(items) ? items.length : 0, degraded: false };
+          },
+          async health() {
+            return { ok: true, message: null };
+          },
+        },
+      },
+    }),
+  });
+  await validating.call('POST', '/admin/connectors', {
+    id: 's3-custom-validate',
+    kind: 's3',
+    location: 's3://custom-validate',
+  });
+  await assert.rejects(
+    () =>
+      validating.call('POST', '/connectors/s3-custom-validate/push', {
+        items: [{ custom: false }],
+      }),
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === 'E_AWS_BAD_QUERY' &&
+      error.message === 'custom item schema',
+  );
+  const accepted = await validating.call('POST', '/connectors/s3-custom-validate/push', {
+    items: [{ custom: true }],
+  });
+  assert.deepEqual(accepted.results, { applied: 1, degraded: false });
+  assert.equal(seen.length, 2);
+
+  const rawFailure = harness({
+    extension: defineAwsExtension({
+      overrides: {
+        s3: {
+          kind: 's3',
+          validatePush() {
+            throw 'raw-validator-failure';
+          },
+          async push() {
+            return { applied: 1, degraded: false };
+          },
+          async health() {
+            return { ok: true, message: null };
+          },
+        },
+      },
+    }),
+  });
+  await rawFailure.call('POST', '/admin/connectors', {
+    id: 's3-raw-validator',
+    kind: 's3',
+    location: 's3://raw-validator',
+  });
+  await assert.rejects(
+    () =>
+      rawFailure.call('POST', '/connectors/s3-raw-validator/push', {
+        items: [{ custom: true }],
+      }),
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === 'E_AWS_CONNECTOR_FAILED' &&
+      error.status === 502 &&
+      error.message.includes('raw-validator-failure'),
+  );
+
+  const openSchema = harness({
+    extension: defineAwsExtension({
+      overrides: {
+        s3: {
+          kind: 's3',
+          async push() {
+            return { applied: 1, degraded: false };
+          },
+          async health() {
+            return { ok: true, message: null };
+          },
+        },
+      },
+    }),
+  });
+  await openSchema.call('POST', '/admin/connectors', {
+    id: 's3-open-schema',
+    kind: 's3',
+    location: 's3://open-schema',
+  });
+  const openAccepted = await openSchema.call('POST', '/connectors/s3-open-schema/push', {
+    items: [{ anything: 1 }],
+  });
+  assert.deepEqual(openAccepted.results, { applied: 1, degraded: false });
+});
+
+test('aws gateway maps direct push failures through connectorFailure', async () => {
+  const novaFailure = harness({
+    extension: defineAwsExtension({
+      overrides: {
+        s3: {
+          kind: 's3',
+          async push() {
+            throw new NovaError('E_AWS_BAD_QUERY', 'driver-rejected');
+          },
+          async health() {
+            return { ok: true, message: null };
+          },
+        },
+      },
+    }),
+  });
+  await novaFailure.call('POST', '/admin/connectors', {
+    id: 's3-nova-push',
+    kind: 's3',
+    location: 's3://nova-push',
+  });
+  await assert.rejects(
+    () => novaFailure.call('POST', '/connectors/s3-nova-push/push', { items: [{ key: 'k' }] }),
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === 'E_AWS_BAD_QUERY' &&
+      error.status === 422 &&
+      error.message === 'driver-rejected',
+  );
+
+  const rawFailure = harness({
+    extension: defineAwsExtension({
+      overrides: {
+        s3: {
+          kind: 's3',
+          async push() {
+            throw 'raw-push-failure';
+          },
+          async health() {
+            return { ok: true, message: null };
+          },
+        },
+      },
+    }),
+  });
+  await rawFailure.call('POST', '/admin/connectors', {
+    id: 's3-raw-push',
+    kind: 's3',
+    location: 's3://raw-push',
+  });
+  await assert.rejects(
+    () => rawFailure.call('POST', '/connectors/s3-raw-push/push', { items: [{ key: 'k' }] }),
+    (error: unknown) =>
+      error instanceof NovaError &&
+      error.code === 'E_AWS_CONNECTOR_FAILED' &&
+      error.status === 502 &&
+      error.retryable === true &&
+      error.message.includes('raw-push-failure'),
+  );
 });
