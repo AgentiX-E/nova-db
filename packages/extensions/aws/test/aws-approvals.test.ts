@@ -3,8 +3,13 @@ import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
+  AWS_PUSH_APPROVAL_AUDIT_FORMATS,
+  AWS_PUSH_APPROVAL_AUDIT_GENESIS,
   AWS_PUSH_APPROVAL_EVENTS,
+  DEFAULT_AWS_PUSH_APPROVAL_AUDIT_LIMIT,
   DEFAULT_AWS_PUSH_APPROVAL_TTL_MS,
+  MAX_AWS_PUSH_APPROVAL_AUDIT,
+  MAX_AWS_PUSH_APPROVAL_AUDIT_LIMIT,
   MAX_AWS_PUSH_APPROVAL_HISTORY,
   MAX_AWS_PUSH_APPROVAL_QUORUM,
   MAX_AWS_PUSH_APPROVAL_TTL_MS,
@@ -13,12 +18,16 @@ import {
   MIN_AWS_PUSH_APPROVAL_QUORUM,
   MIN_AWS_PUSH_APPROVAL_TTL_MS,
   NovaError,
+  awsPushApprovalAuditDigest,
   createAwsGateway,
   createAwsPushApprovals,
   defineAwsExtension,
   formatAwsPushApproval,
+  formatAwsPushApprovalAuditCsv,
+  formatAwsPushApprovalAuditJsonl,
   parseAwsPushApprovalReason,
   parseAwsPushApprovalSnapshot,
+  verifyAwsPushApprovalAudit,
 } from '../src/index.ts';
 import type {
   AwsConnectorDriver,
@@ -27,6 +36,7 @@ import type {
   AwsGatewayHost,
   AwsHttpContext,
   AwsHttpReply,
+  AwsPushApprovalAuditEntry,
   AwsPushApprovalSnapshot,
 } from '../src/index.ts';
 
@@ -216,7 +226,7 @@ test('push approval ledger validates inputs and separates request from decision'
   assert.equal(first.result, null);
   assert.equal(first.error, null);
   assert.equal(first.items.length, 2);
-  assert.equal(snapshots.at(-1)?.schema, 3);
+  assert.equal(snapshots.at(-1)?.schema, 4);
 
   const view = formatAwsPushApproval(first);
   assert.equal(view.itemCount, 2);
@@ -1113,7 +1123,7 @@ test('push approval schema 2 snapshots validate expiry and history strictly', ()
     schema: number;
     approvals: Array<Record<string, unknown>>;
   };
-  assert.equal(raw.schema, 3);
+  assert.equal(raw.schema, 4);
   assert.equal(raw.approvals[0]?.['expiresAt'], 2000);
   const record = raw.approvals[0]!;
   const history = record['history'] as Array<Record<string, unknown>>;
@@ -1402,7 +1412,7 @@ test('push approval ledger enforces quorum and approver allowlists', () => {
     () => ledger.claim(stale.approvalId, 'bob@platform', null),
     approvalError('E_AWS_APPROVAL_EXPIRED', 410),
   );
-  assert.equal(snapshots.at(-1)?.schema, 3);
+  assert.equal(snapshots.at(-1)?.schema, 4);
 
   // Without an allowlist any distinct principal may decide.
   const openLedger = createAwsPushApprovals({ now: () => 5000, quorum: 2 });
@@ -1425,7 +1435,7 @@ test('push approval schema 3 snapshots validate quorum and grants strictly', () 
     nextSeq: number;
     approvals: Array<Record<string, unknown>>;
   };
-  assert.equal(raw.schema, 3);
+  assert.equal(raw.schema, 4);
   const pending = raw.approvals[0]!;
   assert.equal(pending['quorum'], 2);
   assert.deepEqual(pending['approvals'], [
@@ -1594,5 +1604,772 @@ test('push approval schema 3 snapshots validate quorum and grants strictly', () 
   assert.deepEqual(
     legacyOne?.history.map((entry) => entry.event),
     ['requested', 'rejected'],
+  );
+});
+
+test('push approval audit log chains lifecycle events, pages and exports', () => {
+  let now = 1000;
+  const ledger = createAwsPushApprovals({ now: () => now });
+  assert.equal(ledger.verifyAudit().valid, true);
+  assert.deepEqual(ledger.verifyAudit(), {
+    valid: true,
+    checked: 0,
+    head: null,
+    anchor: null,
+    brokenAt: null,
+    reason: null,
+  });
+  assert.deepEqual(ledger.audit(), {
+    entries: [],
+    nextAfter: null,
+    matched: 0,
+    head: null,
+    anchor: null,
+    intact: true,
+  });
+
+  const completed = ledger.request(
+    baseInput({ requestedBy: 'alice@platform', reason: 'rotate "values", now' }),
+  );
+  now = 1100;
+  ledger.claim(completed.approvalId, 'bob@platform', 'looks good');
+  now = 1200;
+  ledger.complete(completed.approvalId, { applied: 2, degraded: false });
+  now = 1300;
+  const rejected = ledger.request(baseInput({ requestedBy: 'alice@platform', reason: null }));
+  now = 1350;
+  ledger.reject(rejected.approvalId, 'carol@platform', 'not\nexpected');
+  now = 1400;
+  const failed = ledger.request(
+    baseInput({
+      connectorId: 'events',
+      connectorKind: 'sqs',
+      requestedBy: 'dave@platform',
+      reason: 'replay',
+    }),
+  );
+  now = 1450;
+  ledger.claim(failed.approvalId, 'erin@platform', null);
+  now = 1500;
+  ledger.fail(failed.approvalId, { code: 'E_AWS_CONNECTOR_FAILED', detail: 'boom' });
+
+  const page = ledger.audit();
+  assert.equal(page.intact, true);
+  assert.equal(page.anchor, null);
+  assert.equal(page.matched, 8);
+  assert.equal(page.nextAfter, null);
+  assert.deepEqual(
+    page.entries.map((entry) => [entry.seq, entry.approvalId, entry.event, entry.state]),
+    [
+      [1, 'awspush-1', 'requested', 'pending'],
+      [2, 'awspush-1', 'approved', 'approved'],
+      [3, 'awspush-1', 'completed', 'completed'],
+      [4, 'awspush-2', 'requested', 'pending'],
+      [5, 'awspush-2', 'rejected', 'rejected'],
+      [6, 'awspush-3', 'requested', 'pending'],
+      [7, 'awspush-3', 'approved', 'approved'],
+      [8, 'awspush-3', 'failed', 'failed'],
+    ],
+  );
+  const first = page.entries[0]!;
+  assert.equal(first.at, 1000);
+  assert.equal(first.connectorId, 'orders');
+  assert.equal(first.connectorKind, 'dynamodb');
+  assert.equal(first.actor, 'alice@platform');
+  assert.equal(first.reason, 'rotate "values", now');
+  assert.equal(first.prev, AWS_PUSH_APPROVAL_AUDIT_GENESIS);
+  assert.match(first.digest, /^[0-9a-f]{64}$/);
+  assert.equal(awsPushApprovalAuditDigest(first), first.digest);
+  const second = page.entries[1]!;
+  assert.equal(second.prev, first.digest);
+  assert.equal(second.at, 1100);
+  assert.equal(second.actor, 'bob@platform');
+  assert.equal(second.reason, 'looks good');
+  const third = page.entries[2]!;
+  assert.equal(third.prev, second.digest);
+  assert.equal(third.actor, 'bob@platform');
+  assert.equal(third.reason, null);
+  const last = page.entries[7]!;
+  assert.equal(last.at, 1500);
+  assert.equal(last.actor, 'erin@platform');
+  assert.equal(last.reason, 'E_AWS_CONNECTOR_FAILED');
+  assert.deepEqual(page.head, { seq: 8, digest: last.digest });
+  assert.deepEqual(ledger.verifyAudit(), {
+    valid: true,
+    checked: 8,
+    head: { seq: 8, digest: last.digest },
+    anchor: null,
+    brokenAt: null,
+    reason: null,
+  });
+  assert.deepEqual(ledger.snapshot().audit, {
+    anchor: null,
+    entries: page.entries,
+    intact: true,
+  });
+
+  // Two-grant quorum records each grant as an event with its intermediate state.
+  let quorumNow = 2000;
+  const quorumLedger = createAwsPushApprovals({ now: () => quorumNow, quorum: 2 });
+  const partial = quorumLedger.request(baseInput({ requestedBy: 'alice@platform', reason: null }));
+  quorumNow = 2100;
+  quorumLedger.claim(partial.approvalId, 'bob@platform', 'first');
+  quorumNow = 2200;
+  quorumLedger.claim(partial.approvalId, 'carol@platform', 'second');
+  quorumNow = 2300;
+  quorumLedger.complete(partial.approvalId, { applied: 1, degraded: false });
+  assert.deepEqual(
+    quorumLedger.audit().entries.map((entry) => [entry.event, entry.state, entry.actor]),
+    [
+      ['requested', 'pending', 'alice@platform'],
+      ['approved', 'pending', 'bob@platform'],
+      ['approved', 'approved', 'carol@platform'],
+      ['completed', 'completed', 'carol@platform'],
+    ],
+  );
+
+  // Expiry settles the pending request into an audit entry at its expiry time.
+  let expiryNow = 3000;
+  const expiryLedger = createAwsPushApprovals({ now: () => expiryNow, ttlMs: 1000 });
+  const leaving = expiryLedger.request(baseInput({ requestedBy: 'alice@platform', reason: 'lease' }));
+  expiryNow = 4000;
+  assert.equal(expiryLedger.get(leaving.approvalId)?.state, 'expired');
+  const expiredEntry = expiryLedger.audit().entries.at(-1);
+  assert.equal(expiredEntry?.event, 'expired');
+  assert.equal(expiredEntry?.state, 'expired');
+  assert.equal(expiredEntry?.at, 4000);
+  assert.equal(expiredEntry?.actor, null);
+  assert.equal(expiredEntry?.reason, null);
+  assert.equal(expiryLedger.verifyAudit().valid, true);
+
+  // Filters, cursor pagination and query validation.
+  assert.deepEqual(
+    ledger.audit({ approvalId: 'awspush-2' }).entries.map((entry) => entry.seq),
+    [4, 5],
+  );
+  assert.deepEqual(
+    ledger.audit({ event: 'approved' }).entries.map((entry) => entry.seq),
+    [2, 7],
+  );
+  const firstPage = ledger.audit({ limit: 3 });
+  assert.equal(firstPage.entries.length, 3);
+  assert.equal(firstPage.matched, 8);
+  assert.equal(firstPage.nextAfter, 3);
+  const secondPage = ledger.audit({ after: 3, limit: 3 });
+  assert.deepEqual(secondPage.entries.map((entry) => entry.seq), [4, 5, 6]);
+  assert.equal(secondPage.matched, 5);
+  assert.equal(secondPage.nextAfter, 6);
+  const tail = ledger.audit({ after: 6, limit: 3 });
+  assert.deepEqual(tail.entries.map((entry) => entry.seq), [7, 8]);
+  assert.equal(tail.matched, 2);
+  assert.equal(tail.nextAfter, null);
+  const beyond = ledger.audit({ after: 99 });
+  assert.deepEqual(beyond.entries, []);
+  assert.equal(beyond.matched, 0);
+  assert.equal(beyond.nextAfter, null);
+  assert.deepEqual(beyond.head, page.head);
+  assert.equal(DEFAULT_AWS_PUSH_APPROVAL_AUDIT_LIMIT, 100);
+  for (const query of [
+    { after: -1 },
+    { after: 1.5 },
+    { limit: 0 },
+    { limit: MAX_AWS_PUSH_APPROVAL_AUDIT_LIMIT + 1 },
+    { limit: 1.5 },
+    { event: 'withdrawn' as unknown as 'approved' },
+    { approvalId: 'bad' },
+  ]) {
+    assert.throws(() => ledger.audit(query), approvalError('E_AWS_BAD_APPROVAL', 422));
+  }
+
+  // Export formats.
+  assert.deepEqual([...AWS_PUSH_APPROVAL_AUDIT_FORMATS], ['json', 'jsonl', 'csv']);
+  const jsonl = formatAwsPushApprovalAuditJsonl(page.entries);
+  const jsonlLines = jsonl.trimEnd().split('\n');
+  assert.equal(jsonlLines.length, 8);
+  assert.deepEqual(JSON.parse(jsonlLines[0]!), first);
+  assert.equal(formatAwsPushApprovalAuditJsonl([]), '');
+  const simpleCsv = formatAwsPushApprovalAuditCsv(page.entries.slice(0, 3));
+  const csvRows = simpleCsv.trimEnd().split('\n');
+  assert.equal(csvRows.length, 4);
+  assert.equal(
+    csvRows[0],
+    'seq,at,approvalId,connectorId,connectorKind,event,state,actor,reason,prev,digest',
+  );
+  assert.equal(
+    csvRows[1],
+    `1,1000,awspush-1,orders,dynamodb,requested,pending,alice@platform,"rotate ""values"", now",${AWS_PUSH_APPROVAL_AUDIT_GENESIS},${first.digest}`,
+  );
+  assert.equal(
+    csvRows[2],
+    `2,1100,awspush-1,orders,dynamodb,approved,approved,bob@platform,looks good,${first.digest},${second.digest}`,
+  );
+  assert.equal(
+    csvRows[3],
+    `3,1200,awspush-1,orders,dynamodb,completed,completed,bob@platform,,${second.digest},${third.digest}`,
+  );
+  assert.ok(formatAwsPushApprovalAuditCsv(page.entries).includes('"not\nexpected"'));
+  assert.equal(
+    formatAwsPushApprovalAuditCsv([]),
+    'seq,at,approvalId,connectorId,connectorKind,event,state,actor,reason,prev,digest\n',
+  );
+
+  // Standalone verification reports the exact broken link.
+  assert.deepEqual(verifyAwsPushApprovalAudit(page.entries), {
+    valid: true,
+    checked: 8,
+    head: { seq: 8, digest: last.digest },
+    anchor: null,
+    brokenAt: null,
+    reason: null,
+  });
+  const anchored = verifyAwsPushApprovalAudit(page.entries.slice(3), {
+    seq: 3,
+    digest: third.digest,
+  });
+  assert.equal(anchored.valid, true);
+  assert.equal(anchored.checked, 5);
+  assert.deepEqual(anchored.head, { seq: 8, digest: last.digest });
+  assert.deepEqual(anchored.anchor, { seq: 3, digest: third.digest });
+  assert.deepEqual(
+    verifyAwsPushApprovalAudit([{ ...first, reason: 'edited' }, ...page.entries.slice(1)]),
+    {
+      valid: false,
+      checked: 0,
+      head: null,
+      anchor: null,
+      brokenAt: 1,
+      reason: 'digest mismatch',
+    },
+  );
+  assert.deepEqual(verifyAwsPushApprovalAudit([first, ...page.entries.slice(2)]), {
+    valid: false,
+    checked: 1,
+    head: { seq: 1, digest: first.digest },
+    anchor: null,
+    brokenAt: 3,
+    reason: 'audit sequence gap',
+  });
+  assert.deepEqual(verifyAwsPushApprovalAudit([first, { ...second, prev: 'f'.repeat(64) }]), {
+    valid: false,
+    checked: 1,
+    head: { seq: 1, digest: first.digest },
+    anchor: null,
+    brokenAt: 2,
+    reason: 'previous digest mismatch',
+  });
+});
+
+test('push approval audit log detects tampering, trims and migrates older snapshots', () => {
+  let now = 1000;
+  const ledger = createAwsPushApprovals({ now: () => now });
+  const record = ledger.request(baseInput({ requestedBy: 'alice@platform', reason: 'one' }));
+  now = 1100;
+  ledger.claim(record.approvalId, 'bob@platform', 'two');
+  now = 1200;
+  ledger.complete(record.approvalId, { applied: 1, degraded: false });
+  const snapshot = JSON.parse(JSON.stringify(ledger.snapshot())) as {
+    schema: number;
+    nextSeq: number;
+    approvals: unknown[];
+    audit: { anchor: unknown; entries: Array<Record<string, unknown>>; intact: boolean };
+  };
+  assert.equal(snapshot.schema, 4);
+  assert.equal(snapshot.audit.intact, true);
+  assert.equal(snapshot.audit.entries.length, 3);
+  assert.equal(snapshot.audit.anchor, null);
+  const entries = snapshot.audit.entries as unknown as AwsPushApprovalAuditEntry[];
+
+  const restore = (audit: unknown) =>
+    createAwsPushApprovals({
+      now: () => 2000,
+      snapshot: { schema: 4, nextSeq: 2, approvals: snapshot.approvals, audit },
+    });
+
+  // Editing one recorded field breaks the digest at that entry.
+  const tampered = restore({
+    anchor: null,
+    entries: entries.map((entry, index) => (index === 1 ? { ...entry, reason: 'edited' } : entry)),
+    intact: true,
+  });
+  assert.equal(tampered.audit().intact, true);
+  assert.deepEqual(tampered.verifyAudit(), {
+    valid: false,
+    checked: 1,
+    head: { seq: 1, digest: entries[0]!.digest },
+    anchor: null,
+    brokenAt: 2,
+    reason: 'digest mismatch',
+  });
+
+  // Deleting a middle entry leaves a sequence gap.
+  const deleted = restore({
+    anchor: null,
+    entries: [entries[0], entries[2]],
+    intact: true,
+  });
+  assert.equal(deleted.verifyAudit().valid, false);
+  assert.equal(deleted.verifyAudit().brokenAt, 3);
+  assert.equal(deleted.verifyAudit().reason, 'audit sequence gap');
+
+  // Duplicate entries mark the stored log as not intact.
+  const duplicated = restore({
+    anchor: null,
+    entries: [entries[0], entries[0], entries[2]],
+    intact: true,
+  });
+  assert.equal(duplicated.audit().intact, false);
+  assert.equal(duplicated.verifyAudit().valid, false);
+  assert.equal(
+    duplicated.verifyAudit().reason,
+    'audit log was missing or malformed in the stored snapshot',
+  );
+
+  const invalidEntries: unknown[] = [
+    'not-an-object',
+    { ...entries[0], seq: '1' },
+    { ...entries[0], seq: 1.5 },
+    { ...entries[0], seq: 0 },
+    { ...entries[0], at: 'x' },
+    { ...entries[0], at: 1.5 },
+    { ...entries[0], at: -1 },
+    { ...entries[0], approvalId: 7 },
+    { ...entries[0], approvalId: 'bad' },
+    { ...entries[0], connectorId: 7 },
+    { ...entries[0], connectorId: 'Orders' },
+    { ...entries[0], connectorKind: 7 },
+    { ...entries[0], connectorKind: 'oracle' },
+    { ...entries[0], event: 7 },
+    { ...entries[0], event: 'withdrawn' },
+    { ...entries[0], state: 7 },
+    { ...entries[0], state: 'withdrawn' },
+    { ...entries[0], actor: '' },
+    { ...entries[0], actor: 7 },
+    { ...entries[0], actor: 'a'.repeat(257) },
+    { ...entries[0], reason: 7 },
+    { ...entries[0], reason: 'x'.repeat(513) },
+    { ...entries[0], prev: 7 },
+    { ...entries[0], prev: 'x' },
+    { ...entries[0], digest: 7 },
+    { ...entries[0], digest: 'x' },
+  ];
+  for (const invalid of invalidEntries) {
+    const log = restore({ anchor: null, entries: [invalid], intact: true }).audit();
+    assert.equal(log.intact, false, `must reject audit entry ${JSON.stringify(invalid)}`);
+    assert.equal(log.entries.length, 0);
+  }
+
+  // Missing or malformed audit containers are reported as not intact.
+  for (const audit of [
+    undefined,
+    null,
+    'x',
+    { anchor: null, entries: 'nope' },
+    { anchor: 'x', entries: [] },
+    { anchor: { seq: 0, digest: 'x'.repeat(64) }, entries: [] },
+    { anchor: { seq: 1, digest: 'x' }, entries: [] },
+  ]) {
+    const brokenCase = restore(audit);
+    assert.equal(brokenCase.audit().intact, false);
+    const verification = brokenCase.verifyAudit();
+    assert.equal(verification.valid, false);
+    assert.equal(
+      verification.reason,
+      'audit log was missing or malformed in the stored snapshot',
+    );
+  }
+
+  // A broken load stays flagged after new lifecycle events append to it.
+  const broken = restore({ anchor: null, entries: 'nope' });
+  const fresh = broken.request(baseInput({ requestedBy: 'alice@platform', reason: null }));
+  assert.equal(fresh.approvalId, 'awspush-2');
+  assert.equal(broken.audit().entries.length, 1);
+  const afterRequest = broken.verifyAudit();
+  assert.equal(afterRequest.valid, false);
+  assert.match(afterRequest.reason ?? '', /missing or malformed/);
+
+  // Expiry detected inside a decision settles the pending approval first.
+  let lateNow = 5000;
+  const lateLedger = createAwsPushApprovals({ now: () => lateNow, ttlMs: 1000 });
+  const late = lateLedger.request(baseInput({ requestedBy: 'alice@platform', reason: null }));
+  lateNow = 6000;
+  assert.throws(
+    () => lateLedger.claim(late.approvalId, 'bob@platform', null),
+    approvalError('E_AWS_APPROVAL_EXPIRED', 410),
+  );
+  assert.deepEqual(
+    lateLedger.audit().entries.map((entry) => [entry.event, entry.state]),
+    [
+      ['requested', 'pending'],
+      ['expired', 'expired'],
+    ],
+  );
+  assert.equal(lateLedger.verifyAudit().valid, true);
+
+  // An anchor without retained entries continues the chain from the anchor digest.
+  const anchorDigest = 'b'.repeat(64);
+  const anchoredRestore = restore({
+    anchor: { seq: 9, digest: anchorDigest },
+    entries: [],
+    intact: true,
+  });
+  assert.equal(anchoredRestore.verifyAudit().valid, true);
+  assert.equal(anchoredRestore.verifyAudit().checked, 0);
+  const anchoredAppend = anchoredRestore.request(
+    baseInput({ requestedBy: 'alice@platform', reason: null }),
+  );
+  assert.equal(anchoredAppend.approvalId, 'awspush-2');
+  const anchoredEntry = anchoredRestore.audit().entries[0];
+  assert.equal(anchoredEntry?.seq, 10);
+  assert.equal(anchoredEntry?.prev, anchorDigest);
+  assert.equal(anchoredRestore.verifyAudit().valid, true);
+
+  // Trimming keeps the newest window and anchors the dropped prefix.
+  let trimNow = 10_000;
+  const trimLedger = createAwsPushApprovals({ now: () => trimNow, quorum: 5 });
+  const approvers = ['b1@platform', 'b2@platform', 'b3@platform', 'b4@platform', 'b5@platform'];
+  const recordCount = Math.ceil(MAX_AWS_PUSH_APPROVAL_AUDIT / 7);
+  for (let index = 0; index < recordCount; index += 1) {
+    trimNow += 1;
+    const created = trimLedger.request(baseInput({ requestedBy: 'alice@platform', reason: null }));
+    for (const actor of approvers) {
+      trimNow += 1;
+      trimLedger.claim(created.approvalId, actor, null);
+    }
+    trimNow += 1;
+    trimLedger.complete(created.approvalId, { applied: 1, degraded: false });
+  }
+  const totalAudit = recordCount * 7;
+  const trimmed = trimLedger.audit();
+  assert.equal(totalAudit, 518);
+  assert.equal(trimmed.matched, MAX_AWS_PUSH_APPROVAL_AUDIT);
+  assert.equal(trimmed.anchor?.seq, totalAudit - MAX_AWS_PUSH_APPROVAL_AUDIT);
+  assert.match(trimmed.anchor?.digest ?? '', /^[0-9a-f]{64}$/);
+  const trimVerification = trimLedger.verifyAudit();
+  assert.equal(trimVerification.valid, true);
+  assert.equal(trimVerification.checked, MAX_AWS_PUSH_APPROVAL_AUDIT);
+  assert.deepEqual(trimVerification.anchor, trimmed.anchor);
+  assert.equal(trimVerification.head?.seq, totalAudit);
+  const restoredTrim = createAwsPushApprovals({ snapshot: trimLedger.snapshot() });
+  assert.deepEqual(restoredTrim.snapshot(), trimLedger.snapshot());
+  assert.deepEqual(restoredTrim.verifyAudit(), trimVerification);
+  const retainedFirst = restoredTrim.audit({
+    after: trimmed.anchor?.seq ?? 0,
+    limit: 1,
+  }).entries[0];
+  assert.equal(retainedFirst?.seq, (trimmed.anchor?.seq ?? 0) + 1);
+  assert.equal(retainedFirst?.prev, trimmed.anchor?.digest);
+  assert.equal(
+    restoredTrim.audit({ limit: MAX_AWS_PUSH_APPROVAL_AUDIT_LIMIT }).entries.length,
+    200,
+  );
+
+  // Schema 3 snapshots synthesize an audit chain from record histories.
+  const legacyApprovals = [
+    {
+      approvalId: 'awspush-1',
+      connectorId: 'orders',
+      connectorKind: 'dynamodb',
+      state: 'completed',
+      requestedBy: 'alice@platform',
+      requestedAt: 1000,
+      expiresAt: 86_401_000,
+      quorum: 2,
+      reason: 'bulk',
+      decisionReason: 'ship',
+      items: [{ key: 'k' }],
+      approvals: [
+        { actor: 'bob@platform', at: 1100, reason: 'first' },
+        { actor: 'carol@platform', at: 1200, reason: 'ship' },
+      ],
+      decidedBy: 'carol@platform',
+      decidedAt: 1200,
+      result: { applied: 1, degraded: false },
+      error: null,
+      history: [
+        { event: 'requested', at: 1000, actor: 'alice@platform', reason: 'bulk' },
+        { event: 'approved', at: 1100, actor: 'bob@platform', reason: 'first' },
+        { event: 'approved', at: 1200, actor: 'carol@platform', reason: 'ship' },
+        { event: 'completed', at: 1300, actor: 'carol@platform', reason: null },
+      ],
+    },
+    {
+      approvalId: 'awspush-2',
+      connectorId: 'events',
+      connectorKind: 'sqs',
+      state: 'rejected',
+      requestedBy: 'dave@platform',
+      requestedAt: 1050,
+      expiresAt: 86_401_050,
+      quorum: 1,
+      reason: null,
+      decisionReason: 'no',
+      items: [{ key: 'k2' }],
+      approvals: [],
+      decidedBy: 'erin@platform',
+      decidedAt: 1150,
+      result: null,
+      error: null,
+      history: [
+        { event: 'requested', at: 1050, actor: 'dave@platform', reason: null },
+        { event: 'rejected', at: 1150, actor: 'erin@platform', reason: 'no' },
+      ],
+    },
+    {
+      approvalId: 'awspush-3',
+      connectorId: 'orders',
+      connectorKind: 'dynamodb',
+      state: 'expired',
+      requestedBy: 'dave@platform',
+      requestedAt: 1060,
+      expiresAt: 1150,
+      quorum: 1,
+      reason: null,
+      decisionReason: null,
+      items: [{ key: 'k3' }],
+      approvals: [],
+      decidedBy: null,
+      decidedAt: 1150,
+      result: null,
+      error: null,
+      history: [
+        { event: 'requested', at: 1060, actor: 'dave@platform', reason: null },
+        { event: 'expired', at: 1150, actor: null, reason: null },
+      ],
+    },
+    {
+      approvalId: 'awspush-4',
+      connectorId: 'orders',
+      connectorKind: 'dynamodb',
+      state: 'failed',
+      requestedBy: 'alice@platform',
+      requestedAt: 1070,
+      expiresAt: 86_401_070,
+      quorum: 1,
+      reason: null,
+      decisionReason: null,
+      items: [{ key: 'k4' }],
+      approvals: [{ actor: 'bob@platform', at: 1105, reason: null }],
+      decidedBy: 'bob@platform',
+      decidedAt: 1105,
+      result: null,
+      error: { code: 'E_AWS_CONNECTOR_FAILED', detail: 'boom' },
+      history: [
+        { event: 'requested', at: 1070, actor: 'alice@platform', reason: null },
+        { event: 'approved', at: 1105, actor: 'bob@platform', reason: null },
+        { event: 'failed', at: 1140, actor: 'bob@platform', reason: 'E_AWS_CONNECTOR_FAILED' },
+      ],
+    },
+  ];
+  const legacy = parseAwsPushApprovalSnapshot({
+    schema: 3,
+    nextSeq: 5,
+    approvals: legacyApprovals,
+  });
+  assert.equal(legacy.schema, 4);
+  assert.equal(legacy.audit.intact, true);
+  assert.equal(legacy.audit.anchor, null);
+  assert.deepEqual(
+    legacy.audit.entries.map((entry) => [
+      entry.seq,
+      entry.approvalId,
+      entry.event,
+      entry.state,
+    ]),
+    [
+      [1, 'awspush-1', 'requested', 'pending'],
+      [2, 'awspush-2', 'requested', 'pending'],
+      [3, 'awspush-3', 'requested', 'pending'],
+      [4, 'awspush-4', 'requested', 'pending'],
+      [5, 'awspush-1', 'approved', 'pending'],
+      [6, 'awspush-4', 'approved', 'approved'],
+      [7, 'awspush-4', 'failed', 'failed'],
+      [8, 'awspush-2', 'rejected', 'rejected'],
+      [9, 'awspush-3', 'expired', 'expired'],
+      [10, 'awspush-1', 'approved', 'approved'],
+      [11, 'awspush-1', 'completed', 'completed'],
+    ],
+  );
+  assert.equal(legacy.audit.entries[0]?.prev, AWS_PUSH_APPROVAL_AUDIT_GENESIS);
+  assert.equal(verifyAwsPushApprovalAudit(legacy.audit.entries).valid, true);
+  const migrated = createAwsPushApprovals({
+    snapshot: { schema: 3, nextSeq: 5, approvals: legacyApprovals },
+    now: () => 5000,
+  });
+  assert.equal(migrated.verifyAudit().valid, true);
+  assert.equal(migrated.verifyAudit().checked, 11);
+  const appended = migrated.request(baseInput({ requestedBy: 'alice@platform', reason: null }));
+  assert.equal(appended.approvalId, 'awspush-5');
+  const afterLegacy = migrated.audit({ after: 11 });
+  assert.deepEqual(afterLegacy.entries.map((entry) => entry.seq), [12]);
+  assert.equal(afterLegacy.entries[0]?.prev, legacy.audit.entries[10]?.digest);
+  assert.equal(migrated.verifyAudit().valid, true);
+
+  // Schema 1 snapshots synthesize their history and audit chain together.
+  const legacyOne = parseAwsPushApprovalSnapshot({
+    schema: 1,
+    nextSeq: 2,
+    approvals: [
+      {
+        approvalId: 'awspush-1',
+        connectorId: 'orders',
+        connectorKind: 'dynamodb',
+        state: 'failed',
+        requestedBy: 'alice@platform',
+        requestedAt: 1000,
+        reason: null,
+        decisionReason: 'ok',
+        items: [{ key: 'k' }],
+        decidedBy: 'bob@platform',
+        decidedAt: 1100,
+        result: null,
+        error: { code: 'E_AWS_CONNECTOR_FAILED', detail: 'boom' },
+      },
+    ],
+  });
+  assert.deepEqual(
+    legacyOne.audit.entries.map((entry) => [entry.event, entry.state]),
+    [
+      ['requested', 'pending'],
+      ['approved', 'approved'],
+      ['failed', 'failed'],
+    ],
+  );
+  assert.equal(verifyAwsPushApprovalAudit(legacyOne.audit.entries).valid, true);
+
+  // Unparseable snapshots start with an empty, valid chain.
+  assert.deepEqual(parseAwsPushApprovalSnapshot(null).audit, {
+    anchor: null,
+    entries: [],
+    intact: true,
+  });
+  assert.deepEqual(parseAwsPushApprovalSnapshot({ schema: 9 }).audit, {
+    anchor: null,
+    entries: [],
+    intact: true,
+  });
+});
+
+test('aws gateway exposes chained push approval audit routes', async () => {
+  let now = 1000;
+  const approvals = createAwsPushApprovals({ now: () => now });
+  const h = harness({ approvals });
+  const record = approvals.request(baseInput({ requestedBy: 'alice@platform', reason: 'sync' }));
+  now = 1100;
+  approvals.claim(record.approvalId, 'bob@platform', 'ok');
+  now = 1200;
+  approvals.complete(record.approvalId, { applied: 1, degraded: false });
+
+  const json = await h.call('GET', '/aws/push-approvals/audit');
+  assert.equal(json.status, 200);
+  const audit = (json.results as { audit: Record<string, unknown> }).audit;
+  assert.equal(audit['matched'], 3);
+  assert.equal((audit['entries'] as unknown[]).length, 3);
+  assert.equal((audit['head'] as { seq: number }).seq, 3);
+  assert.equal(audit['anchor'], null);
+  assert.equal(audit['intact'], true);
+
+  const filtered = await h.call(
+    'GET',
+    '/aws/push-approvals/audit?approvalId=awspush-1&event=approved&after=1&limit=1&format=json',
+  );
+  assert.equal(filtered.status, 200);
+  const filteredAudit = (filtered.results as { audit: Record<string, unknown> }).audit;
+  assert.equal(filteredAudit['matched'], 1);
+  assert.deepEqual(
+    (filteredAudit['entries'] as Array<{ seq: number }>).map((entry) => entry.seq),
+    [2],
+  );
+  assert.equal(filteredAudit['nextAfter'], null);
+
+  const jsonl = await h.call('GET', '/aws/push-approvals/audit?format=jsonl');
+  assert.equal(jsonl.status, 200);
+  assert.equal(jsonl.results, null);
+  assert.equal(jsonl.raw?.status, 200);
+  assert.equal(jsonl.raw?.contentType, 'application/x-ndjson; charset=utf-8');
+  assert.equal(
+    jsonl.raw?.headers?.['content-disposition'],
+    'attachment; filename="aws-push-approval-audit.jsonl"',
+  );
+  assert.equal(jsonl.raw?.headers?.['x-nova-applied'], '17');
+  const lines = (jsonl.raw?.body ?? '').trimEnd().split('\n');
+  assert.equal(lines.length, 3);
+  assert.equal((JSON.parse(lines[0]!) as { event: string }).event, 'requested');
+
+  const csv = await h.call('GET', '/aws/push-approvals/audit?format=csv&limit=2');
+  assert.equal(csv.status, 200);
+  assert.equal(csv.raw?.contentType, 'text/csv; charset=utf-8');
+  assert.equal(
+    csv.raw?.headers?.['content-disposition'],
+    'attachment; filename="aws-push-approval-audit.csv"',
+  );
+  const csvLines = (csv.raw?.body ?? '').trimEnd().split('\n');
+  assert.equal(csvLines.length, 3);
+  assert.match(csvLines[0]!, /^seq,at,approvalId,/);
+
+  const verify = await h.call('GET', '/aws/push-approvals/audit/verify');
+  assert.equal(verify.status, 200);
+  const verification = (verify.results as { verification: Record<string, unknown> })
+    .verification;
+  assert.equal(verification['valid'], true);
+  assert.equal(verification['checked'], 3);
+
+  for (const query of [
+    'extra=1',
+    'approvalId=bad',
+    'event=withdrawn',
+    'after=-1',
+    'after=01',
+    'limit=0',
+    'limit=201',
+    'limit=1.5',
+    'format=pdf',
+  ]) {
+    await rejectsCode(
+      () => h.call('GET', `/aws/push-approvals/audit?${query}`),
+      'E_AWS_BAD_APPROVAL',
+      422,
+    );
+  }
+  await rejectsCode(
+    () => h.call('GET', '/aws/push-approvals/audit/verify?x=1'),
+    'E_AWS_BAD_APPROVAL',
+    422,
+  );
+
+  // Approving a push whose connector is no longer registered settles it as failed.
+  const orphanLedger = createAwsPushApprovals({ now: () => 1000 });
+  const orphanGateway = harness({ approvals: orphanLedger });
+  const orphanRegister = await orphanGateway.call('POST', '/admin/connectors', {
+    body: {
+      id: 'orders',
+      kind: 's3',
+      location: 's3://orders-bucket',
+      approval: 'required',
+    },
+  });
+  assert.equal(orphanRegister.status, 200);
+  const orphanPush = await orphanGateway.call('POST', '/connectors/orders/push', {
+    body: { items: [{ key: 'kv/orphan' }] },
+  });
+  assert.equal(orphanPush.status, 202);
+  const orphanId = (orphanPush.results as { approval: { approvalId: string } }).approval
+    .approvalId;
+  const emptyGateway = harness({ approvals: orphanLedger });
+  await rejectsCode(
+    () => emptyGateway.gateway.approvePush(orphanId, 'bob@platform', null),
+    'E_AWS_CONNECTOR_NOT_FOUND',
+    404,
+  );
+  const orphanView = orphanLedger.get(orphanId);
+  assert.equal(orphanView?.state, 'failed');
+  assert.equal(orphanView?.error?.code, 'E_AWS_CONNECTOR_NOT_FOUND');
+  assert.equal(orphanView?.error?.detail, 'AWS connector orders is not registered');
+  assert.deepEqual(
+    orphanLedger.audit().entries.map((entry) => [entry.event, entry.state]),
+    [
+      ['requested', 'pending'],
+      ['approved', 'approved'],
+      ['failed', 'failed'],
+    ],
   );
 });

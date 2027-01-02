@@ -272,6 +272,10 @@ test('workbench aws connector panel renders connectors, approvals, filters and d
       await page.locator('#aws-summary').textContent(),
       'Connectors 1 | push approvals 2 (pending 1, approved 0, completed 0, failed 0, rejected 1, expired 0)',
     );
+    assert.match(
+      (await page.locator('#aws-audit').textContent()) ?? '',
+      /^Audit: 3 entries \| head #3 [0-9a-f]{12} \| chain verified$/,
+    );
     assert.equal(await page.locator('#aws-approval-distribution li').count(), 6);
     assert.deepEqual(
       await page.locator('#aws-approval-distribution .aws-distribution-count').allTextContents(),
@@ -318,12 +322,19 @@ test('workbench aws connector panel renders connectors, approvals, filters and d
         scope.document.querySelectorAll('#aws-approvals-body tr').length === 3 &&
         (scope.document.querySelector('#aws-summary')?.textContent ?? '').includes(
           'pending 2',
+        ) &&
+        (scope.document.querySelector('#aws-audit')?.textContent ?? '').includes(
+          'Audit: 4 entries',
         )
       );
     });
     assert.equal(
       await page.locator('#aws-summary').textContent(),
       'Connectors 1 | push approvals 3 (pending 2, approved 0, completed 0, failed 0, rejected 1, expired 0)',
+    );
+    assert.match(
+      (await page.locator('#aws-audit').textContent()) ?? '',
+      /^Audit: 4 entries \| head #4 [0-9a-f]{12} \| chain verified$/,
     );
     assert.equal(await page.locator('#aws-approvals-body tr').nth(0).getAttribute('data-approval-state'), 'pending');
 
@@ -353,6 +364,10 @@ test('workbench aws connector panel renders connectors, approvals, filters and d
       /^requested \S+ bob@platform \(rotate values\) \| approved \S+ root@platform \(reviewed by ops\) \| completed \S+ root@platform$/,
     );
     assert.equal(approvedCells[12], '-');
+    assert.match(
+      (await page.locator('#aws-audit').textContent()) ?? '',
+      /^Audit: 6 entries \| head #6 [0-9a-f]{12} \| chain verified$/,
+    );
     assert.equal(await page.inputValue('#aws-decision-reason'), '');
     assert.equal(protocol.requests.length, 1);
     assert.equal(protocol.requests[0]?.method, 'PUT');
@@ -399,6 +414,10 @@ test('workbench aws connector panel renders connectors, approvals, filters and d
       /^requested \S+ bob@platform \| rejected \S+ root@platform \(not needed now\)$/,
     );
     assert.equal(rejectedNewCells[12], '-');
+    assert.match(
+      (await page.locator('#aws-audit').textContent()) ?? '',
+      /^Audit: 7 entries \| head #7 [0-9a-f]{12} \| chain verified$/,
+    );
     assert.equal(protocol.requests.length, 1);
 
     assert.deepEqual(pageErrors, []);

@@ -10,6 +10,7 @@
 import type {
   WorkbenchAwsConnectorObservation,
   WorkbenchAwsConnectorPlaneObservation,
+  WorkbenchAwsPushApprovalAuditObservation,
   WorkbenchAwsPushApprovalObservation,
 } from '@agentix-e/novadb-extension-workbench';
 import type {
@@ -74,6 +75,21 @@ function projectApproval(view: AwsPushApprovalView): WorkbenchAwsPushApprovalObs
   };
 }
 
+function projectAudit(
+  approvals: AwsPushApprovalLedger | null,
+): WorkbenchAwsPushApprovalAuditObservation {
+  if (approvals === null) {
+    return { entries: 0, head: null, anchor: null, valid: true };
+  }
+  const verification = approvals.verifyAudit();
+  return {
+    entries: verification.checked,
+    head: verification.head,
+    anchor: verification.anchor,
+    valid: verification.valid,
+  };
+}
+
 /**
  * Project the configured AWS surfaces. Answers `null` when neither surface
  * exists so the Workbench reports `available: false` instead of inventing
@@ -93,5 +109,6 @@ export function observeAwsConnectorPlane(
         : approvals
             .list({ limit: WORKBENCH_AWS_APPROVAL_PROJECTION_LIMIT })
             .map(projectApproval),
+    audit: projectAudit(approvals),
   };
 }

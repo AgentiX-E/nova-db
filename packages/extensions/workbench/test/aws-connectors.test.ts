@@ -142,6 +142,12 @@ function samplePlane(): WorkbenchAwsConnectorPlaneObservation {
         ],
       }),
     ],
+    audit: {
+      entries: 17,
+      head: { seq: 17, digest: 'a'.repeat(64) },
+      anchor: null,
+      valid: true,
+    },
   };
 }
 
@@ -406,6 +412,7 @@ test('aws connector routes report unavailable without a host source', () => {
     assert.deepEqual(resultsOf(connectors.handler({}, context('/workbench/aws/connectors'))), {
       available: false,
       connectors: [],
+      audit: { entries: 0, head: null, anchor: null, valid: true },
     });
     const approvalReply = approvals.handler({}, context('/workbench/aws/push-approvals'));
     assert.ok(!(approvalReply instanceof Promise));
@@ -461,6 +468,7 @@ test('aws connector routes project connectors, filter approvals and scope counts
     assert.deepEqual(resultsOf(connectorsReply), {
       available: true,
       connectors: samplePlane().connectors,
+      audit: samplePlane().audit,
     });
 
     const allReply = approvalsRoute.handler({}, context('/workbench/aws/push-approvals'));

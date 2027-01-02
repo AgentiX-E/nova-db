@@ -124,10 +124,25 @@ export interface WorkbenchAwsPushApprovalCounts {
   readonly total: number;
 }
 
+/** Continuity link of the push-approval audit chain as observed by the Workbench. */
+export interface WorkbenchAwsPushApprovalAuditAnchorObservation {
+  readonly seq: number;
+  readonly digest: string;
+}
+
+/** Push-approval audit chain summary observed by the Workbench. */
+export interface WorkbenchAwsPushApprovalAuditObservation {
+  readonly entries: number;
+  readonly head: WorkbenchAwsPushApprovalAuditAnchorObservation | null;
+  readonly anchor: WorkbenchAwsPushApprovalAuditAnchorObservation | null;
+  readonly valid: boolean;
+}
+
 /** Complete connector-plane snapshot a host source answers for one read. */
 export interface WorkbenchAwsConnectorPlaneObservation {
   readonly connectors: readonly WorkbenchAwsConnectorObservation[];
   readonly approvals: readonly WorkbenchAwsPushApprovalObservation[];
+  readonly audit: WorkbenchAwsPushApprovalAuditObservation;
 }
 
 /** Host reader projecting live AWS connector state into Workbench observations. */

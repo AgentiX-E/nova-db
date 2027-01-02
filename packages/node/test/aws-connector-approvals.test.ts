@@ -196,6 +196,13 @@ test('aws connector push approval store persists transitions and tolerates bad f
         .state,
       'failed',
     );
+    const storeAudit = reloaded.audit({ limit: 2 });
+    assert.equal(storeAudit.entries.length, 2);
+    assert.equal(storeAudit.intact, true);
+    assert.ok(storeAudit.matched > 2);
+    const storeVerification = reloaded.verifyAudit();
+    assert.equal(storeVerification.valid, true);
+    assert.equal(storeVerification.checked, storeAudit.matched);
     assert.deepEqual(reloaded.snapshot(), new AwsConnectorPushApprovalStore({ filePath }).snapshot());
 
     const corruptPath = join(dir, 'corrupt.json');
@@ -420,7 +427,7 @@ test('aws connector push approvals gate real HTTP pushes and survive a restart',
       schema: number;
       approvals: Array<Record<string, unknown>>;
     };
-    assert.equal(stored.schema, 3);
+    assert.equal(stored.schema, 4);
     assert.equal(stored.approvals.length, 2);
     assert.equal(stored.approvals[1]?.['state'], 'pending');
 
@@ -671,9 +678,237 @@ test('aws connector push approvals enforce quorum and approver allowlists over H
       schema: number;
       approvals: Array<{ quorum: number; approvals: unknown[] }>;
     };
-    assert.equal(stored.schema, 3);
+    assert.equal(stored.schema, 4);
     assert.equal(stored.approvals[0]?.quorum, 2);
     assert.equal(stored.approvals[0]?.approvals.length, 2);
+  } finally {
+    await app.close();
+    await protocol.close();
+    rmSync(dir, { recursive: true, force: true });
+    if (savedId === undefined) delete process.env['AWS_ACCESS_KEY_ID'];
+    else process.env['AWS_ACCESS_KEY_ID'] = savedId;
+    if (savedSecret === undefined) delete process.env['AWS_SECRET_ACCESS_KEY'];
+    else process.env['AWS_SECRET_ACCESS_KEY'] = savedSecret;
+  }
+});
+
+test('aws connector push approval audit exports and detects persisted tampering over HTTP', async () => {
+  const savedId = process.env['AWS_ACCESS_KEY_ID'];
+  const savedSecret = process.env['AWS_SECRET_ACCESS_KEY'];
+  process.env['AWS_ACCESS_KEY_ID'] = 'AKIAAUDIT';
+  process.env['AWS_SECRET_ACCESS_KEY'] = 'audit-secret';
+  const protocol = await startProtocolServer();
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-aws-audit-http-'));
+  const config = {
+    aws: { region: 'us-east-1', endpoint: protocol.base, requestTimeoutMs: 3000 },
+  };
+  let app = await startServerAt(dir, config);
+  try {
+    const created = await call(app.base, 'POST', '/admin/connectors', {
+      id: 's3-audit',
+      kind: 's3',
+      location: 's3://audit-bucket',
+      approval: 'required',
+    });
+    assert.equal(created.status, 200, created.text);
+    const requested = await call(
+      app.base,
+      'POST',
+      '/connectors/s3-audit/push',
+      { items: [{ key: 'kv/audit', body: 'audit-body' }], reason: 'nightly audit' },
+      { 'x-novadb-principal': 'alice@platform' },
+    );
+    assert.equal(requested.status, 202, requested.text);
+    const pendingId = (requested.json?.['results'] as { approval: { approvalId: string } }).approval
+      .approvalId;
+    const approved = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${pendingId}/approve`,
+      { reason: 'looks good' },
+      { 'x-novadb-principal': 'bob@platform' },
+    );
+    assert.equal(approved.status, 200, approved.text);
+    assert.equal(protocol.requests.length, 1);
+
+    const rejectedRequest = await call(
+      app.base,
+      'POST',
+      '/connectors/s3-audit/push',
+      { items: [{ key: 'kv/reject', body: 'nope' }] },
+      { 'x-novadb-principal': 'alice@platform' },
+    );
+    assert.equal(rejectedRequest.status, 202, rejectedRequest.text);
+    const rejectedId = (rejectedRequest.json?.['results'] as { approval: { approvalId: string } })
+      .approval.approvalId;
+    const rejected = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${rejectedId}/reject`,
+      { reason: 'not now' },
+      { 'x-novadb-principal': 'carol@platform' },
+    );
+    assert.equal(rejected.status, 200, rejected.text);
+
+    // The JSON route exposes the page envelope with the chain head.
+    const audit = await call(app.base, 'GET', '/aws/push-approvals/audit');
+    assert.equal(audit.status, 200, audit.text);
+    const page = (audit.json?.['results'] as { audit: Record<string, unknown> }).audit;
+    assert.equal(page['matched'], 5);
+    assert.equal(page['intact'], true);
+    assert.equal(page['anchor'], null);
+    const entries = page['entries'] as Array<Record<string, unknown>>;
+    assert.deepEqual(
+      entries.map((entry) => [entry['seq'], entry['approvalId'], entry['event'], entry['state']]),
+      [
+        [1, 'awspush-1', 'requested', 'pending'],
+        [2, 'awspush-1', 'approved', 'approved'],
+        [3, 'awspush-1', 'completed', 'completed'],
+        [4, 'awspush-2', 'requested', 'pending'],
+        [5, 'awspush-2', 'rejected', 'rejected'],
+      ],
+    );
+    const head = page['head'] as { seq: number; digest: string };
+    assert.equal(head.seq, 5);
+    assert.match(head.digest, /^[0-9a-f]{64}$/);
+    assert.equal(entries[4]?.['digest'], head.digest);
+    assert.equal(entries[0]?.['prev'], '0'.repeat(64));
+    assert.equal(entries[1]?.['prev'], entries[0]?.['digest']);
+
+    const paged = await call(app.base, 'GET', '/aws/push-approvals/audit?limit=2&after=1');
+    const pagedPage = (paged.json?.['results'] as { audit: Record<string, unknown> }).audit;
+    assert.deepEqual(
+      (pagedPage['entries'] as Array<{ seq: number }>).map((entry) => entry.seq),
+      [2, 3],
+    );
+    assert.equal(pagedPage['nextAfter'], 3);
+    assert.equal(pagedPage['matched'], 4);
+    const byEvent = await call(app.base, 'GET', '/aws/push-approvals/audit?event=approved');
+    assert.deepEqual(
+      (
+        (byEvent.json?.['results'] as { audit: { entries: Array<{ seq: number }> } }).audit
+          .entries
+      ).map((entry) => entry.seq),
+      [2],
+    );
+    const byApproval = await call(app.base, 'GET', '/aws/push-approvals/audit?approvalId=awspush-2');
+    assert.equal(
+      (byApproval.json?.['results'] as { audit: { matched: number } }).audit.matched,
+      2,
+    );
+
+    for (const query of [
+      'extra=1',
+      'approvalId=bad',
+      'event=withdrawn',
+      'after=-1',
+      'limit=0',
+      'limit=201',
+      'format=pdf',
+    ]) {
+      const bad = await call(app.base, 'GET', `/aws/push-approvals/audit?${query}`);
+      assert.equal(bad.status, 422, `${query} -> ${bad.status} ${bad.text}`);
+      assert.equal(bad.json?.['code'], 'E_AWS_BAD_APPROVAL');
+    }
+
+    // jsonl and csv exports stream raw bodies with download headers.
+    const jsonlResponse = await fetch(`${app.base}/aws/push-approvals/audit?format=jsonl`);
+    assert.equal(jsonlResponse.status, 200);
+    assert.equal(jsonlResponse.headers.get('content-type'), 'application/x-ndjson; charset=utf-8');
+    assert.equal(
+      jsonlResponse.headers.get('content-disposition'),
+      'attachment; filename="aws-push-approval-audit.jsonl"',
+    );
+    assert.match(jsonlResponse.headers.get('x-nova-applied') ?? '', /^[0-9]+$/);
+    const jsonlLines = (await jsonlResponse.text()).trimEnd().split('\n');
+    assert.equal(jsonlLines.length, 5);
+    assert.equal((JSON.parse(jsonlLines[1]!) as { event: string }).event, 'approved');
+
+    const csvResponse = await fetch(`${app.base}/aws/push-approvals/audit?format=csv`);
+    assert.equal(csvResponse.status, 200);
+    assert.equal(csvResponse.headers.get('content-type'), 'text/csv; charset=utf-8');
+    assert.equal(
+      csvResponse.headers.get('content-disposition'),
+      'attachment; filename="aws-push-approval-audit.csv"',
+    );
+    const csvLines = (await csvResponse.text()).trimEnd().split('\n');
+    assert.equal(csvLines.length, 6);
+    assert.equal(
+      csvLines[0],
+      'seq,at,approvalId,connectorId,connectorKind,event,state,actor,reason,prev,digest',
+    );
+    assert.match(
+      csvLines[1]!,
+      /^1,[0-9]+,awspush-1,s3-audit,s3,requested,pending,alice@platform,nightly audit,/,
+    );
+
+    const verified = await call(app.base, 'GET', '/aws/push-approvals/audit/verify');
+    assert.equal(verified.status, 200, verified.text);
+    const verification = (verified.json?.['results'] as { verification: Record<string, unknown> })
+      .verification;
+    assert.equal(verification['valid'], true);
+    assert.equal(verification['checked'], 5);
+    assert.deepEqual(verification['head'], head);
+    assert.equal(verification['anchor'], null);
+    assert.equal(verification['brokenAt'], null);
+    assert.equal(verification['reason'], null);
+    const badVerify = await call(app.base, 'GET', '/aws/push-approvals/audit/verify?x=1');
+    assert.equal(badVerify.status, 422);
+    assert.equal(badVerify.json?.['code'], 'E_AWS_BAD_APPROVAL');
+
+    const storedFile = join(dir, AWS_CONNECTOR_APPROVAL_FILE);
+    const stored = JSON.parse(readFileSync(storedFile, 'utf8')) as {
+      schema: number;
+      audit: { anchor: unknown; entries: Array<Record<string, unknown>>; intact: boolean };
+    };
+    assert.equal(stored.schema, 4);
+    assert.equal(stored.audit.intact, true);
+    assert.equal(stored.audit.entries.length, 5);
+
+    // Edit one persisted audit entry: the next boot reports a digest mismatch.
+    const tampered = JSON.parse(readFileSync(storedFile, 'utf8')) as typeof stored;
+    tampered.audit.entries[1] = { ...tampered.audit.entries[1]!, reason: 'edited in place' };
+    writeFileSync(storedFile, JSON.stringify(tampered), 'utf8');
+    await app.close();
+    app = await startServerAt(dir, config);
+    const tamperedVerify = await call(app.base, 'GET', '/aws/push-approvals/audit/verify');
+    assert.equal(tamperedVerify.status, 200, tamperedVerify.text);
+    const tamperedVerification = (
+      tamperedVerify.json?.['results'] as { verification: Record<string, unknown> }
+    ).verification;
+    assert.equal(tamperedVerification['valid'], false);
+    assert.equal(tamperedVerification['brokenAt'], 2);
+    assert.equal(tamperedVerification['reason'], 'digest mismatch');
+    assert.equal(tamperedVerification['checked'], 1);
+    const tamperedList = await call(app.base, 'GET', '/aws/push-approvals/audit');
+    const tamperedPage = (tamperedList.json?.['results'] as { audit: Record<string, unknown> })
+      .audit;
+    assert.equal(tamperedPage['intact'], true);
+    assert.equal(tamperedPage['matched'], 5);
+
+    // Removing the audit log entirely is reported as not intact.
+    const missing = JSON.parse(readFileSync(storedFile, 'utf8')) as Record<string, unknown>;
+    delete missing['audit'];
+    writeFileSync(storedFile, JSON.stringify(missing), 'utf8');
+    await app.close();
+    app = await startServerAt(dir, config);
+    const missingVerify = await call(app.base, 'GET', '/aws/push-approvals/audit/verify');
+    assert.equal(missingVerify.status, 200, missingVerify.text);
+    const missingVerification = (
+      missingVerify.json?.['results'] as { verification: Record<string, unknown> }
+    ).verification;
+    assert.equal(missingVerification['valid'], false);
+    assert.equal(
+      missingVerification['reason'],
+      'audit log was missing or malformed in the stored snapshot',
+    );
+    const missingList = await call(app.base, 'GET', '/aws/push-approvals/audit');
+    const missingPage = (missingList.json?.['results'] as { audit: Record<string, unknown> }).audit;
+    assert.equal(missingPage['intact'], false);
+    assert.equal(missingPage['matched'], 0);
+    const missingCsv = await fetch(`${app.base}/aws/push-approvals/audit?format=csv`);
+    assert.equal(missingCsv.status, 200);
+    assert.equal((await missingCsv.text()).trimEnd().split('\n').length, 1);
   } finally {
     await app.close();
     await protocol.close();

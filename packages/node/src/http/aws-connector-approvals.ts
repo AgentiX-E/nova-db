@@ -3,6 +3,9 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { dirname } from 'node:path';
 import {
   createAwsPushApprovals,
+  type AwsPushApprovalAuditPage,
+  type AwsPushApprovalAuditQuery,
+  type AwsPushApprovalAuditVerification,
   type AwsPushApprovalCreateInput,
   type AwsPushApprovalFailure,
   type AwsPushApprovalLedger,
@@ -107,6 +110,14 @@ export class AwsConnectorPushApprovalStore implements AwsPushApprovalLedger {
 
   fail(approvalId: string, error: AwsPushApprovalFailure): AwsPushApprovalView {
     return this.#ledger.fail(approvalId, error);
+  }
+
+  audit(query?: AwsPushApprovalAuditQuery): AwsPushApprovalAuditPage {
+    return this.#ledger.audit(query);
+  }
+
+  verifyAudit(): AwsPushApprovalAuditVerification {
+    return this.#ledger.verifyAudit();
   }
 
   snapshot(): AwsPushApprovalSnapshot {

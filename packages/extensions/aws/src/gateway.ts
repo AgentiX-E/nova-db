@@ -14,12 +14,21 @@ import {
   type AwsConnectorRegistry,
 } from './connectors.ts';
 import {
+  AWS_PUSH_APPROVAL_AUDIT_FORMATS,
+  AWS_PUSH_APPROVAL_EVENTS,
+  AWS_PUSH_APPROVAL_ID_PATTERN,
   AWS_PUSH_APPROVAL_STATES,
+  MAX_AWS_PUSH_APPROVAL_AUDIT_LIMIT,
   MAX_AWS_PUSH_APPROVAL_ITEMS,
   MAX_AWS_PUSH_APPROVALS,
   createAwsPushApprovals,
   formatAwsPushApproval,
+  formatAwsPushApprovalAuditCsv,
+  formatAwsPushApprovalAuditJsonl,
   parseAwsPushApprovalReason,
+  type AwsPushApprovalAuditFormat,
+  type AwsPushApprovalAuditQuery,
+  type AwsPushApprovalEvent,
   type AwsPushApprovalLedger,
   type AwsPushApprovalQuery,
   type AwsPushApprovalState,
@@ -42,10 +51,18 @@ export interface AwsHttpContext {
   readonly url: URL;
 }
 
+export interface AwsHttpRawReply {
+  readonly status: number;
+  readonly contentType: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body: string;
+}
+
 export interface AwsHttpReply {
   readonly status: number;
   readonly results: unknown;
   readonly applied: number;
+  readonly raw?: AwsHttpRawReply;
 }
 
 export interface AwsGatewayHost {
@@ -182,6 +199,85 @@ function parseApprovalQuery(url: URL): AwsPushApprovalQuery {
   };
 }
 
+function parseAuditQuery(url: URL): {
+  readonly query: AwsPushApprovalAuditQuery;
+  readonly format: AwsPushApprovalAuditFormat;
+} {
+  for (const key of url.searchParams.keys()) {
+    if (
+      key !== 'approvalId' &&
+      key !== 'event' &&
+      key !== 'after' &&
+      key !== 'limit' &&
+      key !== 'format'
+    ) {
+      throw new NovaError('E_AWS_BAD_APPROVAL', `audit query parameter ${key} is not declared`, {
+        field: key,
+      });
+    }
+  }
+  const approvalId = url.searchParams.get('approvalId');
+  if (approvalId !== null && !AWS_PUSH_APPROVAL_ID_PATTERN.test(approvalId)) {
+    throw new NovaError('E_AWS_BAD_APPROVAL', 'approvalId must match an approval identifier', {
+      field: 'approvalId',
+    });
+  }
+  const event = url.searchParams.get('event');
+  if (event !== null && !(AWS_PUSH_APPROVAL_EVENTS as readonly string[]).includes(event)) {
+    throw new NovaError(
+      'E_AWS_BAD_APPROVAL',
+      `event must be one of ${AWS_PUSH_APPROVAL_EVENTS.join(', ')}`,
+      { field: 'event' },
+    );
+  }
+  const afterRaw = url.searchParams.get('after');
+  let after: number | undefined;
+  if (afterRaw !== null) {
+    if (!/^(0|[1-9][0-9]{0,9})$/.test(afterRaw)) {
+      throw new NovaError('E_AWS_BAD_APPROVAL', 'after must be a non-negative integer cursor', {
+        field: 'after',
+      });
+    }
+    after = Number(afterRaw);
+  }
+  const limitRaw = url.searchParams.get('limit');
+  let limit: number | undefined;
+  if (limitRaw !== null) {
+    if (
+      !/^[1-9][0-9]{0,2}$/.test(limitRaw) ||
+      Number(limitRaw) > MAX_AWS_PUSH_APPROVAL_AUDIT_LIMIT
+    ) {
+      throw new NovaError(
+        'E_AWS_BAD_APPROVAL',
+        `limit must be an integer between 1 and ${MAX_AWS_PUSH_APPROVAL_AUDIT_LIMIT}`,
+        { field: 'limit' },
+      );
+    }
+    limit = Number(limitRaw);
+  }
+  const formatRaw = url.searchParams.get('format');
+  let format: AwsPushApprovalAuditFormat = 'json';
+  if (formatRaw !== null) {
+    if (!(AWS_PUSH_APPROVAL_AUDIT_FORMATS as readonly string[]).includes(formatRaw)) {
+      throw new NovaError(
+        'E_AWS_BAD_APPROVAL',
+        `format must be one of ${AWS_PUSH_APPROVAL_AUDIT_FORMATS.join(', ')}`,
+        { field: 'format' },
+      );
+    }
+    format = formatRaw as AwsPushApprovalAuditFormat;
+  }
+  return {
+    query: {
+      ...(approvalId === null ? {} : { approvalId }),
+      ...(event === null ? {} : { event: event as AwsPushApprovalEvent }),
+      ...(after === undefined ? {} : { after }),
+      ...(limit === undefined ? {} : { limit }),
+    },
+    format,
+  };
+}
+
 function validatePushItems(items: unknown): readonly unknown[] {
   if (!Array.isArray(items) || items.length === 0 || items.length > MAX_AWS_PUSH_APPROVAL_ITEMS) {
     throw new NovaError(
@@ -237,7 +333,7 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
       const failure = connectorFailure(record.connectorId, record.connectorKind, error);
       approvals.fail(record.approvalId, {
         code: failure.code,
-        detail: failure.detail ?? failure.message,
+        detail: failure.message,
       });
       throw failure;
     }
@@ -261,7 +357,7 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
       const failure = connectorFailure(entry.id, entry.kind, error);
       approvals.fail(record.approvalId, {
         code: failure.code,
-        detail: failure.detail ?? failure.message,
+        detail: failure.message,
       });
       throw failure;
     }
@@ -362,6 +458,48 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
         return {
           status: 200,
           results: { approvals: approvals.list(parseApprovalQuery(ctx.url)) },
+          applied: host.lsn(),
+        };
+      });
+      host.add('GET', '/aws/push-approvals/audit', (ctx) => {
+        const { query, format } = parseAuditQuery(ctx.url);
+        const page = approvals.audit(query);
+        if (format === 'json') {
+          return { status: 200, results: { audit: page }, applied: host.lsn() };
+        }
+        const extension = format === 'jsonl' ? 'jsonl' : 'csv';
+        const body =
+          format === 'jsonl'
+            ? formatAwsPushApprovalAuditJsonl(page.entries)
+            : formatAwsPushApprovalAuditCsv(page.entries);
+        const contentType =
+          format === 'jsonl' ? 'application/x-ndjson; charset=utf-8' : 'text/csv; charset=utf-8';
+        return {
+          status: 200,
+          results: null,
+          applied: host.lsn(),
+          raw: {
+            status: 200,
+            contentType,
+            headers: {
+              'content-disposition': `attachment; filename="aws-push-approval-audit.${extension}"`,
+              'x-nova-applied': String(host.lsn()),
+            },
+            body,
+          },
+        };
+      });
+      host.add('GET', '/aws/push-approvals/audit/verify', (ctx) => {
+        for (const key of ctx.url.searchParams.keys()) {
+          throw new NovaError(
+            'E_AWS_BAD_APPROVAL',
+            `audit verification does not take query parameter ${key}`,
+            { field: key },
+          );
+        }
+        return {
+          status: 200,
+          results: { verification: approvals.verifyAudit() },
           applied: host.lsn(),
         };
       });

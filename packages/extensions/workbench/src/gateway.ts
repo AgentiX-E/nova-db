@@ -12,6 +12,7 @@ import {
   workbenchAwsConnectorPlaneDigest,
   type WorkbenchAwsConnectorPlaneObservation,
   type WorkbenchAwsConnectorPlaneSource,
+  type WorkbenchAwsPushApprovalAuditObservation,
   type WorkbenchAwsPushApprovalControl,
   type WorkbenchAwsPushApprovalDecision,
 } from './aws-connectors.ts';
@@ -2170,6 +2171,12 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
 
       const readAwsConnectorPlane = (): WorkbenchAwsConnectorPlaneObservation | null =>
         options.awsConnectorPlane === undefined ? null : options.awsConnectorPlane();
+      const emptyAwsAudit: WorkbenchAwsPushApprovalAuditObservation = Object.freeze({
+        entries: 0,
+        head: null,
+        anchor: null,
+        valid: true,
+      });
 
       host.add('GET', '/workbench/aws/connectors', (_params, ctx) => {
         parseWorkbenchAwsConnectorListQuery(ctx.url);
@@ -2179,6 +2186,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           results: {
             available: plane !== null,
             connectors: plane === null ? [] : [...plane.connectors],
+            audit: plane === null ? emptyAwsAudit : plane.audit,
           },
           applied: lsn(),
         };

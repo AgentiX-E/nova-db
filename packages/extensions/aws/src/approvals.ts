@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { AWS_CONNECTOR_KINDS, type AwsConnectorKind } from './credentials.ts';
 import { AWS_CONNECTOR_ID_PATTERN } from './connectors.ts';
 import { NovaError } from './errors.ts';
@@ -34,6 +35,13 @@ export const MAX_AWS_PUSH_APPROVAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const MIN_AWS_PUSH_APPROVAL_QUORUM = 1;
 export const MAX_AWS_PUSH_APPROVAL_QUORUM = 5;
 export const MAX_AWS_PUSH_APPROVERS = 64;
+export const MAX_AWS_PUSH_APPROVAL_AUDIT = 512;
+export const DEFAULT_AWS_PUSH_APPROVAL_AUDIT_LIMIT = 100;
+export const MAX_AWS_PUSH_APPROVAL_AUDIT_LIMIT = 200;
+export const AWS_PUSH_APPROVAL_AUDIT_GENESIS = '0'.repeat(64);
+export const AWS_PUSH_APPROVAL_AUDIT_FORMATS = ['json', 'jsonl', 'csv'] as const;
+export type AwsPushApprovalAuditFormat = (typeof AWS_PUSH_APPROVAL_AUDIT_FORMATS)[number];
+export const AWS_PUSH_APPROVAL_AUDIT_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
 export const AWS_PUSH_APPROVAL_ID_PATTERN = /^awspush-[1-9][0-9]{0,9}$/;
 
 const APPROVED_INTERRUPTED: AwsPushApprovalFailure = Object.freeze({
@@ -63,6 +71,66 @@ export interface AwsPushApprovalHistoryEntry {
 export interface AwsPushApprovalGrant {
   readonly actor: string;
   readonly at: number;
+  readonly reason: string | null;
+}
+
+/** Chain link identifying the newest audit entry, including trimmed entries. */
+export interface AwsPushApprovalAuditAnchor {
+  readonly seq: number;
+  readonly digest: string;
+}
+
+/** One hash-chained lifecycle event recorded for a push approval. */
+export interface AwsPushApprovalAuditEntry {
+  readonly seq: number;
+  readonly at: number;
+  readonly approvalId: string;
+  readonly connectorId: string;
+  readonly connectorKind: AwsConnectorKind;
+  readonly event: AwsPushApprovalEvent;
+  readonly state: AwsPushApprovalState;
+  readonly actor: string | null;
+  readonly reason: string | null;
+  readonly prev: string;
+  readonly digest: string;
+}
+
+/**
+ * Persisted audit chain: the retained entries plus the anchor of the trimmed
+ * prefix so verification can resume at the first retained entry.
+ */
+export interface AwsPushApprovalAuditLog {
+  readonly anchor: AwsPushApprovalAuditAnchor | null;
+  readonly entries: readonly AwsPushApprovalAuditEntry[];
+  /** False when a schema 4 snapshot carried no usable audit log. */
+  readonly intact: boolean;
+}
+
+/** Closed query for the audit trail listing route. */
+export interface AwsPushApprovalAuditQuery {
+  readonly approvalId?: string;
+  readonly event?: AwsPushApprovalEvent;
+  readonly after?: number;
+  readonly limit?: number;
+}
+
+/** One page of audit entries; `matched` counts entries past the cursor. */
+export interface AwsPushApprovalAuditPage {
+  readonly entries: readonly AwsPushApprovalAuditEntry[];
+  readonly nextAfter: number | null;
+  readonly matched: number;
+  readonly head: AwsPushApprovalAuditAnchor | null;
+  readonly anchor: AwsPushApprovalAuditAnchor | null;
+  readonly intact: boolean;
+}
+
+/** Result of recomputing one audit chain segment from its anchor. */
+export interface AwsPushApprovalAuditVerification {
+  readonly valid: boolean;
+  readonly checked: number;
+  readonly head: AwsPushApprovalAuditAnchor | null;
+  readonly anchor: AwsPushApprovalAuditAnchor | null;
+  readonly brokenAt: number | null;
   readonly reason: string | null;
 }
 
@@ -122,9 +190,10 @@ export interface AwsPushApprovalQuery {
 }
 
 export interface AwsPushApprovalSnapshot {
-  readonly schema: 3;
+  readonly schema: 4;
   readonly nextSeq: number;
   readonly approvals: readonly AwsPushApprovalRecord[];
+  readonly audit: AwsPushApprovalAuditLog;
 }
 
 export interface AwsPushApprovalLedger {
@@ -135,6 +204,8 @@ export interface AwsPushApprovalLedger {
   reject(approvalId: string, actor: string, decisionReason: string | null): AwsPushApprovalView;
   complete(approvalId: string, result: AwsPushApprovalResult): AwsPushApprovalView;
   fail(approvalId: string, error: AwsPushApprovalFailure): AwsPushApprovalView;
+  audit(query?: AwsPushApprovalAuditQuery): AwsPushApprovalAuditPage;
+  verifyAudit(): AwsPushApprovalAuditVerification;
   snapshot(): AwsPushApprovalSnapshot;
 }
 
@@ -305,7 +376,7 @@ function legacyHistory(fields: LegacyFields): readonly AwsPushApprovalHistoryEnt
   return Object.freeze(history);
 }
 
-function parseStoredRecord(value: unknown, schema: 1 | 2 | 3): AwsPushApprovalRecord | null {
+function parseStoredRecord(value: unknown, schema: 1 | 2 | 3 | 4): AwsPushApprovalRecord | null {
   if (!isRecord(value)) return null;
   const approvalId = value['approvalId'];
   if (typeof approvalId !== 'string' || !AWS_PUSH_APPROVAL_ID_PATTERN.test(approvalId)) return null;
@@ -371,7 +442,7 @@ function parseStoredRecord(value: unknown, schema: 1 | 2 | 3): AwsPushApprovalRe
     if (storedHistory === null) return null;
     expiresAt = storedExpiresAt;
     history = storedHistory;
-    if (schema === 3) {
+    if (schema === 3 || schema === 4) {
       const storedQuorum = value['quorum'];
       if (!isQuorum(storedQuorum)) return null;
       const storedGrants = parseStoredGrants(value['approvals'], storedQuorum);
@@ -427,16 +498,311 @@ function sequenceOf(approvalId: string): number {
 }
 
 /**
+ * Canonical SHA-256 digest of one audit entry. The preimage is a JSON array
+ * with a fixed field order so external verifiers can recompute it without
+ * depending on object key order:
+ * `[prev, seq, at, approvalId, connectorId, connectorKind, event, state, actor, reason]`.
+ */
+export function awsPushApprovalAuditDigest(
+  entry: Omit<AwsPushApprovalAuditEntry, 'digest'>,
+): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        entry.prev,
+        entry.seq,
+        entry.at,
+        entry.approvalId,
+        entry.connectorId,
+        entry.connectorKind,
+        entry.event,
+        entry.state,
+        entry.actor,
+        entry.reason,
+      ]),
+    )
+    .digest('hex');
+}
+
+function auditFailure(
+  checked: number,
+  head: AwsPushApprovalAuditAnchor | null,
+  anchor: AwsPushApprovalAuditAnchor | null,
+  brokenAt: number,
+  reason: string,
+): AwsPushApprovalAuditVerification {
+  return Object.freeze({ valid: false, checked, head, anchor, brokenAt, reason });
+}
+
+/**
+ * Verify one audit chain segment against its optional trimmed-prefix anchor.
+ * The first checked entry must continue at anchor.seq + 1 and chain from
+ * anchor.digest (or from the genesis digest when no anchor exists).
+ */
+export function verifyAwsPushApprovalAudit(
+  entries: readonly AwsPushApprovalAuditEntry[],
+  anchor: AwsPushApprovalAuditAnchor | null = null,
+): AwsPushApprovalAuditVerification {
+  let previous = anchor === null ? AWS_PUSH_APPROVAL_AUDIT_GENESIS : anchor.digest;
+  let expectedSeq = anchor === null ? 1 : anchor.seq + 1;
+  let head: AwsPushApprovalAuditAnchor | null = anchor;
+  let checked = 0;
+  for (const entry of entries) {
+    if (entry.seq !== expectedSeq) {
+      return auditFailure(checked, head, anchor, entry.seq, 'audit sequence gap');
+    }
+    if (entry.prev !== previous) {
+      return auditFailure(checked, head, anchor, entry.seq, 'previous digest mismatch');
+    }
+    if (awsPushApprovalAuditDigest(entry) !== entry.digest) {
+      return auditFailure(checked, head, anchor, entry.seq, 'digest mismatch');
+    }
+    previous = entry.digest;
+    head = Object.freeze({ seq: entry.seq, digest: entry.digest });
+    expectedSeq += 1;
+    checked += 1;
+  }
+  return Object.freeze({ valid: true, checked, head, anchor, brokenAt: null, reason: null });
+}
+
+function csvField(value: string | number | null): string {
+  if (value === null) return '';
+  const text = String(value);
+  if (/[",\r\n]/.test(text)) return `"${text.replaceAll('"', '""')}"`;
+  return text;
+}
+
+const AUDIT_CSV_COLUMNS = [
+  'seq',
+  'at',
+  'approvalId',
+  'connectorId',
+  'connectorKind',
+  'event',
+  'state',
+  'actor',
+  'reason',
+  'prev',
+  'digest',
+] as const;
+
+/** Render audit entries as newline-delimited JSON, one complete entry per line. */
+export function formatAwsPushApprovalAuditJsonl(
+  entries: readonly AwsPushApprovalAuditEntry[],
+): string {
+  if (entries.length === 0) return '';
+  return `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`;
+}
+
+/** Render audit entries as RFC 4180 CSV with a header row. */
+export function formatAwsPushApprovalAuditCsv(
+  entries: readonly AwsPushApprovalAuditEntry[],
+): string {
+  const lines: string[] = [AUDIT_CSV_COLUMNS.join(',')];
+  for (const entry of entries) {
+    lines.push(
+      [
+        csvField(entry.seq),
+        csvField(entry.at),
+        csvField(entry.approvalId),
+        csvField(entry.connectorId),
+        csvField(entry.connectorKind),
+        csvField(entry.event),
+        csvField(entry.state),
+        csvField(entry.actor),
+        csvField(entry.reason),
+        csvField(entry.prev),
+        csvField(entry.digest),
+      ].join(','),
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function parseStoredAuditAnchor(value: unknown): AwsPushApprovalAuditAnchor | null | undefined {
+  if (value === null || value === undefined) return null;
+  if (!isRecord(value)) return undefined;
+  const seq = value['seq'];
+  const digest = value['digest'];
+  if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1) return undefined;
+  if (typeof digest !== 'string' || !AWS_PUSH_APPROVAL_AUDIT_DIGEST_PATTERN.test(digest)) {
+    return undefined;
+  }
+  return Object.freeze({ seq, digest });
+}
+
+function parseStoredAuditEntry(value: unknown): AwsPushApprovalAuditEntry | null {
+  if (!isRecord(value)) return null;
+  const seq = value['seq'];
+  if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1) return null;
+  const at = value['at'];
+  if (!isTimestamp(at)) return null;
+  const approvalId = value['approvalId'];
+  if (typeof approvalId !== 'string' || !AWS_PUSH_APPROVAL_ID_PATTERN.test(approvalId)) return null;
+  const connectorId = value['connectorId'];
+  if (typeof connectorId !== 'string' || !AWS_CONNECTOR_ID_PATTERN.test(connectorId)) return null;
+  const connectorKind = value['connectorKind'];
+  if (!isKind(connectorKind)) return null;
+  const event = value['event'];
+  if (!isEvent(event)) return null;
+  const state = value['state'];
+  if (!isState(state)) return null;
+  const actor = parseStoredString(value['actor'], MAX_AWS_PUSH_APPROVAL_ACTOR);
+  if (actor === undefined) return null;
+  const reason = parseStoredString(value['reason'], MAX_AWS_PUSH_APPROVAL_REASON);
+  if (reason === undefined) return null;
+  const prev = value['prev'];
+  if (typeof prev !== 'string' || !AWS_PUSH_APPROVAL_AUDIT_DIGEST_PATTERN.test(prev)) return null;
+  const digest = value['digest'];
+  if (typeof digest !== 'string' || !AWS_PUSH_APPROVAL_AUDIT_DIGEST_PATTERN.test(digest)) {
+    return null;
+  }
+  return Object.freeze({
+    seq,
+    at,
+    approvalId,
+    connectorId,
+    connectorKind,
+    event,
+    state,
+    actor,
+    reason,
+    prev,
+    digest,
+  });
+}
+
+function parseStoredAuditLog(value: unknown): AwsPushApprovalAuditLog {
+  const broken = (): AwsPushApprovalAuditLog =>
+    Object.freeze({ anchor: null, entries: Object.freeze([]), intact: false });
+  if (!isRecord(value)) return broken();
+  const anchor = parseStoredAuditAnchor(value['anchor']);
+  if (anchor === undefined) return broken();
+  const rawEntries = value['entries'];
+  if (!Array.isArray(rawEntries)) return broken();
+  const entries: AwsPushApprovalAuditEntry[] = [];
+  const seen = new Set<number>();
+  let intact = true;
+  for (const raw of rawEntries) {
+    const entry = parseStoredAuditEntry(raw);
+    if (entry === null || seen.has(entry.seq)) {
+      intact = false;
+      continue;
+    }
+    seen.add(entry.seq);
+    entries.push(entry);
+  }
+  return Object.freeze({ anchor, entries: Object.freeze(entries), intact });
+}
+
+interface SynthesizedAuditStep {
+  readonly at: number;
+  readonly order: number;
+  readonly index: number;
+  readonly approvalId: string;
+  readonly connectorId: string;
+  readonly connectorKind: AwsConnectorKind;
+  readonly event: AwsPushApprovalEvent;
+  readonly state: AwsPushApprovalState;
+  readonly actor: string | null;
+  readonly reason: string | null;
+}
+
+/**
+ * Rebuild a hash-chained audit log for snapshots written before schema 4 by
+ * replaying each record's history timeline in chronological order.
+ */
+function synthesizeAuditLog(records: readonly AwsPushApprovalRecord[]): AwsPushApprovalAuditLog {
+  const steps: SynthesizedAuditStep[] = [];
+  for (const record of records) {
+    let grants = 0;
+    let state: AwsPushApprovalState = 'pending';
+    let index = 0;
+    for (const step of record.history) {
+      if (step.event === 'requested') {
+        state = 'pending';
+        grants = 0;
+      } else if (step.event === 'approved') {
+        grants += 1;
+        state = grants >= record.quorum ? 'approved' : 'pending';
+      } else if (step.event === 'rejected') {
+        state = 'rejected';
+      } else if (step.event === 'completed') {
+        state = 'completed';
+      } else if (step.event === 'failed') {
+        state = 'failed';
+      } else {
+        state = 'expired';
+      }
+      steps.push({
+        at: step.at,
+        order: sequenceOf(record.approvalId),
+        index,
+        approvalId: record.approvalId,
+        connectorId: record.connectorId,
+        connectorKind: record.connectorKind,
+        event: step.event,
+        state,
+        actor: step.actor,
+        reason: step.reason,
+      });
+      index += 1;
+    }
+  }
+  steps.sort((left, right) => {
+    if (left.at !== right.at) return left.at - right.at;
+    if (left.order !== right.order) return left.order - right.order;
+    return left.index - right.index;
+  });
+  const entries: AwsPushApprovalAuditEntry[] = [];
+  let previous = AWS_PUSH_APPROVAL_AUDIT_GENESIS;
+  let seq = 1;
+  for (const step of steps) {
+    const base = {
+      seq,
+      at: step.at,
+      approvalId: step.approvalId,
+      connectorId: step.connectorId,
+      connectorKind: step.connectorKind,
+      event: step.event,
+      state: step.state,
+      actor: step.actor,
+      reason: step.reason,
+      prev: previous,
+    } satisfies Omit<AwsPushApprovalAuditEntry, 'digest'>;
+    const entry = Object.freeze({ ...base, digest: awsPushApprovalAuditDigest(base) });
+    entries.push(entry);
+    previous = entry.digest;
+    seq += 1;
+  }
+  return Object.freeze({ anchor: null, entries: Object.freeze(entries), intact: true });
+}
+
+function emptyAuditLog(): AwsPushApprovalAuditLog {
+  return Object.freeze({ anchor: null, entries: Object.freeze([]), intact: true });
+}
+
+/**
  * Decode a persisted snapshot tolerantly: schema 1 snapshots are upgraded with
- * a default expiry and a rebuilt history, malformed records are skipped and an
- * approval interrupted between claim and completion settles as failed.
+ * a default expiry and a rebuilt history, schema 1 to 3 snapshots gain an
+ * audit chain synthesized from their histories, schema 4 keeps its stored
+ * audit log, malformed records are skipped and an approval interrupted between
+ * claim and completion settles as failed.
  */
 export function parseAwsPushApprovalSnapshot(snapshot: unknown): AwsPushApprovalSnapshot {
   if (
     !isRecord(snapshot) ||
-    (snapshot['schema'] !== 1 && snapshot['schema'] !== 2 && snapshot['schema'] !== 3)
+    (snapshot['schema'] !== 1 &&
+      snapshot['schema'] !== 2 &&
+      snapshot['schema'] !== 3 &&
+      snapshot['schema'] !== 4)
   ) {
-    return Object.freeze({ schema: 3, nextSeq: 1, approvals: Object.freeze([]) });
+    return Object.freeze({
+      schema: 4,
+      nextSeq: 1,
+      approvals: Object.freeze([]),
+      audit: emptyAuditLog(),
+    });
   }
   const schema = snapshot['schema'];
   const rawRecords = Array.isArray(snapshot['approvals']) ? snapshot['approvals'] : [];
@@ -453,7 +819,11 @@ export function parseAwsPushApprovalSnapshot(snapshot: unknown): AwsPushApproval
   const storedNext = snapshot['nextSeq'];
   const nextSeq =
     isTimestamp(storedNext) && storedNext > highest ? Math.max(storedNext, 1) : highest + 1;
-  return Object.freeze({ schema: 3, nextSeq, approvals: Object.freeze(approvals) });
+  const audit =
+    schema === 4
+      ? parseStoredAuditLog(snapshot['audit'])
+      : synthesizeAuditLog(approvals);
+  return Object.freeze({ schema: 4, nextSeq, approvals: Object.freeze(approvals), audit });
 }
 
 /** Normalise an optional reason field, rejecting non-strings and overlong text. */
@@ -564,13 +934,62 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
   const restored = parseAwsPushApprovalSnapshot(options.snapshot);
   let nextSeq = restored.nextSeq;
   let records: AwsPushApprovalRecord[] = [...restored.approvals];
+  let auditAnchor: AwsPushApprovalAuditAnchor | null = restored.audit.anchor;
+  const auditEntries: AwsPushApprovalAuditEntry[] = [...restored.audit.entries];
+  const auditIntact = restored.audit.intact;
+  let nextAuditSeq =
+    auditEntries.reduce(
+      (highest, entry) => Math.max(highest, entry.seq),
+      auditAnchor === null ? 0 : auditAnchor.seq,
+    ) + 1;
+
+  const auditLog = (): AwsPushApprovalAuditLog =>
+    Object.freeze({
+      anchor: auditAnchor,
+      entries: Object.freeze([...auditEntries]),
+      intact: auditIntact,
+    });
 
   const snapshot = (): AwsPushApprovalSnapshot => {
-    return Object.freeze({ schema: 3, nextSeq, approvals: Object.freeze([...records]) });
+    return Object.freeze({
+      schema: 4,
+      nextSeq,
+      approvals: Object.freeze([...records]),
+      audit: auditLog(),
+    });
   };
 
   const publish = (): void => {
     if (onChange !== undefined) onChange(snapshot());
+  };
+
+  const appendAudit = (fields: Omit<AwsPushApprovalAuditEntry, 'seq' | 'prev' | 'digest'>): void => {
+    const last = auditEntries.length === 0 ? null : auditEntries[auditEntries.length - 1]!;
+    const prev =
+      last !== null
+        ? last.digest
+        : auditAnchor !== null
+          ? auditAnchor.digest
+          : AWS_PUSH_APPROVAL_AUDIT_GENESIS;
+    const seq = nextAuditSeq;
+    nextAuditSeq += 1;
+    const base = {
+      seq,
+      at: fields.at,
+      approvalId: fields.approvalId,
+      connectorId: fields.connectorId,
+      connectorKind: fields.connectorKind,
+      event: fields.event,
+      state: fields.state,
+      actor: fields.actor,
+      reason: fields.reason,
+      prev,
+    } satisfies Omit<AwsPushApprovalAuditEntry, 'digest'>;
+    auditEntries.push(Object.freeze({ ...base, digest: awsPushApprovalAuditDigest(base) }));
+    while (auditEntries.length > MAX_AWS_PUSH_APPROVAL_AUDIT) {
+      const dropped = auditEntries.shift()!;
+      auditAnchor = Object.freeze({ seq: dropped.seq, digest: dropped.digest });
+    }
   };
 
   const find = (approvalId: string): AwsPushApprovalRecord => {
@@ -604,6 +1023,16 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
     for (const record of records) {
       if (record.state === 'pending' && record.expiresAt <= current) {
         next.push(expiredRecord(record));
+        appendAudit({
+          at: record.expiresAt,
+          approvalId: record.approvalId,
+          connectorId: record.connectorId,
+          connectorKind: record.connectorKind,
+          event: 'expired',
+          state: 'expired',
+          actor: null,
+          reason: null,
+        });
         changed = true;
       } else {
         next.push(record);
@@ -669,6 +1098,16 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
           entry('rejected', current, checkedActor, decisionReason),
         ),
       } satisfies AwsPushApprovalRecord);
+      appendAudit({
+        at: current,
+        approvalId: record.approvalId,
+        connectorId: record.connectorId,
+        connectorKind: record.connectorKind,
+        event: 'rejected',
+        state: 'rejected',
+        actor: checkedActor,
+        reason: decisionReason,
+      });
       replace(rejected);
       publish();
       return rejected;
@@ -704,6 +1143,16 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
         entry('approved', current, checkedActor, decisionReason),
       ),
     } satisfies AwsPushApprovalRecord);
+    appendAudit({
+      at: current,
+      approvalId: record.approvalId,
+      connectorId: record.connectorId,
+      connectorKind: record.connectorKind,
+      event: 'approved',
+      state: reached ? 'approved' : 'pending',
+      actor: checkedActor,
+      reason: decisionReason,
+    });
     replace(updated);
     publish();
     return updated;
@@ -728,6 +1177,16 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
       ...patch,
       history: appendHistory(record.history, entry(event, at, record.decidedBy, historyReason)),
     } satisfies AwsPushApprovalRecord);
+    appendAudit({
+      at,
+      approvalId: record.approvalId,
+      connectorId: record.connectorId,
+      connectorKind: record.connectorKind,
+      event,
+      state: event,
+      actor: record.decidedBy,
+      reason: historyReason,
+    });
     replace(updated);
     publish();
     return formatAwsPushApproval(updated);
@@ -791,6 +1250,16 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
         history: Object.freeze([entry('requested', current, requestedBy, input.reason)]),
       });
       records.push(record);
+      appendAudit({
+        at: current,
+        approvalId: record.approvalId,
+        connectorId: record.connectorId,
+        connectorKind: record.connectorKind,
+        event: 'requested',
+        state: 'pending',
+        actor: requestedBy,
+        reason: input.reason,
+      });
       publish();
       return record;
     },
@@ -826,6 +1295,63 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
         { state: 'failed', error: Object.freeze({ ...error }) },
         error.code,
       );
+    },
+    audit(query = {}) {
+      const after = query.after ?? 0;
+      if (!Number.isSafeInteger(after) || after < 0) {
+        throw new NovaError('E_AWS_BAD_APPROVAL', 'after must be a non-negative integer', {
+          field: 'after',
+        });
+      }
+      const limit = query.limit ?? DEFAULT_AWS_PUSH_APPROVAL_AUDIT_LIMIT;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_AWS_PUSH_APPROVAL_AUDIT_LIMIT) {
+        throw new NovaError(
+          'E_AWS_BAD_APPROVAL',
+          `limit must be an integer between 1 and ${MAX_AWS_PUSH_APPROVAL_AUDIT_LIMIT}`,
+          { field: 'limit' },
+        );
+      }
+      if (query.event !== undefined && !isEvent(query.event)) {
+        throw new NovaError(
+          'E_AWS_BAD_APPROVAL',
+          `event must be one of ${AWS_PUSH_APPROVAL_EVENTS.join(', ')}`,
+          { field: 'event' },
+        );
+      }
+      if (query.approvalId !== undefined && !AWS_PUSH_APPROVAL_ID_PATTERN.test(query.approvalId)) {
+        throw new NovaError(
+          'E_AWS_BAD_APPROVAL',
+          'approvalId must match an approval identifier',
+          { field: 'approvalId' },
+        );
+      }
+      const matched = auditEntries.filter(
+        (entry) =>
+          entry.seq > after &&
+          (query.approvalId === undefined || entry.approvalId === query.approvalId) &&
+          (query.event === undefined || entry.event === query.event),
+      );
+      const entries = matched.slice(0, limit);
+      const last = auditEntries.length === 0 ? null : auditEntries[auditEntries.length - 1]!;
+      const head: AwsPushApprovalAuditAnchor | null =
+        last === null ? auditAnchor : Object.freeze({ seq: last.seq, digest: last.digest });
+      return Object.freeze({
+        entries: Object.freeze(entries),
+        nextAfter: matched.length > entries.length ? entries[entries.length - 1]!.seq : null,
+        matched: matched.length,
+        head,
+        anchor: auditAnchor,
+        intact: auditIntact,
+      });
+    },
+    verifyAudit() {
+      const verification = verifyAwsPushApprovalAudit(auditEntries, auditAnchor);
+      if (auditIntact) return verification;
+      return Object.freeze({
+        ...verification,
+        valid: false,
+        reason: 'audit log was missing or malformed in the stored snapshot',
+      });
     },
     snapshot,
   };

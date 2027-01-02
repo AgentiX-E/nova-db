@@ -268,6 +268,7 @@ const awsDecisionReasonEl = document.querySelector('#aws-decision-reason');
 const awsStatusEl = document.querySelector('#aws-status');
 const awsErrorEl = document.querySelector('#aws-error');
 const awsSummaryEl = document.querySelector('#aws-summary');
+const awsAuditEl = document.querySelector('#aws-audit');
 const awsApprovalDistributionEl = document.querySelector('#aws-approval-distribution');
 const awsConnectorsBodyEl = document.querySelector('#aws-connectors-body');
 const awsApprovalsBodyEl = document.querySelector('#aws-approvals-body');
@@ -7003,6 +7004,21 @@ function awsApprovalGrantsText(approval) {
   return `${approvals.length}/${quorum}: ${entries.join(', ')}`;
 }
 
+function awsAuditText(audit) {
+  if (audit === null || typeof audit !== 'object') return 'Audit: unavailable';
+  const entries = typeof audit.entries === 'number' ? audit.entries : 0;
+  const head = audit.head;
+  const headText =
+    head !== null &&
+    typeof head === 'object' &&
+    typeof head.seq === 'number' &&
+    typeof head.digest === 'string'
+      ? `head #${head.seq} ${head.digest.slice(0, 12)}`
+      : 'head -';
+  const verdict = audit.valid === true ? 'chain verified' : 'chain broken';
+  return `Audit: ${entries} entries | ${headText} | ${verdict}`;
+}
+
 function awsApprovalOutcome(approval) {
   if (approval.result !== null && approval.result !== undefined) {
     const suffix = approval.result.degraded === true ? ' (degraded)' : '';
@@ -7217,6 +7233,9 @@ async function loadAwsConnectors(silent = false) {
     } else {
       awsSummaryEl.textContent = 'AWS connector plane is not configured on this node.';
     }
+    awsAuditEl.textContent = available
+      ? awsAuditText(connectorResults.audit)
+      : 'Audit: unavailable';
     if (!silent) {
       if (available) {
         awsStatusEl.dataset.state = 'ready';

@@ -260,6 +260,15 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
   for (const approval of projected.approvals) {
     assert.equal('items' in approval, false);
   }
+  assert.deepEqual(registryOnly.audit, { entries: 0, head: null, anchor: null, valid: true });
+  assert.deepEqual(projected.audit, {
+    entries: 9,
+    head: ledger.audit().head,
+    anchor: null,
+    valid: true,
+  });
+  assert.equal(projected.audit.head?.seq, 9);
+  assert.match(projected.audit.head?.digest ?? '', /^[0-9a-f]{64}$/);
 });
 
 test('workbench observes real AWS connectors and push approvals across a restart', async () => {
@@ -322,8 +331,19 @@ test('workbench observes real AWS connectors and push approvals across a restart
     const connectorResults = connectors.body.results as {
       available: boolean;
       connectors: Record<string, unknown>[];
+      audit: {
+        entries: number;
+        head: { seq: number; digest: string } | null;
+        anchor: { seq: number; digest: string } | null;
+        valid: boolean;
+      };
     };
     assert.equal(connectorResults.available, true);
+    assert.equal(connectorResults.audit.valid, true);
+    assert.equal(connectorResults.audit.entries, 3);
+    assert.equal(connectorResults.audit.head?.seq, 3);
+    assert.match(connectorResults.audit.head?.digest ?? '', /^[0-9a-f]{64}$/);
+    assert.equal(connectorResults.audit.anchor, null);
     assert.deepEqual(
       connectorResults.connectors.map((entry) => [
         entry.id,
