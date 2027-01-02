@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -41,6 +43,43 @@ async function startServer(
     async close(): Promise<void> {
       await server.close();
     },
+  };
+}
+
+interface S3ProtocolServer {
+  readonly base: string;
+  readonly requests: Array<{ method: string; url: string; authorization: string; body: string }>;
+  close(): Promise<void>;
+}
+
+async function startS3ProtocolServer(): Promise<S3ProtocolServer> {
+  const requests: S3ProtocolServer['requests'] = [];
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      requests.push({
+        method: req.method ?? '',
+        url: (req.url ?? '/').split('?')[0] ?? '/',
+        authorization: String(req.headers['authorization'] ?? ''),
+        body,
+      });
+      res.writeHead(200, { etag: '"etag-quorum"' });
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as AddressInfo;
+  return {
+    base: `http://127.0.0.1:${address.port}`,
+    requests,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      }),
   };
 }
 
@@ -133,9 +172,11 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       requestedBy: 'bob@platform',
       requestedAt: 1040,
       expiresAt: 86_401_040,
+      quorum: 1,
       reason: null,
       decisionReason: null,
       itemCount: 1,
+      approvals: [],
       decidedBy: null,
       decidedAt: null,
       result: null,
@@ -150,9 +191,11 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       requestedBy: 'bob@platform',
       requestedAt: 1030,
       expiresAt: 86_401_030,
+      quorum: 1,
       reason: 'rollback',
       decisionReason: 'not needed',
       itemCount: 2,
+      approvals: [],
       decidedBy: 'bob@platform',
       decidedAt: 1030,
       result: null,
@@ -170,9 +213,11 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       requestedBy: 'bob@platform',
       requestedAt: 1020,
       expiresAt: 86_401_020,
+      quorum: 1,
       reason: null,
       decisionReason: null,
       itemCount: 2,
+      approvals: [{ actor: 'alice@platform', at: 1020, reason: null }],
       decidedBy: 'alice@platform',
       decidedAt: 1020,
       result: null,
@@ -196,9 +241,11 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       requestedBy: 'bob@platform',
       requestedAt: 1010,
       expiresAt: 86_401_010,
+      quorum: 1,
       reason: 'rotate values',
       decisionReason: 'looks good',
       itemCount: 2,
+      approvals: [{ actor: 'alice@platform', at: 1010, reason: 'looks good' }],
       decidedBy: 'alice@platform',
       decidedAt: 1010,
       result: { applied: 2, degraded: true },
@@ -692,5 +739,161 @@ test('aws push approvals expire after the configured ttl and the stream reports 
   } finally {
     await disabled.close();
     rmSync(disabledDir, { recursive: true, force: true });
+  }
+});
+
+test('workbench aws decisions require a quorum of allowlisted approvers', async () => {
+  const savedId = process.env['AWS_ACCESS_KEY_ID'];
+  const savedSecret = process.env['AWS_SECRET_ACCESS_KEY'];
+  process.env['AWS_ACCESS_KEY_ID'] = 'AKIAQUORUM';
+  process.env['AWS_SECRET_ACCESS_KEY'] = 'quorum-secret';
+  const protocol = await startS3ProtocolServer();
+  const dataDir = mkdtempSync(join(tmpdir(), 'novadb-wb-aws-quorum-'));
+  const aws = {
+    region: 'us-east-1',
+    endpoint: protocol.base,
+    requestTimeoutMs: 3000,
+    pushApprovalQuorum: 2,
+    pushApprovers: ['alice@platform', 'bob@platform', 'carol@platform'],
+  };
+  let running = await startServer(dataDir, {}, { aws });
+  try {
+    const registered = await call(running.base, 'POST', '/admin/connectors', {
+      id: 'quorum-bucket',
+      kind: 's3',
+      location: 's3://quorum-bucket',
+      approval: 'required',
+    });
+    assert.equal(registered.status, 200, registered.text);
+    const pushed = await call(
+      running.base,
+      'POST',
+      '/connectors/quorum-bucket/push',
+      { items: [{ key: 'kv/wb', body: 'wb-body' }], reason: 'quorum push' },
+      { 'x-novadb-principal': 'dave@platform' },
+    );
+    assert.equal(pushed.status, 202, pushed.text);
+    const approvalId = String(
+      (pushed.body.results as { approval: { approvalId: string } }).approval.approvalId,
+    );
+    assert.equal(approvalId, 'awspush-1');
+
+    const outsider = await call(
+      running.base,
+      'POST',
+      `/workbench/aws/push-approvals/${approvalId}/approve`,
+      {},
+      { 'x-novadb-principal': 'mallory@platform' },
+    );
+    assert.equal(outsider.status, 403, outsider.text);
+    assert.equal(outsider.body.code, 'E_AWS_APPROVAL_FORBIDDEN');
+
+    const first = await call(
+      running.base,
+      'POST',
+      `/workbench/aws/push-approvals/${approvalId}/approve`,
+      { reason: 'first' },
+      { 'x-novadb-principal': 'alice@platform' },
+    );
+    assert.equal(first.status, 200, first.text);
+    const firstApproval = (first.body.results as { approval: Record<string, unknown> }).approval;
+    assert.equal(firstApproval['state'], 'pending');
+    assert.equal(firstApproval['quorum'], 2);
+    assert.equal(firstApproval['decidedBy'], null);
+    assert.deepEqual(
+      (firstApproval['approvals'] as Array<{ actor: string }>).map((grant) => grant.actor),
+      ['alice@platform'],
+    );
+    assert.equal(protocol.requests.length, 0);
+
+    const projected = await call(running.base, 'GET', '/workbench/aws/push-approvals');
+    const projection = projected.body.results as {
+      approvals: Array<Record<string, unknown>>;
+      counts: Record<string, number>;
+    };
+    assert.equal(projection.approvals[0]?.['quorum'], 2);
+    assert.equal((projection.approvals[0]?.['approvals'] as unknown[]).length, 1);
+    assert.equal(projection.counts['pending'], 1);
+
+    const duplicate = await call(
+      running.base,
+      'POST',
+      `/workbench/aws/push-approvals/${approvalId}/approve`,
+      {},
+      { 'x-novadb-principal': 'alice@platform' },
+    );
+    assert.equal(duplicate.status, 409, duplicate.text);
+    assert.equal(duplicate.body.code, 'E_AWS_APPROVAL_CONFLICT');
+
+    await running.close();
+    running = await startServer(dataDir, {}, { aws });
+    const reRegistered = await call(running.base, 'POST', '/admin/connectors', {
+      id: 'quorum-bucket',
+      kind: 's3',
+      location: 's3://quorum-bucket',
+      approval: 'required',
+    });
+    assert.equal(reRegistered.status, 200, reRegistered.text);
+    const afterRestart = await call(running.base, 'GET', '/workbench/aws/push-approvals');
+    const restartedApproval = (
+      afterRestart.body.results as { approvals: Array<Record<string, unknown>> }
+    ).approvals[0]!;
+    assert.equal(restartedApproval['state'], 'pending');
+    assert.equal((restartedApproval['approvals'] as unknown[]).length, 1);
+
+    const second = await call(
+      running.base,
+      'POST',
+      `/workbench/aws/push-approvals/${approvalId}/approve`,
+      { reason: 'second' },
+      { 'x-novadb-principal': 'bob@platform' },
+    );
+    assert.equal(second.status, 200, second.text);
+    const completed = (second.body.results as { approval: Record<string, unknown> }).approval;
+    assert.equal(completed['state'], 'completed');
+    assert.equal(completed['decidedBy'], 'bob@platform');
+    assert.deepEqual(completed['result'], { applied: 1, degraded: false });
+    assert.deepEqual(
+      (completed['approvals'] as Array<{ actor: string }>).map((grant) => grant.actor),
+      ['alice@platform', 'bob@platform'],
+    );
+    assert.equal(protocol.requests.length, 1);
+    assert.equal(protocol.requests[0]?.method, 'PUT');
+    assert.equal(protocol.requests[0]?.url, '/quorum-bucket/kv/wb');
+    assert.match(protocol.requests[0]?.authorization ?? '', /^AWS4-HMAC-SHA256 Credential=AKIAQUORUM\//);
+    assert.equal(protocol.requests[0]?.body, 'wb-body');
+
+    const rejectedPush = await call(
+      running.base,
+      'POST',
+      '/connectors/quorum-bucket/push',
+      { items: [{ key: 'kv/wb2', body: 'wb-body2' }] },
+      { 'x-novadb-principal': 'dave@platform' },
+    );
+    assert.equal(rejectedPush.status, 202, rejectedPush.text);
+    const rejectedId = String(
+      (rejectedPush.body.results as { approval: { approvalId: string } }).approval.approvalId,
+    );
+    assert.equal(rejectedId, 'awspush-2');
+    const rejected = await call(
+      running.base,
+      'POST',
+      `/workbench/aws/push-approvals/${rejectedId}/reject`,
+      { reason: 'no' },
+      { 'x-novadb-principal': 'carol@platform' },
+    );
+    assert.equal(rejected.status, 200, rejected.text);
+    const rejectedApproval = (rejected.body.results as { approval: Record<string, unknown> }).approval;
+    assert.equal(rejectedApproval['state'], 'rejected');
+    assert.equal(rejectedApproval['decidedBy'], 'carol@platform');
+    assert.equal(protocol.requests.length, 1);
+  } finally {
+    await running.close();
+    await protocol.close();
+    rmSync(dataDir, { recursive: true, force: true });
+    if (savedId === undefined) delete process.env['AWS_ACCESS_KEY_ID'];
+    else process.env['AWS_ACCESS_KEY_ID'] = savedId;
+    if (savedSecret === undefined) delete process.env['AWS_SECRET_ACCESS_KEY'];
+    else process.env['AWS_SECRET_ACCESS_KEY'] = savedSecret;
   }
 });

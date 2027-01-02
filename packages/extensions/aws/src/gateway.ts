@@ -229,6 +229,7 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
     decisionReason: string | null,
   ): Promise<AwsPushApprovalView> => {
     const record = approvals.claim(approvalId, actor, decisionReason);
+    if (record.state !== 'approved') return formatAwsPushApproval(record);
     let entry: ReturnType<typeof registry.get>;
     try {
       entry = registry.get(record.connectorId);

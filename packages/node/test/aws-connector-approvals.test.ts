@@ -256,6 +256,34 @@ test('aws connector push approval store persists transitions and tolerates bad f
     );
     assert.equal(JSON.parse(readFileSync(ttlPath, 'utf8')).approvals[0].state, 'expired');
 
+    const policy = new AwsConnectorPushApprovalStore({
+      filePath: join(dir, 'policy.json'),
+      quorum: 2,
+      approvers: ['alice@platform', 'bob@platform'],
+    });
+    const policyRecord = policy.request({
+      connectorId: 'bucket',
+      connectorKind: 's3',
+      requestedBy: 'carol@platform',
+      reason: null,
+      items: [{ key: 'k', body: 'v' }],
+    });
+    assert.equal(policyRecord.quorum, 2);
+    assert.deepEqual(policyRecord.approvals, []);
+    assert.throws(() => policy.claim(policyRecord.approvalId, 'mallory@platform', null), (error: unknown) => {
+      return error instanceof Error && /allowlist/.test(error.message);
+    });
+    const firstGrant = policy.claim(policyRecord.approvalId, 'alice@platform', 'first');
+    assert.equal(firstGrant.state, 'pending');
+    assert.equal(firstGrant.approvals.length, 1);
+    assert.throws(() => policy.claim(policyRecord.approvalId, 'alice@platform', 'again'), (error: unknown) => {
+      return error instanceof Error && /already approved/.test(error.message);
+    });
+    const reached = policy.claim(policyRecord.approvalId, 'bob@platform', 'second');
+    assert.equal(reached.state, 'approved');
+    assert.equal(reached.approvals.length, 2);
+    assert.equal(reached.decidedBy, 'bob@platform');
+
     const memory = new AwsConnectorPushApprovalStore();
     assert.equal(
       memory.request({
@@ -392,7 +420,7 @@ test('aws connector push approvals gate real HTTP pushes and survive a restart',
       schema: number;
       approvals: Array<Record<string, unknown>>;
     };
-    assert.equal(stored.schema, 2);
+    assert.equal(stored.schema, 3);
     assert.equal(stored.approvals.length, 2);
     assert.equal(stored.approvals[1]?.['state'], 'pending');
 
@@ -477,6 +505,175 @@ test('aws connector push approvals gate real HTTP pushes and survive a restart',
       { 'x-novadb-principal': 'bob@platform' },
     );
     assert.equal(missingConnector.status, 404);
+  } finally {
+    await app.close();
+    await protocol.close();
+    rmSync(dir, { recursive: true, force: true });
+    if (savedId === undefined) delete process.env['AWS_ACCESS_KEY_ID'];
+    else process.env['AWS_ACCESS_KEY_ID'] = savedId;
+    if (savedSecret === undefined) delete process.env['AWS_SECRET_ACCESS_KEY'];
+    else process.env['AWS_SECRET_ACCESS_KEY'] = savedSecret;
+  }
+});
+
+test('aws connector push approvals enforce quorum and approver allowlists over HTTP', async () => {
+  const savedId = process.env['AWS_ACCESS_KEY_ID'];
+  const savedSecret = process.env['AWS_SECRET_ACCESS_KEY'];
+  process.env['AWS_ACCESS_KEY_ID'] = 'AKIAQUORUM';
+  process.env['AWS_SECRET_ACCESS_KEY'] = 'quorum-secret';
+  const protocol = await startProtocolServer();
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-aws-quorum-http-'));
+  const config = {
+    aws: {
+      region: 'us-east-1',
+      endpoint: protocol.base,
+      requestTimeoutMs: 3000,
+      pushApprovalQuorum: 2,
+      pushApprovers: ['alice@platform', 'bob@platform', 'carol@platform'],
+    },
+  };
+  let app = await startServerAt(dir, config);
+  try {
+    const created = await call(app.base, 'POST', '/admin/connectors', {
+      id: 's3-quorum',
+      kind: 's3',
+      location: 's3://quorum-bucket',
+      approval: 'required',
+    });
+    assert.equal(created.status, 200, created.text);
+    const requested = await call(
+      app.base,
+      'POST',
+      '/connectors/s3-quorum/push',
+      { items: [{ key: 'kv/q', body: 'quorum-body' }], reason: 'quorum test' },
+      { 'x-novadb-principal': 'dave@platform' },
+    );
+    assert.equal(requested.status, 202, requested.text);
+    const pending = (requested.json?.['results'] as { approval: Record<string, unknown> }).approval;
+    assert.equal(pending['quorum'], 2);
+    assert.deepEqual(pending['approvals'], []);
+    const approvalId = String(pending['approvalId']);
+
+    const outsider = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${approvalId}/approve`,
+      {},
+      { 'x-novadb-principal': 'mallory@platform' },
+    );
+    assert.equal(outsider.status, 403, outsider.text);
+    assert.equal(outsider.json?.['code'], 'E_AWS_APPROVAL_FORBIDDEN');
+    const outsiderReject = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${approvalId}/reject`,
+      {},
+      { 'x-novadb-principal': 'mallory@platform' },
+    );
+    assert.equal(outsiderReject.status, 403, outsiderReject.text);
+    assert.equal(outsiderReject.json?.['code'], 'E_AWS_APPROVAL_FORBIDDEN');
+
+    const first = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${approvalId}/approve`,
+      { reason: 'first' },
+      { 'x-novadb-principal': 'alice@platform' },
+    );
+    assert.equal(first.status, 200, first.text);
+    const afterFirst = (first.json?.['results'] as { approval: Record<string, unknown> }).approval;
+    assert.equal(afterFirst['state'], 'pending');
+    assert.equal(afterFirst['decidedBy'], null);
+    assert.equal(afterFirst['decidedAt'], null);
+    assert.equal(afterFirst['quorum'], 2);
+    const firstGrants = afterFirst['approvals'] as Array<{
+      actor: string;
+      at: number;
+      reason: string | null;
+    }>;
+    assert.equal(firstGrants.length, 1);
+    assert.equal(firstGrants[0]?.actor, 'alice@platform');
+    assert.equal(firstGrants[0]?.reason, 'first');
+    assert.equal(typeof firstGrants[0]?.at, 'number');
+    assert.deepEqual(
+      (afterFirst['history'] as Array<{ event: string; actor: string | null }>).map((entry) => [
+        entry.event,
+        entry.actor,
+      ]),
+      [
+        ['requested', 'dave@platform'],
+        ['approved', 'alice@platform'],
+      ],
+    );
+    assert.equal(protocol.requests.length, 0);
+
+    const duplicate = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${approvalId}/approve`,
+      {},
+      { 'x-novadb-principal': 'alice@platform' },
+    );
+    assert.equal(duplicate.status, 409, duplicate.text);
+    assert.equal(duplicate.json?.['code'], 'E_AWS_APPROVAL_CONFLICT');
+
+    await app.close();
+    app = await startServerAt(dir, config);
+    const reRegistered = await call(app.base, 'POST', '/admin/connectors', {
+      id: 's3-quorum',
+      kind: 's3',
+      location: 's3://quorum-bucket',
+      approval: 'required',
+    });
+    assert.equal(reRegistered.status, 200, reRegistered.text);
+    const listed = await call(app.base, 'GET', '/aws/push-approvals');
+    const storedPending = (listed.json?.['results'] as { approvals: Record<string, unknown>[] })
+      .approvals[0]!;
+    assert.equal(storedPending['state'], 'pending');
+    assert.equal((storedPending['approvals'] as unknown[]).length, 1);
+    assert.equal(storedPending['quorum'], 2);
+
+    const second = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${approvalId}/approve`,
+      { reason: 'second' },
+      { 'x-novadb-principal': 'bob@platform' },
+    );
+    assert.equal(second.status, 200, second.text);
+    const completed = (second.json?.['results'] as { approval: Record<string, unknown> }).approval;
+    assert.equal(completed['state'], 'completed');
+    assert.equal(completed['decidedBy'], 'bob@platform');
+    assert.equal(completed['decisionReason'], 'second');
+    assert.deepEqual(completed['result'], { applied: 1, degraded: false });
+    assert.deepEqual(
+      (completed['approvals'] as Array<{ actor: string }>).map((grant) => grant.actor),
+      ['alice@platform', 'bob@platform'],
+    );
+    assert.equal(protocol.requests.length, 1);
+    const put = protocol.requests[0]!;
+    assert.equal(put.method, 'PUT');
+    assert.ok(put.url.startsWith('/quorum-bucket/kv/q'), put.url);
+    assert.match(put.authorization, /^AWS4-HMAC-SHA256 Credential=AKIAQUORUM\//);
+    assert.match(put.body, /quorum-body/);
+
+    const late = await call(
+      app.base,
+      'POST',
+      `/aws/push-approvals/${approvalId}/approve`,
+      {},
+      { 'x-novadb-principal': 'carol@platform' },
+    );
+    assert.equal(late.status, 409, late.text);
+    assert.equal(late.json?.['code'], 'E_AWS_APPROVAL_CONFLICT');
+
+    const stored = JSON.parse(readFileSync(join(dir, AWS_CONNECTOR_APPROVAL_FILE), 'utf8')) as {
+      schema: number;
+      approvals: Array<{ quorum: number; approvals: unknown[] }>;
+    };
+    assert.equal(stored.schema, 3);
+    assert.equal(stored.approvals[0]?.quorum, 2);
+    assert.equal(stored.approvals[0]?.approvals.length, 2);
   } finally {
     await app.close();
     await protocol.close();

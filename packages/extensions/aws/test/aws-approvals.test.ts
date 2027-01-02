@@ -6,8 +6,11 @@ import {
   AWS_PUSH_APPROVAL_EVENTS,
   DEFAULT_AWS_PUSH_APPROVAL_TTL_MS,
   MAX_AWS_PUSH_APPROVAL_HISTORY,
+  MAX_AWS_PUSH_APPROVAL_QUORUM,
   MAX_AWS_PUSH_APPROVAL_TTL_MS,
   MAX_AWS_PUSH_APPROVALS,
+  MAX_AWS_PUSH_APPROVERS,
+  MIN_AWS_PUSH_APPROVAL_QUORUM,
   MIN_AWS_PUSH_APPROVAL_TTL_MS,
   NovaError,
   createAwsGateway,
@@ -213,7 +216,7 @@ test('push approval ledger validates inputs and separates request from decision'
   assert.equal(first.result, null);
   assert.equal(first.error, null);
   assert.equal(first.items.length, 2);
-  assert.equal(snapshots.at(-1)?.schema, 2);
+  assert.equal(snapshots.at(-1)?.schema, 3);
 
   const view = formatAwsPushApproval(first);
   assert.equal(view.itemCount, 2);
@@ -655,9 +658,11 @@ test('aws gateway gates connector pushes behind approval and executes on approva
       requestedBy: 'alice@platform',
       requestedAt: pending['requestedAt'],
       expiresAt: pending['expiresAt'],
+      quorum: 1,
       reason: 'sync',
       decisionReason: null,
       itemCount: 1,
+      approvals: [],
       decidedBy: null,
       decidedAt: null,
       result: null,
@@ -1108,7 +1113,7 @@ test('push approval schema 2 snapshots validate expiry and history strictly', ()
     schema: number;
     approvals: Array<Record<string, unknown>>;
   };
-  assert.equal(raw.schema, 2);
+  assert.equal(raw.schema, 3);
   assert.equal(raw.approvals[0]?.['expiresAt'], 2000);
   const record = raw.approvals[0]!;
   const history = record['history'] as Array<Record<string, unknown>>;
@@ -1271,4 +1276,323 @@ test('push approval schema 2 snapshots validate expiry and history strictly', ()
   assert.equal(claimed.history.length, MAX_AWS_PUSH_APPROVAL_HISTORY);
   assert.equal(claimed.history[0]?.reason, 'step-1');
   assert.equal(claimed.history.at(-1)?.event, 'approved');
+});
+
+test('push approval ledger enforces quorum and approver allowlists', () => {
+  for (const quorum of [0, MAX_AWS_PUSH_APPROVAL_QUORUM + 1, 1.5, '2' as unknown as number]) {
+    assert.throws(
+      () => createAwsPushApprovals({ quorum }),
+      approvalError('E_AWS_BAD_APPROVAL', 422),
+    );
+  }
+  for (const approvers of [
+    'alice' as unknown as readonly string[],
+    [''],
+    ['   '],
+    ['a'.repeat(257)],
+    ['alice', 'alice'],
+    Array.from({ length: MAX_AWS_PUSH_APPROVERS + 1 }, (_, index) => `user-${index}`),
+    [7 as unknown as string],
+  ]) {
+    assert.throws(
+      () => createAwsPushApprovals({ approvers }),
+      approvalError('E_AWS_BAD_APPROVAL', 422),
+    );
+  }
+
+  let now = 1000;
+  const snapshots: AwsPushApprovalSnapshot[] = [];
+  const ledger = createAwsPushApprovals({
+    now: () => now,
+    ttlMs: 60000,
+    quorum: 3,
+    approvers: ['requester@platform', 'alice@platform', 'bob@platform', 'carol@platform'],
+    onChange: (snapshot) => snapshots.push(snapshot),
+  });
+  const record = ledger.request(baseInput({ requestedBy: 'requester@platform', reason: 'triple' }));
+  assert.equal(record.quorum, 3);
+  assert.deepEqual(record.approvals, []);
+
+  assert.throws(
+    () => ledger.claim(record.approvalId, 'mallory@platform', null),
+    approvalError('E_AWS_APPROVAL_FORBIDDEN', 403),
+  );
+  assert.throws(
+    () => ledger.reject(record.approvalId, 'mallory@platform', null),
+    approvalError('E_AWS_APPROVAL_FORBIDDEN', 403),
+  );
+  assert.throws(
+    () => ledger.claim(record.approvalId, 'requester@platform', null),
+    approvalError('E_AWS_APPROVAL_FORBIDDEN', 403),
+  );
+
+  now = 1100;
+  const first = ledger.claim(record.approvalId, 'alice@platform', 'first look');
+  assert.equal(first.state, 'pending');
+  assert.equal(first.decidedBy, null);
+  assert.equal(first.decidedAt, null);
+  assert.equal(first.decisionReason, null);
+  assert.deepEqual(first.approvals, [
+    { actor: 'alice@platform', at: 1100, reason: 'first look' },
+  ]);
+  assert.throws(
+    () => ledger.claim(record.approvalId, 'alice@platform', 'again'),
+    approvalError('E_AWS_APPROVAL_CONFLICT', 409),
+  );
+
+  now = 1200;
+  const second = ledger.claim(record.approvalId, 'bob@platform', null);
+  assert.equal(second.state, 'pending');
+  assert.equal(second.approvals.length, 2);
+  assert.equal(second.decidedBy, null);
+
+  now = 1300;
+  const third = ledger.claim(record.approvalId, 'carol@platform', 'ship');
+  assert.equal(third.state, 'approved');
+  assert.equal(third.decidedBy, 'carol@platform');
+  assert.equal(third.decidedAt, 1300);
+  assert.equal(third.decisionReason, 'ship');
+  assert.deepEqual(
+    third.approvals.map((grant) => [grant.actor, grant.at, grant.reason]),
+    [
+      ['alice@platform', 1100, 'first look'],
+      ['bob@platform', 1200, null],
+      ['carol@platform', 1300, 'ship'],
+    ],
+  );
+  assert.deepEqual(
+    third.history.map((entry) => [entry.event, entry.actor]),
+    [
+      ['requested', 'requester@platform'],
+      ['approved', 'alice@platform'],
+      ['approved', 'bob@platform'],
+      ['approved', 'carol@platform'],
+    ],
+  );
+  now = 1400;
+  const completed = ledger.complete(record.approvalId, { applied: 3, degraded: false });
+  assert.equal(completed.state, 'completed');
+  assert.equal(completed.approvals.length, 3);
+  assert.deepEqual(
+    completed.history.map((entry) => entry.event),
+    ['requested', 'approved', 'approved', 'approved', 'completed'],
+  );
+  assert.throws(
+    () => ledger.complete(record.approvalId, { applied: 1, degraded: false }),
+    approvalError('E_AWS_APPROVAL_CONFLICT', 409),
+  );
+
+  now = 2000;
+  const mixed = ledger.request(baseInput({ requestedBy: 'requester@platform', reason: null }));
+  ledger.claim(mixed.approvalId, 'alice@platform', null);
+  const rejected = ledger.reject(mixed.approvalId, 'bob@platform', 'stop');
+  assert.equal(rejected.state, 'rejected');
+  assert.equal(rejected.decidedBy, 'bob@platform');
+  assert.equal(rejected.approvals.length, 1);
+
+  now = 3000;
+  const stale = ledger.request(baseInput({ requestedBy: 'requester@platform', reason: null }));
+  ledger.claim(stale.approvalId, 'alice@platform', 'partial');
+  now = 3000 + 60000;
+  const expired = ledger.get(stale.approvalId);
+  assert.equal(expired?.state, 'expired');
+  assert.equal(expired?.approvals.length, 1);
+  assert.equal(expired?.decidedBy, null);
+  assert.throws(
+    () => ledger.claim(stale.approvalId, 'bob@platform', null),
+    approvalError('E_AWS_APPROVAL_EXPIRED', 410),
+  );
+  assert.equal(snapshots.at(-1)?.schema, 3);
+
+  // Without an allowlist any distinct principal may decide.
+  const openLedger = createAwsPushApprovals({ now: () => 5000, quorum: 2 });
+  const open = openLedger.request(baseInput({ requestedBy: 'requester@platform', reason: null }));
+  openLedger.claim(open.approvalId, 'alice@platform', null);
+  const openRejected = openLedger.reject(open.approvalId, 'mallory@platform', 'enough');
+  assert.equal(openRejected.state, 'rejected');
+  assert.equal(openRejected.approvals.length, 1);
+  assert.equal(createAwsPushApprovals().request(baseInput()).quorum, MIN_AWS_PUSH_APPROVAL_QUORUM);
+});
+
+test('push approval schema 3 snapshots validate quorum and grants strictly', () => {
+  let now = 1000;
+  const ledger = createAwsPushApprovals({ now: () => now, quorum: 2 });
+  const record = ledger.request(baseInput({ requestedBy: 'alice@platform' }));
+  now = 1100;
+  ledger.claim(record.approvalId, 'bob@platform', 'first');
+  const raw = JSON.parse(JSON.stringify(ledger.snapshot())) as {
+    schema: number;
+    nextSeq: number;
+    approvals: Array<Record<string, unknown>>;
+  };
+  assert.equal(raw.schema, 3);
+  const pending = raw.approvals[0]!;
+  assert.equal(pending['quorum'], 2);
+  assert.deepEqual(pending['approvals'], [
+    { actor: 'bob@platform', at: 1100, reason: 'first' },
+  ]);
+  const restore = (patch: Record<string, unknown>) =>
+    parseAwsPushApprovalSnapshot({
+      schema: 3,
+      nextSeq: 2,
+      approvals: [{ ...pending, ...patch }],
+    });
+  assert.equal(parseAwsPushApprovalSnapshot(raw).approvals.length, 1);
+  assert.equal(parseAwsPushApprovalSnapshot(raw).approvals[0]?.state, 'pending');
+
+  for (const quorum of [null, 0, MAX_AWS_PUSH_APPROVAL_QUORUM + 1, 1.5, '2']) {
+    assert.equal(
+      restore({ quorum }).approvals.length,
+      0,
+      `must reject quorum ${JSON.stringify(quorum)}`,
+    );
+  }
+  const bobGrant = { actor: 'bob@platform', at: 1100, reason: 'first' };
+  const carolGrant = { actor: 'carol@platform', at: 1200, reason: 'ship' };
+  const invalidGrants: unknown[] = [
+    null,
+    'nope',
+    [bobGrant, { actor: 'bob@platform', at: 1200, reason: null }],
+    [bobGrant, carolGrant],
+    [bobGrant, { ...carolGrant, actor: 'dave@platform' }, { ...carolGrant, actor: 'erin@platform' }],
+    [{ actor: '', at: 1100, reason: null }],
+    [{ actor: 'bob@platform', at: -1, reason: null }],
+    [{ actor: 'bob@platform', at: 1100, reason: 7 }],
+    [{ actor: 'bob@platform', at: 1100, reason: 'x'.repeat(513) }],
+    [7],
+  ];
+  for (const grants of invalidGrants) {
+    assert.equal(
+      restore({ quorum: 2, approvals: grants }).approvals.length,
+      0,
+      `must reject grants ${JSON.stringify(grants)}`,
+    );
+  }
+  const partial = restore({ quorum: 3, approvals: [bobGrant, carolGrant] }).approvals[0];
+  assert.equal(partial?.state, 'pending');
+  assert.equal(partial?.quorum, 3);
+  assert.equal(partial?.approvals.length, 2);
+  assert.equal(partial?.decidedBy, null);
+
+  const approvedBase = {
+    ...pending,
+    state: 'approved',
+    decidedBy: 'carol@platform',
+    decidedAt: 1200,
+    decisionReason: 'ship',
+    history: [
+      { event: 'requested', at: 1000, actor: 'alice@platform', reason: null },
+      { event: 'approved', at: 1100, actor: 'bob@platform', reason: 'first' },
+      { event: 'approved', at: 1200, actor: 'carol@platform', reason: 'ship' },
+    ],
+    approvals: [bobGrant, carolGrant],
+  };
+  const approvedSnapshot = (patch: Record<string, unknown>) =>
+    parseAwsPushApprovalSnapshot({
+      schema: 3,
+      nextSeq: 2,
+      approvals: [{ ...approvedBase, ...patch }],
+    }).approvals[0];
+  const interrupted = approvedSnapshot({});
+  assert.equal(interrupted?.state, 'failed');
+  assert.equal(interrupted?.error?.code, 'E_AWS_CONNECTOR_FAILED');
+  assert.deepEqual(
+    interrupted?.history.map((entry) => entry.event),
+    ['requested', 'approved', 'approved', 'failed'],
+  );
+  assert.equal(approvedSnapshot({ decidedBy: 'dave@platform' }), undefined);
+  assert.equal(approvedSnapshot({ approvals: [bobGrant] }), undefined);
+  const normalized = approvedSnapshot({
+    decidedBy: 'mallory@platform',
+    approvals: [bobGrant, { actor: 'mallory@platform', at: 1200, reason: null }],
+  });
+  assert.equal(normalized?.state, 'failed');
+  assert.equal(normalized?.error?.code, 'E_AWS_CONNECTOR_FAILED');
+  assert.deepEqual(
+    normalized?.history.map((entry) => entry.event),
+    ['requested', 'approved', 'approved', 'failed'],
+  );
+  assert.equal(
+    parseAwsPushApprovalSnapshot({
+      schema: 3,
+      nextSeq: 2,
+      approvals: [
+        {
+          ...approvedBase,
+          state: 'rejected',
+          decidedBy: 'dave@platform',
+          decidedAt: 1200,
+          history: [
+            { event: 'requested', at: 1000, actor: 'alice@platform', reason: null },
+            { event: 'rejected', at: 1200, actor: 'dave@platform', reason: null },
+          ],
+        },
+      ],
+    }).approvals.length,
+    0,
+  );
+  assert.equal(
+    restore({
+      state: 'expired',
+      decidedBy: null,
+      decidedAt: 2000,
+      approvals: [bobGrant, carolGrant],
+    }).approvals.length,
+    0,
+  );
+
+  const legacyTwo = parseAwsPushApprovalSnapshot({
+    schema: 2,
+    nextSeq: 3,
+    approvals: [
+      { ...pending, quorum: 2, approvals: [bobGrant] },
+      {
+        ...pending,
+        approvalId: 'awspush-2',
+        state: 'completed',
+        decidedBy: 'carol@platform',
+        decidedAt: 1200,
+        decisionReason: 'done',
+        result: { applied: 1, degraded: false },
+        history: [
+          { event: 'requested', at: 1000, actor: 'alice@platform', reason: null },
+          { event: 'approved', at: 1200, actor: 'carol@platform', reason: 'done' },
+          { event: 'completed', at: 1200, actor: 'carol@platform', reason: null },
+        ],
+      },
+    ],
+  });
+  assert.equal(legacyTwo.approvals.length, 2);
+  assert.equal(legacyTwo.approvals[0]?.quorum, 1);
+  assert.deepEqual(legacyTwo.approvals[0]?.approvals, []);
+  assert.equal(legacyTwo.approvals[1]?.quorum, 1);
+  assert.deepEqual(legacyTwo.approvals[1]?.approvals, [
+    { actor: 'carol@platform', at: 1200, reason: 'done' },
+  ]);
+  assert.deepEqual(
+    legacyTwo.approvals[1]?.history.map((entry) => entry.event),
+    ['requested', 'approved', 'completed'],
+  );
+
+  const legacyOne = parseAwsPushApprovalSnapshot({
+    schema: 1,
+    nextSeq: 2,
+    approvals: [
+      {
+        ...pending,
+        state: 'rejected',
+        decidedBy: 'dave@platform',
+        decidedAt: 1200,
+        decisionReason: null,
+        approvals: [bobGrant],
+      },
+    ],
+  }).approvals[0];
+  assert.equal(legacyOne?.quorum, 1);
+  assert.deepEqual(legacyOne?.approvals, []);
+  assert.equal(legacyOne?.state, 'rejected');
+  assert.deepEqual(
+    legacyOne?.history.map((entry) => entry.event),
+    ['requested', 'rejected'],
+  );
 });

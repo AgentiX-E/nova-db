@@ -4253,6 +4253,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     ? new AwsConnectorPushApprovalStore({
         filePath: join(config.dataDir, AWS_CONNECTOR_APPROVAL_FILE),
         ttlMs: config.aws.pushApprovalTtlMs,
+        quorum: config.aws.pushApprovalQuorum,
+        approvers: config.aws.pushApprovers,
       })
     : null;
   const awsGateway = config.extensions.aws

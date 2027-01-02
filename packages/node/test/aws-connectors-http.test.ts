@@ -148,6 +148,8 @@ test('aws configuration parses defaults, environment region and strict validatio
       endpoint: null,
       requestTimeoutMs: 5000,
       pushApprovalTtlMs: 86_400_000,
+      pushApprovalQuorum: 1,
+      pushApprovers: [],
     });
     const explicit = parseUserConfig({
       dataDir: '/tmp/novadb-aws-config',
@@ -156,6 +158,8 @@ test('aws configuration parses defaults, environment region and strict validatio
         endpoint: 'http://127.0.0.1:4566',
         requestTimeoutMs: 1500,
         pushApprovalTtlMs: 60000,
+        pushApprovalQuorum: 3,
+        pushApprovers: ['alice@platform', 'bob@platform'],
       },
     });
     assert.deepEqual(explicit.aws, {
@@ -163,6 +167,8 @@ test('aws configuration parses defaults, environment region and strict validatio
       endpoint: 'http://127.0.0.1:4566',
       requestTimeoutMs: 1500,
       pushApprovalTtlMs: 60000,
+      pushApprovalQuorum: 3,
+      pushApprovers: ['alice@platform', 'bob@platform'],
     });
     process.env['AWS_REGION'] = 'ap-southeast-2';
     assert.equal(parseUserConfig({ dataDir: '/tmp/novadb-aws-config' }).aws.region, 'ap-southeast-2');
@@ -189,6 +195,17 @@ test('aws configuration parses defaults, environment region and strict validatio
       { aws: { pushApprovalTtlMs: 2_592_000_001 } },
       { aws: { pushApprovalTtlMs: 1.5 } },
       { aws: { pushApprovalTtlMs: '1000' } },
+      { aws: { pushApprovalQuorum: 0 } },
+      { aws: { pushApprovalQuorum: 6 } },
+      { aws: { pushApprovalQuorum: 1.5 } },
+      { aws: { pushApprovalQuorum: '2' } },
+      { aws: { pushApprovers: 'alice@platform' } },
+      { aws: { pushApprovers: [7] } },
+      { aws: { pushApprovers: [''] } },
+      { aws: { pushApprovers: ['   '] } },
+      { aws: { pushApprovers: ['a'.repeat(257)] } },
+      { aws: { pushApprovers: ['alice@platform', 'alice@platform'] } },
+      { aws: { pushApprovers: Array.from({ length: 65 }, (_, index) => `user-${index}`) } },
     ];
     for (const entry of invalid) {
       assert.throws(

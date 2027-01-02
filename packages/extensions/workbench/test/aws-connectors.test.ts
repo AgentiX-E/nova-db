@@ -73,9 +73,11 @@ function sampleApproval(
     requestedBy: 'bob@platform',
     requestedAt: 1000,
     expiresAt: 86_401_000,
+    quorum: 1,
     reason: null,
     decisionReason: null,
     itemCount: 1,
+    approvals: [],
     decidedBy: null,
     decidedAt: null,
     result: null,
@@ -296,6 +298,24 @@ test('aws push approval filters and summaries narrow one snapshot deterministica
   assert.equal(workbenchAwsConnectorPlaneDigest(null), workbenchAwsConnectorPlaneDigest(null));
   assert.notEqual(first, workbenchAwsConnectorPlaneDigest(null));
   assert.notEqual(first, workbenchAwsConnectorPlaneDigest({ ...plane, connectors: [] }));
+  const withGrant = samplePlane();
+  const pendingIndex = withGrant.approvals.findIndex((entry) => entry.state === 'pending');
+  const pendingEntry = withGrant.approvals[pendingIndex]!;
+  assert.equal(pendingEntry.quorum, 1);
+  assert.deepEqual(pendingEntry.approvals, []);
+  const grantedPlane: WorkbenchAwsConnectorPlaneObservation = {
+    ...withGrant,
+    approvals: withGrant.approvals.map((entry, index) =>
+      index === pendingIndex
+        ? {
+            ...entry,
+            quorum: 2,
+            approvals: [{ actor: 'alice@platform', at: 5100, reason: 'first look' }],
+          }
+        : entry,
+    ),
+  };
+  assert.notEqual(workbenchAwsConnectorPlaneDigest(grantedPlane), first);
 });
 
 interface CapturedRoute {

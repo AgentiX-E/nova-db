@@ -20,6 +20,10 @@ export interface AwsConnectorPushApprovalStoreOptions {
   readonly now?: () => number;
   /** Lifetime of one pending approval before it expires; defaults to 24 hours. */
   readonly ttlMs?: number;
+  /** Distinct approvers one approval requires; defaults to 1. */
+  readonly quorum?: number;
+  /** Optional approver allowlist; empty or omitted accepts every principal. */
+  readonly approvers?: readonly string[];
 }
 
 /**
@@ -36,6 +40,8 @@ export class AwsConnectorPushApprovalStore implements AwsPushApprovalLedger {
     this.#ledger = createAwsPushApprovals({
       ...(options.now === undefined ? {} : { now: options.now }),
       ...(options.ttlMs === undefined ? {} : { ttlMs: options.ttlMs }),
+      ...(options.quorum === undefined ? {} : { quorum: options.quorum }),
+      ...(options.approvers === undefined ? {} : { approvers: options.approvers }),
       snapshot: this.#readSnapshot(),
       onChange: (snapshot) => {
         this.#save(snapshot);

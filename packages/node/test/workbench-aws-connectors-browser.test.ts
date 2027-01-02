@@ -212,6 +212,7 @@ test('workbench aws connector panel renders connectors, approvals, filters and d
         'Requested by',
         'Requested at',
         'Expires at',
+        'Approvals',
         'Decided by',
         'Outcome',
         'History',
@@ -245,20 +246,22 @@ test('workbench aws connector panel renders connectors, approvals, filters and d
     assert.match(firstCells[6] ?? '', /^\d{4}-\d{2}-\d{2}T/);
     assert.match(firstCells[7] ?? '', /^\d{4}-\d{2}-\d{2}T/);
     assert.ok((firstCells[7] ?? '') > (firstCells[6] ?? ''));
-    assert.equal(firstCells[8], 'bob@platform');
-    assert.equal(firstCells[9], 'not needed');
-    assert.match(firstCells[10] ?? '', /^requested \S+ bob@platform \| rejected \S+ bob@platform \(not needed\)$/);
-    assert.equal(firstCells[11], '-');
+    assert.equal(firstCells[8], '0/1');
+    assert.equal(firstCells[9], 'bob@platform');
+    assert.equal(firstCells[10], 'not needed');
+    assert.match(firstCells[11] ?? '', /^requested \S+ bob@platform \| rejected \S+ bob@platform \(not needed\)$/);
+    assert.equal(firstCells[12], '-');
     assert.equal(await firstRow.locator('button').count(), 0);
     const secondRow = page.locator('#aws-approvals-body tr').nth(1);
     assert.equal(await secondRow.getAttribute('data-approval-state'), 'pending');
     const secondCells = await secondRow.locator('td').allTextContents();
     assert.equal(secondCells[3], 'pending');
     assert.equal(secondCells[4], '1');
-    assert.equal(secondCells[8], '-');
-    assert.equal(secondCells[9], 'rotate values');
-    assert.match(secondCells[10] ?? '', /^requested \S+ bob@platform \(rotate values\)$/);
-    assert.equal(secondCells[11], 'ApproveReject');
+    assert.equal(secondCells[8], '0/1');
+    assert.equal(secondCells[9], '-');
+    assert.equal(secondCells[10], 'rotate values');
+    assert.match(secondCells[11] ?? '', /^requested \S+ bob@platform \(rotate values\)$/);
+    assert.equal(secondCells[12], 'ApproveReject');
     assert.equal(await secondRow.locator('button').count(), 2);
     assert.equal(
       await secondRow.locator('button[data-aws-decision="approve"]').getAttribute('aria-label'),
@@ -342,13 +345,14 @@ test('workbench aws connector panel renders connectors, approvals, filters and d
     const approvedCells = await approvedRow.locator('td').allTextContents();
     assert.equal(approvedCells[0], 'awspush-1');
     assert.equal(approvedCells[3], 'completed');
-    assert.equal(approvedCells[8], 'root@platform');
-    assert.equal(approvedCells[9], 'applied 1');
+    assert.equal(approvedCells[8], '1/1: root@platform (reviewed by ops)');
+    assert.equal(approvedCells[9], 'root@platform');
+    assert.equal(approvedCells[10], 'applied 1');
     assert.match(
-      approvedCells[10] ?? '',
+      approvedCells[11] ?? '',
       /^requested \S+ bob@platform \(rotate values\) \| approved \S+ root@platform \(reviewed by ops\) \| completed \S+ root@platform$/,
     );
-    assert.equal(approvedCells[11], '-');
+    assert.equal(approvedCells[12], '-');
     assert.equal(await page.inputValue('#aws-decision-reason'), '');
     assert.equal(protocol.requests.length, 1);
     assert.equal(protocol.requests[0]?.method, 'PUT');
@@ -387,13 +391,14 @@ test('workbench aws connector panel renders connectors, approvals, filters and d
     const rejectedNewCells = await rejectedNewRow.nth(0).locator('td').allTextContents();
     assert.equal(rejectedNewCells[0], 'awspush-3');
     assert.equal(rejectedNewCells[3], 'rejected');
-    assert.equal(rejectedNewCells[8], 'root@platform');
-    assert.equal(rejectedNewCells[9], 'not needed now');
+    assert.equal(rejectedNewCells[8], '0/1');
+    assert.equal(rejectedNewCells[9], 'root@platform');
+    assert.equal(rejectedNewCells[10], 'not needed now');
     assert.match(
-      rejectedNewCells[10] ?? '',
+      rejectedNewCells[11] ?? '',
       /^requested \S+ bob@platform \| rejected \S+ root@platform \(not needed now\)$/,
     );
-    assert.equal(rejectedNewCells[11], '-');
+    assert.equal(rejectedNewCells[12], '-');
     assert.equal(protocol.requests.length, 1);
 
     assert.deepEqual(pageErrors, []);

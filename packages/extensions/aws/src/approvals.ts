@@ -31,6 +31,9 @@ export const DEFAULT_AWS_PUSH_APPROVAL_LIMIT = 50;
 export const DEFAULT_AWS_PUSH_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
 export const MIN_AWS_PUSH_APPROVAL_TTL_MS = 1000;
 export const MAX_AWS_PUSH_APPROVAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const MIN_AWS_PUSH_APPROVAL_QUORUM = 1;
+export const MAX_AWS_PUSH_APPROVAL_QUORUM = 5;
+export const MAX_AWS_PUSH_APPROVERS = 64;
 export const AWS_PUSH_APPROVAL_ID_PATTERN = /^awspush-[1-9][0-9]{0,9}$/;
 
 const APPROVED_INTERRUPTED: AwsPushApprovalFailure = Object.freeze({
@@ -56,6 +59,13 @@ export interface AwsPushApprovalHistoryEntry {
   readonly reason: string | null;
 }
 
+/** One distinct principal's grant towards a push approval's quorum. */
+export interface AwsPushApprovalGrant {
+  readonly actor: string;
+  readonly at: number;
+  readonly reason: string | null;
+}
+
 export interface AwsPushApprovalRecord {
   readonly approvalId: string;
   readonly connectorId: string;
@@ -64,9 +74,11 @@ export interface AwsPushApprovalRecord {
   readonly requestedBy: string;
   readonly requestedAt: number;
   readonly expiresAt: number;
+  readonly quorum: number;
   readonly reason: string | null;
   readonly decisionReason: string | null;
   readonly items: readonly unknown[];
+  readonly approvals: readonly AwsPushApprovalGrant[];
   readonly decidedBy: string | null;
   readonly decidedAt: number | null;
   readonly result: AwsPushApprovalResult | null;
@@ -83,9 +95,11 @@ export interface AwsPushApprovalView {
   readonly requestedBy: string;
   readonly requestedAt: number;
   readonly expiresAt: number;
+  readonly quorum: number;
   readonly reason: string | null;
   readonly decisionReason: string | null;
   readonly itemCount: number;
+  readonly approvals: readonly AwsPushApprovalGrant[];
   readonly decidedBy: string | null;
   readonly decidedAt: number | null;
   readonly result: AwsPushApprovalResult | null;
@@ -108,7 +122,7 @@ export interface AwsPushApprovalQuery {
 }
 
 export interface AwsPushApprovalSnapshot {
-  readonly schema: 2;
+  readonly schema: 3;
   readonly nextSeq: number;
   readonly approvals: readonly AwsPushApprovalRecord[];
 }
@@ -128,6 +142,10 @@ export interface CreateAwsPushApprovalsOptions {
   readonly now?: () => number;
   /** Lifetime of one pending approval; defaults to 24 hours. */
   readonly ttlMs?: number;
+  /** Distinct approvers one approval requires; defaults to 1. */
+  readonly quorum?: number;
+  /** Optional approver allowlist; empty or omitted accepts every principal. */
+  readonly approvers?: readonly string[];
   readonly snapshot?: unknown;
   readonly onChange?: (snapshot: AwsPushApprovalSnapshot) => void;
 }
@@ -225,6 +243,40 @@ function parseStoredHistory(value: unknown): readonly AwsPushApprovalHistoryEntr
   return Object.freeze(entries);
 }
 
+function isQuorum(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= MIN_AWS_PUSH_APPROVAL_QUORUM &&
+    value <= MAX_AWS_PUSH_APPROVAL_QUORUM
+  );
+}
+
+function parseGrant(value: unknown): AwsPushApprovalGrant | null {
+  if (!isRecord(value)) return null;
+  const actor = parseStoredString(value['actor'], MAX_AWS_PUSH_APPROVAL_ACTOR);
+  if (actor === null || actor === undefined) return null;
+  const at = value['at'];
+  if (!isTimestamp(at)) return null;
+  const reason = parseStoredString(value['reason'], MAX_AWS_PUSH_APPROVAL_REASON);
+  if (reason === undefined) return null;
+  return Object.freeze({ actor, at, reason });
+}
+
+/** Validate a stored quorum grant list; every grant needs a distinct actor. */
+function parseStoredGrants(value: unknown, quorum: number): readonly AwsPushApprovalGrant[] | null {
+  if (!Array.isArray(value) || value.length > quorum) return null;
+  const grants: AwsPushApprovalGrant[] = [];
+  const seen = new Set<string>();
+  for (const raw of value) {
+    const grant = parseGrant(raw);
+    if (grant === null || seen.has(grant.actor)) return null;
+    seen.add(grant.actor);
+    grants.push(grant);
+  }
+  return Object.freeze(grants);
+}
+
 interface LegacyFields {
   readonly state: AwsPushApprovalState;
   readonly requestedBy: string;
@@ -253,7 +305,7 @@ function legacyHistory(fields: LegacyFields): readonly AwsPushApprovalHistoryEnt
   return Object.freeze(history);
 }
 
-function parseStoredRecord(value: unknown, schema: 1 | 2): AwsPushApprovalRecord | null {
+function parseStoredRecord(value: unknown, schema: 1 | 2 | 3): AwsPushApprovalRecord | null {
   if (!isRecord(value)) return null;
   const approvalId = value['approvalId'];
   if (typeof approvalId !== 'string' || !AWS_PUSH_APPROVAL_ID_PATTERN.test(approvalId)) return null;
@@ -299,14 +351,9 @@ function parseStoredRecord(value: unknown, schema: 1 | 2): AwsPushApprovalRecord
   }
   let expiresAt: number;
   let history: readonly AwsPushApprovalHistoryEntry[];
-  if (schema === 2) {
-    const storedExpiresAt = value['expiresAt'];
-    if (!isTimestamp(storedExpiresAt)) return null;
-    const storedHistory = parseStoredHistory(value['history']);
-    if (storedHistory === null) return null;
-    expiresAt = storedExpiresAt;
-    history = storedHistory;
-  } else {
+  let quorum = 1;
+  let approvals: readonly AwsPushApprovalGrant[] | undefined;
+  if (schema === 1) {
     expiresAt = requestedAt + DEFAULT_AWS_PUSH_APPROVAL_TTL_MS;
     history = legacyHistory({
       state,
@@ -317,10 +364,41 @@ function parseStoredRecord(value: unknown, schema: 1 | 2): AwsPushApprovalRecord
       decidedBy,
       decidedAt,
     });
+  } else {
+    const storedExpiresAt = value['expiresAt'];
+    if (!isTimestamp(storedExpiresAt)) return null;
+    const storedHistory = parseStoredHistory(value['history']);
+    if (storedHistory === null) return null;
+    expiresAt = storedExpiresAt;
+    history = storedHistory;
+    if (schema === 3) {
+      const storedQuorum = value['quorum'];
+      if (!isQuorum(storedQuorum)) return null;
+      const storedGrants = parseStoredGrants(value['approvals'], storedQuorum);
+      if (storedGrants === null) return null;
+      quorum = storedQuorum;
+      approvals = storedGrants;
+    }
+  }
+  if (approvals === undefined) {
+    const approved =
+      decidedBy !== null &&
+      decidedAt !== null &&
+      (state === 'approved' || state === 'completed' || state === 'failed');
+    approvals = approved
+      ? Object.freeze([Object.freeze({ actor: decidedBy, at: decidedAt, reason: decisionReason })])
+      : Object.freeze([]);
+  }
+  const decided = state === 'approved' || state === 'completed' || state === 'failed';
+  if (decided) {
+    if (approvals.length !== quorum) return null;
+    if (!approvals.some((grant) => grant.actor === decidedBy)) return null;
+  } else if (approvals.length >= quorum) {
+    return null;
   }
   const normalizedState = state === 'approved' ? 'failed' : state;
   const normalizedError = state === 'approved' ? APPROVED_INTERRUPTED : error;
-  if (state === 'approved' && schema === 2) {
+  if (state === 'approved' && schema !== 1) {
     history = appendHistory(history, entry('failed', decidedAt!, decidedBy, null));
   }
   return Object.freeze({
@@ -331,9 +409,11 @@ function parseStoredRecord(value: unknown, schema: 1 | 2): AwsPushApprovalRecord
     requestedBy,
     requestedAt,
     expiresAt,
+    quorum,
     reason,
     decisionReason,
     items: Object.freeze([...items]),
+    approvals,
     decidedBy,
     decidedAt,
     result,
@@ -352,8 +432,11 @@ function sequenceOf(approvalId: string): number {
  * approval interrupted between claim and completion settles as failed.
  */
 export function parseAwsPushApprovalSnapshot(snapshot: unknown): AwsPushApprovalSnapshot {
-  if (!isRecord(snapshot) || (snapshot['schema'] !== 1 && snapshot['schema'] !== 2)) {
-    return Object.freeze({ schema: 2, nextSeq: 1, approvals: Object.freeze([]) });
+  if (
+    !isRecord(snapshot) ||
+    (snapshot['schema'] !== 1 && snapshot['schema'] !== 2 && snapshot['schema'] !== 3)
+  ) {
+    return Object.freeze({ schema: 3, nextSeq: 1, approvals: Object.freeze([]) });
   }
   const schema = snapshot['schema'];
   const rawRecords = Array.isArray(snapshot['approvals']) ? snapshot['approvals'] : [];
@@ -370,7 +453,7 @@ export function parseAwsPushApprovalSnapshot(snapshot: unknown): AwsPushApproval
   const storedNext = snapshot['nextSeq'];
   const nextSeq =
     isTimestamp(storedNext) && storedNext > highest ? Math.max(storedNext, 1) : highest + 1;
-  return Object.freeze({ schema: 2, nextSeq, approvals: Object.freeze(approvals) });
+  return Object.freeze({ schema: 3, nextSeq, approvals: Object.freeze(approvals) });
 }
 
 /** Normalise an optional reason field, rejecting non-strings and overlong text. */
@@ -400,9 +483,11 @@ export function formatAwsPushApproval(record: AwsPushApprovalRecord): AwsPushApp
     requestedBy: record.requestedBy,
     requestedAt: record.requestedAt,
     expiresAt: record.expiresAt,
+    quorum: record.quorum,
     reason: record.reason,
     decisionReason: record.decisionReason,
     itemCount: record.items.length,
+    approvals: record.approvals,
     decidedBy: record.decidedBy,
     decidedAt: record.decidedAt,
     result: record.result,
@@ -411,9 +496,41 @@ export function formatAwsPushApproval(record: AwsPushApprovalRecord): AwsPushApp
   });
 }
 
+function normalizeApprovers(value: unknown): readonly string[] {
+  if (value === undefined) return Object.freeze([]);
+  if (!Array.isArray(value) || value.length > MAX_AWS_PUSH_APPROVERS) {
+    throw new NovaError(
+      'E_AWS_BAD_APPROVAL',
+      `approvers must be an array of at most ${MAX_AWS_PUSH_APPROVERS} principals`,
+      { field: 'approvers' },
+    );
+  }
+  const approvers: string[] = [];
+  for (const item of value) {
+    if (
+      typeof item !== 'string' ||
+      item.trim().length === 0 ||
+      item.length > MAX_AWS_PUSH_APPROVAL_ACTOR
+    ) {
+      throw new NovaError(
+        'E_AWS_BAD_APPROVAL',
+        `approvers must contain non-empty strings of at most ${MAX_AWS_PUSH_APPROVAL_ACTOR} characters`,
+        { field: 'approvers' },
+      );
+    }
+    if (approvers.includes(item)) {
+      throw new NovaError('E_AWS_BAD_APPROVAL', 'approvers must not contain duplicates', {
+        field: 'approvers',
+      });
+    }
+    approvers.push(item);
+  }
+  return Object.freeze(approvers);
+}
+
 /**
- * Bounded push-approval ledger: requested pushes wait as pending until a
- * different principal approves them, expire after the configured TTL, then
+ * Bounded push-approval ledger: requested pushes wait as pending until enough
+ * distinct principals approve them, expire after the configured TTL, then
  * settle as completed or failed. Every transition is recorded in a timeline.
  */
 export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = {}): AwsPushApprovalLedger {
@@ -431,12 +548,25 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
       { field: 'ttlMs' },
     );
   }
+  const quorum = options.quorum ?? MIN_AWS_PUSH_APPROVAL_QUORUM;
+  if (
+    !Number.isSafeInteger(quorum) ||
+    quorum < MIN_AWS_PUSH_APPROVAL_QUORUM ||
+    quorum > MAX_AWS_PUSH_APPROVAL_QUORUM
+  ) {
+    throw new NovaError(
+      'E_AWS_BAD_APPROVAL',
+      `quorum must be an integer between ${MIN_AWS_PUSH_APPROVAL_QUORUM} and ${MAX_AWS_PUSH_APPROVAL_QUORUM}`,
+      { field: 'quorum' },
+    );
+  }
+  const approvers = normalizeApprovers(options.approvers);
   const restored = parseAwsPushApprovalSnapshot(options.snapshot);
   let nextSeq = restored.nextSeq;
   let records: AwsPushApprovalRecord[] = [...restored.approvals];
 
   const snapshot = (): AwsPushApprovalSnapshot => {
-    return Object.freeze({ schema: 2, nextSeq, approvals: Object.freeze([...records]) });
+    return Object.freeze({ schema: 3, nextSeq, approvals: Object.freeze([...records]) });
   };
 
   const publish = (): void => {
@@ -520,22 +650,58 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
       });
     }
     const checkedActor = validateActor(actor);
-    if (decision === 'approve' && checkedActor === record.requestedBy) {
+    if (approvers.length > 0 && !approvers.includes(checkedActor)) {
+      throw new NovaError(
+        'E_AWS_APPROVAL_FORBIDDEN',
+        `AWS push approval ${approvalId} requires an approver from the allowlist`,
+        { approvalId, actor: checkedActor },
+      );
+    }
+    if (decision === 'reject') {
+      const rejected = Object.freeze({
+        ...record,
+        state: 'rejected',
+        decisionReason,
+        decidedBy: checkedActor,
+        decidedAt: current,
+        history: appendHistory(
+          record.history,
+          entry('rejected', current, checkedActor, decisionReason),
+        ),
+      } satisfies AwsPushApprovalRecord);
+      replace(rejected);
+      publish();
+      return rejected;
+    }
+    if (checkedActor === record.requestedBy) {
       throw new NovaError(
         'E_AWS_APPROVAL_FORBIDDEN',
         `AWS push approval ${approvalId} must be approved by a different principal`,
         { approvalId, actor: checkedActor },
       );
     }
+    if (record.approvals.some((grant) => grant.actor === checkedActor)) {
+      throw new NovaError(
+        'E_AWS_APPROVAL_CONFLICT',
+        `AWS push approval ${approvalId} was already approved by ${checkedActor}`,
+        { approvalId, actor: checkedActor },
+      );
+    }
+    const grants = Object.freeze([
+      ...record.approvals,
+      Object.freeze({ actor: checkedActor, at: current, reason: decisionReason }),
+    ]);
+    const reached = grants.length >= record.quorum;
     const updated = Object.freeze({
       ...record,
-      state: decision === 'approve' ? 'approved' : 'rejected',
-      decisionReason,
-      decidedBy: checkedActor,
-      decidedAt: current,
+      state: reached ? 'approved' : 'pending',
+      decisionReason: reached ? decisionReason : record.decisionReason,
+      approvals: grants,
+      decidedBy: reached ? checkedActor : record.decidedBy,
+      decidedAt: reached ? current : record.decidedAt,
       history: appendHistory(
         record.history,
-        entry(decision === 'approve' ? 'approved' : 'rejected', current, checkedActor, decisionReason),
+        entry('approved', current, checkedActor, decisionReason),
       ),
     } satisfies AwsPushApprovalRecord);
     replace(updated);
@@ -613,9 +779,11 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
         requestedBy,
         requestedAt: current,
         expiresAt: current + ttlMs,
+        quorum,
         reason: input.reason,
         decisionReason: null,
         items: Object.freeze([...input.items]),
+        approvals: Object.freeze([]),
         decidedBy: null,
         decidedAt: null,
         result: null,

@@ -1592,13 +1592,50 @@ function parseWorkbench(value: unknown): WorkbenchConfig {
 }
 
 /** Parse the optional extension capability switches; both default to enabled. */
-const AWS_KEYS = new Set(['region', 'endpoint', 'requestTimeoutMs', 'pushApprovalTtlMs']);
+const AWS_KEYS = new Set([
+  'region',
+  'endpoint',
+  'requestTimeoutMs',
+  'pushApprovalTtlMs',
+  'pushApprovalQuorum',
+  'pushApprovers',
+]);
 const AWS_REGION = /^[a-z]{2}(?:-[a-z0-9]+)+-\d$/;
 const DEFAULT_AWS_REGION_FALLBACK = 'us-east-1';
 const DEFAULT_AWS_REQUEST_TIMEOUT_MS = 5000;
 const DEFAULT_AWS_PUSH_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
 const MIN_AWS_PUSH_APPROVAL_TTL_MS = 1000;
 const MAX_AWS_PUSH_APPROVAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const DEFAULT_AWS_PUSH_APPROVAL_QUORUM = 1;
+const MIN_AWS_PUSH_APPROVAL_QUORUM = 1;
+const MAX_AWS_PUSH_APPROVAL_QUORUM = 5;
+const MAX_AWS_PUSH_APPROVERS = 64;
+const MAX_AWS_PUSH_APPROVER_LENGTH = 256;
+
+/** Parse the optional approver allowlist of the AWS connector push-approval policy. */
+function parseAwsPushApprovers(value: unknown): readonly string[] {
+  if (value === undefined) return Object.freeze([]);
+  if (!Array.isArray(value) || value.length > MAX_AWS_PUSH_APPROVERS) {
+    throw new ConfigError(
+      'aws.pushApprovers',
+      `must be an array of at most ${MAX_AWS_PUSH_APPROVERS} principals`,
+    );
+  }
+  const approvers: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || item.trim().length === 0 || item.length > MAX_AWS_PUSH_APPROVER_LENGTH) {
+      throw new ConfigError(
+        'aws.pushApprovers',
+        `must contain non-empty strings of at most ${MAX_AWS_PUSH_APPROVER_LENGTH} characters`,
+      );
+    }
+    if (approvers.includes(item)) {
+      throw new ConfigError('aws.pushApprovers', 'must not contain duplicate principals');
+    }
+    approvers.push(item);
+  }
+  return Object.freeze(approvers);
+}
 
 function parseAws(value: unknown): AwsConfig {
   const raw = value === undefined ? {} : expectObject(value, 'aws', AWS_KEYS);
@@ -1642,11 +1679,23 @@ function parseAws(value: unknown): AwsConfig {
           MIN_AWS_PUSH_APPROVAL_TTL_MS,
           MAX_AWS_PUSH_APPROVAL_TTL_MS,
         );
+  const pushApprovalQuorum =
+    raw.pushApprovalQuorum === undefined
+      ? DEFAULT_AWS_PUSH_APPROVAL_QUORUM
+      : expectInteger(
+          raw.pushApprovalQuorum,
+          'aws.pushApprovalQuorum',
+          MIN_AWS_PUSH_APPROVAL_QUORUM,
+          MAX_AWS_PUSH_APPROVAL_QUORUM,
+        );
+  const pushApprovers = parseAwsPushApprovers(raw.pushApprovers);
   return Object.freeze({
     region,
     endpoint: endpointRaw === null ? null : (endpointRaw as string),
     requestTimeoutMs,
     pushApprovalTtlMs,
+    pushApprovalQuorum,
+    pushApprovers,
   });
 }
 

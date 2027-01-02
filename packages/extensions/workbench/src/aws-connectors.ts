@@ -85,6 +85,13 @@ export interface WorkbenchAwsPushApprovalHistoryObservation {
   readonly reason: string | null;
 }
 
+/** One distinct approver's grant towards a push approval's quorum. */
+export interface WorkbenchAwsPushApprovalGrantObservation {
+  readonly actor: string;
+  readonly at: number;
+  readonly reason: string | null;
+}
+
 /** One push approval in its public projection (payload items stay private). */
 export interface WorkbenchAwsPushApprovalObservation {
   readonly approvalId: string;
@@ -94,9 +101,11 @@ export interface WorkbenchAwsPushApprovalObservation {
   readonly requestedBy: string;
   readonly requestedAt: number;
   readonly expiresAt: number;
+  readonly quorum: number;
   readonly reason: string | null;
   readonly decisionReason: string | null;
   readonly itemCount: number;
+  readonly approvals: readonly WorkbenchAwsPushApprovalGrantObservation[];
   readonly decidedBy: string | null;
   readonly decidedAt: number | null;
   readonly result: WorkbenchAwsPushApprovalResultObservation | null;

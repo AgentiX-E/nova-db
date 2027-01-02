@@ -300,6 +300,10 @@ export interface AwsConfig {
   readonly requestTimeoutMs: number;
   /** Lifetime of a pending AWS connector push approval before it expires. */
   readonly pushApprovalTtlMs: number;
+  /** Distinct approvers a single AWS connector push approval requires before execution. */
+  readonly pushApprovalQuorum: number;
+  /** Principals allowed to decide AWS connector push approvals; empty allows any principal. */
+  readonly pushApprovers: readonly string[];
 }
 
 /** Entailment regime selectable for the third projection query face. */

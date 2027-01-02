@@ -6992,6 +6992,17 @@ function awsApprovalHistoryText(history) {
     .join(' | ');
 }
 
+function awsApprovalGrantsText(approval) {
+  const approvals = Array.isArray(approval.approvals) ? approval.approvals : [];
+  const quorum = typeof approval.quorum === 'number' ? approval.quorum : 1;
+  if (approvals.length === 0) return `0/${quorum}`;
+  const entries = approvals.map((grant) => {
+    const note = grant.reason === null || grant.reason === undefined ? '' : ` (${grant.reason})`;
+    return `${grant.actor}${note}`;
+  });
+  return `${approvals.length}/${quorum}: ${entries.join(', ')}`;
+}
+
 function awsApprovalOutcome(approval) {
   if (approval.result !== null && approval.result !== undefined) {
     const suffix = approval.result.degraded === true ? ' (degraded)' : '';
@@ -7046,7 +7057,7 @@ function renderAwsApprovalRows(approvals) {
   if (approvals.length === 0) {
     const row = document.createElement('tr');
     const cell = document.createElement('td');
-    cell.colSpan = 12;
+    cell.colSpan = 13;
     cell.textContent = 'No AWS push approvals.';
     row.append(cell);
     awsApprovalsBodyEl.replaceChildren(row);
@@ -7065,12 +7076,14 @@ function renderAwsApprovalRows(approvals) {
         approval.requestedBy,
         awsApprovalTimestamp(approval.requestedAt),
         awsApprovalTimestamp(approval.expiresAt),
+        awsApprovalGrantsText(approval),
         approval.decidedBy ?? '-',
         awsApprovalOutcome(approval),
       ];
       for (let index = 0; index < cells.length; index += 1) {
         const cell = document.createElement('td');
         cell.textContent = cells[index];
+        if (index === 8) cell.className = 'aws-grants';
         row.append(cell);
       }
       const historyCell = document.createElement('td');

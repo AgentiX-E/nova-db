@@ -947,6 +947,11 @@ th[data-column] {
   max-width: 320px;
 }
 
+.aws-grants {
+  white-space: normal;
+  max-width: 280px;
+}
+
 .aws-actions {
   display: flex;
   flex-wrap: wrap;
