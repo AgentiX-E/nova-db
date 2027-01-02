@@ -627,6 +627,10 @@ import {
   AWS_CONNECTOR_APPROVAL_FILE,
   AwsConnectorPushApprovalStore,
 } from './aws-connector-approvals.ts';
+import {
+  AWS_CONNECTOR_REGISTRY_FILE,
+  AwsConnectorRegistryStore,
+} from './aws-connector-registry.ts';
 
 const BASE_CAPABILITIES: readonly string[] = [
   'tables',
@@ -4262,6 +4266,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
         region: config.aws.region,
         endpoint: config.aws.endpoint,
         requestTimeoutMs: config.aws.requestTimeoutMs,
+        connectorPersistence: new AwsConnectorRegistryStore({
+          filePath: join(config.dataDir, AWS_CONNECTOR_REGISTRY_FILE),
+        }),
         ...(awsApprovals === null ? {} : { approvals: awsApprovals }),
       })
     : null;

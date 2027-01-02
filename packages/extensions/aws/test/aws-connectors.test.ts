@@ -5,6 +5,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net';
 import {
   AWS_CONNECTOR_ID_PATTERN,
+  AWS_CONNECTOR_SNAPSHOT_SCHEMA,
   AWS_CREDENTIALS_REF_PATTERN,
   DEFAULT_AWS_CONNECTOR_PRIORITY,
   DEFAULT_AWS_CREDENTIALS_REF,
@@ -19,10 +20,12 @@ import {
   defineAwsExtension,
   parseAwsConnectorLocation,
   parseAwsConnectorRegistration,
+  parseAwsConnectorSnapshot,
 } from '../src/index.ts';
 import type {
   AwsConnectorDriver,
   AwsConnectorKind,
+  AwsConnectorSnapshot,
   AwsGateway,
   AwsGatewayHost,
   AwsHttpContext,
@@ -691,6 +694,159 @@ test('connector registry orders by kind, priority and id within its capacity', (
     () => full.register({ id: 'conn-overflow', kind: 's3', location: 's3://bucket-overflow' }),
     (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_CONNECTORS_LIMIT' && error.status === 409,
   );
+});
+
+test('connector registry snapshots restore valid registrations and skip malformed entries', () => {
+  assert.equal(AWS_CONNECTOR_SNAPSHOT_SCHEMA, 1);
+  const empty = createAwsConnectorRegistry();
+  assert.deepEqual(empty.snapshot(), { schema: 1, connectors: [] });
+  for (const container of [null, undefined, [], 'snap', 42, { schema: 2, connectors: [] }, { schema: 1 }, { schema: 1, connectors: 'x' }]) {
+    assert.deepEqual(parseAwsConnectorSnapshot(container), []);
+  }
+
+  const saved: AwsConnectorSnapshot[] = [];
+  const registry = createAwsConnectorRegistry({ onChange: (snapshot) => saved.push(snapshot) });
+  registry.register({
+    id: 'guarded',
+    kind: 's3',
+    location: 's3://guarded-bucket',
+    priority: 50,
+    approval: 'required',
+    approvalQuorum: 2,
+    approvalApprovers: ['ops@platform', 'sre@platform'],
+    approvalTtlMs: 60000,
+  });
+  registry.register({ id: 'plain', kind: 's3', location: 's3://plain-bucket', priority: 200 });
+  assert.equal(saved.length, 2);
+  assert.deepEqual(saved[1], registry.snapshot());
+  assert.equal(saved[1]!.schema, 1);
+  assert.deepEqual(
+    saved[1]!.connectors.map((entry) => [entry.id, entry.priority, entry.approvalQuorum, entry.approvalApprovers, entry.approvalTtlMs]),
+    [
+      ['plain', 200, null, null, null],
+      ['guarded', 50, 2, ['ops@platform', 'sre@platform'], 60000],
+    ],
+  );
+
+  const restoredSaves: AwsConnectorSnapshot[] = [];
+  const restored = createAwsConnectorRegistry({
+    snapshot: JSON.parse(JSON.stringify(saved[1])) as unknown,
+    onChange: (snapshot) => restoredSaves.push(snapshot),
+  });
+  assert.equal(restored.size(), 2);
+  assert.deepEqual(restored.list(), registry.list());
+  assert.deepEqual(restored.get('guarded').approvalApprovers, ['ops@platform', 'sre@platform']);
+  assert.throws(
+    () => restored.register({ id: 'guarded', kind: 's3', location: 's3://other' }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_CONNECTOR_CONFLICT' && error.status === 409,
+  );
+  restored.register({ id: 'third', kind: 'sqs', location: 'https://sqs.us-east-1.amazonaws.com/123456789012/third' });
+  assert.equal(restoredSaves.length, 1);
+  assert.deepEqual(restoredSaves[0]!.connectors.map((entry) => entry.id), ['plain', 'guarded', 'third']);
+
+  const validStored = registry.snapshot().connectors[0]!;
+  const polluted = {
+    schema: 1,
+    connectors: [
+      null,
+      'connector',
+      { id: 'bad-kind', kind: 'oracle', location: 'oracle://x' },
+      validStored,
+      { ...validStored, id: 'guarded' },
+      { ...validStored, id: 'bad-policy', approval: 'required', approvalQuorum: 9 },
+    ],
+  };
+  assert.deepEqual(
+    parseAwsConnectorSnapshot(polluted).map((entry) => entry.id),
+    ['plain', 'guarded'],
+  );
+  const legacyPlain = JSON.parse(JSON.stringify(saved[0]!.connectors[0]!)) as Record<string, unknown>;
+  assert.deepEqual(
+    parseAwsConnectorSnapshot({ schema: 1, connectors: [legacyPlain] }).map((entry) => entry.id),
+    ['guarded'],
+  );
+  const overflow = {
+    schema: 1,
+    connectors: Array.from({ length: MAX_AWS_CONNECTORS + 6 }, (_, index) => ({
+      id: `conn-${index}`,
+      kind: 's3',
+      location: `s3://bucket-${index}`,
+    })),
+  };
+  assert.equal(parseAwsConnectorSnapshot(overflow).length, MAX_AWS_CONNECTORS);
+  assert.equal(createAwsConnectorRegistry({ snapshot: overflow }).size(), MAX_AWS_CONNECTORS);
+  assert.equal(createAwsConnectorRegistry({ snapshot: 'not-a-snapshot' }).size(), 0);
+});
+
+test('aws gateway restores and persists connector registrations through host persistence', async () => {
+  let stored: unknown = null;
+  const saves: AwsConnectorSnapshot[] = [];
+  const first = harness({
+    connectorPersistence: {
+      load: () => stored,
+      save: (snapshot) => {
+        stored = snapshot;
+        saves.push(snapshot);
+      },
+    },
+  });
+  const created = await first.call('POST', '/admin/connectors', {
+    id: 's3-restored',
+    kind: 's3',
+    location: 's3://restored-bucket',
+    approval: 'required',
+    approvalQuorum: 2,
+    approvalApprovers: ['ops@platform', 'sre@platform'],
+    approvalTtlMs: 60000,
+  });
+  assert.equal(created.status, 200);
+  assert.equal(saves.length, 1);
+  assert.equal(saves[0]!.schema, 1);
+  const persisted = JSON.parse(JSON.stringify(stored)) as unknown;
+
+  const secondSaves: AwsConnectorSnapshot[] = [];
+  const second = harness({
+    connectorPersistence: {
+      load: () => persisted,
+      save: (snapshot) => secondSaves.push(snapshot),
+    },
+  });
+  assert.equal(secondSaves.length, 0);
+  assert.deepEqual(second.gateway.registry.snapshot().connectors.map((entry) => entry.id), ['s3-restored']);
+  const listed = await second.call('GET', '/admin/connectors');
+  assert.equal(listed.status, 200);
+  assert.deepEqual((listed.results as { connectors: unknown[] }).connectors, [
+    {
+      id: 's3-restored',
+      kind: 's3',
+      location: 's3://restored-bucket',
+      credentialsRef: 'aws://default',
+      priority: 100,
+      approval: 'required',
+      approvalQuorum: 2,
+      approvalApprovers: ['ops@platform', 'sre@platform'],
+      approvalTtlMs: 60000,
+      capabilities: ['batch-read', 'batch-write'],
+    },
+  ]);
+  await assert.rejects(
+    () =>
+      second.call('POST', '/admin/connectors', {
+        id: 's3-restored',
+        kind: 's3',
+        location: 's3://other-bucket',
+      }),
+    (error: unknown) => error instanceof NovaError && error.code === 'E_AWS_CONNECTOR_CONFLICT' && error.status === 409,
+  );
+  assert.equal(secondSaves.length, 0);
+  const plain = await second.call('POST', '/admin/connectors', {
+    id: 's3-second',
+    kind: 's3',
+    location: 's3://second-bucket',
+  });
+  assert.equal(plain.status, 200);
+  assert.equal(secondSaves.length, 1);
+  assert.deepEqual(secondSaves[0]!.connectors.map((entry) => entry.id), ['s3-restored', 's3-second']);
 });
 
 test('credential sources follow the provider selection and honour second-party hooks', async () => {

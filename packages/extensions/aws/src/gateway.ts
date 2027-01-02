@@ -12,6 +12,7 @@ import {
   parseAwsConnectorLocation,
   type AwsConnectorRegistration,
   type AwsConnectorRegistry,
+  type AwsConnectorSnapshot,
 } from './connectors.ts';
 import {
   AWS_PUSH_APPROVAL_AUDIT_FORMATS,
@@ -80,6 +81,14 @@ export function defineAwsExtension(options: AwsExtensionOptions): AwsExtensionOp
   return Object.freeze({ ...options });
 }
 
+/** Durable connector registry supplied by the host (for example a file in the data directory). */
+export interface AwsConnectorPersistence {
+  /** Stored snapshot, or null when nothing was persisted yet. */
+  load(): unknown;
+  /** Persist the full snapshot after an accepted registration. */
+  save(snapshot: AwsConnectorSnapshot): void;
+}
+
 export interface AwsGatewayOptions {
   readonly region?: string;
   readonly endpoint?: string | null;
@@ -87,6 +96,8 @@ export interface AwsGatewayOptions {
   readonly extension?: AwsExtensionOptions;
   /** Durable push-approval ledger supplied by the host; omitted keeps approvals in memory. */
   readonly approvals?: AwsPushApprovalLedger;
+  /** Durable connector registry supplied by the host; omitted keeps connectors in memory. */
+  readonly connectorPersistence?: AwsConnectorPersistence;
 }
 
 export interface AwsGateway {
@@ -306,7 +317,15 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
   let credentials: AwsCredentialsConfig = DEFAULT_AWS_CREDENTIALS;
   let credentialSource = createAwsCredentialSource(credentials, extension?.credentials);
   const drivers = createAwsDrivers(extension?.overrides);
-  const registry = createAwsConnectorRegistry();
+  const persistence = options.connectorPersistence;
+  const registry = createAwsConnectorRegistry(
+    persistence === undefined
+      ? {}
+      : {
+          snapshot: persistence.load(),
+          onChange: (snapshot) => persistence.save(snapshot),
+        },
+  );
   const approvals = options.approvals ?? createAwsPushApprovals();
 
   const contextFor = (registration: AwsConnectorRegistration): AwsDriverContext => {

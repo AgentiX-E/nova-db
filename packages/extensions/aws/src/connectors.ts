@@ -335,15 +335,76 @@ export function parseAwsConnectorRegistration(body: unknown): AwsConnectorRegist
   });
 }
 
+export const AWS_CONNECTOR_SNAPSHOT_SCHEMA = 1;
+
+/** Persisted connector registry: schema 1 stores every registration verbatim. */
+export interface AwsConnectorSnapshot {
+  readonly schema: 1;
+  readonly connectors: readonly AwsConnectorRegistration[];
+}
+
+const SNAPSHOT_NULLABLE_POLICY_FIELDS: readonly string[] = [
+  'approvalQuorum',
+  'approvalApprovers',
+  'approvalTtlMs',
+];
+
+function normalizeStoredConnector(value: unknown): unknown {
+  if (!isRecord(value)) return value;
+  const candidate: Record<string, unknown> = { ...value };
+  for (const field of SNAPSHOT_NULLABLE_POLICY_FIELDS) {
+    if (candidate[field] === null) delete candidate[field];
+  }
+  return candidate;
+}
+
+/**
+ * Restore a persisted registry snapshot. Malformed entries, duplicate ids and
+ * entries beyond the registry capacity are skipped so one bad record never
+ * discards the rest of the registry; container shapes that do not match schema
+ * 1 restore nothing.
+ */
+export function parseAwsConnectorSnapshot(snapshot: unknown): readonly AwsConnectorRegistration[] {
+  if (
+    !isRecord(snapshot) ||
+    snapshot['schema'] !== AWS_CONNECTOR_SNAPSHOT_SCHEMA ||
+    !Array.isArray(snapshot['connectors'])
+  ) {
+    return Object.freeze([]);
+  }
+  const connectors: AwsConnectorRegistration[] = [];
+  for (const raw of snapshot['connectors']) {
+    if (connectors.length >= MAX_AWS_CONNECTORS) break;
+    let registration: AwsConnectorRegistration;
+    try {
+      registration = parseAwsConnectorRegistration(normalizeStoredConnector(raw));
+    } catch {
+      continue;
+    }
+    if (connectors.some((entry) => entry.id === registration.id)) continue;
+    connectors.push(registration);
+  }
+  return Object.freeze(connectors);
+}
+
+export interface AwsConnectorRegistryOptions {
+  /** Persisted snapshot to restore before any registration is accepted. */
+  readonly snapshot?: unknown;
+  /** Called with the full snapshot after every accepted registration. */
+  readonly onChange?: (snapshot: AwsConnectorSnapshot) => void;
+}
+
 export interface AwsConnectorRegistry {
   register(body: unknown): AwsConnectorRegistration;
   list(): readonly AwsConnectorListEntry[];
   get(id: string): AwsConnectorListEntry;
+  snapshot(): AwsConnectorSnapshot;
   size(): number;
 }
 
-export function createAwsConnectorRegistry(): AwsConnectorRegistry {
+export function createAwsConnectorRegistry(options: AwsConnectorRegistryOptions = {}): AwsConnectorRegistry {
   const entries = new Map<string, AwsConnectorRegistration>();
+  const onChange = options.onChange;
 
   const sorted = (): AwsConnectorRegistration[] => {
     return [...entries.values()].sort((left, right) => {
@@ -356,6 +417,17 @@ export function createAwsConnectorRegistry(): AwsConnectorRegistry {
   const withCapabilities = (entry: AwsConnectorRegistration): AwsConnectorListEntry => {
     return Object.freeze({ ...entry, capabilities: connectorCapabilities(entry.kind) });
   };
+
+  const takeSnapshot = (): AwsConnectorSnapshot => {
+    return Object.freeze({
+      schema: AWS_CONNECTOR_SNAPSHOT_SCHEMA,
+      connectors: Object.freeze(sorted()),
+    });
+  };
+
+  for (const registration of parseAwsConnectorSnapshot(options.snapshot)) {
+    entries.set(registration.id, registration);
+  }
 
   return {
     register(body) {
@@ -372,6 +444,7 @@ export function createAwsConnectorRegistry(): AwsConnectorRegistry {
         );
       }
       entries.set(registration.id, registration);
+      if (onChange !== undefined) onChange(takeSnapshot());
       return registration;
     },
     list() {
@@ -383,6 +456,9 @@ export function createAwsConnectorRegistry(): AwsConnectorRegistry {
         throw new NovaError('E_AWS_CONNECTOR_NOT_FOUND', `AWS connector ${id} is not registered`, { id });
       }
       return withCapabilities(entry);
+    },
+    snapshot() {
+      return takeSnapshot();
     },
     size() {
       return entries.size;

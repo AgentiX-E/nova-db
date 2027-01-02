@@ -526,10 +526,15 @@ test('workbench observes real AWS connectors and push approvals across a restart
 
     const restartedConnectors = await call(running.base, 'GET', '/workbench/aws/connectors');
     assert.equal(restartedConnectors.status, 200, restartedConnectors.text);
-    assert.deepEqual(
-      (restartedConnectors.body.results as { connectors: unknown[] }).connectors,
-      [],
-    );
+    const restartedConnectorResults = restartedConnectors.body.results as {
+      available: boolean;
+      connectors: unknown[];
+      audit: { entries: number; valid: boolean };
+    };
+    assert.equal(restartedConnectorResults.available, true);
+    assert.deepEqual(restartedConnectorResults.connectors, connectorResults.connectors);
+    assert.equal(restartedConnectorResults.audit.entries, 3);
+    assert.equal(restartedConnectorResults.audit.valid, true);
   } finally {
     await running.close();
     rmSync(dataDir, { recursive: true, force: true });
@@ -853,13 +858,15 @@ test('workbench aws decisions require a quorum of allowlisted approvers', async 
 
     await running.close();
     running = await startServer(dataDir, {}, { aws });
-    const reRegistered = await call(running.base, 'POST', '/admin/connectors', {
-      id: 'quorum-bucket',
-      kind: 's3',
-      location: 's3://quorum-bucket',
-      approval: 'required',
-    });
-    assert.equal(reRegistered.status, 200, reRegistered.text);
+    const restoredConnector = await call(running.base, 'GET', '/workbench/aws/connectors');
+    assert.equal(restoredConnector.status, 200, restoredConnector.text);
+    const restoredProjects = (
+      restoredConnector.body.results as { connectors: Array<Record<string, unknown>> }
+    ).connectors;
+    assert.deepEqual(
+      restoredProjects.map((entry) => [entry.id, entry.approval, entry.approvalQuorum]),
+      [['quorum-bucket', 'required', null]],
+    );
     const afterRestart = await call(running.base, 'GET', '/workbench/aws/push-approvals');
     const restartedApproval = (
       afterRestart.body.results as { approvals: Array<Record<string, unknown>> }

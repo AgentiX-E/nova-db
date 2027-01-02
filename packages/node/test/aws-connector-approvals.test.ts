@@ -469,14 +469,16 @@ test('aws connector push approvals gate real HTTP pushes and survive a restart',
     assert.equal(failedApprove.status, 409);
     assert.equal(failedApprove.json?.['code'], 'E_AWS_APPROVAL_CONFLICT');
 
-    // Connector registrations live in the per-process registry, so re-register after restart.
-    const reRegistered = await call(app.base, 'POST', '/admin/connectors', {
-      id: 's3-gated',
-      kind: 's3',
-      location: 's3://connector-bucket',
-      approval: 'required',
-    });
-    assert.equal(reRegistered.status, 200, reRegistered.text);
+    // Connector registrations persist, so the gated connector is usable immediately after restart.
+    const restoredConnectors = await call(app.base, 'GET', '/admin/connectors');
+    assert.equal(restoredConnectors.status, 200, restoredConnectors.text);
+    const restoredList = (
+      restoredConnectors.json?.['results'] as { connectors: Array<Record<string, unknown>> }
+    ).connectors;
+    assert.deepEqual(
+      restoredList.map((entry) => [entry['id'], entry['location'], entry['approval'], entry['approvalQuorum']]),
+      [['s3-gated', 's3://connector-bucket', 'required', null]],
+    );
 
     const direct = await call(
       app.base,
@@ -626,13 +628,14 @@ test('aws connector push approvals enforce quorum and approver allowlists over H
 
     await app.close();
     app = await startServerAt(dir, config);
-    const reRegistered = await call(app.base, 'POST', '/admin/connectors', {
-      id: 's3-quorum',
-      kind: 's3',
-      location: 's3://quorum-bucket',
-      approval: 'required',
-    });
-    assert.equal(reRegistered.status, 200, reRegistered.text);
+    const restoredConnectors = await call(app.base, 'GET', '/admin/connectors');
+    assert.equal(restoredConnectors.status, 200, restoredConnectors.text);
+    assert.deepEqual(
+      (
+        restoredConnectors.json?.['results'] as { connectors: Array<Record<string, unknown>> }
+      ).connectors.map((entry) => [entry['id'], entry['approval']]),
+      [['s3-quorum', 'required']],
+    );
     const listed = await call(app.base, 'GET', '/aws/push-approvals');
     const storedPending = (listed.json?.['results'] as { approvals: Record<string, unknown>[] })
       .approvals[0]!;
