@@ -18192,7 +18192,11 @@ document faces over committed ontology records, with an `ontology` startup block
   flow through the Workbench decision routes, including projection counts;
   `packages/node/test/aws-connectors-http.test.ts` covers configuration parsing and
   bounds; `packages/node/test/workbench-aws-connectors-browser.test.ts` asserts the
-  13-column header and the rendered `Approvals` cells.
+  13-column header and the rendered `Approvals` cells. The endpoint concurrency test in
+  `packages/node/test/storage-snapshot-approvals-http.test.ts` drives delivery through
+  explicit flush requests while its scheduler timer stays outside the test window, so
+  its delivery-order assertion no longer depends on a wall-clock tick not landing
+  between a failed attempt and a simulated clock advance.
 - **Honest remaining.** Per-kind write pre-validation, cross-process SSE push with
   `Last-Event-ID` resume, approval audit export and tamper-evident chain, connector
   registry persistence and per-connector approval policies remain open. No npm
