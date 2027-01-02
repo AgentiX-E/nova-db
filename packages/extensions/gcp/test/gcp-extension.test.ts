@@ -73,7 +73,7 @@ test('gcp connector capabilities follow the official direction matrix', () => {
   ]);
 });
 
-test('gcp error catalogue and gateway credential endpoints', () => {
+test('gcp error catalogue and gateway credential endpoints', async () => {
   const problem = new NovaError('E_GCP_BAD_CREDENTIALS').toProblem();
   assert.equal(problem.status, 422);
   assert.equal(problem.code, 'E_GCP_BAD_CREDENTIALS');
@@ -88,7 +88,10 @@ test('gcp error catalogue and gateway credential endpoints', () => {
   const gateway = createGcpGateway();
   assert.equal(gateway.capability, 'gcp');
   assert.equal(gateway.connectors.length, 3);
-  const routes = new Map<string, (ctx: GcpHttpContext) => GcpHttpReply>();
+  const routes = new Map<
+    string,
+    (ctx: GcpHttpContext) => GcpHttpReply | Promise<GcpHttpReply>
+  >();
   const host: GcpGatewayHost = {
     lsn: () => 9,
     add(method, pattern, handler) {
@@ -96,15 +99,26 @@ test('gcp error catalogue and gateway credential endpoints', () => {
     },
   };
   gateway.register(host);
-  assert.deepEqual([...routes.keys()], ['GET /admin/gcp/credentials', 'POST /admin/gcp/credentials']);
-  const ctx = (body: unknown): GcpHttpContext => ({ tenant: 'acme', body });
-  const initial = routes.get('GET /admin/gcp/credentials')!(ctx(undefined));
+  assert.deepEqual([...routes.keys()], [
+    'GET /admin/gcp/credentials',
+    'POST /admin/gcp/credentials',
+    'GET /admin/gcp/connectors',
+    'POST /admin/gcp/connectors',
+    'POST /admin/gcp/connectors/resolve',
+    'POST /gcp/connectors/:id/pull',
+    'POST /gcp/connectors/:id/push',
+    'GET /gcp/connectors/:id/health',
+  ]);
+  const ctx = (body: unknown): GcpHttpContext => ({ tenant: 'acme', body, params: {} });
+  const initial = await routes.get('GET /admin/gcp/credentials')!(ctx(undefined));
   assert.equal(initial.applied, 9);
   assert.deepEqual(initial.results, gcpCredentialDescriptor(DEFAULT_GCP_CREDENTIALS));
-  const updated = routes.get('POST /admin/gcp/credentials')!(ctx({ provider: 'environment', expireAfterMs: 30000 }));
+  const updated = await routes.get('POST /admin/gcp/credentials')!(
+    ctx({ provider: 'environment', expireAfterMs: 30000 }),
+  );
   const updatedDescriptor = updated.results as Record<string, unknown>;
   assert.equal(updatedDescriptor['provider'], 'environment');
   assert.equal(updatedDescriptor['expireAfterMs'], 30000);
-  const after = routes.get('GET /admin/gcp/credentials')!(ctx(undefined));
+  const after = await routes.get('GET /admin/gcp/credentials')!(ctx(undefined));
   assert.equal((after.results as Record<string, unknown>)['source'], 'configured');
 });

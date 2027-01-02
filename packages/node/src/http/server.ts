@@ -492,7 +492,7 @@ import {
   type MonitorHttpContext,
 } from '@agentix-e/novadb-extension-monitor';
 import { createAwsGateway, type AwsHttpContext } from '@agentix-e/novadb-extension-aws';
-import { createGcpGateway, type GcpHttpContext } from '@agentix-e/novadb-extension-gcp';
+import { createGcpGateway, type GcpGatewayOptions, type GcpHttpContext } from '@agentix-e/novadb-extension-gcp';
 import {
   MQS_STATE_FILENAME,
   createMqsGateway,
@@ -631,6 +631,10 @@ import {
   AWS_CONNECTOR_REGISTRY_FILE,
   AwsConnectorRegistryStore,
 } from './aws-connector-registry.ts';
+import {
+  GCP_CONNECTOR_REGISTRY_FILE,
+  GcpConnectorRegistryStore,
+} from './gcp-connector-registry.ts';
 import {
   WORKBENCH_AWS_STREAM_JOURNAL_FILE,
   WorkbenchAwsStreamJournalStore,
@@ -1284,6 +1288,14 @@ function parseClusterIncludes(url: URL): ReadonlySet<string> {
 
 export interface NovaServerOptions {
   readonly ai?: AiPlaneOptions;
+  /**
+   * GCP extension gateway options: upstream REST endpoint override (emulators
+   * and tests), request timeout, injected bearer token source and a
+   * driver/credential extension hook. Omitted keeps the official GCP hosts
+   * without an access token. The connector registry persists under `dataDir`
+   * in `gcp-connectors.json` unless a persistence override is supplied.
+   */
+  readonly gcp?: GcpGatewayOptions;
   /**
    * Pluggable object store registry backing the `/admin/storage` control
    * routes. Registrations stay open until the first resolution freezes the
@@ -4633,7 +4645,16 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           columnar: options.monitorIndexSnapshots?.columnar,
           columnarDir: join(config.dataDir, MONITOR_COLUMNAR_DIR),
         });
-  const gcpGateway = config.extensions.gcp ? createGcpGateway() : null;
+  const gcpGateway = config.extensions.gcp
+    ? createGcpGateway({
+        ...(options.gcp ?? {}),
+        connectorPersistence:
+          options.gcp?.connectorPersistence ??
+          new GcpConnectorRegistryStore({
+            filePath: join(config.dataDir, GCP_CONNECTOR_REGISTRY_FILE),
+          }),
+      })
+    : null;
   const mqsGateway = config.extensions.mqs
     ? createMqsGateway(undefined, undefined, {
         statePath: join(config.dataDir, MQS_STATE_FILENAME),
@@ -4860,8 +4881,8 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
     gcpGateway.register({
       lsn,
       add(method, pattern, handler) {
-        router.add(method, pattern, async (_params, ctx) =>
-          handler(ctx as unknown as GcpHttpContext) as unknown as Reply,
+        router.add(method, pattern, async (params, ctx) =>
+          (await handler({ tenant: ctx.tenant, body: ctx.body, params })) as unknown as Reply,
         );
       },
     });
