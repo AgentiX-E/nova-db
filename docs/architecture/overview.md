@@ -1060,7 +1060,13 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   Since D-N15a the panel also approves or rejects pending pushes inline through
   `POST /workbench/aws/push-approvals/:approvalId/approve` and `/reject`; the node
   composition root wires those routes to `AwsGateway.approvePush` and `rejectPush`, so the
-  Workbench package still has no compile-time dependency on the AWS extension.
+  Workbench package still has no compile-time dependency on the AWS extension. Since D-N15b
+  pending approvals carry an `expiresAt` (from `aws.pushApprovalTtlMs`, default 24 hours) and
+  a bounded `history` timeline, become `expired` after their TTL (decisions answer
+  `410 E_AWS_APPROVAL_EXPIRED`), and the approval store persists schema 2 while upgrading
+  schema 1 snapshots; the Workbench panel subscribes to
+  `GET /workbench/aws/connectors/stream` (digest-gated SSE push of connector-plane changes)
+  and shows expiry, history and the six-state distribution.
 - **GCP (`packages/extensions/gcp`, `@agentix-e/novadb-extension-gcp`).** Mirrors the AWS
   control-plane shape for `GET`/`POST /admin/gcp/credentials` with its own provider set
   (`default`, `environment`, `service-account`, `metadata`), refuses embedded private keys or

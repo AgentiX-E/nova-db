@@ -18073,6 +18073,68 @@ document faces over committed ontology records, with an `ontology` startup block
   validation before execution; the connector registry remains in memory across restarts.
   No npm publication, linking, API key or evaluation logic was introduced.
 
+## D-N15b corrections (AWS push approval expiry, history and live Workbench stream)
+
+- **Scope.** Close the D-N15a honest-remaining gaps that required no cross-connector
+  dependencies: approval TTL/expiry, a decision history timeline on every approval, and
+  live (push) observation of the AWS connector plane in the Workbench panel.
+- **Ledger expiry and timeline (`packages/extensions/aws/src/approvals.ts`,
+  `errors.ts`).** `AWS_PUSH_APPROVAL_STATES` adds `expired`;
+  `DEFAULT_AWS_PUSH_APPROVAL_TTL_MS` is 24 hours with bounds
+  `MIN_AWS_PUSH_APPROVAL_TTL_MS` 1000 and `MAX_AWS_PUSH_APPROVAL_TTL_MS` 2592000000;
+  `createAwsPushApprovals` accepts `ttlMs` and `request` stores `expiresAt` and the first
+  `history` step. Every read (`list`, `get`) and transition (`claim`, `reject`, `request`)
+  sweeps due pending records into `expired` (`decidedAt = expiresAt`, `decidedBy = null`),
+  publishes and persists the sweep; decisions on expired records raise
+  `410 E_AWS_APPROVAL_EXPIRED` (registered in the AWS and node error catalogs).
+  `history` records `requested`/`approved`/`rejected`/`completed`/`failed`/`expired`
+  steps with `at`, `actor` and `reason` (failed steps use the error code) and is bounded
+  by `MAX_AWS_PUSH_APPROVAL_HISTORY` (8) by dropping the oldest step.
+- **Snapshot schema 2 (`approvals.ts`).** `AwsPushApprovalSnapshot.schema` is `2`;
+  `parseAwsPushApprovalSnapshot` accepts schema 1 and 2, strictly validates schema 2
+  `expiresAt` and `history` (non-empty arrays of well-formed steps, at most 8), and for
+  schema 1 derives `expiresAt = requestedAt + 24 hours` and rebuilds history from the
+  stored fields. Approvals stored as `approved` still settle to `failed` with the
+  interrupted error and append the matching `failed` step.
+- **Configuration and persistence (`packages/specs/src/core/config.ts`,
+  `packages/node/src/config.ts`, `packages/node/src/http/aws-connector-approvals.ts`,
+  `server.ts`).** `AwsConfig.pushApprovalTtlMs` is parsed from `aws.pushApprovalTtlMs`
+  with bounds 1000-2592000000 and default 86400000; `AwsConnectorPushApprovalStore`
+  forwards `ttlMs` to the ledger and the node server passes the configured value.
+- **Workbench observation and stream (`packages/extensions/workbench/src/aws-connectors.ts`,
+  `gateway.ts`, `packages/node/src/http/workbench-aws-connectors.ts`).** The Workbench
+  projection adds `expired` to `WORKBENCH_AWS_PUSH_APPROVAL_STATES`,
+  `WorkbenchAwsPushApprovalCounts.expired`, `expiresAt` and `history` on every approval
+  observation, and `workbenchAwsConnectorPlaneDigest` (16-hex SHA-256 prefix of the
+  projection). The gateway adds `GET /workbench/aws/connectors/stream` with the same
+  bounded stream keys used by the extension stream (`intervalMs`, `timeoutMs`,
+  `maxEvents`, `heartbeatMs`), `503 E_VIEW_BACKEND_UNAVAILABLE` without a host source,
+  `ready`/`change`/`closed` frames, heartbeat comments and clean timer teardown on client
+  close. The node projection copies `expiresAt` and history steps.
+- **Reference page (`packages/extensions/workbench/ui/`).** The AWS panel now shows a
+  live badge (`#aws-live-state`), subscribes to the stream on load, refreshes tables and
+  summary silently on `change` frames (coalesced with explicit loads so a decision's
+  status line is not overwritten), adds the `expired` filter and distribution row, and
+  renders **Expires at** and **History** columns.
+- **Verification.** `packages/extensions/aws/test/aws-approvals.test.ts` covers TTL
+  options, expiry sweeps, expiry eviction at capacity, decision timelines, schema 2
+  strictness, schema 1 migration and history trimming.
+  `packages/extensions/workbench/test/aws-connectors.test.ts` covers the expanded state
+  set, summaries with `expired`, the plane digest and every stream branch (bounds, missing
+  source, ready/change/max_events, timeout plus heartbeat, source errors and client
+  close). `packages/node/test/workbench-aws-connectors.test.ts` drives a real server with
+  `aws.pushApprovalTtlMs: 1000`, observes the SSE stream over real HTTP, verifies the
+  expired event and `410` decisions, restart persistence and the disabled-extension
+  `503`; `packages/node/test/aws-connector-approvals.test.ts` checks store TTL
+  persistence and schema 2; `packages/node/test/aws-connectors-http.test.ts` covers config
+  parsing. `packages/node/test/workbench-aws-connectors-browser.test.ts` proves the panel
+  refreshes from a real pushed approval without a refresh click and checks the new
+  columns, history text and six-row distribution with zero axe violations.
+- **Honest remaining.** Quorum and approver allowlists, per-kind write pre-validation,
+  cross-process SSE push (the stream polls the in-process observation and has no
+  `Last-Event-ID` resume), connector registry persistence and approval audit export
+  remain open. No npm publication, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

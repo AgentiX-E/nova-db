@@ -29,26 +29,37 @@ npm install @agentix-e/novadb-extension-aws
   `approval: "required"` it records a pending approval for the requesting principal and
   answers `202 {approval}` without calling the driver.
 - `GET /aws/push-approvals` - list push approvals projected without their items, filtered
-  by `state`, `connectorId` and `limit` (1-128, default 50).
+  by `state` (`pending`, `approved`, `completed`, `failed`, `rejected` or `expired`),
+  `connectorId` and `limit` (1-128, default 50). Reads settle due pending approvals as
+  `expired` before answering.
 - `POST /aws/push-approvals/:approvalId/approve` - approve a pending push with a different
   principal (self-approval answers `403 E_AWS_APPROVAL_FORBIDDEN`), execute its stored
-  items once and return the settled approval. A connector or driver failure settles the
-  approval as `failed` and rethrows the mapped error.
+  items once and return the settled approval. An expired approval answers
+  `410 E_AWS_APPROVAL_EXPIRED`; a connector or driver failure settles the approval as
+  `failed` and rethrows the mapped error.
 - `POST /aws/push-approvals/:approvalId/reject` - reject a pending push or withdraw one's
-  own request and return the rejected approval.
+  own request and return the rejected approval; expired approvals answer
+  `410 E_AWS_APPROVAL_EXPIRED`.
+
+Pending approvals expire after `ttlMs` (ledger option, default 24 hours; configured from
+`aws.pushApprovalTtlMs`, 1000-2592000000 ms). Every approval projection includes
+`expiresAt` and a bounded `history` timeline of `{event, at, actor, reason}` steps
+(`requested`, `approved`, `rejected`, `completed`, `failed`, `expired`).
 - `GET /connectors/:id/health` - probe the backing service and answer `{ok, message}`.
 
 The node host persists approval transitions atomically to `aws-connector-approvals.json`
-in the configured `dataDir` (schema 1, mode `0600`); omitted, the gateway keeps approvals
-in memory.
+in the configured `dataDir` (schema 2, mode `0600`); omitted, the gateway keeps approvals
+in memory. Loading a schema 1 snapshot derives `expiresAt` from `requestedAt + 24 hours`
+and rebuilds the history from the stored fields.
 
 The node host also exposes the connector plane through the Workbench extension:
 `GET /workbench/aws/connectors` and `GET /workbench/aws/push-approvals` list registered
 connectors and projected approvals, while `POST /workbench/aws/push-approvals/:approvalId/approve`
 and `/reject` apply decisions through `AwsGateway.approvePush` and `rejectPush`. The
 Workbench page renders the tables and inline Approve/Reject buttons in its AWS connectors
-panel. The Workbench package never imports this package; the node composition root wires
-both observation and decisions.
+panel and follows changes through `GET /workbench/aws/connectors/stream`, an SSE stream
+that emits a `ready` frame and digest-gated `change` frames. The Workbench package never
+imports this package; the node composition root wires both observation and decisions.
 
 ## Connector kinds and locations
 

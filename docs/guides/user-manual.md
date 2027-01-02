@@ -2608,7 +2608,7 @@ through the control plane).
 | AI semantic cache | `ai.semanticCache.enabled`, `ai.semanticCache.scope`, `ai.semanticCache.threshold`, `ai.semanticCache.maxEntries` | startup | `false`, `tenant`, `0.92` (`(0, 1]`), `256` (`1`–`100000`); embedding-backed LRU cache of streaming and non-streaming chat completions bucketed by model/sampling/format/reasoning and matched by cosine similarity |
 | AI state persistence | `ai.persistence.enabled` | startup | `true`; atomically writes ledger, embedding cache, semantic cache and runtime providers to `ai-state.json` in `dataDir` (mode `0600`), appends delta records to `ai-state.json.journal` and compacts at `journalCompactBytes` (64 KiB; D-N9u), merging concurrent processes' pending deltas under an exclusive `.lock` file (409 `E_AI_STATE_LOCKED` on timeout), reloading changed state on reads (D-N9t) and restoring them on restart |
 | Extension switches | `extensions.workbench`, `extensions.ai`, `extensions.monitor`, `extensions.aws`, `extensions.gcp`, `extensions.mqs`, `extensions.virtualization` | startup | all `true`; each value must be a boolean; disabling a capability removes its routes, static assets, OpenAI facade and `/capabilities` entry (requests answer `404 E_NOT_FOUND`) |
-| AWS connector plane | `aws.region`, `aws.endpoint`, `aws.requestTimeoutMs` | startup | region `AWS_REGION` when it matches the region grammar else `us-east-1`; endpoint `null` (official AWS endpoints), otherwise an absolute http(s) URL without credentials, query or fragment; request timeout `5000` (`100`-`60000` ms) applied to every SDK client the AWS extension builds (connection and request timeout) |
+| AWS connector plane | `aws.region`, `aws.endpoint`, `aws.requestTimeoutMs`, `aws.pushApprovalTtlMs` | startup | region `AWS_REGION` when it matches the region grammar else `us-east-1`; endpoint `null` (official AWS endpoints), otherwise an absolute http(s) URL without credentials, query or fragment; request timeout `5000` (`100`-`60000` ms) applied to every SDK client the AWS extension builds (connection and request timeout); pending push-approval lifetime `86400000` (24 h, `1000`-`2592000000` ms) after which an undecided approval expires |
 | Ontology learning | `ontology.learning.enabled`, `ontology.learning.stopwords`, `ontology.learning.minCount`, `ontology.learning.maxWords`, `ontology.learning.minCohesion`, `ontology.learning.maxRepair` | startup | disabled, `[]`, `1` (`1`–`1000000`), `3` (`1`–`8`), `0.5` (`0`–`1`), `0` (`0`–`16`) |
 | Workbench session | `workbench.link.maxHops`, `workbench.link.channels`, `workbench.transports.offered`, `workbench.transports.accept`, `workbench.transports.require`, `workbench.transports.mode`, `workbench.audit.enabled`, `workbench.actionForwarding` | startup | `16`, `[]`, `["sse","long-poll"]`, `[]`, `["transport.resume"]`, `"strict"`, `false`, `true` |
 | Workbench session persistence | `workbench.persistence.enabled` | startup | `true`; atomically writes link buses, audit chains, stored views and cached result sets to `workbench-state.json` in `dataDir` (mode `0600`, schema version 2 with version 1 migration), appends delta records to `workbench-state.json.journal` and compacts at `journalCompactBytes` (64 KiB; D-N9u), merges concurrent processes' pending changes under the lock file instead of replacing the file, reloads changed state on tenant-scoped reads (D-N9t), and restores them on restart |
@@ -3434,6 +3434,41 @@ The panel's **Push approvals** table gains an **Actions** column with **Approve*
 **Reject** buttons on `pending` rows only, plus a shared **Decision note (optional)**
 input sent as `reason`; the note clears after a successful decision and the panel
 reloads so counts, summary and distribution reflect the settled state.
+
+Push approval expiry, decision timeline and live observation (D-N15b) close the
+"pending forever, no history, polling panel" gaps left by D-N15a. Every pending push
+approval now carries an `expiresAt` timestamp computed from `aws.pushApprovalTtlMs`
+(`1000`-`2592000000` ms, default `86400000` = 24 hours). On any read or transition the
+ledger settles due pending records as `expired` (terminal, `decidedAt` equal to
+`expiresAt`, no deciding actor), persists the settlement and appends an `expired` step
+to the record's history; expired records become evictable at ledger capacity.
+Approving or rejecting an expired approval answers `410 E_AWS_APPROVAL_EXPIRED`.
+
+Every approval projection now includes `expiresAt` and `history`: a non-empty list of
+`{event, at, actor, reason}` steps (`requested`, `approved`, `rejected`, `completed`,
+`failed`, `expired`), where a `failed` step carries its error code as `reason`. The
+persisted snapshot moves to schema 2; loading a schema 1 snapshot derives `expiresAt`
+from `requestedAt + 24 hours`, rebuilds the history from the stored fields, and still
+settles approvals interrupted between claim and completion as `failed` with the
+matching timeline steps. History is bounded to the latest 8 steps.
+
+| Route | Behavior |
+|---|---|
+| `GET /aws/push-approvals` | `state` accepts the six states including `expired`; reads expire due approvals and persist the transition before answering |
+| `POST /aws/push-approvals/{approvalId}/approve` / `/reject` | An expired target answers `410 E_AWS_APPROVAL_EXPIRED`; pending targets keep every D-N14y/D-N15a rule |
+| `GET /workbench/aws/push-approvals` | Projects `expiresAt`, `history` and a six-key `counts` object (including `expired`); `state=expired` filters expired approvals |
+| `GET /workbench/aws/connectors/stream` | Closed query keys `intervalMs` `[50, 60000]` (default 1000), `timeoutMs` `[1, 120000]` (default 30000), `maxEvents` `[1, 100]` (default 10) and `heartbeatMs` `[50, 60000]` (default 15000); unknown keys answer `400 E_VALIDATION_FAILED`, out-of-range values `422 E_VIEW_BAD_INPUT`, and a node without AWS observation answers `503 E_VIEW_BACKEND_UNAVAILABLE`. SSE: the first frame is `id: <digest>` with `event: ready` and `data: {digest}`; every poll (`intervalMs`, server-side observation read) whose 16-hex SHA-256 digest of the connector-plane projection differs emits `event: change` with the new digest as id and in `data`; idle heartbeats are `: heartbeat` comments every `heartbeatMs`; the stream ends with `event: closed` and `{reason}` in `max_events`, `timeout` or `source_error` |
+| `POST /workbench/aws/push-approvals/{approvalId}/approve` / `/reject` | Same body, query and role rules as D-N15a; an expired target answers `410 E_AWS_APPROVAL_EXPIRED` |
+
+The Workbench **AWS connectors** panel opens the live stream on load and shows a
+`Live`/`Connecting`/`Reconnecting`/`Live unavailable` badge (`#aws-live-state`);
+`change` frames refresh the tables and summary silently, so the last action's status
+line is not overwritten. The **Approval state** filter adds `expired`, the approvals
+table adds **Expires at** and **History** columns (history renders each step as
+`event <ISO time> <actor|system> (<reason>)` joined by ` | `) and the distribution adds
+an `expired` row. Manual refresh and filter changes still report their own status.
+When AWS is disabled the badge shows `Live unavailable` and manual loading reports that
+the connector plane is not configured.
 
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
