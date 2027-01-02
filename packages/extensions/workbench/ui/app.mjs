@@ -7271,6 +7271,7 @@ async function loadAwsConnectors(silent = false) {
 }
 
 let awsLiveAbort = null;
+let awsLiveEventId = null;
 
 function setAwsLiveState(state, text) {
   awsLiveStateEl.dataset.state = state;
@@ -7279,11 +7280,16 @@ function setAwsLiveState(state, text) {
 
 function handleAwsStreamFrame(frame) {
   let eventName = 'message';
+  let eventId = null;
   for (const rawLine of frame.split('\n')) {
     const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
     if (line.startsWith('event:')) eventName = line.slice(6).trim();
+    else if (line.startsWith('id:')) eventId = line.slice(3).trim();
   }
-  if (eventName === 'change') void requestAwsLoad('silent');
+  if (eventId !== null && eventId.length > 0) awsLiveEventId = eventId;
+  if (eventName === 'change' || eventName === 'replay' || eventName === 'resync') {
+    void requestAwsLoad('silent');
+  }
 }
 
 async function startAwsLive() {
@@ -7292,9 +7298,11 @@ async function startAwsLive() {
   setAwsLiveState('connecting', 'Connecting');
   try {
     while (!controller.signal.aborted) {
+      const headers = { accept: 'text/event-stream' };
+      if (awsLiveEventId !== null) headers['last-event-id'] = awsLiveEventId;
       const response = await fetch(
         '/workbench/aws/connectors/stream?intervalMs=250&timeoutMs=120000&maxEvents=100',
-        { headers: { accept: 'text/event-stream' }, signal: controller.signal },
+        { headers, signal: controller.signal },
       );
       if (!response.ok || response.body === null) {
         const body = await readResponseBody(response);

@@ -154,6 +154,45 @@ export interface WorkbenchAwsConnectorPlaneObservation {
 /** Host reader projecting live AWS connector state into Workbench observations. */
 export type WorkbenchAwsConnectorPlaneSource = () => WorkbenchAwsConnectorPlaneObservation | null;
 
+/** Frame events the AWS connector observation stream journals for replay. */
+export const WORKBENCH_AWS_STREAM_JOURNAL_EVENTS = ['ready', 'change', 'resync'] as const;
+
+/** Journaled frame event of the AWS connector observation stream. */
+export type WorkbenchAwsStreamJournalEvent = (typeof WORKBENCH_AWS_STREAM_JOURNAL_EVENTS)[number];
+
+/** One journaled frame of the AWS connector stream, addressed by its snapshot digest. */
+export interface WorkbenchAwsStreamJournalEntry {
+  readonly event: WorkbenchAwsStreamJournalEvent;
+  readonly digest: string;
+  readonly at: string;
+}
+
+/** Result of replaying journaled frames after a client-supplied resume marker. */
+export interface WorkbenchAwsStreamReplay {
+  readonly kind: 'replayed' | 'unknown';
+  readonly entries: readonly WorkbenchAwsStreamJournalEntry[];
+}
+
+/**
+ * Host journal for the AWS connector observation stream. The composition root
+ * persists frames in the node data directory so a reconnecting client, even
+ * one served by another process sharing that directory, resumes after its
+ * `Last-Event-ID` digest instead of starting over. The Workbench extension
+ * never writes files itself; it only calls this structural port.
+ */
+export interface WorkbenchAwsStreamJournal {
+  append(event: WorkbenchAwsStreamJournalEvent, digest: string): void;
+  replayAfter(digest: string): WorkbenchAwsStreamReplay;
+}
+
+/** Pattern of a valid AWS connector stream `Last-Event-ID` snapshot digest. */
+export const WORKBENCH_AWS_STREAM_EVENT_ID_PATTERN = /^[0-9a-f]{16}$/;
+
+/** Narrow a string to a valid AWS connector stream resume digest. */
+export function isWorkbenchAwsStreamEventId(value: string): boolean {
+  return WORKBENCH_AWS_STREAM_EVENT_ID_PATTERN.test(value);
+}
+
 /** Host writer applying one decision to a pending AWS push approval. */
 export type WorkbenchAwsPushApprovalWriter = (
   approvalId: string,

@@ -5,6 +5,7 @@ import { NovaError } from './errors.ts';
 import { UI_ASSET_PATHS, UI_SECURITY_HEADERS, loadUiAsset } from './assets.ts';
 import {
   filterWorkbenchAwsPushApprovals,
+  isWorkbenchAwsStreamEventId,
   parseWorkbenchAwsConnectorListQuery,
   parseWorkbenchAwsPushApprovalDecisionBody,
   parseWorkbenchAwsPushApprovalQuery,
@@ -15,6 +16,7 @@ import {
   type WorkbenchAwsPushApprovalAuditObservation,
   type WorkbenchAwsPushApprovalControl,
   type WorkbenchAwsPushApprovalDecision,
+  type WorkbenchAwsStreamJournal,
 } from './aws-connectors.ts';
 import {
   WORKBENCH_DOWNLOAD_APPROVAL_HEADER,
@@ -299,6 +301,15 @@ export interface WorkbenchGatewayOptions {
    * routes answer `503 E_VIEW_BACKEND_UNAVAILABLE`.
    */
   readonly awsPushApprovalControl?: WorkbenchAwsPushApprovalControl;
+  /**
+   * Optional host journal for the AWS connector observation stream. With it
+   * the stream records every ready, change and resync frame and answers a
+   * reconnecting client's `Last-Event-ID` with the frames it missed; the
+   * composition root backs the journal with a file under the node data
+   * directory so replay works across restarts and across processes. Without
+   * it a resume attempt answers a `resync` frame with the current snapshot.
+   */
+  readonly awsStreamJournal?: WorkbenchAwsStreamJournal;
   /**
    * Roles allowed to approve or reject AWS push approvals, read from the
    * `x-novadb-roles` request header. An empty or absent list permits any
@@ -2237,6 +2248,14 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           MIN_EXTENSION_STREAM_HEARTBEAT_MS,
           MAX_EXTENSION_STREAM_HEARTBEAT_MS,
         );
+        const lastEventId = headerValue(ctx.headers['last-event-id']);
+        if (lastEventId !== undefined && !isWorkbenchAwsStreamEventId(lastEventId)) {
+          throw new NovaError(
+            'E_RESUME_UNAVAILABLE',
+            `resume marker ${JSON.stringify(lastEventId)} is not a valid AWS connector stream digest`,
+            { lastEventId },
+          );
+        }
         if (options.awsConnectorPlane === undefined) {
           throw new NovaError(
             'E_VIEW_BACKEND_UNAVAILABLE',
@@ -2304,11 +2323,48 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
               return;
             }
             let digest = initialDigest;
-            writeFrame('ready', initialDigest, { digest: initialDigest });
-            emitted += 1;
-            if (emitted >= maxEvents) {
-              finish('max_events');
-              return;
+            const journal = options.awsStreamJournal;
+            if (lastEventId === undefined) {
+              journal?.append('ready', digest);
+              writeFrame('ready', digest, { digest });
+              emitted += 1;
+              if (emitted >= maxEvents) {
+                finish('max_events');
+                return;
+              }
+            } else {
+              const replay = journal?.replayAfter(lastEventId) ?? null;
+              if (replay === null || replay.kind !== 'replayed') {
+                journal?.append('resync', digest);
+                writeFrame('resync', digest, {
+                  digest,
+                  reason: replay === null ? 'journal_unavailable' : 'unknown_event',
+                });
+                emitted += 1;
+                if (emitted >= maxEvents) {
+                  finish('max_events');
+                  return;
+                }
+              } else {
+                for (const entry of replay.entries) {
+                  writeFrame('replay', entry.digest, {
+                    event: entry.event,
+                    digest: entry.digest,
+                    at: entry.at,
+                  });
+                  emitted += 1;
+                  if (emitted >= maxEvents) {
+                    finish('max_events');
+                    return;
+                  }
+                }
+                writeFrame('ready', digest, { digest, replayed: replay.entries.length });
+                emitted += 1;
+                if (emitted >= maxEvents) {
+                  finish('max_events');
+                  return;
+                }
+              }
             }
             scheduleHeartbeat();
             const deadline = Date.now() + timeoutMs;
@@ -2329,6 +2385,7 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
                 }
                 if (next !== digest) {
                   digest = next;
+                  journal?.append('change', next);
                   writeFrame('change', next, { digest: next });
                   emitted += 1;
                   if (emitted >= maxEvents) {

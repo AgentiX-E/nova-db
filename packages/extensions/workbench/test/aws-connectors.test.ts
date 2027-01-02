@@ -25,6 +25,8 @@ import {
   type WorkbenchAwsConnectorPlaneObservation,
   type WorkbenchAwsPushApprovalControl,
   type WorkbenchAwsPushApprovalObservation,
+  type WorkbenchAwsStreamJournal,
+  type WorkbenchAwsStreamJournalEntry,
   type WorkbenchGatewayHost,
   type WorkbenchGatewayOptions,
   type WorkbenchHttpReply,
@@ -341,7 +343,10 @@ interface CapturedRoute {
 
 function captureRoutes(
   awsConnectorPlane?: () => WorkbenchAwsConnectorPlaneObservation | null,
-  controls: Pick<WorkbenchGatewayOptions, 'awsPushApprovalControl' | 'awsPushApprovalRoles'> = {},
+  controls: Pick<
+    WorkbenchGatewayOptions,
+    'awsPushApprovalControl' | 'awsPushApprovalRoles' | 'awsStreamJournal'
+  > = {},
 ): {
   routes: CapturedRoute[];
   cleanup(): void;
@@ -953,5 +958,213 @@ test('aws connector stream validates bounds and streams ready, change, timeout a
     assert.equal(framesOf(closedRecorder).length, atClose);
   } finally {
     captured.cleanup();
+  }
+});
+
+interface FakeStreamJournal extends WorkbenchAwsStreamJournal {
+  readonly entries: WorkbenchAwsStreamJournalEntry[];
+}
+
+function fakeStreamJournal(): FakeStreamJournal {
+  const entries: WorkbenchAwsStreamJournalEntry[] = [];
+  return {
+    entries,
+    append(event, digest) {
+      entries.push({ event, digest, at: `t${entries.length}` });
+    },
+    replayAfter(digest) {
+      let index = -1;
+      for (let cursor = entries.length - 1; cursor >= 0; cursor -= 1) {
+        if (entries[cursor]!.digest === digest) {
+          index = cursor;
+          break;
+        }
+      }
+      if (index < 0) return { kind: 'unknown', entries: [] };
+      return { kind: 'replayed', entries: entries.slice(index + 1) };
+    },
+  };
+}
+
+test('aws connector stream journals frames and resumes after Last-Event-ID', async () => {
+  let observation: WorkbenchAwsConnectorPlaneObservation | null = samplePlane();
+  const journal = fakeStreamJournal();
+  const captured = captureRoutes(() => observation, { awsStreamJournal: journal });
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/aws/connectors/stream');
+    for (const marker of ['not-a-digest', '0123456789ABCDEF', '0123456789abcdef0']) {
+      expectNovaError(
+        () =>
+          stream.handler(
+            {},
+            context('/workbench/aws/connectors/stream', { headers: { 'last-event-id': marker } }),
+          ),
+        'E_RESUME_UNAVAILABLE',
+      );
+    }
+
+    const first = replyOf(
+      stream.handler({}, context('/workbench/aws/connectors/stream?intervalMs=50&timeoutMs=2000&maxEvents=2')),
+    );
+    const firstRecorder = streamRecorder();
+    first.stream!(firstRecorder);
+    const readyDigest = framesOf(firstRecorder)[0]!.id!;
+    assert.deepEqual(journal.entries, [{ event: 'ready', digest: readyDigest, at: 't0' }]);
+
+    observation = { ...samplePlane(), connectors: [] };
+    await waitFor(() => framesOf(firstRecorder).length >= 3);
+    const changedDigest = framesOf(firstRecorder)[1]!.id!;
+    assert.deepEqual(journal.entries, [
+      { event: 'ready', digest: readyDigest, at: 't0' },
+      { event: 'change', digest: changedDigest, at: 't1' },
+    ]);
+    firstRecorder.emitClose();
+
+    const replaying = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/aws/connectors/stream?intervalMs=500&timeoutMs=2000&maxEvents=2', {
+          headers: { 'last-event-id': readyDigest },
+        }),
+      ),
+    );
+    const replayingRecorder = streamRecorder();
+    replaying.stream!(replayingRecorder);
+    const replayFrames = framesOf(replayingRecorder);
+    assert.deepEqual(
+      replayFrames.map((frame) => frame.event),
+      ['replay', 'ready', 'closed'],
+    );
+    assert.equal(replayFrames[0]!.id, changedDigest);
+    assert.deepEqual(JSON.parse(replayFrames[0]!.data), {
+      event: 'change',
+      digest: changedDigest,
+      at: 't1',
+    });
+    assert.equal(replayFrames[1]!.id, changedDigest);
+    assert.deepEqual(JSON.parse(replayFrames[1]!.data), {
+      digest: changedDigest,
+      replayed: 1,
+    });
+    assert.deepEqual(JSON.parse(replayFrames[2]!.data), { reason: 'max_events' });
+    replayingRecorder.emitClose();
+
+    const current = replyOf(
+      stream.handler(
+        {},
+        context(
+          '/workbench/aws/connectors/stream?intervalMs=50&timeoutMs=400&maxEvents=2',
+          { headers: { 'last-event-id': changedDigest } },
+        ),
+      ),
+    );
+    const currentRecorder = streamRecorder();
+    current.stream!(currentRecorder);
+    await waitFor(() => currentRecorder.ended);
+    const currentFrames = framesOf(currentRecorder);
+    assert.deepEqual(currentFrames.map((frame) => frame.event), ['ready', 'closed']);
+    assert.equal(currentFrames[0]!.id, changedDigest);
+    assert.deepEqual(JSON.parse(currentFrames[0]!.data), {
+      digest: changedDigest,
+      replayed: 0,
+    });
+    assert.deepEqual(JSON.parse(currentFrames[1]!.data), { reason: 'timeout' });
+    currentRecorder.emitClose();
+
+    const unknownMarker = 'ffffffffffffffff';
+    const resyncing = replyOf(
+      stream.handler(
+        {},
+        context(
+          '/workbench/aws/connectors/stream?intervalMs=50&timeoutMs=1&maxEvents=5',
+          { headers: { 'last-event-id': unknownMarker } },
+        ),
+      ),
+    );
+    const resyncingRecorder = streamRecorder();
+    resyncing.stream!(resyncingRecorder);
+    await waitFor(() => resyncingRecorder.ended);
+    const resyncFrames = framesOf(resyncingRecorder);
+    assert.equal(resyncFrames[0]!.event, 'resync');
+    assert.equal(resyncFrames[0]!.id, changedDigest);
+    assert.deepEqual(JSON.parse(resyncFrames[0]!.data), {
+      digest: changedDigest,
+      reason: 'unknown_event',
+    });
+    assert.equal(resyncFrames.at(-1)!.event, 'closed');
+    assert.deepEqual(JSON.parse(resyncFrames.at(-1)!.data), { reason: 'timeout' });
+    assert.deepEqual(journal.entries.at(-1), {
+      event: 'resync',
+      digest: changedDigest,
+      at: 't2',
+    });
+    resyncingRecorder.emitClose();
+
+    const resyncLimit = replyOf(
+      stream.handler(
+        {},
+        context(
+          '/workbench/aws/connectors/stream?intervalMs=50&timeoutMs=500&maxEvents=1',
+          { headers: { 'last-event-id': unknownMarker } },
+        ),
+      ),
+    );
+    const resyncLimitRecorder = streamRecorder();
+    resyncLimit.stream!(resyncLimitRecorder);
+    const resyncLimitFrames = framesOf(resyncLimitRecorder);
+    assert.deepEqual(
+      resyncLimitFrames.map((frame) => frame.event),
+      ['resync', 'closed'],
+    );
+    assert.deepEqual(JSON.parse(resyncLimitFrames[1]!.data), { reason: 'max_events' });
+    resyncLimitRecorder.emitClose();
+
+    const truncated = replyOf(
+      stream.handler(
+        {},
+        context(
+          '/workbench/aws/connectors/stream?intervalMs=500&timeoutMs=2000&maxEvents=1',
+          { headers: { 'last-event-id': readyDigest } },
+        ),
+      ),
+    );
+    const truncatedRecorder = streamRecorder();
+    truncated.stream!(truncatedRecorder);
+    const truncatedFrames = framesOf(truncatedRecorder);
+    assert.deepEqual(truncatedFrames.map((frame) => frame.event), ['replay', 'closed']);
+    assert.equal(truncatedFrames[0]!.id, changedDigest);
+    assert.deepEqual(JSON.parse(truncatedFrames[1]!.data), { reason: 'max_events' });
+    truncatedRecorder.emitClose();
+  } finally {
+    captured.cleanup();
+  }
+
+  const journalLess = captureRoutes(() => samplePlane());
+  try {
+    const stream = findRoute(journalLess.routes, 'GET', '/workbench/aws/connectors/stream');
+    const digest = workbenchAwsConnectorPlaneDigest(samplePlane());
+    const resyncing = replyOf(
+      stream.handler(
+        {},
+        context(
+          '/workbench/aws/connectors/stream?intervalMs=50&timeoutMs=1&maxEvents=5',
+          { headers: { 'last-event-id': digest } },
+        ),
+      ),
+    );
+    const recorder = streamRecorder();
+    resyncing.stream!(recorder);
+    await waitFor(() => recorder.ended);
+    const frames = framesOf(recorder);
+    assert.equal(frames[0]!.event, 'resync');
+    assert.equal(frames[0]!.id, digest);
+    assert.deepEqual(JSON.parse(frames[0]!.data), {
+      digest,
+      reason: 'journal_unavailable',
+    });
+    assert.equal(frames.at(-1)!.event, 'closed');
+    recorder.emitClose();
+  } finally {
+    journalLess.cleanup();
   }
 });

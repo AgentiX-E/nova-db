@@ -437,3 +437,60 @@ test('workbench aws connector panel renders connectors, approvals, filters and d
     else process.env['AWS_SECRET_ACCESS_KEY'] = savedSecret;
   }
 });
+
+test('workbench aws live stream reconnects with the Last-Event-ID of the last seen frame', async () => {
+  const savedId = process.env['AWS_ACCESS_KEY_ID'];
+  const savedSecret = process.env['AWS_SECRET_ACCESS_KEY'];
+  process.env['AWS_ACCESS_KEY_ID'] = 'AKIARESUME';
+  process.env['AWS_SECRET_ACCESS_KEY'] = 'resume-secret';
+  const protocol = await startProtocolServer();
+  let ts: TestServer | null = null;
+  const browser = await chromium.launch({
+    executablePath: resolveBrowser(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  try {
+    ts = await startServer(protocol.base);
+    const page = await browser.newPage();
+    const seen: Array<string | undefined> = [];
+    const digest = '0123456789abcdef';
+    await page.route('**/workbench/aws/connectors/stream*', async (route) => {
+      seen.push(route.request().headers()['last-event-id']);
+      if (seen.length === 1) {
+        await route.fulfill({
+          status: 200,
+          headers: {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-store',
+          },
+          body: `id: ${digest}\nevent: ready\ndata: {"digest":"${digest}"}\n\n`,
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 503,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ code: 'E_TEST_END' }),
+      });
+    });
+    await page.goto(`${ts.base}/workbench/ui/`, { waitUntil: 'load' });
+    const started = Date.now();
+    while (seen.length < 2) {
+      if (Date.now() - started > 5000) {
+        throw new Error(`stream resume was not observed: ${JSON.stringify(seen)}`);
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    }
+    assert.equal(seen[0], undefined);
+    assert.equal(seen[1], digest);
+    process.env['AWS_ACCESS_KEY_ID'] = savedId;
+    process.env['AWS_SECRET_ACCESS_KEY'] = savedSecret;
+  } finally {
+    await browser.close();
+    if (ts !== null) await ts.close();
+    await protocol.close();
+  }
+});

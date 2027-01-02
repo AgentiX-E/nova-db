@@ -631,6 +631,10 @@ import {
   AWS_CONNECTOR_REGISTRY_FILE,
   AwsConnectorRegistryStore,
 } from './aws-connector-registry.ts';
+import {
+  WORKBENCH_AWS_STREAM_JOURNAL_FILE,
+  WorkbenchAwsStreamJournalStore,
+} from './workbench-aws-stream.ts';
 
 const BASE_CAPABILITIES: readonly string[] = [
   'tables',
@@ -4277,6 +4281,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
       ? createWorkbenchGateway({
           workbench: config.workbench,
           dataDir: config.dataDir,
+          awsStreamJournal: new WorkbenchAwsStreamJournalStore({
+            filePath: join(config.dataDir, WORKBENCH_AWS_STREAM_JOURNAL_FILE),
+          }),
           overview: recordOverviewRead,
           overviewHistory: (query) => overviewHistory.query(query),
           overviewHistoryExport: (range, exportedAt) =>
