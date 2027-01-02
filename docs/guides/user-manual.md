@@ -1524,7 +1524,9 @@ through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package an
 | `GET`/`PUT /control/mqs/quotas` | MQS | Per-tenant queue/subscription quotas (`maxQueues`, `maxSubscriptions`); super-admin only |
 | `GET`/`PUT /control/mqs/policies`, `GET`/`POST /control/mqs/principals`, `GET`/`POST /control/mqs/resources`, `DELETE /control/mqs/resources/{id}`, `GET`/`POST /control/mqs/bindings`, `GET /control/mqs/decisions`, `POST /control/mqs/validate`, `GET /control/mqs/summary` | MQS | Governance plane over a persisted per-tenant document: XACML-style policies, log-materialized super admins, governed resources, all-or-nothing operation-set bindings, decision audit chain (`?replay=1`), validation reports and summary; super-admin only (`403 E_SUPERADMIN_REQUIRED`); see 7.7.3 |
 | `POST /` (SQS protocol entry) | MQS | AWS SQS-compatible action surface in AWS JSON 1.0 and Query/XML encodings, including `Seek`, over the shared queue store; each action is authorized against the governance document (403 `AccessDenied`); see 7.7.1 and 7.7.3 |
-| `GET`/`POST /control/connectors`, `POST /control/connectors/resolve` | Virtualization | List, register and resolve deterministic connectors (built-in kinds and `x-*` third-party kinds) by priority then id |
+| `GET`/`POST /control/connectors`, `POST /control/connectors/resolve` | Virtualization | List, register and resolve deterministic connectors (built-in kinds and `x-*` third-party kinds) by priority then id; `novadb` locations must be `novadb://host[:port]` (paths, userinfo and query strings `422 E_VIRTUALIZATION_BAD_REQUEST`); list entries redact `location` and a non-null `credentialsRef` to `[redacted]` |
+| `POST /control/connectors/{id}/health`, `POST /control/connectors/{id}/pull`, `POST /control/connectors/{id}/push` | Virtualization | Run the connector data plane: health returns `{id, kind, health:{state, ok, reason?}}` (a missing or throwing driver degrades to `state:'down'` with `200`); pull accepts `{table}` and returns `{connectorId, decisionId, table, columns, rows, watermark, replayDigest}`; push accepts `{items}` with 1..100 entries and returns `{connectorId, applied}`. `pull` on the read-only `novadb` kind and `push` on any read-only or driver-less kind answer `409 E_CAPABILITY_UNSUPPORTED`; unknown ids `404 E_CONNECTOR_UNKNOWN`; malformed bodies or table names `422 E_VIRTUALIZATION_BAD_REQUEST`; peer failures `502 E_CONNECTOR_UNREACHABLE` (`E_PEER_REFUSED` for non-2xx, `E_PEER_PROTOCOL` for malformed payloads, both retryable) |
+| `GET /control/usage`, `GET /control/decisions`, `GET /control/decisions/{id}` | Virtualization | Per-connector `{connectorId, pull, refusals, lastDecisionId}` counters sorted by id, the bounded newest-first list of deterministic pull decisions (`dec-<16 hex>` over operation, connector, kind, table and priority) and single-decision lookup (`404 E_DECISION_UNKNOWN`); process-local, not persisted |
 
 The AWS connector plane (D-N14x) executes every connector kind through the official AWS SDK v3
 clients (`@aws-sdk/client-*`, `@aws-sdk/credential-providers`) and `@opensearch-project/opensearch`
@@ -3655,6 +3657,25 @@ transport failures, timeouts and malformed payloads to retryable
 `gcp-connectors.json` under the data directory; second-party extensions can wrap the
 credential chain or override any kind's driver through
 `defineGcpExtension({credentials, overrides})`.
+
+The DVS connector data plane (D-N15k) turns the deterministic virtualization registry
+into a callable read/write plane without adding a driver SDK. `POST
+/control/connectors/{id}/health`, `pull` and `push` dispatch through a port-based driver
+table; the built-in `novadb` driver talks to a peer NovaDB node over HTTP using its
+`/capabilities` probe and paginated `/tables/{table}/items` reads, mapping stored items
+into `key, value, version, lsn` columns with a `{groupId:'novadb', lsn}` watermark and a
+SHA-256 replay digest over canonical JSON. Pull decisions are deterministic
+(`dec-<16 hex>`) and observable through `GET /control/decisions[/{id}]`; `GET
+/control/usage` counts pulls and refusals; connector listings redact locations and
+credential references. Push on the read-only `novadb` kind answers `409
+E_CAPABILITY_UNSUPPORTED`. A server started with `NovaServerOptions.virtualization` can
+override drivers (`drivers`), inject a `tokenSource` that adds `Authorization: Bearer`
+to peer calls, or change `requestTimeoutMs` (default 5000 ms). Peer non-2xx answers map
+to retryable `502 E_PEER_REFUSED`, malformed peer payloads to retryable `502
+E_PEER_PROTOCOL`, and transport/timeout/token failures to retryable `502
+E_CONNECTOR_UNREACHABLE`. Registry, usage and decisions are in-memory per process;
+`postgres`, `mysql`, `duckdb`, `trino`, `aws-s3` and `gcp-gcs` drivers still require
+injection.
 
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed

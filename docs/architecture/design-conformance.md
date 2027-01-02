@@ -18694,6 +18694,102 @@ document faces over committed ontology records, with an `ontology` startup block
   connector registry remain open. No npm publication, linking, API key or evaluation
   logic was introduced.
 
+## D-N15k corrections (DVS connector data plane, novadb HTTP driver and decision observability)
+
+- **Scope.** Give the virtualization (DVS) extension a real connector data plane on top
+  of its deterministic registry: port-based drivers, one built-in driver for the
+  read-only `novadb` kind over peer HTTP, control-plane routes for health/pull/push,
+  in-memory usage and pull decision observability, redacted connector listings and the
+  matching node composition option. No new dependency, token or evaluation logic is
+  introduced and the DVS package still does not import node or any cloud SDK.
+- **Registry (`packages/extensions/dvs/src/registry.ts`).** Connector fields stay
+  `{id, kind, location, credentialsRef?, priority?}`. The `novadb` kind now validates a
+  closed location grammar `novadb://host[:port]` through `parseNovadbEndpoint`: paths,
+  userinfo, query strings, fragments and non-`novadb` schemes are rejected with `422
+  E_VIRTUALIZATION_BAD_REQUEST`, the host is lower-cased and the port must be `1..65535`;
+  the helper returns the peer `http://host[:port]` base URL. `ConnectorRegistry.get(id)`
+  looks up a registration by id. Resolution, sorting and conflict semantics are
+  unchanged.
+- **Drivers (`packages/extensions/dvs/src/drivers.ts`).** `DvsConnectorDriver` exposes
+  `health(registration, context)`, optional `pull(registration, table, context)` and
+  optional `push(registration, items, context)`. `createDvsDrivers(overrides)` returns
+  a map seeded with the built-in `novadb` driver and overlays caller-supplied drivers
+  per kind. The `novadb` driver calls the peer with Node's global `fetch` and
+  `AbortSignal.timeout` (default 5000 ms): `GET /capabilities` for health (validates
+  `results.capabilities` is an array and degrades to `{state:'down', ok:false, reason}`
+  instead of throwing), and `GET /tables/{table}/items?limit=1000&order=asc[&cursor=]`
+  for pull, following `nextCursor` until `null` with a 100-page guard. Each stored row is
+  validated as `{key, value, version, lsn}` and mapped to the fixed columns
+  `key:string`, `value:json`, `version:bigint`, `lsn:bigint`; the result carries
+  `watermark: {groupId:'novadb', lsn}` from the last `applied` value and a `replayDigest`
+  computed as SHA-256 over the canonical JSON `{columns:[name], rows}` with object keys
+  sorted recursively. Transport errors, timeouts and token-source failures raise
+  retryable `502 E_CONNECTOR_UNREACHABLE`; non-2xx peer answers raise retryable `502
+  E_PEER_REFUSED` with the upstream status and the first 200 characters of the body;
+  malformed JSON, non-object bodies, malformed envelopes/rows/cursors and pagination
+  overflow raise retryable `502 E_PEER_PROTOCOL`. An injected `DvsTokenSource` adds
+  `Authorization: Bearer <token>` to every peer request; no token is persisted.
+- **Data plane (`packages/extensions/dvs/src/data-plane.ts`).** `createConnectorDataPlane`
+  resolves a connector id (`404 E_CONNECTOR_UNKNOWN` when absent), enforces the declared
+  direction capabilities (an unsupported or missing driver raises `409
+  E_CAPABILITY_UNSUPPORTED` and increments the connector refusal counter; `push` on the
+  read-only `novadb` kind is refused even if an injected driver implements it), records a
+  deterministic pull decision `dec-<sha256 first 16 hex>` over
+  `{operation:'pull', connectorId, kind, table, priority}`, keeps at most 500 decisions
+  newest-first without duplicating equal ids (`404 E_DECISION_UNKNOWN` for unknown ids),
+  maintains per-connector usage `{connectorId, pull, refusals, lastDecisionId}` sorted by
+  id, and wraps foreign driver errors as retryable `502 E_CONNECTOR_UNREACHABLE`. Health
+  answers a down status for a missing or throwing driver instead of failing the request.
+- **Gateway (`packages/extensions/dvs/src/gateway.ts`).** `createVirtualizationGateway`
+  accepts `{registry?, drivers?, tokenSource?, requestTimeoutMs?}` and registers nine
+  routes: `GET`/`POST /control/connectors`, `POST /control/connectors/resolve`, `POST
+  /control/connectors/:id/health`, `POST /control/connectors/:id/pull` (closed body
+  `{table}` whose value must match `^[A-Za-z_][A-Za-z0-9_-]{0,127}$`), `POST
+  /control/connectors/:id/push` (closed body `{items}` with 1..100 entries), `GET
+  /control/usage`, `GET /control/decisions` and `GET /control/decisions/:id`. Malformed
+  bodies answer `422 E_VIRTUALIZATION_BAD_REQUEST`. The list route redacts `location` to
+  `[redacted]` and a non-null `credentialsRef` to `[redacted]`; the registration response
+  keeps the raw registration for backwards compatibility. Handlers may be asynchronous
+  and receive route `params`.
+- **Node composition (`packages/node/src/http/server.ts`, `errors.ts`).** A new
+  `NovaServerOptions.virtualization` forwards `VirtualizationGatewayOptions`; the
+  gateway host adapter passes route params and awaits handlers. The node error catalogue
+  adds `E_CONNECTOR_UNKNOWN` (404), `E_CONNECTOR_UNREACHABLE` (502, retryable),
+  `E_PEER_REFUSED` (502, retryable), `E_PEER_PROTOCOL` (502, retryable) and
+  `E_DECISION_UNKNOWN` (404); `E_CAPABILITY_UNSUPPORTED` already exists in the node
+  catalogue and the DVS catalogue uses `409` to match the virtualization plan.
+- **Verification.** `packages/extensions/dvs/test/virtualization.test.ts` covers the
+  manifest/catalogue, the `novadb://` grammar, registry lookup/resolution and the
+  redacted nine-route gateway. `packages/extensions/dvs/test/dvs-drivers.test.ts` drives
+  the built-in driver against a real local HTTP peer: paginated pulls, row mapping and
+  digest canonicalisation, bearer headers, health up/down transitions (token failure,
+  HTTP error, malformed JSON, malformed envelope, timeout, socket drop, offline peer)
+  and every protocol/refusal/transport failure path including the pagination guard.
+  `packages/extensions/dvs/test/dvs-data-plane.test.ts` covers deterministic decisions,
+  usage and refusal counters, the 500-decision bound, foreign error wrapping, missing
+  drivers and option forwarding. `packages/extensions/dvs/test/dvs-gateway.test.ts`
+  exercises every route, validation matrix, push/pull refusals, injected drivers, push
+  success, custom registry and the timeout override with a real peer.
+  `packages/node/test/dvs-connectors-http.test.ts` runs two real NovaDB nodes over HTTP:
+  the peer seeds a table, the local node registers a `novadb` connector, pulls
+  paginated rows, repeats the deterministic decision, reads usage/decisions, maps
+  malformed input and upstream errors, degrades health when the peer stops, and verifies
+  token-source and timeout option forwarding.
+- **Honest remaining.** Only the read-only `novadb` kind has a built-in driver;
+  `postgres`, `mysql`, `duckdb`, `trino`, `aws-s3` and `gcp-gcs` drivers must be
+  injected and the DuckDB worker execution domain, Trino client REST/`/v1/statement`
+  state machine and SPI bridge remain unimplemented. The data plane has no DuckDB
+  worker, SQL rewriter, read-only SQL guard, watermark fence, snapshot signature
+  verification or OpenAPI/TCK surface. Peer pulls use plain HTTP without TLS 1.3 mTLS or
+  RSA-signed snapshots, tables must be single identifiers, values are opaque JSON and
+  there is no column type mapping or CDC cursor beyond the page loop. Registry, usage
+  and decisions are single-process in-memory state (not persisted, not shared across
+  processes, decisions not paginated beyond 500 entries), tie resolution still picks the
+  lexicographically first id instead of rejecting ties, the registry does not freeze
+  after first resolution, there is no connector removal/update, tenant policy or
+  per-kind node policy matrix, and DVS routes do not enforce data-plane authorization or
+  HITL approvals. Workbench does not yet surface DVS connector lifecycle or health.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

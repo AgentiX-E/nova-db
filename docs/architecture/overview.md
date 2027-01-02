@@ -1154,7 +1154,15 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   (`novadb`, `postgres`, `mysql`, `duckdb`, `trino`, `aws-s3`, `gcp-gcs`) and `x-*`
   third-party kinds, rejecting unknown fields, ordering listings by kind, priority and id,
   naming conflicts and unknown kinds, and exposing `GET`/`POST /control/connectors` plus
-  `POST /control/connectors/resolve`.
+  `POST /control/connectors/resolve`. Since D-N15k it also runs a port-based connector
+  data plane: the read-only `novadb` kind gets a built-in HTTP peer driver over
+  `novadb://host[:port]` that paginates a peer table's stored items into a typed snapshot
+  with a watermark and canonical replay digest, while embedders can inject drivers for
+  other kinds and a token source. `POST /control/connectors/:id/{health,pull,push}`
+  enforce direction capabilities (`novadb` refuses push), `GET /control/decisions` and
+  `GET /control/decisions/:id` expose deterministic pull decisions, `GET /control/usage`
+  counts pulls and refusals, and connector listings redact locations and credential
+  references. Registry, usage and decisions are process-local and are not yet persisted.
 
 Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
 `E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node

@@ -12,6 +12,30 @@ npm install @agentix-e/novadb-extension-dvs
 
 - `@agentix-e/novadb-extension-dvs`
 
+## Connectors and data plane
+
+The extension owns a deterministic connector registry and a port-based connector data
+plane. Built-in kinds are `novadb`, `postgres`, `mysql`, `duckdb`, `trino`, `aws-s3` and
+`gcp-gcs`, plus `x-*` third-party kinds. Registrations accept the closed fields `id`,
+`kind`, `location`, `credentialsRef` and `priority`; `novadb` locations use
+`novadb://host[:port]`.
+
+Routes registered by `createVirtualizationGateway`:
+
+- `GET` / `POST /control/connectors` and `POST /control/connectors/resolve` list (with
+  `location` and `credentialsRef` redacted), register and resolve connectors.
+- `POST /control/connectors/:id/health`, `POST /control/connectors/:id/pull` (`{table}`)
+  and `POST /control/connectors/:id/push` (`{items}`) run the connector data plane.
+- `GET /control/usage`, `GET /control/decisions` and `GET /control/decisions/:id` expose
+  per-connector counters and deterministic pull decisions.
+
+`createDvsDrivers(overrides)` supplies the built-in `novadb` driver (a read-only HTTP
+peer driver with paginated table pulls, canonical replay digests and health probes) and
+accepts driver overrides per kind. `createVirtualizationGateway` accepts
+`{registry?, drivers?, tokenSource?, requestTimeoutMs?}`; embedders inject a
+`DvsTokenSource` to attach `Authorization: Bearer` tokens without persisting them.
+Registry, usage and decisions are process-local in-memory state.
+
 ## Requirements
 
 Node.js >= 22.18.
