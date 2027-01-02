@@ -23,6 +23,7 @@ import {
   type AwsPushApprovalLedger,
   type AwsPushApprovalQuery,
   type AwsPushApprovalState,
+  type AwsPushApprovalView,
 } from './approvals.ts';
 import { createAwsDrivers, type AwsConnectorDriver, type AwsDriverContext } from './drivers.ts';
 import { NovaError } from './errors.ts';
@@ -75,6 +76,21 @@ export interface AwsGateway {
   readonly capability: 'aws';
   readonly connectors: readonly string[];
   readonly registry: AwsConnectorRegistry;
+  /**
+   * Approve one pending push and execute it once through the connector driver.
+   * Reused by the gateway route and by host surfaces such as the Workbench.
+   */
+  approvePush(
+    approvalId: string,
+    actor: string,
+    decisionReason: string | null,
+  ): Promise<AwsPushApprovalView>;
+  /** Reject one pending push without touching its connector driver. */
+  rejectPush(
+    approvalId: string,
+    actor: string,
+    decisionReason: string | null,
+  ): AwsPushApprovalView;
   register(host: AwsGatewayHost): void;
 }
 
@@ -207,10 +223,61 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
     };
   };
 
+  const approvePush = async (
+    approvalId: string,
+    actor: string,
+    decisionReason: string | null,
+  ): Promise<AwsPushApprovalView> => {
+    const record = approvals.claim(approvalId, actor, decisionReason);
+    let entry: ReturnType<typeof registry.get>;
+    try {
+      entry = registry.get(record.connectorId);
+    } catch (error) {
+      const failure = connectorFailure(record.connectorId, record.connectorKind, error);
+      approvals.fail(record.approvalId, {
+        code: failure.code,
+        detail: failure.detail ?? failure.message,
+      });
+      throw failure;
+    }
+    const driver = drivers.get(entry.kind)!;
+    if (driver.push === undefined || !entry.capabilities.includes('batch-write')) {
+      const failure = new NovaError(
+        'E_CAPABILITY_UNSUPPORTED',
+        `AWS connector ${entry.id} (${entry.kind}) does not support push`,
+        { id: entry.id, kind: entry.kind },
+      );
+      approvals.fail(record.approvalId, { code: failure.code, detail: failure.message });
+      throw failure;
+    }
+    try {
+      const result = await driver.push(record.items, contextFor(entry));
+      return approvals.complete(record.approvalId, {
+        applied: result.applied,
+        degraded: result.degraded,
+      });
+    } catch (error) {
+      const failure = connectorFailure(entry.id, entry.kind, error);
+      approvals.fail(record.approvalId, {
+        code: failure.code,
+        detail: failure.detail ?? failure.message,
+      });
+      throw failure;
+    }
+  };
+
+  const rejectPush = (
+    approvalId: string,
+    actor: string,
+    decisionReason: string | null,
+  ): AwsPushApprovalView => approvals.reject(approvalId, actor, decisionReason);
+
   return {
     capability: 'aws',
     connectors: AWS_CONNECTOR_KINDS,
     registry,
+    approvePush,
+    rejectPush,
     register(host: AwsGatewayHost): void {
       host.add('GET', '/admin/aws/credentials', () => ({
         status: 200,
@@ -299,47 +366,20 @@ export function createAwsGateway(options: AwsGatewayOptions = {}): AwsGateway {
       });
       host.add('POST', '/aws/push-approvals/:approvalId/approve', async (ctx) => {
         const decisionReason = parseDecisionBody(ctx.body);
-        const record = approvals.claim(String(ctx.params['approvalId']), ctx.principal, decisionReason);
-        let entry: ReturnType<typeof registry.get>;
-        try {
-          entry = registry.get(record.connectorId);
-        } catch (error) {
-          const failure = connectorFailure(record.connectorId, record.connectorKind, error);
-          approvals.fail(record.approvalId, {
-            code: failure.code,
-            detail: failure.detail ?? failure.message,
-          });
-          throw failure;
-        }
-        const driver = drivers.get(entry.kind)!;
-        if (driver.push === undefined || !entry.capabilities.includes('batch-write')) {
-          const failure = new NovaError(
-            'E_CAPABILITY_UNSUPPORTED',
-            `AWS connector ${entry.id} (${entry.kind}) does not support push`,
-            { id: entry.id, kind: entry.kind },
-          );
-          approvals.fail(record.approvalId, { code: failure.code, detail: failure.message });
-          throw failure;
-        }
-        try {
-          const result = await driver.push(record.items, contextFor(entry));
-          const completed = approvals.complete(record.approvalId, {
-            applied: result.applied,
-            degraded: result.degraded,
-          });
-          return { status: 200, results: { approval: completed }, applied: host.lsn() };
-        } catch (error) {
-          const failure = connectorFailure(entry.id, entry.kind, error);
-          approvals.fail(record.approvalId, {
-            code: failure.code,
-            detail: failure.detail ?? failure.message,
-          });
-          throw failure;
-        }
+        const completed = await approvePush(
+          String(ctx.params['approvalId']),
+          ctx.principal,
+          decisionReason,
+        );
+        return { status: 200, results: { approval: completed }, applied: host.lsn() };
       });
       host.add('POST', '/aws/push-approvals/:approvalId/reject', (ctx) => {
         const decisionReason = parseDecisionBody(ctx.body);
-        const rejected = approvals.reject(String(ctx.params['approvalId']), ctx.principal, decisionReason);
+        const rejected = rejectPush(
+          String(ctx.params['approvalId']),
+          ctx.principal,
+          decisionReason,
+        );
         return { status: 200, results: { approval: rejected }, applied: host.lsn() };
       });
       host.add('GET', '/connectors/:id/health', async (ctx) => {

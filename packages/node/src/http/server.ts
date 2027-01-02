@@ -1541,6 +1541,14 @@ export interface NovaServerOptions {
    */
   readonly overviewHistoryRetainRoles?: readonly string[];
   /**
+   * Optional roles permitted to approve or reject AWS push approvals through
+   * `POST /workbench/aws/push-approvals/:approvalId/approve` and `/reject`,
+   * read from the `x-novadb-roles` request header. Absent leaves both decision
+   * routes open to any caller; a present list must name 1..8 distinct printable
+   * role names and callers without one of them receive `403 E_VIEW_FORBIDDEN`.
+   */
+  readonly awsPushApprovalRoles?: readonly string[];
+  /**
    * Optional download approval interceptor for the Workbench download routes
    * (`GET /workbench/overview/history/export`,
    * `GET /workbench/extensions/alarm-activity/export` and
@@ -1835,6 +1843,10 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
   const overviewHistoryRetainRoles = parseWorkbenchOverviewAlertRoles(
     options.overviewHistoryRetainRoles,
     'overviewHistoryRetainRoles',
+  );
+  const awsPushApprovalRoles = parseWorkbenchOverviewAlertRoles(
+    options.awsPushApprovalRoles,
+    'awsPushApprovalRoles',
   );
   const workbenchDownloadApproval = parseWorkbenchDownloadApprovalOptions(
     options.workbenchDownloadApproval,
@@ -4536,6 +4548,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             }),
           extensionObservation: () =>
             observeExtensionLifecycle({ lifecycle: extensionLifecycle, upgrades: extensionUpgrades }),
+          ...(awsPushApprovalRoles === null ? {} : { awsPushApprovalRoles }),
           ...(awsGateway === null
             ? {}
             : {
@@ -4544,6 +4557,12 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                     registry: awsGateway.registry,
                     approvals: awsApprovals,
                   }),
+                awsPushApprovalControl: {
+                  approve: (approvalId: string, reason: string | null, actor: string) =>
+                    awsGateway.approvePush(approvalId, actor, reason),
+                  reject: (approvalId: string, reason: string | null, actor: string) =>
+                    awsGateway.rejectPush(approvalId, actor, reason),
+                },
               }),
           extensionAuditPage: (query) =>
             observeExtensionAuditPage(

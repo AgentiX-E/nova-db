@@ -42,6 +42,16 @@ export const MAX_WORKBENCH_AWS_PUSH_APPROVAL_LIMIT = 128;
 /** Longest connector id the Workbench accepts as a filter bound. */
 export const MAX_WORKBENCH_AWS_CONNECTOR_ID_LENGTH = 64;
 
+/** Largest decision note accepted on an inline push approval decision. */
+export const MAX_WORKBENCH_AWS_PUSH_APPROVAL_REASON_LENGTH = 512;
+
+/** Decisions the Workbench can apply to a pending push approval. */
+export const WORKBENCH_AWS_PUSH_APPROVAL_DECISIONS = ['approve', 'reject'] as const;
+
+/** One inline decision accepted by the Workbench AWS approval routes. */
+export type WorkbenchAwsPushApprovalDecision =
+  (typeof WORKBENCH_AWS_PUSH_APPROVAL_DECISIONS)[number];
+
 /** One registered AWS connector as observed by the Workbench. */
 export interface WorkbenchAwsConnectorObservation {
   readonly id: string;
@@ -100,6 +110,24 @@ export interface WorkbenchAwsConnectorPlaneObservation {
 
 /** Host reader projecting live AWS connector state into Workbench observations. */
 export type WorkbenchAwsConnectorPlaneSource = () => WorkbenchAwsConnectorPlaneObservation | null;
+
+/** Host writer applying one decision to a pending AWS push approval. */
+export type WorkbenchAwsPushApprovalWriter = (
+  approvalId: string,
+  reason: string | null,
+  actor: string,
+) => WorkbenchAwsPushApprovalObservation | Promise<WorkbenchAwsPushApprovalObservation>;
+
+/**
+ * Optional host control for the inline AWS approval routes. The Workbench
+ * extension never imports the AWS extension; the composition root wires these
+ * callbacks to the live AWS gateway. Without it both decision routes answer
+ * `503 E_VIEW_BACKEND_UNAVAILABLE`.
+ */
+export interface WorkbenchAwsPushApprovalControl {
+  readonly approve: WorkbenchAwsPushApprovalWriter;
+  readonly reject: WorkbenchAwsPushApprovalWriter;
+}
 
 /** Validated query for the push-approval listing route. */
 export interface WorkbenchAwsPushApprovalQuery {
@@ -206,4 +234,40 @@ export function summarizeWorkbenchAwsPushApprovals(
     counts.total += 1;
   }
   return counts;
+}
+
+/**
+ * Validate the closed body of an inline AWS push approval decision. An absent
+ * or null body means no note; otherwise the only supported field is an optional
+ * string `reason` of at most {@link MAX_WORKBENCH_AWS_PUSH_APPROVAL_REASON_LENGTH}
+ * characters. Reasons are trimmed and an empty result becomes `null`.
+ */
+export function parseWorkbenchAwsPushApprovalDecisionBody(body: unknown): string | null {
+  if (body === undefined || body === null) return null;
+  if (typeof body !== 'object' || Array.isArray(body)) {
+    throw new NovaError('E_VIEW_BAD_INPUT', 'AWS push approval decision body must be a JSON object');
+  }
+  const record = body as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== 'reason') {
+      throw new NovaError(
+        'E_VIEW_BAD_INPUT',
+        `AWS push approval decision.${key} is not a supported field`,
+      );
+    }
+  }
+  const raw = record['reason'];
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') {
+    throw new NovaError('E_VIEW_BAD_INPUT', 'AWS push approval decision.reason must be a string');
+  }
+  const reason = raw.trim();
+  if (reason.length === 0) return null;
+  if (reason.length > MAX_WORKBENCH_AWS_PUSH_APPROVAL_REASON_LENGTH) {
+    throw new NovaError(
+      'E_VIEW_BAD_INPUT',
+      `AWS push approval decision.reason must be at most ${MAX_WORKBENCH_AWS_PUSH_APPROVAL_REASON_LENGTH} characters`,
+    );
+  }
+  return reason;
 }

@@ -6,10 +6,13 @@ import { UI_ASSET_PATHS, UI_SECURITY_HEADERS, loadUiAsset } from './assets.ts';
 import {
   filterWorkbenchAwsPushApprovals,
   parseWorkbenchAwsConnectorListQuery,
+  parseWorkbenchAwsPushApprovalDecisionBody,
   parseWorkbenchAwsPushApprovalQuery,
   summarizeWorkbenchAwsPushApprovals,
   type WorkbenchAwsConnectorPlaneObservation,
   type WorkbenchAwsConnectorPlaneSource,
+  type WorkbenchAwsPushApprovalControl,
+  type WorkbenchAwsPushApprovalDecision,
 } from './aws-connectors.ts';
 import {
   WORKBENCH_DOWNLOAD_APPROVAL_HEADER,
@@ -288,6 +291,19 @@ export interface WorkbenchGatewayOptions {
    * this source. Without it both AWS routes answer `available: false`.
    */
   readonly awsConnectorPlane?: WorkbenchAwsConnectorPlaneSource;
+  /**
+   * Optional host control for inline AWS push approval decisions. The
+   * composition root wires it to the AWS gateway; without it the decision
+   * routes answer `503 E_VIEW_BACKEND_UNAVAILABLE`.
+   */
+  readonly awsPushApprovalControl?: WorkbenchAwsPushApprovalControl;
+  /**
+   * Roles allowed to approve or reject AWS push approvals, read from the
+   * `x-novadb-roles` request header. An empty or absent list permits any
+   * caller; otherwise callers without one of these roles receive
+   * `403 E_VIEW_FORBIDDEN` on both decision routes.
+   */
+  readonly awsPushApprovalRoles?: readonly string[];
   /**
    * Optional host control for the Workbench approval routes. The composition
    * root wires it to the lifecycle surface; without it the approval routes
@@ -2181,6 +2197,37 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           applied: lsn(),
         };
       });
+
+      const decideAwsPushApproval = async (
+        approvalId: string,
+        decision: WorkbenchAwsPushApprovalDecision,
+        ctx: WorkbenchHttpContext,
+      ): Promise<WorkbenchHttpReply> => {
+        checkQueryKeys(ctx.url, NO_QUERY_KEYS);
+        requireRoles(
+          ctx.headers,
+          options.awsPushApprovalRoles ?? [],
+          decision === 'approve' ? 'approving AWS push approvals' : 'rejecting AWS push approvals',
+        );
+        const control = options.awsPushApprovalControl;
+        if (control === undefined) {
+          throw new NovaError(
+            'E_VIEW_BACKEND_UNAVAILABLE',
+            'AWS push approval control is not configured on this node',
+          );
+        }
+        const reason = parseWorkbenchAwsPushApprovalDecisionBody(ctx.body);
+        const approval = await Promise.resolve(
+          control[decision](approvalId, reason, ctx.principal),
+        );
+        return { status: 200, results: { approval }, applied: lsn() };
+      };
+      host.add('POST', '/workbench/aws/push-approvals/:approvalId/approve', (params, ctx) =>
+        decideAwsPushApproval(params.approvalId!, 'approve', ctx),
+      );
+      host.add('POST', '/workbench/aws/push-approvals/:approvalId/reject', (params, ctx) =>
+        decideAwsPushApproval(params.approvalId!, 'reject', ctx),
+      );
 
       host.add('GET', '/workbench/extensions', (_params, ctx) => {
         checkQueryKeys(ctx.url, new Set(['limit', 'since', 'until']));

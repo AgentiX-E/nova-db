@@ -1584,6 +1584,8 @@
             <option value="failed">failed</option>
             <option value="rejected">rejected</option>
           </select>
+          <label for="aws-decision-reason">Decision note (optional)</label>
+          <input id="aws-decision-reason" type="text" maxlength="512" autocomplete="off" placeholder="Reason for approve or reject" />
         </div>
         <p id="aws-status" role="status" aria-live="polite" data-state="idle">AWS connectors not loaded.</p>
         <div id="aws-error" role="alert" hidden></div>
@@ -1620,6 +1622,7 @@
                 <th scope="col">Requested at</th>
                 <th scope="col">Decided by</th>
                 <th scope="col">Outcome</th>
+                <th scope="col">Actions</th>
               </tr>
             </thead>
             <tbody id="aws-approvals-body"></tbody>

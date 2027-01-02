@@ -263,6 +263,7 @@ const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
 const awsRefreshEl = document.querySelector('#aws-refresh');
 const awsApprovalStateEl = document.querySelector('#aws-approval-state');
+const awsDecisionReasonEl = document.querySelector('#aws-decision-reason');
 const awsStatusEl = document.querySelector('#aws-status');
 const awsErrorEl = document.querySelector('#aws-error');
 const awsSummaryEl = document.querySelector('#aws-summary');
@@ -7009,11 +7010,22 @@ function renderAwsApprovalDistribution(counts) {
   );
 }
 
+function awsDecisionButton(approvalId, decision, label) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'aws-decision-button';
+  button.dataset.awsDecision = decision;
+  button.dataset.awsApprovalId = approvalId;
+  button.textContent = label;
+  button.setAttribute('aria-label', `${label} AWS push approval ${approvalId}`);
+  return button;
+}
+
 function renderAwsApprovalRows(approvals) {
   if (approvals.length === 0) {
     const row = document.createElement('tr');
     const cell = document.createElement('td');
-    cell.colSpan = 9;
+    cell.colSpan = 10;
     cell.textContent = 'No AWS push approvals.';
     row.append(cell);
     awsApprovalsBodyEl.replaceChildren(row);
@@ -7039,9 +7051,55 @@ function renderAwsApprovalRows(approvals) {
         cell.textContent = text;
         row.append(cell);
       }
+      const actions = document.createElement('td');
+      if (approval.state === 'pending') {
+        const group = document.createElement('div');
+        group.className = 'aws-actions';
+        group.append(
+          awsDecisionButton(approval.approvalId, 'approve', 'Approve'),
+          awsDecisionButton(approval.approvalId, 'reject', 'Reject'),
+        );
+        actions.append(group);
+      } else {
+        actions.textContent = '-';
+      }
+      row.append(actions);
       return row;
     }),
   );
+}
+
+async function decideAwsApproval(approvalId, decision) {
+  awsErrorEl.hidden = true;
+  awsErrorEl.textContent = '';
+  awsStatusEl.dataset.state = 'loading';
+  awsStatusEl.textContent = `${decision === 'approve' ? 'Approving' : 'Rejecting'} push approval ${approvalId}...`;
+  const note = awsDecisionReasonEl.value.trim();
+  try {
+    const response = await fetch(
+      `/workbench/aws/push-approvals/${encodeURIComponent(approvalId)}/${decision}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify(note.length === 0 ? {} : { reason: note }),
+      },
+    );
+    const body = await response.json();
+    if (!response.ok) {
+      throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    }
+    await loadAwsConnectors();
+    if (awsStatusEl.dataset.state === 'ready') {
+      awsDecisionReasonEl.value = '';
+      awsStatusEl.dataset.state = 'ready';
+      awsStatusEl.textContent = `Push approval ${approvalId} ${decision === 'approve' ? 'approved' : 'rejected'}.`;
+    }
+  } catch (error) {
+    awsStatusEl.dataset.state = 'error';
+    awsStatusEl.textContent = 'AWS push approval decision failed.';
+    awsErrorEl.hidden = false;
+    awsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
 }
 
 async function loadAwsConnectors() {
@@ -7162,6 +7220,16 @@ awsRefreshEl.addEventListener('click', () => {
 });
 awsApprovalStateEl.addEventListener('change', () => {
   void loadAwsConnectors();
+});
+awsApprovalsBodyEl.addEventListener('click', (event) => {
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  const button = target.closest('button[data-aws-decision]');
+  if (!(button instanceof HTMLButtonElement)) return;
+  const decision = button.dataset.awsDecision;
+  const approvalId = button.dataset.awsApprovalId;
+  if ((decision !== 'approve' && decision !== 'reject') || typeof approvalId !== 'string') return;
+  void decideAwsApproval(approvalId, decision);
 });
 overviewRefreshEl.addEventListener('click', () => {
   void loadOverview();

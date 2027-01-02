@@ -4,7 +4,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseUserConfig } from '../src/config.ts';
-import { createNovaServer, type NovaServer } from '../src/http/server.ts';
+import { ConfigError } from '../src/errors.ts';
+import {
+  createNovaServer,
+  type NovaServer,
+  type NovaServerOptions,
+} from '../src/http/server.ts';
 import { observeAwsConnectorPlane } from '../src/http/workbench-aws-connectors.ts';
 import {
   createAwsConnectorRegistry,
@@ -17,13 +22,16 @@ interface RunningServer {
   close(): Promise<void>;
 }
 
-async function startServer(dataDir: string): Promise<RunningServer> {
+async function startServer(
+  dataDir: string,
+  options: NovaServerOptions = {},
+): Promise<RunningServer> {
   const config = parseUserConfig({
     dataDir,
     listen: { host: '127.0.0.1', port: 0 },
     storage: { fsync: false },
   });
-  const server = createNovaServer(config);
+  const server = createNovaServer(config, options);
   const { host, port } = await server.listen();
   return {
     base: `http://${host}:${port}`,
@@ -356,6 +364,43 @@ test('workbench observes real AWS connectors and push approvals across a restart
     assert.equal(badConnectorQuery.status, 400, badConnectorQuery.text);
     assert.equal(badConnectorQuery.body.code, 'E_VALIDATION_FAILED');
 
+    const badDecisionBody = await call(
+      running.base,
+      'POST',
+      `/workbench/aws/push-approvals/${pendingApproval.approvalId}/approve`,
+      { nope: true },
+      { 'x-novadb-principal': 'alice@platform' },
+    );
+    assert.equal(badDecisionBody.status, 422, badDecisionBody.text);
+    assert.equal(badDecisionBody.body.code, 'E_VIEW_BAD_INPUT');
+    const decisionQuery = await call(
+      running.base,
+      'POST',
+      `/workbench/aws/push-approvals/${pendingApproval.approvalId}/approve?force=1`,
+      {},
+      { 'x-novadb-principal': 'alice@platform' },
+    );
+    assert.equal(decisionQuery.status, 400, decisionQuery.text);
+    assert.equal(decisionQuery.body.code, 'E_VALIDATION_FAILED');
+    const selfDecision = await call(
+      running.base,
+      'POST',
+      `/workbench/aws/push-approvals/${pendingApproval.approvalId}/approve`,
+      { reason: 'self' },
+      { 'x-novadb-principal': 'bob@platform' },
+    );
+    assert.equal(selfDecision.status, 403, selfDecision.text);
+    assert.equal(selfDecision.body.code, 'E_AWS_APPROVAL_FORBIDDEN');
+    const missingDecision = await call(
+      running.base,
+      'POST',
+      '/workbench/aws/push-approvals/awspush-999/reject',
+      {},
+      { 'x-novadb-principal': 'alice@platform' },
+    );
+    assert.equal(missingDecision.status, 404, missingDecision.text);
+    assert.equal(missingDecision.body.code, 'E_AWS_APPROVAL_NOT_FOUND');
+
     await running.close();
     running = await startServer(dataDir);
 
@@ -382,6 +427,89 @@ test('workbench observes real AWS connectors and push approvals across a restart
     assert.deepEqual(
       (restartedConnectors.body.results as { connectors: unknown[] }).connectors,
       [],
+    );
+  } finally {
+    await running.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('workbench aws decision routes enforce optional role gates and reject invalid roles', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'novadb-wb-aws-roles-'));
+  const config = parseUserConfig({
+    dataDir,
+    listen: { host: '127.0.0.1', port: 0 },
+    storage: { fsync: false },
+  });
+  assert.throws(
+    () => createNovaServer(config, { awsPushApprovalRoles: ['ops', 'ops'] }),
+    (error: unknown) => error instanceof ConfigError && /duplicates/.test(error.message),
+  );
+  assert.throws(
+    () => createNovaServer(config, { awsPushApprovalRoles: ['bad role'] }),
+    (error: unknown) => error instanceof ConfigError && /printable/.test(error.message),
+  );
+
+  let running = await startServer(dataDir, { awsPushApprovalRoles: ['ops'] });
+  try {
+    const registered = await call(running.base, 'POST', '/admin/connectors', {
+      id: 'gated-bucket',
+      kind: 's3',
+      location: 's3://gated-bucket',
+      approval: 'required',
+    });
+    assert.equal(registered.status, 200, registered.text);
+    const pending = await call(
+      running.base,
+      'POST',
+      '/connectors/gated-bucket/push',
+      { items: [{ key: 'gated/a', body: 'a' }] },
+      { 'x-novadb-principal': 'bob@platform' },
+    );
+    assert.equal(pending.status, 202, pending.text);
+    const approvalId = (pending.body.results as { approval: { approvalId: string } }).approval
+      .approvalId;
+
+    for (const decision of ['approve', 'reject']) {
+      const denied = await call(
+        running.base,
+        'POST',
+        `/workbench/aws/push-approvals/${approvalId}/${decision}`,
+        {},
+        { 'x-novadb-principal': 'alice@platform' },
+      );
+      assert.equal(denied.status, 403, denied.text);
+      assert.equal(denied.body.code, 'E_VIEW_FORBIDDEN');
+      const wrongRole = await call(
+        running.base,
+        'POST',
+        `/workbench/aws/push-approvals/${approvalId}/${decision}`,
+        {},
+        { 'x-novadb-principal': 'alice@platform', 'x-novadb-roles': 'viewer' },
+      );
+      assert.equal(wrongRole.status, 403, wrongRole.text);
+      assert.equal(wrongRole.body.code, 'E_VIEW_FORBIDDEN');
+    }
+
+    const selfWithRole = await call(
+      running.base,
+      'POST',
+      `/workbench/aws/push-approvals/${approvalId}/approve`,
+      {},
+      { 'x-novadb-principal': 'bob@platform', 'x-novadb-roles': 'ops' },
+    );
+    assert.equal(selfWithRole.status, 403, selfWithRole.text);
+    assert.equal(selfWithRole.body.code, 'E_AWS_APPROVAL_FORBIDDEN');
+
+    await running.close();
+    running = await startServer(dataDir);
+    const restarted = await call(running.base, 'GET', '/workbench/aws/push-approvals');
+    const approvals = (
+      restarted.body.results as { approvals: Array<{ approvalId: string; state: string }> }
+    ).approvals;
+    assert.deepEqual(
+      approvals.map((entry) => [entry.approvalId, entry.state]),
+      [[approvalId, 'pending']],
     );
   } finally {
     await running.close();

@@ -8,19 +8,24 @@ import {
   DEFAULT_WORKBENCH_AWS_PUSH_APPROVAL_LIMIT,
   MAX_WORKBENCH_AWS_CONNECTOR_ID_LENGTH,
   MAX_WORKBENCH_AWS_PUSH_APPROVAL_LIMIT,
+  MAX_WORKBENCH_AWS_PUSH_APPROVAL_REASON_LENGTH,
   NovaError,
   WORKBENCH_AWS_CONNECTOR_APPROVAL_POLICIES,
+  WORKBENCH_AWS_PUSH_APPROVAL_DECISIONS,
   WORKBENCH_AWS_PUSH_APPROVAL_STATES,
   createWorkbenchGateway,
   filterWorkbenchAwsPushApprovals,
   isWorkbenchAwsPushApprovalState,
   parseWorkbenchAwsConnectorListQuery,
+  parseWorkbenchAwsPushApprovalDecisionBody,
   parseWorkbenchAwsPushApprovalQuery,
   summarizeWorkbenchAwsPushApprovals,
   type WorkbenchAwsConnectorObservation,
   type WorkbenchAwsConnectorPlaneObservation,
+  type WorkbenchAwsPushApprovalControl,
   type WorkbenchAwsPushApprovalObservation,
   type WorkbenchGatewayHost,
+  type WorkbenchGatewayOptions,
   type WorkbenchHttpReply,
 } from '../src/index.ts';
 
@@ -275,7 +280,10 @@ interface CapturedRoute {
   ) => WorkbenchHttpReply | Promise<WorkbenchHttpReply>;
 }
 
-function captureRoutes(awsConnectorPlane?: () => WorkbenchAwsConnectorPlaneObservation | null): {
+function captureRoutes(
+  awsConnectorPlane?: () => WorkbenchAwsConnectorPlaneObservation | null,
+  controls: Pick<WorkbenchGatewayOptions, 'awsPushApprovalControl' | 'awsPushApprovalRoles'> = {},
+): {
   routes: CapturedRoute[];
   cleanup(): void;
 } {
@@ -284,6 +292,7 @@ function captureRoutes(awsConnectorPlane?: () => WorkbenchAwsConnectorPlaneObser
     workbench: workbenchConfig(),
     dataDir,
     ...(awsConnectorPlane === undefined ? {} : { awsConnectorPlane }),
+    ...controls,
   });
   const routes: CapturedRoute[] = [];
   const host: WorkbenchGatewayHost = {
@@ -309,16 +318,24 @@ function findRoute(routes: readonly CapturedRoute[], method: string, pattern: st
   return route;
 }
 
-function context(url: string): never {
+function context(
+  url: string,
+  overrides: {
+    readonly method?: string;
+    readonly headers?: Record<string, string>;
+    readonly body?: unknown;
+    readonly principal?: string;
+  } = {},
+): never {
   const parsed = new URL(url, 'http://localhost');
   return {
-    method: 'GET',
+    method: overrides.method ?? 'GET',
     pathname: parsed.pathname,
     url: parsed,
-    headers: {},
+    headers: overrides.headers ?? {},
     tenant: 'tenant-a',
-    principal: 'tester',
-    body: undefined,
+    principal: overrides.principal ?? 'tester',
+    body: overrides.body,
     idempotencyKey: undefined,
   } as never;
 }
@@ -453,6 +470,177 @@ test('aws connector routes project connectors, filter approvals and scope counts
     expectNovaError(
       () => approvalsRoute.handler({}, context('/workbench/aws/push-approvals?tenant=other')),
       'E_VALIDATION_FAILED',
+    );
+  } finally {
+    captured.cleanup();
+  }
+});
+
+test('aws push approval decision body accepts only an optional bounded reason', () => {
+  assert.deepEqual([...WORKBENCH_AWS_PUSH_APPROVAL_DECISIONS], ['approve', 'reject']);
+  assert.equal(parseWorkbenchAwsPushApprovalDecisionBody(undefined), null);
+  assert.equal(parseWorkbenchAwsPushApprovalDecisionBody(null), null);
+  assert.equal(parseWorkbenchAwsPushApprovalDecisionBody({}), null);
+  assert.equal(parseWorkbenchAwsPushApprovalDecisionBody({ reason: undefined }), null);
+  assert.equal(parseWorkbenchAwsPushApprovalDecisionBody({ reason: null }), null);
+  assert.equal(parseWorkbenchAwsPushApprovalDecisionBody({ reason: '   ' }), null);
+  assert.equal(parseWorkbenchAwsPushApprovalDecisionBody({ reason: '  reviewed  ' }), 'reviewed');
+  assert.equal(
+    parseWorkbenchAwsPushApprovalDecisionBody({
+      reason: 'x'.repeat(MAX_WORKBENCH_AWS_PUSH_APPROVAL_REASON_LENGTH),
+    })?.length,
+    MAX_WORKBENCH_AWS_PUSH_APPROVAL_REASON_LENGTH,
+  );
+  for (const body of [
+    [],
+    7,
+    'approved',
+    { nope: true },
+    { reason: 7 },
+    { reason: 'x'.repeat(MAX_WORKBENCH_AWS_PUSH_APPROVAL_REASON_LENGTH + 1) },
+  ]) {
+    expectNovaError(
+      () => parseWorkbenchAwsPushApprovalDecisionBody(body),
+      'E_VIEW_BAD_INPUT',
+      /AWS push approval decision/,
+    );
+  }
+});
+
+test('aws push approval decision routes require control and honour role gates', async () => {
+  const approvePath = '/workbench/aws/push-approvals/awspush-5/approve';
+  const rejectPath = '/workbench/aws/push-approvals/awspush-5/reject';
+  const missing = captureRoutes();
+  try {
+    const approve = findRoute(missing.routes, 'POST', '/workbench/aws/push-approvals/:approvalId/approve');
+    await assert.rejects(
+      async () => {
+        await approve.handler({ approvalId: 'awspush-5' }, context(approvePath, { method: 'POST' }));
+      },
+      (error: unknown) => {
+        assert.ok(error instanceof NovaError);
+        assert.equal(error.code, 'E_VIEW_BACKEND_UNAVAILABLE');
+        return true;
+      },
+    );
+  } finally {
+    missing.cleanup();
+  }
+
+  const calls: Array<readonly [string, string, string | null, string]> = [];
+  const control: WorkbenchAwsPushApprovalControl = {
+    approve: (approvalId, reason, actor) => {
+      calls.push(['approve', approvalId, reason, actor]);
+      return Promise.resolve(sampleApproval(approvalId, 'completed', { decidedBy: actor }));
+    },
+    reject: (approvalId, reason, actor) => {
+      calls.push(['reject', approvalId, reason, actor]);
+      return Promise.resolve(sampleApproval(approvalId, 'rejected', { decidedBy: actor }));
+    },
+  };
+  const captured = captureRoutes(samplePlane, {
+    awsPushApprovalControl: control,
+    awsPushApprovalRoles: ['ops'],
+  });
+  try {
+    const approve = findRoute(captured.routes, 'POST', '/workbench/aws/push-approvals/:approvalId/approve');
+    const reject = findRoute(captured.routes, 'POST', '/workbench/aws/push-approvals/:approvalId/reject');
+
+    await assert.rejects(
+      async () => {
+        await approve.handler({ approvalId: 'awspush-5' }, context(approvePath, { method: 'POST' }));
+      },
+      (error: unknown) => {
+        assert.ok(error instanceof NovaError);
+        assert.equal(error.code, 'E_VIEW_FORBIDDEN');
+        assert.equal(error.status, 403);
+        return true;
+      },
+    );
+    await assert.rejects(
+      async () => {
+        await reject.handler(
+          { approvalId: 'awspush-5' },
+          context(rejectPath, { method: 'POST', headers: { 'x-novadb-roles': 'viewer' } }),
+        );
+      },
+      (error: unknown) => {
+        assert.ok(error instanceof NovaError);
+        assert.equal(error.code, 'E_VIEW_FORBIDDEN');
+        return true;
+      },
+    );
+    assert.equal(calls.length, 0);
+
+    const approvedReply = await approve.handler(
+      { approvalId: 'awspush-5' },
+      context(approvePath, {
+        method: 'POST',
+        headers: { 'x-novadb-roles': 'viewer, ops' },
+        principal: 'alice@platform',
+        body: { reason: '  reviewed  ' },
+      }),
+    );
+    assert.equal(approvedReply.status, 200);
+    assert.equal(approvedReply.applied, 11);
+    const approvedResults = resultsOf(approvedReply);
+    assert.equal(
+      (approvedResults.approval as WorkbenchAwsPushApprovalObservation).state,
+      'completed',
+    );
+
+    const rejectedReply = await reject.handler(
+      { approvalId: 'awspush-5' },
+      context(rejectPath, {
+        method: 'POST',
+        headers: { 'x-novadb-roles': 'ops' },
+        principal: 'carol@platform',
+      }),
+    );
+    assert.equal(rejectedReply.status, 200);
+    assert.equal(
+      (resultsOf(rejectedReply).approval as WorkbenchAwsPushApprovalObservation).state,
+      'rejected',
+    );
+    assert.deepEqual(calls, [
+      ['approve', 'awspush-5', 'reviewed', 'alice@platform'],
+      ['reject', 'awspush-5', null, 'carol@platform'],
+    ]);
+
+    await assert.rejects(
+      async () => {
+        await approve.handler(
+          { approvalId: 'awspush-5' },
+          context(`${approvePath}?force=1`, {
+            method: 'POST',
+            headers: { 'x-novadb-roles': 'ops' },
+          }),
+        );
+      },
+      (error: unknown) => {
+        assert.ok(error instanceof NovaError);
+        assert.equal(error.code, 'E_VALIDATION_FAILED');
+        assert.equal(error.status, 400);
+        return true;
+      },
+    );
+    await assert.rejects(
+      async () => {
+        await approve.handler(
+          { approvalId: 'awspush-5' },
+          context(approvePath, {
+            method: 'POST',
+            headers: { 'x-novadb-roles': 'ops' },
+            body: { nope: true },
+          }),
+        );
+      },
+      (error: unknown) => {
+        assert.ok(error instanceof NovaError);
+        assert.equal(error.code, 'E_VIEW_BAD_INPUT');
+        assert.equal(error.status, 422);
+        return true;
+      },
     );
   } finally {
     captured.cleanup();

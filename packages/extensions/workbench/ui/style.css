@@ -911,3 +911,38 @@ th[data-column] {
   color: #b42318;
   font-weight: 600;
 }
+
+.aws-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.aws-decision-button {
+  cursor: pointer;
+  padding: 4px 10px;
+  border: 1px solid #57606a;
+  border-radius: 6px;
+  background: #f6f8fa;
+  color: #24292f;
+  font: inherit;
+}
+
+.aws-decision-button[data-aws-decision="approve"] {
+  border-color: #1a7f37;
+  color: #1a7f37;
+}
+
+.aws-decision-button[data-aws-decision="reject"] {
+  border-color: #b42318;
+  color: #b42318;
+}
+
+.aws-decision-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+#aws-decision-reason {
+  min-width: 220px;
+}

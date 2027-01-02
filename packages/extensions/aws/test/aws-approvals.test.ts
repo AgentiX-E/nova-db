@@ -888,3 +888,59 @@ test('approving a push fails the approval when the connector or driver capabilit
   assert.equal(capabilityLedger.get(record.approvalId)?.state, 'failed');
   assert.equal(capabilityLedger.get(record.approvalId)?.error?.code, 'E_CAPABILITY_UNSUPPORTED');
 });
+
+test('aws gateway exposes direct approve and reject controls for host surfaces', async () => {
+  const server = await startProtocolServer();
+  const h = harness({
+    region: 'us-east-1',
+    endpoint: server.base,
+    requestTimeoutMs: 2000,
+    extension: defineAwsExtension({
+      credentials: () => async () => ({
+        accessKeyId: 'AKIAHOSTCONTROL',
+        secretAccessKey: 'secret-host-control',
+      }),
+    }),
+  });
+  try {
+    await h.call('POST', '/admin/connectors', {
+      body: { id: 'direct-bucket', kind: 's3', location: 's3://direct-bucket', approval: 'required' },
+    });
+    const first = await h.call('POST', '/connectors/direct-bucket/push', {
+      principal: 'alice@platform',
+      body: { items: [{ key: 'direct/a', body: 'a' }] },
+    });
+    assert.equal(first.status, 202);
+    const rejected = h.gateway.rejectPush('awspush-1', 'carol@platform', 'not needed');
+    assert.equal(rejected.state, 'rejected');
+    assert.equal(rejected.decidedBy, 'carol@platform');
+    assert.equal(rejected.decisionReason, 'not needed');
+    assert.equal(server.requests.length, 0);
+
+    const second = await h.call('POST', '/connectors/direct-bucket/push', {
+      principal: 'alice@platform',
+      body: { items: [{ key: 'direct/b', body: 'b' }] },
+    });
+    assert.equal(second.status, 202);
+    const completed = await h.gateway.approvePush('awspush-2', 'bob@platform', 'ship it');
+    assert.equal(completed.state, 'completed');
+    assert.equal(completed.decidedBy, 'bob@platform');
+    assert.equal(completed.decisionReason, 'ship it');
+    assert.deepEqual(completed.result, { applied: 1, degraded: false });
+    assert.equal(server.requests.length, 1);
+    assert.equal(server.requests[0]?.method, 'PUT');
+    assert.match(server.requests[0]?.authorization ?? '', /^AWS4-HMAC-SHA256 Credential=AKIAHOSTCONTROL\//);
+
+    assert.throws(
+      () => h.gateway.rejectPush('awspush-404', 'bob@platform', null),
+      approvalError('E_AWS_APPROVAL_NOT_FOUND', 404),
+    );
+    await rejectsCode(
+      () => h.gateway.approvePush('awspush-2', 'carol@platform', null),
+      'E_AWS_APPROVAL_CONFLICT',
+      409,
+    );
+  } finally {
+    await server.close();
+  }
+});

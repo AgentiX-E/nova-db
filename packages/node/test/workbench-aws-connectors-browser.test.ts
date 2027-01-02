@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, type Page } from 'playwright-core';
@@ -17,12 +19,56 @@ interface TestServer {
   close(): Promise<void>;
 }
 
-async function startServer(): Promise<TestServer> {
+interface ProtocolServer {
+  base: string;
+  requests: Array<{ method: string; path: string; authorization: string; body: string }>;
+  close(): Promise<void>;
+}
+
+async function startProtocolServer(): Promise<ProtocolServer> {
+  const requests: ProtocolServer['requests'] = [];
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      const path = (req.url ?? '/').split('?')[0] ?? '/';
+      requests.push({
+        method: req.method ?? '',
+        path,
+        authorization: String(req.headers['authorization'] ?? ''),
+        body,
+      });
+      if (req.method === 'PUT') {
+        res.writeHead(200, { etag: '"etag-put"' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/plain', etag: '"etag-get"' });
+      res.end('value');
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as AddressInfo;
+  return {
+    base: `http://127.0.0.1:${address.port}`,
+    requests,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      }),
+  };
+}
+
+async function startServer(awsEndpoint: string): Promise<TestServer> {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-aws-browser-'));
   const config = parseUserConfig({
     dataDir: dir,
     listen: { host: '127.0.0.1', port: 0 },
     storage: { fsync: false },
+    aws: { region: 'us-east-1', endpoint: awsEndpoint, requestTimeoutMs: 2000 },
   });
   const server = createNovaServer(config);
   const { host, port } = await server.listen();
@@ -83,14 +129,20 @@ async function push(
   };
 }
 
-test('workbench aws connector panel renders connectors, approvals and filters', async () => {
-  const ts = await startServer();
+test('workbench aws connector panel renders connectors, approvals, filters and decisions', async () => {
+  const savedId = process.env['AWS_ACCESS_KEY_ID'];
+  const savedSecret = process.env['AWS_SECRET_ACCESS_KEY'];
+  process.env['AWS_ACCESS_KEY_ID'] = 'AKIABROWSER';
+  process.env['AWS_SECRET_ACCESS_KEY'] = 'browser-secret';
+  const protocol = await startProtocolServer();
+  let ts: TestServer | null = null;
   const browser = await chromium.launch({
     executablePath: resolveBrowser(),
     headless: true,
     args: ['--no-sandbox', '--disable-dev-shm-usage'],
   });
   try {
+    ts = await startServer(protocol.base);
     const register = await fetch(`${ts.base}/admin/connectors`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -103,9 +155,17 @@ test('workbench aws connector panel renders connectors, approvals and filters', 
     });
     assert.equal(register.status, 200, await register.text());
 
-    const first = await push(ts.base, 'orders-bucket', [{ key: 'kv/a' }], 'rotate values');
+    const first = await push(
+      ts.base,
+      'orders-bucket',
+      [{ key: 'kv/a', body: 'alpha' }],
+      'rotate values',
+    );
     assert.equal(first.status, 202, first.text);
-    const second = await push(ts.base, 'orders-bucket', [{ key: 'kv/b' }, { key: 'kv/c' }]);
+    const second = await push(ts.base, 'orders-bucket', [
+      { key: 'kv/b', body: 'beta' },
+      { key: 'kv/c', body: 'gamma' },
+    ]);
     assert.equal(second.status, 202, second.text);
     const secondId = (second.body.results as { approval: { approvalId: string } }).approval
       .approvalId;
@@ -128,7 +188,15 @@ test('workbench aws connector panel renders connectors, approvals and filters', 
 
     assert.deepEqual(
       await page.locator('#aws-connectors thead th').allTextContents(),
-      ['Connector', 'Kind', 'Location', 'Credentials', 'Priority', 'Approval', 'Capabilities'],
+      [
+        'Connector',
+        'Kind',
+        'Location',
+        'Credentials',
+        'Priority',
+        'Approval',
+        'Capabilities',
+      ],
     );
     assert.equal(await page.locator('#aws-connectors-body tr').count(), 1);
     assert.deepEqual(
@@ -157,12 +225,20 @@ test('workbench aws connector panel renders connectors, approvals and filters', 
     assert.match(firstCells[6] ?? '', /^\d{4}-\d{2}-\d{2}T/);
     assert.equal(firstCells[7], 'bob@platform');
     assert.equal(firstCells[8], 'not needed');
+    assert.equal(firstCells[9], '-');
+    assert.equal(await firstRow.locator('button').count(), 0);
     const secondRow = page.locator('#aws-approvals-body tr').nth(1);
     assert.equal(await secondRow.getAttribute('data-approval-state'), 'pending');
     const secondCells = await secondRow.locator('td').allTextContents();
     assert.equal(secondCells[3], 'pending');
     assert.equal(secondCells[4], '1');
     assert.equal(secondCells[8], 'rotate values');
+    assert.equal(secondCells[9], 'ApproveReject');
+    assert.equal(await secondRow.locator('button').count(), 2);
+    assert.equal(
+      await secondRow.locator('button[data-aws-decision="approve"]').getAttribute('aria-label'),
+      'Approve AWS push approval awspush-1',
+    );
 
     assert.equal(
       await page.locator('#aws-summary').textContent(),
@@ -200,7 +276,7 @@ test('workbench aws connector panel renders connectors, approvals and filters', 
       return scope.document.querySelectorAll('#aws-approvals-body tr').length === 2;
     });
 
-    const third = await push(ts.base, 'orders-bucket', [{ key: 'kv/d' }]);
+    const third = await push(ts.base, 'orders-bucket', [{ key: 'kv/d', body: 'delta' }]);
     assert.equal(third.status, 202, third.text);
     await page.click('#aws-refresh');
     await page.waitForFunction(() => {
@@ -223,10 +299,79 @@ test('workbench aws connector panel renders connectors, approvals and filters', 
     );
     assert.equal(await page.locator('#aws-approvals-body tr').nth(0).getAttribute('data-approval-state'), 'pending');
 
+    await page.fill('#aws-decision-reason', 'reviewed by ops');
+    await page.click('button[data-aws-approval-id="awspush-1"][data-aws-decision="approve"]');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null; dataset: Record<string, string> } | null;
+        };
+      };
+      return (
+        scope.document.querySelector('#aws-status')?.textContent ===
+        'Push approval awspush-1 approved.'
+      );
+    });
+    const approvedRow = page.locator('#aws-approvals-body tr[data-approval-state="completed"]');
+    assert.equal(await approvedRow.count(), 1);
+    const approvedCells = await approvedRow.locator('td').allTextContents();
+    assert.equal(approvedCells[0], 'awspush-1');
+    assert.equal(approvedCells[3], 'completed');
+    assert.equal(approvedCells[7], 'root@platform');
+    assert.equal(approvedCells[8], 'applied 1');
+    assert.equal(approvedCells[9], '-');
+    assert.equal(await page.inputValue('#aws-decision-reason'), '');
+    assert.equal(protocol.requests.length, 1);
+    assert.equal(protocol.requests[0]?.method, 'PUT');
+    assert.equal(protocol.requests[0]?.path, '/orders-bucket/kv/a');
+    assert.equal(protocol.requests[0]?.body, 'alpha');
+    assert.match(
+      protocol.requests[0]?.authorization ?? '',
+      /^AWS4-HMAC-SHA256 Credential=AKIABROWSER\//,
+    );
+
+    await page.fill('#aws-decision-reason', 'not needed now');
+    await page.click('button[data-aws-approval-id="awspush-3"][data-aws-decision="reject"]');
+    await page.waitForFunction(() => {
+      const scope = globalThis as unknown as {
+        document: {
+          querySelector(selector: string): { textContent: string | null } | null;
+        };
+      };
+      return (
+        scope.document.querySelector('#aws-status')?.textContent ===
+        'Push approval awspush-3 rejected.'
+      );
+    });
+    assert.equal(
+      await page.locator('#aws-summary').textContent(),
+      'Connectors 1 | push approvals 3 (pending 0, approved 0, completed 1, failed 0, rejected 2)',
+    );
+    assert.deepEqual(
+      await page.locator('#aws-approval-distribution .aws-distribution-count').allTextContents(),
+      ['0', '0', '1', '0', '2'],
+    );
+    const rejectedNewRow = page.locator(
+      '#aws-approvals-body tr[data-approval-state="rejected"]',
+    );
+    assert.equal(await rejectedNewRow.count(), 2);
+    const rejectedNewCells = await rejectedNewRow.nth(0).locator('td').allTextContents();
+    assert.equal(rejectedNewCells[0], 'awspush-3');
+    assert.equal(rejectedNewCells[3], 'rejected');
+    assert.equal(rejectedNewCells[7], 'root@platform');
+    assert.equal(rejectedNewCells[8], 'not needed now');
+    assert.equal(rejectedNewCells[9], '-');
+    assert.equal(protocol.requests.length, 1);
+
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(await runAxe(page), []);
   } finally {
     await browser.close();
-    await ts.close();
+    if (ts !== null) await ts.close();
+    await protocol.close();
+    if (savedId === undefined) delete process.env['AWS_ACCESS_KEY_ID'];
+    else process.env['AWS_ACCESS_KEY_ID'] = savedId;
+    if (savedSecret === undefined) delete process.env['AWS_SECRET_ACCESS_KEY'];
+    else process.env['AWS_SECRET_ACCESS_KEY'] = savedSecret;
   }
 });
