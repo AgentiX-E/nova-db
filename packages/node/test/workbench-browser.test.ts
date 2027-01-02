@@ -2354,7 +2354,7 @@ test('workbench overview summarizes live metrics, exposes section navigation and
     const navTargets = await page.locator('.workbench-nav a').evaluateAll((links) =>
       links.map((link) => (link as { getAttribute(name: string): string | null }).getAttribute('href')),
     );
-    assert.equal(navTargets.length, 13);
+    assert.equal(navTargets.length, 14);
     for (const target of navTargets) {
       assert.equal(typeof target, 'string');
       const exists = await page.evaluate((selector) => {

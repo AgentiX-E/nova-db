@@ -21,6 +21,12 @@ import {
   type WorkbenchAwsPushApprovalDecision,
   type WorkbenchAwsStreamJournal,
 } from './aws-connectors.ts';
+import {
+  parseWorkbenchAuditArchiveQuery,
+  summarizeWorkbenchAuditArchives,
+  type WorkbenchAuditArchivePlaneObservation,
+  type WorkbenchAuditArchivePlaneSource,
+} from './audit-archives.ts';
 import type {
   WorkbenchAwsStreamSignal,
   WorkbenchAwsStreamSignalSource,
@@ -399,6 +405,13 @@ export interface WorkbenchGatewayOptions {
    * it the health route answers `503 E_VIEW_BACKEND_UNAVAILABLE`.
    */
   readonly gcpConnectorHealthProbe?: WorkbenchGcpConnectorHealthProbe;
+  /**
+   * Optional host reader for immutable audit archive verification. The
+   * composition root verifies every append-only audit archive under the data
+   * directory and projects the report through this source; without it, or when
+   * it answers `null`, the audit archive route answers `available: false`.
+   */
+  readonly auditArchivePlane?: WorkbenchAuditArchivePlaneSource;
   /**
    * Optional host control for the Workbench approval routes. The composition
    * root wires it to the lifecycle surface; without it the approval routes
@@ -2789,6 +2802,30 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             ok: health.ok,
             capabilities: [...health.capabilities],
             message: health.message,
+          },
+          applied: lsn(),
+        };
+      });
+
+      const readAuditArchivePlane = (): WorkbenchAuditArchivePlaneObservation | null =>
+        options.auditArchivePlane === undefined ? null : options.auditArchivePlane();
+
+      host.add('GET', '/workbench/audit-archives', (_params, ctx) => {
+        parseWorkbenchAuditArchiveQuery(ctx.url);
+        const plane = readAuditArchivePlane();
+        const archives = plane === null ? [] : [...plane.archives];
+        const summary =
+          plane === null
+            ? { ok: false, verified: 0, invalid: 0 }
+            : summarizeWorkbenchAuditArchives(archives);
+        return {
+          status: 200,
+          results: {
+            available: plane !== null,
+            ok: summary.ok,
+            verified: summary.verified,
+            invalid: summary.invalid,
+            archives,
           },
           applied: lsn(),
         };

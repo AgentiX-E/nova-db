@@ -5,6 +5,7 @@ export * from './assets.ts';
 export * from './aws-connectors.ts';
 export * from './aws-stream-signals.ts';
 export * from './audit.ts';
+export * from './audit-archives.ts';
 export * from './charts.ts';
 export * from './copy.ts';
 export * from './descriptor.ts';

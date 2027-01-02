@@ -612,6 +612,7 @@ import {
   projectDvsPullApproval,
 } from './workbench-dvs-connectors.ts';
 import { observeGcpConnectorPlaneFiles } from './workbench-gcp-connectors.ts';
+import { observeWorkbenchAuditArchives } from './workbench-audit-archives.ts';
 import { EXTENSION_ROLLOUT_FILE } from './extension-rollout-ledger.ts';
 import { EXTENSION_RELEASE_FREEZE_WINDOWS_FILE } from './release-freeze-windows.ts';
 import { EXTENSION_RELEASE_SIGNING_REVOCATIONS_FILE } from './release-signing-keys.ts';
@@ -4656,6 +4657,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
             }),
           extensionObservation: () =>
             observeExtensionLifecycle({ lifecycle: extensionLifecycle, upgrades: extensionUpgrades }),
+          auditArchivePlane: () => observeWorkbenchAuditArchives(config.dataDir),
           ...(dvsPullApprovalRoles === null ? {} : { dvsPullApprovalRoles }),
           ...(config.extensions.gcp
             ? {

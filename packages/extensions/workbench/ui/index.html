@@ -22,6 +22,7 @@
         <a href="#aws-section">AWS connectors</a>
         <a href="#dvs-section">DVS connectors</a>
         <a href="#gcp-section">GCP connectors</a>
+        <a href="#audit-archives-section">Audit archives</a>
         <a href="#layout-section">Layout</a>
         <a href="#view-section">View</a>
         <a href="#stream-section">Event stream</a>
@@ -1864,6 +1865,35 @@
               </tr>
             </thead>
             <tbody id="gcp-probe-history-body"></tbody>
+          </table>
+        </div>
+      </section>
+      <section aria-labelledby="audit-archives-heading" id="audit-archives-section">
+        <h2 id="audit-archives-heading">Audit archives</h2>
+        <p class="lede">Verify every immutable audit archive on this node against its hash chain and head anchor. Each refresh recomputes every entry digest from genesis and compares the newest link with the stored anchor without modifying any archive.</p>
+        <div class="audit-archive-controls">
+          <span id="audit-archive-refresh-state" class="audit-archive-refresh-state" data-state="idle">Idle</span>
+          <button id="audit-archive-refresh" type="button">Refresh audit archives</button>
+        </div>
+        <p id="audit-archive-status" role="status" aria-live="polite" data-state="idle">Audit archives not loaded.</p>
+        <div id="audit-archive-error" role="alert" hidden></div>
+        <p id="audit-archive-summary" class="audit-archive-summary"></p>
+        <h3 id="audit-archive-table-heading">Immutable audit archive verification</h3>
+        <div class="table-wrap" role="region" aria-label="Audit archive verification table" tabindex="0">
+          <table id="audit-archives" aria-labelledby="audit-archive-table-heading">
+            <thead>
+              <tr>
+                <th scope="col">Chain</th>
+                <th scope="col">Archive</th>
+                <th scope="col">State</th>
+                <th scope="col">Checked</th>
+                <th scope="col">Head</th>
+                <th scope="col">Anchor</th>
+                <th scope="col">Broken at</th>
+                <th scope="col">Reason</th>
+              </tr>
+            </thead>
+            <tbody id="audit-archives-body"></tbody>
           </table>
         </div>
       </section>

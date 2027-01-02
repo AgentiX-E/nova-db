@@ -304,6 +304,12 @@ const gcpBindingsBodyEl = document.querySelector('#gcp-bindings-body');
 const gcpConnectorsBodyEl = document.querySelector('#gcp-connectors-body');
 const gcpAuditHistoryBodyEl = document.querySelector('#gcp-audit-history-body');
 const gcpProbeHistoryBodyEl = document.querySelector('#gcp-probe-history-body');
+const auditArchiveRefreshStateEl = document.querySelector('#audit-archive-refresh-state');
+const auditArchiveRefreshEl = document.querySelector('#audit-archive-refresh');
+const auditArchiveStatusEl = document.querySelector('#audit-archive-status');
+const auditArchiveErrorEl = document.querySelector('#audit-archive-error');
+const auditArchiveSummaryEl = document.querySelector('#audit-archive-summary');
+const auditArchivesBodyEl = document.querySelector('#audit-archives-body');
 const extensionsRefreshEl = document.querySelector('#extensions-refresh');
 const extensionsLiveEl = document.querySelector('#extensions-live');
 const extensionsStatusEl = document.querySelector('#extensions-status');
@@ -8036,6 +8042,122 @@ async function loadGcpConnectors(silent = false) {
   }
 }
 
+async function loadAuditArchives(silent = false) {
+  if (!silent) {
+    auditArchiveErrorEl.hidden = true;
+    auditArchiveErrorEl.textContent = '';
+    auditArchiveStatusEl.dataset.state = 'loading';
+    auditArchiveStatusEl.textContent = 'Loading audit archives...';
+    setAuditArchiveRefreshState('refreshing', 'Refreshing');
+  }
+  try {
+    const response = await fetch('/workbench/audit-archives', {
+      headers: { accept: 'application/json' },
+    });
+    const body = await response.json();
+    if (!response.ok) {
+      throw new Error(`${body.code}: ${body.detail ?? body.title}`);
+    }
+    const results = body.results ?? {};
+    const available = results.available === true;
+    const archives = Array.isArray(results.archives) ? results.archives : [];
+    const verified = typeof results.verified === 'number' ? results.verified : 0;
+    const invalid = typeof results.invalid === 'number' ? results.invalid : 0;
+    renderAuditArchiveRows(archives);
+    auditArchiveSummaryEl.textContent = available
+      ? `Audit archives: ${results.ok === true ? 'all verified' : 'verification failed'} | verified ${verified} | invalid ${invalid}`
+      : 'Audit archives: unavailable';
+    setAuditArchiveRefreshState('ready', 'Ready');
+    if (!silent) {
+      auditArchiveStatusEl.dataset.state = available ? 'ready' : 'idle';
+      auditArchiveStatusEl.textContent = available
+        ? `Audit archives refreshed: ${archives.length} chains, ${invalid} invalid.`
+        : 'Audit archive verification is not configured on this node.';
+    }
+  } catch (error) {
+    if (silent) return;
+    setAuditArchiveRefreshState('ready', 'Ready');
+    auditArchiveStatusEl.dataset.state = 'error';
+    auditArchiveStatusEl.textContent = 'Audit archives observation failed.';
+    auditArchiveErrorEl.hidden = false;
+    auditArchiveErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+let auditArchiveLoadActive = false;
+let auditArchivePendingLoad = null;
+let auditArchiveLoadChain = Promise.resolve();
+
+function setAuditArchiveRefreshState(state, text) {
+  auditArchiveRefreshStateEl.dataset.state = state;
+  auditArchiveRefreshStateEl.textContent = text;
+}
+
+function requestAuditArchiveLoad(mode) {
+  if (mode === 'loud') auditArchivePendingLoad = 'loud';
+  else if (auditArchivePendingLoad !== 'loud') auditArchivePendingLoad = 'silent';
+  if (auditArchiveLoadActive) return auditArchiveLoadChain;
+  auditArchiveLoadActive = true;
+  auditArchiveLoadChain = (async () => {
+    try {
+      while (auditArchivePendingLoad !== null) {
+        const next = auditArchivePendingLoad;
+        auditArchivePendingLoad = null;
+        await loadAuditArchives(next !== 'loud');
+      }
+    } finally {
+      auditArchiveLoadActive = false;
+    }
+  })();
+  return auditArchiveLoadChain;
+}
+
+function auditArchiveAnchorText(anchor) {
+  if (anchor === null || typeof anchor !== 'object') return '-';
+  if (typeof anchor.seq !== 'number' || typeof anchor.hash !== 'string') return '-';
+  return `${anchor.seq} @ ${anchor.hash.slice(0, 12)}`;
+}
+
+function auditArchiveStateText(archive) {
+  if (archive.valid !== true) return 'Invalid';
+  return archive.present === true ? 'Verified' : 'Absent';
+}
+
+function renderAuditArchiveRows(archives) {
+  if (archives.length === 0) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 8;
+    cell.textContent = 'No audit archives reported.';
+    row.append(cell);
+    auditArchivesBodyEl.replaceChildren(row);
+    return;
+  }
+  auditArchivesBodyEl.replaceChildren(
+    ...archives.map((archive) => {
+      const row = document.createElement('tr');
+      const cells = [
+        typeof archive.chain === 'string' && archive.chain.length > 0 ? archive.chain : '-',
+        typeof archive.archiveFile === 'string' && archive.archiveFile.length > 0
+          ? archive.archiveFile
+          : '-',
+        auditArchiveStateText(archive),
+        typeof archive.checked === 'number' ? String(archive.checked) : '0',
+        auditArchiveAnchorText(archive.head),
+        auditArchiveAnchorText(archive.anchor),
+        typeof archive.brokenAt === 'number' ? String(archive.brokenAt) : '-',
+        typeof archive.reason === 'string' && archive.reason.length > 0 ? archive.reason : '-',
+      ];
+      for (const text of cells) {
+        const cell = document.createElement('td');
+        cell.textContent = text;
+        row.append(cell);
+      }
+      return row;
+    }),
+  );
+}
+
 async function loadExtensions() {
   extensionsErrorEl.hidden = true;
   extensionsErrorEl.textContent = '';
@@ -8136,6 +8258,9 @@ gcpConnectorsBodyEl.addEventListener('click', (event) => {
   const button = target.closest('button[data-gcp-health]');
   if (!(button instanceof HTMLButtonElement)) return;
   void probeGcpConnector(button);
+});
+auditArchiveRefreshEl.addEventListener('click', () => {
+  void requestAuditArchiveLoad('loud');
 });
 overviewRefreshEl.addEventListener('click', () => {
   void loadOverview();
@@ -9511,5 +9636,9 @@ void requestGcpLoad('loud');
 setInterval(() => {
   void requestGcpLoad('silent');
 }, 5000);
+void requestAuditArchiveLoad('loud');
+setInterval(() => {
+  void requestAuditArchiveLoad('silent');
+}, 10000);
 void loadRuns();
 void loadReplication();

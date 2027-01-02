@@ -1198,3 +1198,34 @@ th[data-column] {
   border-color: #1a7f37;
 }
 
+.audit-archive-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.audit-archive-summary {
+  font-weight: 600;
+}
+
+.audit-archive-refresh-state {
+  font-size: 0.85em;
+  font-weight: 600;
+  padding: 2px 8px;
+  border: 1px solid #57606a;
+  border-radius: 999px;
+  color: #57606a;
+}
+
+.audit-archive-refresh-state[data-state="refreshing"] {
+  color: #9a6700;
+  border-color: #9a6700;
+}
+
+.audit-archive-refresh-state[data-state="ready"] {
+  color: #1a7f37;
+  border-color: #1a7f37;
+}
+
