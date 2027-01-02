@@ -18607,6 +18607,93 @@ document faces over committed ontology records, with an `ontology` startup block
   matrices remain open. No npm publication, linking, API key or evaluation logic was
   introduced.
 
+## D-N15j corrections (GCP connector registry, REST drivers and data-plane routes)
+
+- **Scope.** Turn the GCP extension from a credential descriptor and direction matrix
+  into a working connector plane: a closed connector registry, zero-dependency REST
+  drivers for Pub/Sub, BigQuery and Cloud Storage over Node's global `fetch`, and the
+  matching control-plane and data-plane routes wired by the node composition root.
+- **Connector registry (`packages/extensions/gcp/src/connectors.ts`).**
+  `parseGcpConnectorLocation` owns one closed location grammar per kind:
+  `pubsub://<project>/<topic>`, `bigquery://<project>/<dataset>/<table>` and
+  `gs://<bucket>[/<prefix>]`, validating GCP identifier shapes (project, topic,
+  dataset/table, bucket, prefix). `parseGcpConnectorRegistration` accepts the closed
+  fields `id`, `kind` (`pubsub`, `bigquery`, `gcs`), `location`, `credentialsRef`
+  (`gcp://<name>`, default `gcp://default`) and `priority` (`0..1000`, default `100`).
+  `createGcpConnectorRegistry` registers up to 64 connectors, lists them sorted by kind,
+  priority then id with their direction capabilities, resolves a kind to its winner
+  (`selected`, `reason: priority=<n>`, `candidates`; no candidate `404
+  E_CONNECTOR_KIND_UNKNOWN`, top-priority tie `409 E_TIE_BROKEN`), and exports/restores a
+  schema-1 snapshot with malformed and duplicate entries skipped and a host `onChange`
+  hook for durable persistence.
+- **REST drivers (`packages/extensions/gcp/src/drivers.ts`).** `createGcpDrivers` returns
+  one driver per kind built on Node's global `fetch` with `AbortSignal.timeout`; no GCP
+  SDK or new dependency is introduced (`dependencies` stays `{}`). Each driver targets
+  `GcpDriverContext.endpoint` or the official host (`bigquery.googleapis.com`,
+  `storage.googleapis.com`, `pubsub.googleapis.com`), sends `Authorization: Bearer` only
+  when a `GcpTokenSource` is injected and never embeds or persists tokens. BigQuery pulls
+  through `POST /bigquery/v2/projects/{project}/queries` (`sql`, optional `maxResults`,
+  `pageToken` cursor), maps `schema.fields` names over `rows[].f[].v` and fails on an
+  incomplete job; pushes through `insertAll` (`rows[].json`) and fails on non-empty
+  `insertErrors`. Cloud Storage pulls one object (`?alt=media`) or lists a bucket page
+  (`prefix`, `maxResults`, `pageToken` cursor, `nextPageToken`), pushes objects with
+  `upload/storage/v1...?uploadType=media&name=` and `contentType` (default
+  `application/octet-stream`). Pub/Sub publishes base64-encoded messages with optional
+  string attributes and pulls `subscriptions/{id}:pull` decoding base64 data. Health
+  probes the bucket, table or topic resource. Non-2xx responses (including a body read
+  that fails mid-stream), transport errors, timeouts and malformed JSON map to
+  `502 E_GCP_CONNECTOR_FAILED` (retryable) with the service and upstream status;
+  request validation maps to `422 E_GCP_BAD_QUERY`.
+- **Gateway routes (`packages/extensions/gcp/src/gateway.ts`).** `GcpGatewayOptions`
+  accepts `endpoint`, `requestTimeoutMs`, `tokenSource`, `extension` (second-party
+  `defineGcpExtension` credential wrapper and per-kind driver overrides) and
+  `connectorPersistence`. Routes: `GET`/`POST /admin/gcp/connectors`,
+  `POST /admin/gcp/connectors/resolve`, `POST /gcp/connectors/:id/pull`,
+  `POST /gcp/connectors/:id/push` and `GET /gcp/connectors/:id/health`, alongside the
+  existing `GET`/`POST /admin/gcp/credentials`. The GCP routes are namespaced
+  (`/admin/gcp/*` and `/gcp/connectors/*`) because `POST /admin/connectors` and
+  `/connectors/:id/{pull,push,health}` are already registered by the AWS extension and
+  the node router refuses duplicate routes; this corrects the illustrative paths in the
+  GCP plan without changing the request, response or error shapes. A pull/push whose
+  driver omits that direction answers `403 E_CAPABILITY_UNSUPPORTED`; a driver throwing
+  a foreign error is wrapped as `502 E_GCP_CONNECTOR_FAILED`; a health probe failure
+  answers `200 {ok:false, message}`; unknown ids answer `404 E_GCP_CONNECTOR_NOT_FOUND`.
+  Pull accepts `{query?, cursor?}`, push accepts `{items}`.
+- **Node composition and persistence (`packages/node/src/http/gcp-connector-registry.ts`,
+  `server.ts`).** `GcpConnectorRegistryStore` persists the registry snapshot atomically
+  (0600, temporary file plus rename) under `<dataDir>/gcp-connectors.json` and tolerates
+  missing or malformed files as empty; `NovaServerOptions.gcp` forwards gateway options
+  (for emulators, tests and injected token sources) and a supplied
+  `connectorPersistence` overrides the default store. The GCP gateway host adapter now
+  passes route params and awaits async handlers.
+- **Error catalogue.** `E_GCP_BAD_CONNECTORS` (422), `E_GCP_CONNECTOR_CONFLICT` (409),
+  `E_GCP_CONNECTOR_NOT_FOUND` (404), `E_GCP_CONNECTORS_LIMIT` (409), `E_GCP_BAD_QUERY`
+  (422) and `E_GCP_CONNECTOR_FAILED` (502, retryable) are added to both the GCP
+  extension catalogue and the node catalogue; resolver codes reuse `404
+  E_CONNECTOR_KIND_UNKNOWN` and `409 E_TIE_BROKEN`.
+- **Verification.** `packages/extensions/gcp/test/gcp-connectors.test.ts` covers location
+  grammars, registration validation, registry limits/sorting/resolve/tie/snapshot
+  restore and the error catalogue. `packages/extensions/gcp/test/gcp-drivers.test.ts`
+  drives every driver over a real local HTTP server: download/list/cursor and upload
+  bodies with bearer headers, BigQuery query/insertAll row mapping and job/row errors,
+  Pub/Sub base64 publish/pull mapping, health probes, non-2xx, truncated upstream
+  bodies, transport refusal, timeouts, malformed JSON, token absence and token failure.
+  `packages/extensions/gcp/test/gcp-gateway.test.ts` exercises every route, persistence
+  hook, driver overrides, capability refusals, credential wrappers and failure wrapping.
+  `packages/node/test/gcp-connectors-http.test.ts` covers the atomic file store and real
+  HTTP flows against a fake upstream server: register/list/resolve, pull/push/health,
+  404/409/422/502 mapping, restart recovery, corrupt state tolerance, injected
+  persistence and a disabled extension.
+- **Honest remaining.** The extension uses direct REST calls rather than the official
+  GCP SDKs, so ADC token acquisition, retries/backoff, Pub/Sub streamingPull with
+  ack/modifyAckDeadline, BigQuery async jobs and Cloud Storage resumable uploads are not
+  implemented; Pub/Sub pull requires the subscription name in the request query and
+  leaves acknowledgements to the caller. Connector credentials select only a descriptor
+  (`credentialsRef`), not distinct token sources per connector. Connector
+  removal/update, per-kind node policy matrices and virtualization reuse of the GCP
+  connector registry remain open. No npm publication, linking, API key or evaluation
+  logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

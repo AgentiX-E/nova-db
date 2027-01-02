@@ -1120,7 +1120,16 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   control-plane shape for `GET`/`POST /admin/gcp/credentials` with its own provider set
   (`default`, `environment`, `service-account`, `metadata`), refuses embedded private keys or
   client secrets with `422 E_GCP_BAD_CREDENTIALS`, and lists `pubsub`, `bigquery` and `gcs`
-  connectors with their direction capabilities.
+  connectors with their direction capabilities. Since D-N15j it owns a closed connector
+  registry with per-kind location grammars (`pubsub://<project>/<topic>`,
+  `bigquery://<project>/<dataset>/<table>`, `gs://<bucket>[/<prefix>]`), priority
+  resolution with tie detection and a schema-1 snapshot persisted in
+  `gcp-connectors.json`; zero-dependency REST drivers on Node `fetch` serve `GET`/`POST
+  /admin/gcp/connectors`, `POST /admin/gcp/connectors/resolve` and
+  `POST`/`GET /gcp/connectors/{id}/{pull,push,health}` against the configured endpoint
+  (or the official GCP hosts) with an injected bearer token source, per-kind driver
+  overrides and credential wrappers. These routes carry the `/admin/gcp` and `/gcp`
+  prefixes so they never collide with the AWS extension's connector routes.
 - **MQS (`packages/extensions/mqs`, `@agentix-e/novadb-extension-mqs`).** Keeps a shared
   tenant/project queue store for topics, named subscriptions, snapshots, quotas and
   superseded principal lists behind twelve management routes under

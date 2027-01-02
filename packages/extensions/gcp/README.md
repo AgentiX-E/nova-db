@@ -1,6 +1,34 @@
 # @agentix-e/novadb-extension-gcp
 
-This package provides the NovaDB GCP extension: credential chain descriptors and the GCP connector catalogue.
+This package provides the NovaDB GCP extension: credential chain descriptors, a
+connector registry with per-kind location grammars and zero-dependency REST drivers for
+Pub/Sub, BigQuery and Cloud Storage.
+
+## Connectors
+
+Connector kinds are `pubsub`, `bigquery` and `gcs`. Each kind owns one closed location
+grammar: `pubsub://<project>/<topic>`, `bigquery://<project>/<dataset>/<table>` and
+`gs://<bucket>[/<prefix>]`. Registrations accept `{id, kind, location, credentialsRef?,
+priority?}` with a `gcp://<name>` credential reference and a priority in `0..1000`.
+`createGcpConnectorRegistry` lists connectors sorted by kind, priority and id, resolves a
+kind to its winner (top-priority ties answer `409 E_TIE_BROKEN`) and exports a schema-1
+snapshot that the node persists atomically in `gcp-connectors.json`.
+
+## Gateway routes
+
+- `GET`/`POST /admin/gcp/credentials` - describe or update the credential descriptor.
+- `GET`/`POST /admin/gcp/connectors` - list or register connectors.
+- `POST /admin/gcp/connectors/resolve` - resolve a kind to its selected connector.
+- `POST /gcp/connectors/:id/pull` - read through the kind's REST driver
+  (`{query, cursor?}`).
+- `POST /gcp/connectors/:id/push` - write through the kind's REST driver (`{items}`).
+- `GET /gcp/connectors/:id/health` - probe the upstream bucket, table or topic.
+
+Drivers use Node's global `fetch` against the official GCP hosts unless
+`GcpGatewayOptions.endpoint` overrides the base URL. An injected `GcpTokenSource`
+supplies `Authorization: Bearer` tokens; the extension never stores tokens.
+`defineGcpExtension({credentials, overrides})` lets second-party packages wrap the
+credential chain or replace a kind's driver.
 
 ## Installation
 

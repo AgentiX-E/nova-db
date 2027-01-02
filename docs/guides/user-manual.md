@@ -1518,6 +1518,8 @@ through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package an
 | `DELETE /snapshots/{id}` | Storage | Logically delete an active snapshot with an empty body: records a tombstone and returns `{applied, physicalRecycle:false}`; descriptor readback answers `404 E_NOT_FOUND` while archived chunks remain until recycled; `404 E_NOT_FOUND` for unknown, deleted or other-tenant ids |
 | `POST /snapshots/recycle` | Storage | Physically delete chunks of the caller tenant's tombstones whose `archiveRetentionSeconds` elapsed (default 7 days) and return `{recycled, failed:[{snapshotId, code, message}]}`; a missing backend reports `E_SNAPSHOT_BACKEND_UNAVAILABLE`, a chunk delete failure reports `E_SNAPSHOT_RECYCLE_FAILED` and keeps the descriptor; records are removed only after every chunk was deleted. Empty body; writes no engine state |
 | `GET`/`POST /admin/gcp/credentials` | GCP | Describe or update the credentials provider (`default`, `environment`, `service-account`, `metadata`) and expiry; embedded `privateKey`/`clientSecret`/`accessToken` fail with `422 E_GCP_BAD_CREDENTIALS` |
+| `GET`/`POST /admin/gcp/connectors`, `POST /admin/gcp/connectors/resolve` | GCP | List, register and resolve GCP connectors (`pubsub`, `bigquery`, `gcs`) with closed location grammars (`pubsub://<project>/<topic>`, `bigquery://<project>/<dataset>/<table>`, `gs://<bucket>[/<prefix>]`), `gcp://<name>` credential references (default `gcp://default`) and priorities (`0..1000`, default `100`); registrations persist in `gcp-connectors.json`. Duplicates `409 E_GCP_CONNECTOR_CONFLICT`, malformed bodies `422 E_GCP_BAD_CONNECTORS`, unknown kinds `404 E_CONNECTOR_KIND_UNKNOWN`, top-priority ties `409 E_TIE_BROKEN` |
+| `POST /gcp/connectors/{id}/pull`, `POST /gcp/connectors/{id}/push`, `GET /gcp/connectors/{id}/health` | GCP | Execute connector reads and writes through zero-dependency REST drivers against the configured endpoint (or the official GCP hosts) with an injected bearer token: BigQuery query (`{sql, maxResults?}`) and insertAll rows, Cloud Storage download (`{name}`) or list pages (`{prefix?, maxResults?, cursor}`) and uploads (`{name, content, contentType?}`), Pub/Sub publish (`{data, attributes?}`) and pull (`{subscription, maxMessages?}`). Push responses carry `{applied, degraded}` under `results`; health answers `200 {ok, capabilities, message}`; unknown ids `404 E_GCP_CONNECTOR_NOT_FOUND`; upstream failures `502 E_GCP_CONNECTOR_FAILED`; a driver without that direction `403 E_CAPABILITY_UNSUPPORTED` |
 | `POST /v1/projects/{project}/topics/{topic}`, `POST`/`GET /v1/projects/{project}/subscriptions`, `GET`/`PATCH`/`DELETE /v1/projects/{project}/subscriptions/{id}`, `POST /v1/projects/{project}/subscriptions/{id}:{seek,pull,acknowledge,modifyAckDeadline}`, `POST /v1/projects/{project}/snapshots/{name}` | MQS | Shared-store topic, named-subscription, snapshot lifecycle with quota checks, filter/deadline/retention validation, per-subscription fan-out, pull/ack/deadline/seek control methods and `409`/`404`/`422` catalogued errors |
 | `GET`/`PUT /control/mqs/quotas` | MQS | Per-tenant queue/subscription quotas (`maxQueues`, `maxSubscriptions`); super-admin only |
 | `GET`/`PUT /control/mqs/policies`, `GET`/`POST /control/mqs/principals`, `GET`/`POST /control/mqs/resources`, `DELETE /control/mqs/resources/{id}`, `GET`/`POST /control/mqs/bindings`, `GET /control/mqs/decisions`, `POST /control/mqs/validate`, `GET /control/mqs/summary` | MQS | Governance plane over a persisted per-tenant document: XACML-style policies, log-materialized super admins, governed resources, all-or-nothing operation-set bindings, decision audit chain (`?replay=1`), validation reports and summary; super-admin only (`403 E_SUPERADMIN_REQUIRED`); see 7.7.3 |
@@ -3635,6 +3637,24 @@ interrupted, and the stored audit chain is verified read-only. The observation s
 latest committed connectors, approvals and audit chain from any writer on the shared data
 directory. Writes themselves remain single-process last-writer-wins; concurrent writers
 are not merged.
+
+GCP connectors, REST drivers and data-plane routes (D-N15j) give the GCP extension
+the same connector-plane shape as AWS without adding a GCP SDK dependency. Connectors
+register against a closed per-kind location grammar with a `gcp://<name>` credential
+reference and a priority; `POST /admin/gcp/connectors/resolve` picks the winner of a
+kind and answers `409 E_TIE_BROKEN` when the top priority is tied. A server started with
+`NovaServerOptions.gcp` can point the drivers at an emulator or local endpoint
+(`endpoint`), change the request timeout and inject a `GcpTokenSource` whose bearer
+token is sent to the upstream REST API; tokens are never stored in configuration or on
+disk. The drivers call BigQuery (`queries`, `insertAll`), Cloud Storage (`download`,
+bucket listing, `upload/storage/v1` media upload) and Pub/Sub (`publish`,
+`subscriptions/{id}:pull`) over Node's built-in `fetch`, map upstream non-2xx responses,
+transport failures, timeouts and malformed payloads to retryable
+`502 E_GCP_CONNECTOR_FAILED`, and expose `GET /gcp/connectors/{id}/health` as a
+`200 {ok, capabilities, message}` probe. Registrations persist atomically in
+`gcp-connectors.json` under the data directory; second-party extensions can wrap the
+credential chain or override any kind's driver through
+`defineGcpExtension({credentials, overrides})`.
 
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
