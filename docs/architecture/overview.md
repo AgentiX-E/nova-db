@@ -1057,6 +1057,10 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   the connector plane through `GET /workbench/aws/connectors` and
   `GET /workbench/aws/push-approvals`, which the node composition root projects from the
   live registry and approval ledger without the Workbench package importing AWS code.
+  Since D-N15a the panel also approves or rejects pending pushes inline through
+  `POST /workbench/aws/push-approvals/:approvalId/approve` and `/reject`; the node
+  composition root wires those routes to `AwsGateway.approvePush` and `rejectPush`, so the
+  Workbench package still has no compile-time dependency on the AWS extension.
 - **GCP (`packages/extensions/gcp`, `@agentix-e/novadb-extension-gcp`).** Mirrors the AWS
   control-plane shape for `GET`/`POST /admin/gcp/credentials` with its own provider set
   (`default`, `environment`, `service-account`, `metadata`), refuses embedded private keys or

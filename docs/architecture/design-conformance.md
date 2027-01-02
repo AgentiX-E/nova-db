@@ -18017,6 +18017,62 @@ document faces over committed ontology records, with an `ontology` startup block
   it shows no history, per-kind item validation or approval audit trail. No npm
   publication, linking, API key or evaluation logic was introduced.
 
+## D-N15a corrections (Workbench inline AWS push decisions)
+
+- **Scope.** The Workbench AWS panel can approve or reject pending push approvals
+  inline. The Workbench package still never imports the AWS extension: the composition
+  root injects `WorkbenchGatewayOptions.awsPushApprovalControl`, backed by
+  `AwsGateway.approvePush` and `AwsGateway.rejectPush`, and optionally
+  `awsPushApprovalRoles`.
+- **Reusable AWS controls (`packages/extensions/aws/src/gateway.ts`).** `AwsGateway`
+  now exposes `approvePush(approvalId, actor, decisionReason)` and
+  `rejectPush(approvalId, actor, decisionReason)` returning the public approval view.
+  `approvePush` owns claim, connector resolution, `batch-write` capability checking, one
+  driver execution and `completed`/`failed` settlement; failures mark the approval
+  `failed` before rethrowing the mapped `NovaError`. The existing
+  `POST /aws/push-approvals/:approvalId/approve` and `/reject` routes delegate to these
+  methods, so both surfaces share one state machine.
+- **Workbench control surface (`packages/extensions/workbench/src/aws-connectors.ts`,
+  `gateway.ts`).** The module adds `MAX_WORKBENCH_AWS_PUSH_APPROVAL_REASON_LENGTH` (512),
+  `WORKBENCH_AWS_PUSH_APPROVAL_DECISIONS`, `WorkbenchAwsPushApprovalControl` and
+  `parseWorkbenchAwsPushApprovalDecisionBody`, which accepts an absent/null body or a
+  closed `{reason?}` object, trims the note and rejects non-objects, extra keys,
+  non-strings and overlong notes with `422 E_VIEW_BAD_INPUT`. The gateway adds
+  `POST /workbench/aws/push-approvals/:approvalId/approve` and `/reject`: each rejects
+  query keys with `400 E_VALIDATION_FAILED`, enforces `awsPushApprovalRoles` with
+  `403 E_VIEW_FORBIDDEN` when configured, answers `503 E_VIEW_BACKEND_UNAVAILABLE` when
+  no control is configured, forwards the request principal as the actor and returns
+  `{approval}` with `applied` equal to the host LSN.
+- **Node wiring (`packages/node/src/http/server.ts`).** `NovaServerOptions` adds
+  `awsPushApprovalRoles`, validated through the existing role-list parser. When the AWS
+  gateway exists, the Workbench gateway receives both the observation source and the
+  decision control; when AWS is disabled the decisions answer `503`. The control and the
+  AWS routes share the same registry, drivers and durable approval ledger.
+- **Reference page (`packages/extensions/workbench/ui/`).** The **AWS connectors** panel
+  gains a **Decision note (optional)** input and an **Actions** column whose pending rows
+  render **Approve** and **Reject** buttons; other states render `-`. Clicking a button
+  posts the optional trimmed note, reloads the panel on success, clears the note and
+  reports the settled approval id in the status line; failures render in the existing
+  error region. Event delegation keeps the action handler independent of the table rows.
+- **Verification.** `packages/extensions/aws/test/aws-approvals.test.ts` drives
+  `approvePush` and `rejectPush` directly against a real SigV4 protocol server and checks
+  rejection, execution, settlement and conflict errors.
+  `packages/extensions/workbench/test/aws-connectors.test.ts` covers the decision body
+  parser, missing-control `503`, role gates on both routes, actor/reason forwarding,
+  query-key rejection and malformed body rejection; the Workbench route allowlist test
+  now expects the two decision routes. `packages/node/test/workbench-aws-connectors.test.ts`
+  covers route validation, self-approval, unknown ids, role gates, invalid role options
+  and persistence of the still-pending approval across a restart.
+  `packages/node/test/workbench-aws-connectors-browser.test.ts` clicks **Approve** and
+  **Reject** in Chromium against the real server and a local SigV4 protocol server,
+  asserts the real `PUT`, updated rows/counts/distribution, note clearing and zero axe
+  violations. `npm run verify` stays green with every source file at or above 95 percent
+  in all four coverage dimensions.
+- **Honest remaining.** The panel is still polling-based (no SSE for AWS state), there is
+  no approval TTL or expiry, quorum, allowlist, approval audit trail, or per-kind item
+  validation before execution; the connector registry remains in memory across restarts.
+  No npm publication, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

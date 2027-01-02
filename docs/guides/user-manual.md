@@ -3398,7 +3398,7 @@ The panel can approve or reject pending approvals directly and stream live updat
 available. Observation state stays process-local and is read from the live surfaces on
 every request.
 
-Workbench AWS connector observability (D-N14z) adds a read-only view of the AWS
+Workbench AWS connector observability (D-N14z) adds a view of the AWS
 connector plane next to the extension panel. The composition root projects the live
 connector registry and push-approval ledger through
 `WorkbenchGatewayOptions.awsConnectorPlane`; the Workbench extension never imports the
@@ -3416,6 +3416,24 @@ routes when opened and on **Refresh AWS connectors**, lists registered connector
 their approval policy and capabilities, renders push approvals with a state filter and
 outcome column, and draws a per-state distribution bar; changing **Approval state**
 reloads the approval list from the server.
+
+Inline AWS push approval decisions (D-N15a) let an operator approve or reject a pending
+push from the same panel without leaving the page. The Workbench extension still never
+imports the AWS extension package: the composition root injects
+`WorkbenchGatewayOptions.awsPushApprovalControl`, an `approve`/`reject` port backed by
+the live AWS gateway, and optionally `awsPushApprovalRoles` to gate both routes. Each
+decision forwards the request principal as the deciding actor, so self-approval remains
+forbidden and the AWS ledger keeps its single execution, conflict and settlement rules.
+
+| Route | Behavior |
+|---|---|
+| `POST /workbench/aws/push-approvals/{approvalId}/approve` | No query keys (any key answers `400 E_VALIDATION_FAILED`). Optional closed body `{reason?}` (a trimmed string of at most 512 characters; extra keys or bad values answer `422 E_VIEW_BAD_INPUT`). Requires one of `awsPushApprovalRoles` when configured (`403 E_VIEW_FORBIDDEN` otherwise) and a configured host control (`503 E_VIEW_BACKEND_UNAVAILABLE` otherwise). Approves through the AWS gateway, executes the stored items once and returns `{approval}`; AWS ledger errors keep their status (`403` self-approval, `404` unknown id, `409` state conflict, `502` driver failure) |
+| `POST /workbench/aws/push-approvals/{approvalId}/reject` | Same query, body and role rules; rejects through the AWS gateway without calling the driver and returns `{approval}` |
+
+The panel's **Push approvals** table gains an **Actions** column with **Approve** and
+**Reject** buttons on `pending` rows only, plus a shared **Decision note (optional)**
+input sent as `reason`; the note clears after a successful decision and the panel
+reloads so counts, summary and distribution reflect the settled state.
 
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
