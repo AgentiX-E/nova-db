@@ -577,3 +577,62 @@ test('gateway exposes connector audit pages, jsonl export and verification', asy
     );
   }
 });
+
+test('gateway persists credential descriptors and probes connector health', async () => {
+  const saved: unknown[] = [];
+  const gateway = createGcpGateway({
+    credentialPersistence: {
+      load: () => ({ provider: 'environment', expireAfterMs: 60000 }),
+      save: (config) => saved.push(config),
+    },
+  });
+  const host = capture(gateway);
+  const initial = await host.call('GET /admin/gcp/credentials', undefined);
+  assert.equal((initial.results as Record<string, unknown>)['provider'], 'environment');
+  assert.equal((initial.results as Record<string, unknown>)['source'], 'configured');
+  const updated = await host.call('POST /admin/gcp/credentials', {
+    provider: 'metadata',
+    expireAfterMs: 30000,
+  });
+  assert.equal((updated.results as Record<string, unknown>)['provider'], 'metadata');
+  assert.deepEqual(saved, [{ provider: 'metadata', expireAfterMs: 30000 }]);
+
+  const tampered = createGcpGateway({
+    credentialPersistence: {
+      load: () => ({ provider: 'metadata', privateKey: 'leak' }),
+      save: () => {},
+    },
+  });
+  const tamperedHost = capture(tampered);
+  const restored = await tamperedHost.call('GET /admin/gcp/credentials', undefined);
+  assert.deepEqual(restored.results, {
+    chain: ['environment', 'service-account', 'metadata'],
+    provider: 'default',
+    source: 'default-chain',
+    expireAfterMs: 900000,
+    secretsInConfig: false,
+  });
+
+  const fake = await startFakeGcp();
+  try {
+    const live = createGcpGateway({ endpoint: fake.endpoint, tokenSource: null });
+    live.registry.register({ id: 'lake', kind: 'gcs', location: 'gs://acme-lake' });
+    live.registry.register({ id: 'fail', kind: 'gcs', location: 'gs://fail-lake' });
+    const healthy = await live.probeHealth('lake');
+    assert.deepEqual(healthy, {
+      ok: true,
+      capabilities: ['batch-read', 'batch-write'],
+      message: null,
+    });
+    const unhealthy = await live.probeHealth('fail');
+    assert.equal(unhealthy.ok, false);
+    assert.deepEqual(unhealthy.capabilities, ['batch-read', 'batch-write']);
+    assert.equal(String(unhealthy.message).includes('500'), true);
+    await assert.rejects(
+      () => live.probeHealth('nope'),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_GCP_CONNECTOR_NOT_FOUND',
+    );
+  } finally {
+    await fake.close();
+  }
+});

@@ -73,8 +73,19 @@ function sampleEntry(
   };
 }
 
+function sampleCredentials(): WorkbenchGcpConnectorPlaneObservation['credentials'] {
+  return {
+    chain: ['environment', 'service-account', 'metadata'],
+    provider: 'default',
+    source: 'default-chain',
+    expireAfterMs: 900000,
+    secretsInConfig: false,
+  };
+}
+
 function samplePlane(): WorkbenchGcpConnectorPlaneObservation {
   return {
+    credentials: sampleCredentials(),
     connectors: [
       sampleConnector(),
       sampleConnector({
@@ -258,6 +269,7 @@ interface CapturedRoute {
 
 function captureRoutes(
   gcpConnectorPlane?: () => WorkbenchGcpConnectorPlaneObservation | null,
+  extra: Partial<WorkbenchGatewayOptions> = {},
 ): {
   routes: CapturedRoute[];
   cleanup(): void;
@@ -266,6 +278,7 @@ function captureRoutes(
   const options: WorkbenchGatewayOptions = {
     workbench: workbenchConfig(),
     dataDir,
+    ...extra,
     ...(gcpConnectorPlane === undefined ? {} : { gcpConnectorPlane }),
   };
   const gateway = createWorkbenchGateway(options);
@@ -318,16 +331,36 @@ function resultsOf(reply: WorkbenchHttpReply | Promise<WorkbenchHttpReply>): Rec
   return results as Record<string, unknown>;
 }
 
-test('gcp connector routes report unavailable without a host source', () => {
+test('gcp connector routes report unavailable without a host source', async () => {
   const captured = captureRoutes();
   try {
     const connectors = findRoute(captured.routes, 'GET', '/workbench/gcp/connectors');
     const audit = findRoute(captured.routes, 'GET', '/workbench/gcp/connector-audit');
+    const credentials = findRoute(captured.routes, 'GET', '/workbench/gcp/credentials');
+    const health = findRoute(captured.routes, 'GET', '/workbench/gcp/connectors/:id/health');
     assert.deepEqual(resultsOf(connectors.handler({}, context('/workbench/gcp/connectors'))), {
       available: false,
       connectors: [],
       connectorAudit: { entries: 0, head: null, anchor: null, valid: true },
     });
+    assert.deepEqual(resultsOf(credentials.handler({}, context('/workbench/gcp/credentials'))), {
+      available: false,
+      credentials: null,
+    });
+    expectNovaError(
+      () => credentials.handler({}, context('/workbench/gcp/credentials?limit=1')),
+      'E_VALIDATION_FAILED',
+    );
+    await assert.rejects(
+      async () =>
+        await health.handler({ id: 'lake' }, context('/workbench/gcp/connectors/lake/health')),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VIEW_BACKEND_UNAVAILABLE',
+    );
+    await assert.rejects(
+      async () =>
+        await health.handler({ id: 'Bad_Id' }, context('/workbench/gcp/connectors/Bad_Id/health')),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VIEW_BAD_INPUT',
+    );
     const auditReply = audit.handler({}, context('/workbench/gcp/connector-audit'));
     assert.equal(replyOf(auditReply).applied, 11);
     assert.deepEqual(resultsOf(auditReply), {
@@ -356,8 +389,13 @@ test('gcp connector routes report unavailable without a host source', () => {
   try {
     const connectors = findRoute(nullSource.routes, 'GET', '/workbench/gcp/connectors');
     const audit = findRoute(nullSource.routes, 'GET', '/workbench/gcp/connector-audit');
+    const credentials = findRoute(nullSource.routes, 'GET', '/workbench/gcp/credentials');
     const connectorsResults = resultsOf(connectors.handler({}, context('/workbench/gcp/connectors')));
     assert.equal(connectorsResults.available, false);
+    assert.deepEqual(resultsOf(credentials.handler({}, context('/workbench/gcp/credentials'))), {
+      available: false,
+      credentials: null,
+    });
     assert.deepEqual(connectorsResults.connectorAudit, {
       entries: 0,
       head: null,
@@ -448,6 +486,7 @@ test('gcp connector routes project connectors and page the audit history', () =>
     valid: false,
   };
   const broken = captureRoutes(() => ({
+    credentials: sampleCredentials(),
     connectors: [],
     audit: auditWithAnchor,
     entries: [],
@@ -460,5 +499,65 @@ test('gcp connector routes project connectors and page the audit history', () =>
     );
   } finally {
     broken.cleanup();
+  }
+});
+
+test('gcp credential and health routes project descriptor and probe one connector', async () => {
+  const probed: string[] = [];
+  const captured = captureRoutes(samplePlane, {
+    gcpConnectorHealthProbe: async (id) => {
+      probed.push(id);
+      return id === 'lake'
+        ? { ok: true, message: null, capabilities: ['batch-read', 'batch-write'] }
+        : { ok: false, message: 'upstream said no', capabilities: ['stream'] };
+    },
+  });
+  try {
+    const credentialsRoute = findRoute(captured.routes, 'GET', '/workbench/gcp/credentials');
+    const healthRoute = findRoute(captured.routes, 'GET', '/workbench/gcp/connectors/:id/health');
+
+    const credentialsReply = credentialsRoute.handler({}, context('/workbench/gcp/credentials'));
+    assert.equal(replyOf(credentialsReply).applied, 11);
+    assert.deepEqual(resultsOf(credentialsReply), {
+      available: true,
+      credentials: sampleCredentials(),
+    });
+
+    const healthyReply = await healthRoute.handler(
+      { id: 'lake' },
+      context('/workbench/gcp/connectors/lake/health'),
+    );
+    assert.equal(replyOf(healthyReply).applied, 11);
+    assert.deepEqual(resultsOf(healthyReply), {
+      id: 'lake',
+      ok: true,
+      capabilities: ['batch-read', 'batch-write'],
+      message: null,
+    });
+
+    const unhealthyReply = await healthRoute.handler(
+      { id: 'events' },
+      context('/workbench/gcp/connectors/events/health'),
+    );
+    assert.deepEqual(resultsOf(unhealthyReply), {
+      id: 'events',
+      ok: false,
+      capabilities: ['stream'],
+      message: 'upstream said no',
+    });
+    assert.deepEqual(probed, ['lake', 'events']);
+
+    await assert.rejects(
+      async () =>
+        await healthRoute.handler({ id: 'lake' }, context('/workbench/gcp/connectors/lake/health?verbose=1')),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VALIDATION_FAILED',
+    );
+    await assert.rejects(
+      async () =>
+        await healthRoute.handler({ id: 'bad_id' }, context('/workbench/gcp/connectors/bad_id/health')),
+      (error: unknown) => error instanceof NovaError && error.code === 'E_VIEW_BAD_INPUT',
+    );
+  } finally {
+    captured.cleanup();
   }
 });

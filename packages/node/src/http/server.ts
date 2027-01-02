@@ -639,7 +639,9 @@ import {
 } from './aws-connector-registry.ts';
 import {
   GCP_CONNECTOR_REGISTRY_FILE,
+  GCP_CREDENTIALS_FILE,
   GcpConnectorRegistryStore,
+  GcpCredentialsStore,
 } from './gcp-connector-registry.ts';
 import {
   DVS_CONNECTOR_REGISTRY_FILE,
@@ -4649,7 +4651,9 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                 gcpConnectorPlane: () =>
                   observeGcpConnectorPlaneFiles({
                     registryFile: join(config.dataDir, GCP_CONNECTOR_REGISTRY_FILE),
+                    credentialsFile: join(config.dataDir, GCP_CREDENTIALS_FILE),
                   }),
+                gcpConnectorHealthProbe: (id: string) => gcpGateway!.probeHealth(id),
               }
             : {}),
           ...(virtualizationGateway === null
@@ -4741,6 +4745,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           options.gcp?.connectorPersistence ??
           new GcpConnectorRegistryStore({
             filePath: join(config.dataDir, GCP_CONNECTOR_REGISTRY_FILE),
+          }),
+        credentialPersistence:
+          options.gcp?.credentialPersistence ??
+          new GcpCredentialsStore({
+            filePath: join(config.dataDir, GCP_CREDENTIALS_FILE),
           }),
       })
     : null;

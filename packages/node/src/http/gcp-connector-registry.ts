@@ -1,10 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { GcpConnectorPersistence, GcpConnectorSnapshot } from '@agentix-e/novadb-extension-gcp';
+import type {
+  GcpConnectorPersistence,
+  GcpConnectorSnapshot,
+  GcpCredentialsConfig,
+  GcpCredentialsPersistence,
+} from '@agentix-e/novadb-extension-gcp';
 import { ConnectorAuditArchive } from './connector-audit-archive.ts';
 
 export const GCP_CONNECTOR_REGISTRY_FILE = 'gcp-connectors.json';
+export const GCP_CREDENTIALS_FILE = 'gcp-credentials.json';
 export const GCP_CONNECTOR_AUDIT_ARCHIVE_FILE = 'gcp-connector-audit.jsonl';
 export const GCP_CONNECTOR_AUDIT_ANCHOR_FILE = 'gcp-connector-audit.anchor.json';
 
@@ -71,5 +77,54 @@ export class GcpConnectorRegistryStore implements GcpConnectorPersistence {
     }
     const last = snapshot.audit.entries.at(-1);
     this.#archive?.sync(snapshot.audit.entries, last ?? snapshot.audit.anchor);
+  }
+}
+
+export interface GcpCredentialsStoreOptions {
+  readonly filePath?: string | null;
+}
+
+/**
+ * File-backed credential descriptor persistence. Only the declared provider
+ * and cache lifetime are stored; the descriptor itself never carries secrets.
+ * Writes are atomic and the reader tolerates a missing or malformed file.
+ */
+export class GcpCredentialsStore implements GcpCredentialsPersistence {
+  readonly #filePath: string | null;
+
+  constructor(options: GcpCredentialsStoreOptions = {}) {
+    this.#filePath = options.filePath ?? null;
+  }
+
+  load(): unknown {
+    if (this.#filePath === null) return null;
+    let text: string;
+    try {
+      text = readFileSync(this.#filePath, 'utf8');
+    } catch {
+      return null;
+    }
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      return null;
+    }
+  }
+
+  save(config: GcpCredentialsConfig): void {
+    if (this.#filePath === null) return;
+    const payload = `${JSON.stringify(config)}\n`;
+    const temporary = `${this.#filePath}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      mkdirSync(dirname(this.#filePath), { recursive: true });
+      writeFileSync(temporary, payload, { encoding: 'utf8', mode: 0o600 });
+      renameSync(temporary, this.#filePath);
+    } catch {
+      try {
+        unlinkSync(temporary);
+      } catch {
+        // A write that failed before creating the temporary file leaves nothing to remove.
+      }
+    }
   }
 }

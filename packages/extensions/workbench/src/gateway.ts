@@ -41,9 +41,11 @@ import {
 } from './dvs-connectors.ts';
 import {
   filterWorkbenchGcpConnectorAudit,
+  isWorkbenchGcpConnectorId,
   parseWorkbenchGcpConnectorAuditQuery,
   parseWorkbenchGcpConnectorListQuery,
   type WorkbenchGcpAuditObservation,
+  type WorkbenchGcpConnectorHealthProbe,
   type WorkbenchGcpConnectorPlaneObservation,
   type WorkbenchGcpConnectorPlaneSource,
 } from './gcp-connectors.ts';
@@ -385,6 +387,13 @@ export interface WorkbenchGatewayOptions {
    * GCP routes answer `available: false`.
    */
   readonly gcpConnectorPlane?: WorkbenchGcpConnectorPlaneSource;
+  /**
+   * Optional host probe for one GCP connector's health through its live
+   * driver. The Workbench extension never imports the GCP extension package,
+   * so the composition root projects the probe through this control. Without
+   * it the health route answers `503 E_VIEW_BACKEND_UNAVAILABLE`.
+   */
+  readonly gcpConnectorHealthProbe?: WorkbenchGcpConnectorHealthProbe;
   /**
    * Optional host control for the Workbench approval routes. The composition
    * root wires it to the lifecycle surface; without it the approval routes
@@ -2685,6 +2694,48 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             entries: page.entries,
             matched: page.matched,
             nextAfter: page.nextAfter,
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/gcp/credentials', (_params, ctx) => {
+        parseWorkbenchGcpConnectorListQuery(ctx.url);
+        const plane = readGcpConnectorPlane();
+        return {
+          status: 200,
+          results: {
+            available: plane !== null,
+            credentials: plane === null ? null : plane.credentials,
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/gcp/connectors/:id/health', async (params, ctx) => {
+        parseWorkbenchGcpConnectorListQuery(ctx.url);
+        const id = params.id!;
+        if (!isWorkbenchGcpConnectorId(id)) {
+          throw new NovaError(
+            'E_VIEW_BAD_INPUT',
+            'connector id must match the GCP connector id grammar',
+          );
+        }
+        const probe = options.gcpConnectorHealthProbe;
+        if (probe === undefined) {
+          throw new NovaError(
+            'E_VIEW_BACKEND_UNAVAILABLE',
+            'GCP connector health probe is not configured on this node',
+          );
+        }
+        const health = await probe(id);
+        return {
+          status: 200,
+          results: {
+            id,
+            ok: health.ok,
+            capabilities: [...health.capabilities],
+            message: health.message,
           },
           applied: lsn(),
         };

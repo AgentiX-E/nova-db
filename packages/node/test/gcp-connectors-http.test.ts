@@ -23,7 +23,9 @@ import {
   GCP_CONNECTOR_AUDIT_ANCHOR_FILE,
   GCP_CONNECTOR_AUDIT_ARCHIVE_FILE,
   GCP_CONNECTOR_REGISTRY_FILE,
+  GCP_CREDENTIALS_FILE,
   GcpConnectorRegistryStore,
+  GcpCredentialsStore,
 } from '../src/http/gcp-connector-registry.ts';
 import { createNovaServer, type NovaServer, type NovaServerOptions } from '../src/http/server.ts';
 
@@ -648,6 +650,93 @@ test('gcp connectors audit route and archive continue across restarts', async ()
     assert.equal((resultsOf(verifiedAgain)['verification'] as { valid: boolean }).valid, true);
     await second.close();
     second = null;
+  } finally {
+    if (first !== null) await first.close();
+    if (second !== null) await second.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('gcp credentials store persists descriptors atomically and tolerates bad files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-gcp-credentials-store-'));
+  try {
+    const memory = new GcpCredentialsStore();
+    assert.equal(memory.load(), null);
+    memory.save({ provider: 'environment', expireAfterMs: 60000 });
+
+    const filePath = join(dir, 'state', GCP_CREDENTIALS_FILE);
+    const store = new GcpCredentialsStore({ filePath });
+    assert.equal(store.load(), null);
+    const config = { provider: 'environment' as const, expireAfterMs: 60000 };
+    store.save(config);
+    assert.equal(existsSync(filePath), true);
+    assert.equal(statSync(filePath).mode & 0o777, 0o600);
+    assert.equal(readFileSync(filePath, 'utf8').endsWith('\n'), true);
+    assert.deepEqual(JSON.parse(readFileSync(filePath, 'utf8')), config);
+    assert.deepEqual(store.load(), config);
+
+    const corruptPath = join(dir, 'corrupt.json');
+    writeFileSync(corruptPath, '{not json', 'utf8');
+    assert.equal(new GcpCredentialsStore({ filePath: corruptPath }).load(), null);
+
+    const blocker = join(dir, 'blocker');
+    writeFileSync(blocker, 'file', 'utf8');
+    const blocked = new GcpCredentialsStore({ filePath: join(blocker, GCP_CREDENTIALS_FILE) });
+    blocked.save(config);
+    assert.equal(blocked.load(), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('gcp credential descriptors persist across restarts and ignore tampered storage', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-gcp-credentials-http-'));
+  let first: TestServer | null = null;
+  let second: TestServer | null = null;
+  try {
+    first = await startServerAt(dir);
+    const defaultDescriptor = await call(first.base, 'GET', '/admin/gcp/credentials');
+    assert.deepEqual(defaultDescriptor.json?.['results'], {
+      chain: ['environment', 'service-account', 'metadata'],
+      provider: 'default',
+      source: 'default-chain',
+      expireAfterMs: 900000,
+      secretsInConfig: false,
+    });
+    const updated = await call(first.base, 'POST', '/admin/gcp/credentials', {
+      provider: 'service-account',
+      expireAfterMs: 120000,
+    });
+    assert.equal(updated.status, 200);
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, GCP_CREDENTIALS_FILE), 'utf8')), {
+      provider: 'service-account',
+      expireAfterMs: 120000,
+    });
+    await first.close();
+    first = null;
+
+    second = await startServerAt(dir);
+    const restored = await call(second.base, 'GET', '/admin/gcp/credentials');
+    const restoredResults = restored.json?.['results'] as Record<string, unknown>;
+    assert.equal(restoredResults['provider'], 'service-account');
+    assert.equal(restoredResults['source'], 'configured');
+    assert.equal(restoredResults['expireAfterMs'], 120000);
+    await second.close();
+    second = null;
+
+    writeFileSync(
+      join(dir, GCP_CREDENTIALS_FILE),
+      JSON.stringify({ provider: 'metadata', privateKey: 'leak' }),
+      'utf8',
+    );
+    const third = await startServerAt(dir);
+    try {
+      const tampered = await call(third.base, 'GET', '/admin/gcp/credentials');
+      assert.equal((tampered.json?.['results'] as Record<string, unknown>)['provider'], 'default');
+      assert.equal((tampered.json?.['results'] as Record<string, unknown>)['source'], 'default-chain');
+    } finally {
+      await third.close();
+    }
   } finally {
     if (first !== null) await first.close();
     if (second !== null) await second.close();

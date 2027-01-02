@@ -1754,7 +1754,7 @@
       </section>
       <section aria-labelledby="gcp-section-heading" id="gcp-section">
         <h2 id="gcp-section-heading">GCP connectors</h2>
-        <p class="lede">Observe registered GCP connectors, their capabilities and the hash-chained connector mutation history on this node. Locations and credential references stay redacted, and the panel refreshes itself while open.</p>
+        <p class="lede">Observe registered GCP connectors, their capabilities, the read-only credential chain descriptor and the hash-chained connector mutation history on this node. Locations and credential references stay redacted, health probes run on demand, and the panel refreshes itself while open.</p>
         <div class="gcp-controls">
           <span id="gcp-refresh-state" class="gcp-refresh-state" data-state="idle">Idle</span>
           <button id="gcp-refresh" type="button">Refresh GCP connectors</button>
@@ -1770,6 +1770,7 @@
         <div id="gcp-error" role="alert" hidden></div>
         <p id="gcp-summary" class="gcp-summary"></p>
         <p id="gcp-audit" class="gcp-summary" aria-live="polite"></p>
+        <p id="gcp-credentials" class="gcp-summary" aria-live="polite"></p>
         <h3 id="gcp-connectors-heading">Registered connectors</h3>
         <div class="table-wrap" role="region" aria-label="GCP connectors table" tabindex="0">
           <table id="gcp-connectors" aria-labelledby="gcp-connectors-heading">
@@ -1781,6 +1782,7 @@
                 <th scope="col">Credentials</th>
                 <th scope="col">Priority</th>
                 <th scope="col">Capabilities</th>
+                <th scope="col">Health</th>
               </tr>
             </thead>
             <tbody id="gcp-connectors-body"></tbody>

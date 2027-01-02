@@ -17,18 +17,24 @@ import {
   type WorkbenchGcpConnectorAuditEntryObservation,
   type WorkbenchGcpConnectorObservation,
   type WorkbenchGcpConnectorPlaneObservation,
+  type WorkbenchGcpCredentialDescriptorObservation,
 } from '@agentix-e/novadb-extension-workbench';
 import {
   createGcpConnectorRegistry,
+  gcpCredentialDescriptor,
+  parseStoredGcpCredentials,
   type GcpConnectorAuditAnchor,
   type GcpConnectorAuditEntry,
   type GcpConnectorAuditVerification,
   type GcpConnectorListEntry,
+  type GcpCredentialDescriptor,
 } from '@agentix-e/novadb-extension-gcp';
 
 /** Files that define the shared GCP connector plane. */
 export interface GcpConnectorPlaneFileInputs {
   readonly registryFile: string;
+  /** Credential descriptor file; omitted or null observes the default chain. */
+  readonly credentialsFile?: string | null;
 }
 
 function projectConnector(entry: GcpConnectorListEntry): WorkbenchGcpConnectorObservation {
@@ -55,6 +61,22 @@ function projectAudit(verification: GcpConnectorAuditVerification): WorkbenchGcp
     anchor: projectAnchor(verification.anchor),
     valid: verification.valid,
   };
+}
+
+function projectCredentials(
+  descriptor: GcpCredentialDescriptor,
+): WorkbenchGcpCredentialDescriptorObservation {
+  return {
+    chain: [...descriptor.chain],
+    provider: descriptor.provider,
+    source: descriptor.source,
+    expireAfterMs: descriptor.expireAfterMs,
+    secretsInConfig: false,
+  };
+}
+
+function readCredentialsSnapshot(filePath: string | null | undefined): unknown {
+  return typeof filePath === 'string' ? readJsonSnapshot(filePath) : null;
 }
 
 function projectAuditEntry(
@@ -101,6 +123,11 @@ export function observeGcpConnectorPlaneFiles(
     snapshot: readJsonSnapshot(inputs.registryFile),
   });
   return {
+    credentials: projectCredentials(
+      gcpCredentialDescriptor(
+        parseStoredGcpCredentials(readCredentialsSnapshot(inputs.credentialsFile)),
+      ),
+    ),
     connectors: registry
       .list()
       .slice(0, MAX_WORKBENCH_GCP_CONNECTORS)

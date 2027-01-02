@@ -1,9 +1,10 @@
 import {
-  DEFAULT_GCP_CREDENTIALS,
   gcpCredentialDescriptor,
   parseGcpCredentialsUpdate,
+  parseStoredGcpCredentials,
   type GcpConnectorKind,
   type GcpCredentialsConfig,
+  type GcpCredentialsPersistence,
 } from './credentials.ts';
 import {
   GCP_CONNECTOR_AUDIT_ACTIONS,
@@ -89,12 +90,23 @@ export interface GcpGatewayOptions {
   readonly extension?: GcpExtensionOptions;
   /** Durable connector registry supplied by the host; omitted keeps connectors in memory. */
   readonly connectorPersistence?: GcpConnectorPersistence;
+  /** Durable credential descriptor supplied by the host; omitted keeps it in memory. */
+  readonly credentialPersistence?: GcpCredentialsPersistence;
+}
+
+/** Health probe answer for one GCP connector. */
+export interface GcpConnectorHealthObservation {
+  readonly ok: boolean;
+  readonly capabilities: readonly string[];
+  readonly message: string | null;
 }
 
 export interface GcpGateway {
   readonly capability: 'gcp';
   readonly connectors: readonly string[];
   readonly registry: GcpConnectorRegistry;
+  /** Probe one registered connector through its driver without mutating state. */
+  probeHealth(id: string): Promise<GcpConnectorHealthObservation>;
   register(host: GcpGatewayHost): void;
 }
 
@@ -215,6 +227,7 @@ export function createGcpGateway(options: GcpGatewayOptions = {}): GcpGateway {
     extension?.credentials === undefined ? baseTokenSource : extension.credentials(baseTokenSource);
   const drivers = createGcpDrivers(extension?.overrides);
   const persistence = options.connectorPersistence;
+  const credentialPersistence = options.credentialPersistence;
   const registry = createGcpConnectorRegistry(
     persistence === undefined
       ? {}
@@ -223,7 +236,10 @@ export function createGcpGateway(options: GcpGatewayOptions = {}): GcpGateway {
           onChange: (snapshot) => persistence.save(snapshot),
         },
   );
-  let credentials: GcpCredentialsConfig = DEFAULT_GCP_CREDENTIALS;
+  let credentials: GcpCredentialsConfig =
+    credentialPersistence === undefined
+      ? parseStoredGcpCredentials(undefined)
+      : parseStoredGcpCredentials(credentialPersistence.load());
 
   const contextFor = (entry: GcpConnectorListEntry): GcpDriverContext => {
     return {
@@ -234,10 +250,22 @@ export function createGcpGateway(options: GcpGatewayOptions = {}): GcpGateway {
     };
   };
 
+  const probeHealth = async (id: string): Promise<GcpConnectorHealthObservation> => {
+    const entry = registry.get(id);
+    const driver = drivers.get(entry.kind)!;
+    try {
+      const health = await driver.health(contextFor(entry));
+      return { ok: health.ok, capabilities: entry.capabilities, message: health.message };
+    } catch (error) {
+      return { ok: false, capabilities: entry.capabilities, message: errorMessage(error) };
+    }
+  };
+
   return {
     capability: 'gcp',
     connectors: ['pubsub', 'bigquery', 'gcs'],
     registry,
+    probeHealth,
     register(host: GcpGatewayHost): void {
       host.add('GET', '/admin/gcp/credentials', () => ({
         status: 200,
@@ -246,6 +274,7 @@ export function createGcpGateway(options: GcpGatewayOptions = {}): GcpGateway {
       }));
       host.add('POST', '/admin/gcp/credentials', (ctx) => {
         credentials = parseGcpCredentialsUpdate(ctx.body);
+        if (credentialPersistence !== undefined) credentialPersistence.save(credentials);
         return { status: 200, results: gcpCredentialDescriptor(credentials), applied: host.lsn() };
       });
       host.add('GET', '/admin/gcp/connectors', () => ({
@@ -351,26 +380,8 @@ export function createGcpGateway(options: GcpGatewayOptions = {}): GcpGateway {
         }
       });
       host.add('GET', '/gcp/connectors/:id/health', async (ctx) => {
-        const entry = registry.get(String(ctx.params['id']));
-        const driver = drivers.get(entry.kind)!;
-        try {
-          const health = await driver.health(contextFor(entry));
-          return {
-            status: 200,
-            results: {
-              ok: health.ok,
-              capabilities: entry.capabilities,
-              message: health.message,
-            },
-            applied: host.lsn(),
-          };
-        } catch (error) {
-          return {
-            status: 200,
-            results: { ok: false, capabilities: entry.capabilities, message: errorMessage(error) },
-            applied: host.lsn(),
-          };
-        }
+        const health = await probeHealth(String(ctx.params['id']));
+        return { status: 200, results: health, applied: host.lsn() };
       });
     },
   };

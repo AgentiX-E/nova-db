@@ -65,6 +65,27 @@ export interface WorkbenchGcpConnectorAuditEntryObservation {
   readonly hash: string;
 }
 
+/** Read-only GCP credential chain descriptor as observed by the Workbench. */
+export interface WorkbenchGcpCredentialDescriptorObservation {
+  readonly chain: readonly string[];
+  readonly provider: string;
+  readonly source: 'default-chain' | 'configured';
+  readonly expireAfterMs: number;
+  readonly secretsInConfig: false;
+}
+
+/** Health probe answer for one GCP connector as observed by the Workbench. */
+export interface WorkbenchGcpConnectorHealthObservation {
+  readonly ok: boolean;
+  readonly message: string | null;
+  readonly capabilities: readonly string[];
+}
+
+/** Host control probing one GCP connector through its live driver. */
+export type WorkbenchGcpConnectorHealthProbe = (
+  id: string,
+) => Promise<WorkbenchGcpConnectorHealthObservation> | WorkbenchGcpConnectorHealthObservation;
+
 /** Complete connector-plane snapshot a host source answers for one read. */
 export interface WorkbenchGcpConnectorPlaneObservation {
   readonly connectors: readonly WorkbenchGcpConnectorObservation[];
@@ -72,6 +93,8 @@ export interface WorkbenchGcpConnectorPlaneObservation {
   readonly audit: WorkbenchGcpAuditObservation;
   /** Retained connector mutation audit entries in ascending sequence order. */
   readonly entries: readonly WorkbenchGcpConnectorAuditEntryObservation[];
+  /** Credential chain descriptor; never carries secrets. */
+  readonly credentials: WorkbenchGcpCredentialDescriptorObservation;
 }
 
 /** Host reader projecting live GCP connector state into Workbench observations. */
@@ -91,6 +114,11 @@ export interface WorkbenchGcpConnectorAuditPage {
   /** Entries past the cursor matching the action and connector filters. */
   readonly matched: number;
   readonly nextAfter: number | null;
+}
+
+/** Narrow a string to the GCP connector id grammar. */
+export function isWorkbenchGcpConnectorId(value: string): boolean {
+  return GCP_CONNECTOR_ID_PATTERN.test(value);
 }
 
 /** Narrow a string to the closed GCP connector action set. */

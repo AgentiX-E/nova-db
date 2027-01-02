@@ -10,6 +10,7 @@ import {
   createGcpGateway,
   isGCPErrorCode,
   parseGcpCredentialsUpdate,
+  parseStoredGcpCredentials,
 } from '../src/index.ts';
 import type { GcpCredentialsConfig, GcpHttpContext, GcpGatewayHost, GcpHttpReply } from '../src/index.ts';
 
@@ -130,4 +131,33 @@ test('gcp error catalogue and gateway credential endpoints', async () => {
   assert.equal(updatedDescriptor['expireAfterMs'], 30000);
   const after = await routes.get('GET /admin/gcp/credentials')!(ctx(undefined));
   assert.equal((after.results as Record<string, unknown>)['source'], 'configured');
+});
+
+test('gcp stored credentials restore accepts closed configs and rejects anything else', () => {
+  assert.deepEqual(parseStoredGcpCredentials(undefined), DEFAULT_GCP_CREDENTIALS);
+  assert.deepEqual(parseStoredGcpCredentials(null), DEFAULT_GCP_CREDENTIALS);
+  assert.deepEqual(parseStoredGcpCredentials('config'), DEFAULT_GCP_CREDENTIALS);
+  assert.deepEqual(parseStoredGcpCredentials([]), DEFAULT_GCP_CREDENTIALS);
+  assert.deepEqual(
+    parseStoredGcpCredentials({ provider: 'environment', expireAfterMs: 60000 }),
+    { provider: 'environment', expireAfterMs: 60000 },
+  );
+  assert.deepEqual(parseStoredGcpCredentials({ provider: 'service-account' }), {
+    provider: 'service-account',
+    expireAfterMs: 900000,
+  });
+  assert.deepEqual(parseStoredGcpCredentials({}), DEFAULT_GCP_CREDENTIALS);
+  assert.deepEqual(parseStoredGcpCredentials({ provider: 'nope' }), DEFAULT_GCP_CREDENTIALS);
+  assert.deepEqual(
+    parseStoredGcpCredentials({ provider: 'environment', expireAfterMs: 10 }),
+    DEFAULT_GCP_CREDENTIALS,
+  );
+  assert.deepEqual(
+    parseStoredGcpCredentials({ provider: 'environment', privateKey: 'secret' }),
+    DEFAULT_GCP_CREDENTIALS,
+  );
+  assert.deepEqual(
+    parseStoredGcpCredentials({ provider: 'environment', extra: true }),
+    DEFAULT_GCP_CREDENTIALS,
+  );
 });

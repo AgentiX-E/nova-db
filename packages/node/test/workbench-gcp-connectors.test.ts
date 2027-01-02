@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGcpConnectorRegistry } from '@agentix-e/novadb-extension-gcp';
@@ -12,7 +14,9 @@ import {
 } from '../src/http/server.ts';
 import {
   GCP_CONNECTOR_REGISTRY_FILE,
+  GCP_CREDENTIALS_FILE,
   GcpConnectorRegistryStore,
+  GcpCredentialsStore,
 } from '../src/http/gcp-connector-registry.ts';
 import { observeGcpConnectorPlaneFiles } from '../src/http/workbench-gcp-connectors.ts';
 
@@ -70,12 +74,21 @@ function resultsOf(result: { body: Record<string, unknown>; text: string }): Rec
   return results as Record<string, unknown>;
 }
 
+const DEFAULT_CREDENTIALS = {
+  chain: ['environment', 'service-account', 'metadata'],
+  provider: 'default',
+  source: 'default-chain',
+  expireAfterMs: 900000,
+  secretsInConfig: false,
+};
+
 test('workbench gcp projection reads durable files, redacts locations and reports audit chain', () => {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-gcp-files-'));
   try {
     const registryFile = join(dir, GCP_CONNECTOR_REGISTRY_FILE);
     const empty = observeGcpConnectorPlaneFiles({ registryFile });
     assert.deepEqual(empty, {
+      credentials: DEFAULT_CREDENTIALS,
       connectors: [],
       audit: { entries: 0, head: null, anchor: null, valid: true },
       entries: [],
@@ -116,6 +129,7 @@ test('workbench gcp projection reads durable files, redacts locations and report
     registry.remove('bq-main');
 
     const observed = observeGcpConnectorPlaneFiles({ registryFile });
+    assert.deepEqual(observed.credentials, DEFAULT_CREDENTIALS);
     assert.deepEqual(observed.connectors, [
       {
         id: 'lake',
@@ -159,12 +173,14 @@ test('workbench gcp projection reads durable files, redacts locations and report
 
     writeFileSync(registryFile, 'not json\n', 'utf8');
     assert.deepEqual(observeGcpConnectorPlaneFiles({ registryFile }), {
+      credentials: DEFAULT_CREDENTIALS,
       connectors: [],
       audit: { entries: 0, head: null, anchor: null, valid: true },
       entries: [],
     });
     writeFileSync(registryFile, '{"schema":99}\n', 'utf8');
     assert.deepEqual(observeGcpConnectorPlaneFiles({ registryFile }), {
+      credentials: DEFAULT_CREDENTIALS,
       connectors: [],
       audit: { entries: 0, head: null, anchor: null, valid: true },
       entries: [],
@@ -196,6 +212,117 @@ test('workbench gcp projection reads durable files, redacts locations and report
       valid: false,
     });
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workbench gcp projection reads persisted credential descriptors and refuses tampered files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-gcp-creds-'));
+  try {
+    const registryFile = join(dir, GCP_CONNECTOR_REGISTRY_FILE);
+    const credentialsFile = join(dir, GCP_CREDENTIALS_FILE);
+    const store = new GcpCredentialsStore({ filePath: credentialsFile });
+    store.save({ provider: 'environment', expireAfterMs: 60000 });
+    const configured = observeGcpConnectorPlaneFiles({ registryFile, credentialsFile });
+    assert.deepEqual(configured.credentials, {
+      chain: ['environment', 'service-account', 'metadata'],
+      provider: 'environment',
+      source: 'configured',
+      expireAfterMs: 60000,
+      secretsInConfig: false,
+    });
+
+    writeFileSync(credentialsFile, 'not json\n', 'utf8');
+    assert.deepEqual(
+      observeGcpConnectorPlaneFiles({ registryFile, credentialsFile }).credentials,
+      DEFAULT_CREDENTIALS,
+    );
+    writeFileSync(
+      credentialsFile,
+      `${JSON.stringify({ provider: 'environment', privateKey: 'leak' })}\n`,
+      'utf8',
+    );
+    assert.deepEqual(
+      observeGcpConnectorPlaneFiles({ registryFile, credentialsFile }).credentials,
+      DEFAULT_CREDENTIALS,
+    );
+    writeFileSync(
+      credentialsFile,
+      `${JSON.stringify({ provider: 'metadata', expireAfterMs: 30000 })}\n`,
+      'utf8',
+    );
+    assert.equal(
+      observeGcpConnectorPlaneFiles({ registryFile, credentialsFile }).credentials.provider,
+      'metadata',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workbench gcp health route probes live connector drivers over real HTTP', async () => {
+  const requests: string[] = [];
+  const fake = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const url = req.url ?? '';
+    requests.push(url);
+    if (url.includes('/storage/v1/b/fail-lake')) {
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end('bucket down');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise<void>((resolve) => fake.listen(0, '127.0.0.1', resolve));
+  const address = fake.address() as AddressInfo;
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-gcp-health-'));
+  const running = await startServer(
+    dir,
+    { gcp: { endpoint: `http://127.0.0.1:${address.port}`, tokenSource: null } },
+  );
+  try {
+    for (const body of [
+      { id: 'lake', kind: 'gcs', location: 'gs://acme-lake' },
+      { id: 'fail', kind: 'gcs', location: 'gs://fail-lake' },
+    ]) {
+      const created = await call(running.base, 'POST', '/admin/gcp/connectors', body);
+      assert.equal(created.status, 200, created.text);
+    }
+
+    const healthy = await call(running.base, 'GET', '/workbench/gcp/connectors/lake/health');
+    assert.equal(healthy.status, 200, healthy.text);
+    assert.deepEqual(resultsOf(healthy), {
+      id: 'lake',
+      ok: true,
+      capabilities: ['batch-read', 'batch-write'],
+      message: null,
+    });
+    const unhealthy = await call(running.base, 'GET', '/workbench/gcp/connectors/fail/health');
+    assert.equal(unhealthy.status, 200, unhealthy.text);
+    const unhealthyResults = resultsOf(unhealthy);
+    assert.equal(unhealthyResults['ok'], false);
+    assert.deepEqual(unhealthyResults['capabilities'], ['batch-read', 'batch-write']);
+    assert.equal(String(unhealthyResults['message']).includes('500'), true);
+    assert.equal(requests[0], '/storage/v1/b/acme-lake');
+    assert.equal(requests[1], '/storage/v1/b/fail-lake');
+
+    const missing = await call(running.base, 'GET', '/workbench/gcp/connectors/nope/health');
+    assert.equal(missing.status, 404, missing.text);
+    assert.equal(missing.body['code'], 'E_GCP_CONNECTOR_NOT_FOUND');
+    const badId = await call(running.base, 'GET', '/workbench/gcp/connectors/Bad_Id/health');
+    assert.equal(badId.status, 422, badId.text);
+    assert.equal(badId.body['code'], 'E_VIEW_BAD_INPUT');
+    const badQuery = await call(
+      running.base,
+      'GET',
+      '/workbench/gcp/connectors/lake/health?verbose=1',
+    );
+    assert.equal(badQuery.status, 400, badQuery.text);
+    assert.equal(badQuery.body['code'], 'E_VALIDATION_FAILED');
+  } finally {
+    await running.close();
+    fake.closeAllConnections();
+    await new Promise<void>((resolve) => fake.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -259,6 +386,40 @@ test('workbench gcp routes observe real HTTP connectors and audit history across
       assert.equal(updated.status, 200, updated.text);
       const removed = await call(running.base, 'DELETE', '/admin/gcp/connectors/bq-main');
       assert.equal(removed.status, 200, removed.text);
+
+      const defaultCredentials = await call(running.base, 'GET', '/workbench/gcp/credentials');
+      assert.equal(defaultCredentials.status, 200, defaultCredentials.text);
+      assert.deepEqual(resultsOf(defaultCredentials), {
+        available: true,
+        credentials: DEFAULT_CREDENTIALS,
+      });
+      const configured = await call(running.base, 'POST', '/admin/gcp/credentials', {
+        provider: 'environment',
+        expireAfterMs: 60000,
+      });
+      assert.equal(configured.status, 200, configured.text);
+      assert.equal(
+        JSON.parse(readFileSync(join(dir, GCP_CREDENTIALS_FILE), 'utf8')).provider,
+        'environment',
+      );
+      const configuredCredentials = await call(running.base, 'GET', '/workbench/gcp/credentials');
+      assert.deepEqual(resultsOf(configuredCredentials), {
+        available: true,
+        credentials: {
+          chain: ['environment', 'service-account', 'metadata'],
+          provider: 'environment',
+          source: 'configured',
+          expireAfterMs: 60000,
+          secretsInConfig: false,
+        },
+      });
+      const badCredentialsQuery = await call(
+        running.base,
+        'GET',
+        '/workbench/gcp/credentials?provider=metadata',
+      );
+      assert.equal(badCredentialsQuery.status, 400, badCredentialsQuery.text);
+      assert.equal(badCredentialsQuery.body['code'], 'E_VALIDATION_FAILED');
 
       const connectors = await call(running.base, 'GET', '/workbench/gcp/connectors');
       assert.equal(connectors.status, 200, connectors.text);
@@ -385,6 +546,12 @@ test('workbench gcp routes observe real HTTP connectors and audit history across
         ]),
         actions,
       );
+      const credentials = resultsOf(await call(running.base, 'GET', '/workbench/gcp/credentials'));
+      assert.equal(
+        (credentials['credentials'] as Record<string, unknown>)['provider'],
+        'environment',
+      );
+      assert.equal((credentials['credentials'] as Record<string, unknown>)['source'], 'configured');
     } finally {
       await running.close();
     }
@@ -417,6 +584,12 @@ test('workbench gcp routes report unavailable without the gcp extension', async 
         matched: 0,
         nextAfter: null,
       });
+      const credentials = await call(running.base, 'GET', '/workbench/gcp/credentials');
+      assert.equal(credentials.status, 200, credentials.text);
+      assert.deepEqual(resultsOf(credentials), { available: false, credentials: null });
+      const health = await call(running.base, 'GET', '/workbench/gcp/connectors/lake/health');
+      assert.equal(health.status, 503, health.text);
+      assert.equal(health.body['code'], 'E_VIEW_BACKEND_UNAVAILABLE');
     } finally {
       await running.close();
     }

@@ -11,6 +11,14 @@ export interface GcpCredentialsConfig {
   readonly expireAfterMs: number;
 }
 
+/** Durable storage port for the credential descriptor (never holds secrets). */
+export interface GcpCredentialsPersistence {
+  /** Stored descriptor config, or null when nothing was persisted yet. */
+  load(): unknown;
+  /** Persist the accepted descriptor config after an update. */
+  save(config: GcpCredentialsConfig): void;
+}
+
 export interface GcpCredentialDescriptor {
   readonly chain: readonly string[];
   readonly provider: GcpCredentialProvider;
@@ -57,6 +65,24 @@ export function parseGcpCredentialsUpdate(body: unknown): GcpCredentialsConfig {
     throw new NovaError('E_GCP_BAD_CREDENTIALS', 'expireAfterMs must be an integer between 1000 and 86400000');
   }
   return Object.freeze({ provider: providerValue as GcpCredentialProvider, expireAfterMs: expireValue });
+}
+
+/**
+ * Restore a persisted descriptor config. Storage is untrusted input: only the
+ * two declared fields are accepted, secret fields are refused and anything
+ * malformed falls back to the default chain so a corrupted file never grants
+ * a descriptor it was not configured for.
+ */
+export function parseStoredGcpCredentials(snapshot: unknown): GcpCredentialsConfig {
+  if (!isRecord(snapshot)) return DEFAULT_GCP_CREDENTIALS;
+  for (const key of Object.keys(snapshot)) {
+    if (key !== 'provider' && key !== 'expireAfterMs') return DEFAULT_GCP_CREDENTIALS;
+  }
+  try {
+    return parseGcpCredentialsUpdate(snapshot);
+  } catch {
+    return DEFAULT_GCP_CREDENTIALS;
+  }
 }
 
 export function gcpCredentialDescriptor(config: GcpCredentialsConfig): GcpCredentialDescriptor {

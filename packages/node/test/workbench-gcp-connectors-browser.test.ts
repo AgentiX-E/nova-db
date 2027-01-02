@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -17,14 +19,39 @@ interface TestServer {
   close(): Promise<void>;
 }
 
+async function startFakeGcp(): Promise<{ base: string; close(): Promise<void> }> {
+  const fake = createServer((req, res) => {
+    const url = req.url ?? '';
+    if (url.includes('/storage/v1/b/fail-lake')) {
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end('bucket down');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise<void>((resolve) => fake.listen(0, '127.0.0.1', resolve));
+  const address = fake.address() as AddressInfo;
+  return {
+    base: `http://127.0.0.1:${address.port}`,
+    async close(): Promise<void> {
+      fake.closeAllConnections();
+      await new Promise<void>((resolve) => fake.close(() => resolve()));
+    },
+  };
+}
+
 async function startServer(): Promise<TestServer> {
   const dir = mkdtempSync(join(tmpdir(), 'novadb-wb-gcp-browser-'));
+  const fake = await startFakeGcp();
   const config = parseUserConfig({
     dataDir: dir,
     listen: { host: '127.0.0.1', port: 0 },
     storage: { fsync: false },
   });
-  const server = createNovaServer(config);
+  const server = createNovaServer(config, {
+    gcp: { endpoint: fake.base, tokenSource: null },
+  });
   const { host, port } = await server.listen();
   return {
     base: `http://${host}:${port}`,
@@ -32,6 +59,7 @@ async function startServer(): Promise<TestServer> {
     dir,
     async close(): Promise<void> {
       await server.close();
+      await fake.close();
       rmSync(dir, { recursive: true, force: true });
     },
   };
@@ -162,21 +190,27 @@ test('workbench gcp panel renders connectors, audit history, filters and refresh
     assert.equal(await page.locator('#gcp-refresh-state').textContent(), 'Ready');
     assert.deepEqual(
       await page.locator('#gcp-connectors thead th').allTextContents(),
-      ['Connector', 'Kind', 'Location', 'Credentials', 'Priority', 'Capabilities'],
+      ['Connector', 'Kind', 'Location', 'Credentials', 'Priority', 'Capabilities', 'Health'],
+    );
+    assert.equal(
+      await page.locator('#gcp-credentials').textContent(),
+      'Credentials: default-chain | provider default | expireAfterMs 900000 | chain environment > service-account > metadata | no secrets in config',
     );
     assert.deepEqual(
       await page.locator('#gcp-audit-history thead th').allTextContents(),
       ['Sequence', 'Recorded at', 'Action', 'Connector', 'Kind', 'Digest'],
     );
     assert.equal(await page.locator('#gcp-connectors-body tr').count(), 2);
-    assert.deepEqual(
-      await page.locator('#gcp-connectors-body tr').nth(0).locator('td').allTextContents(),
-      ['lake', 'gcs', '[redacted]', '[redacted]', '50', 'batch-read, batch-write'],
-    );
-    assert.deepEqual(
-      await page.locator('#gcp-connectors-body tr').nth(1).locator('td').allTextContents(),
-      ['events', 'pubsub', '[redacted]', '[redacted]', '100', 'stream, batch-read, batch-write'],
-    );
+    const lakeCells = await page.locator('#gcp-connectors-body tr').nth(0).locator('td').allTextContents();
+    assert.deepEqual(lakeCells.slice(0, 6), [
+      'lake', 'gcs', '[redacted]', '[redacted]', '50', 'batch-read, batch-write',
+    ]);
+    assert.match(lakeCells[6] ?? '', /^Probe/);
+    const eventsCells = await page.locator('#gcp-connectors-body tr').nth(1).locator('td').allTextContents();
+    assert.deepEqual(eventsCells.slice(0, 6), [
+      'events', 'pubsub', '[redacted]', '[redacted]', '100', 'stream, batch-read, batch-write',
+    ]);
+    assert.match(eventsCells[6] ?? '', /^Probe/);
 
     assert.equal(await page.locator('#gcp-audit-history-body tr').count(), 5);
     const expectedAuditRows = [
@@ -290,6 +324,55 @@ test('workbench gcp panel renders connectors, audit history, filters and refresh
       /^Connector audit: 7 entries \| head #7 [0-9a-f]{12} \| chain verified$/,
     );
     await waitForCount(page, '#gcp-audit-history-body tr', 7);
+
+    const broken = await call(running.base, 'POST', '/admin/gcp/connectors', {
+      id: 'broken',
+      kind: 'gcs',
+      location: 'gs://fail-lake',
+      priority: 100,
+    });
+    assert.equal(broken.status, 200, broken.text);
+    await page.click('#gcp-refresh');
+    await waitForText(page, '#gcp-status', 'GCP connectors refreshed: 3 connectors, 8 audit entries shown.');
+
+    assert.equal(
+      await page.locator('#gcp-connectors-body tr').nth(0).locator('td').first().textContent(),
+      'broken',
+    );
+    assert.equal(
+      await page.locator('#gcp-connectors-body tr').nth(1).locator('td').first().textContent(),
+      'lake',
+    );
+    await page.locator('#gcp-connectors-body tr').nth(1).locator('button[data-gcp-health]').click();
+    await waitForText(page, '#gcp-connectors-body tr:nth-child(2) .gcp-health-text', 'Healthy');
+    await page.locator('#gcp-connectors-body tr').nth(0).locator('button[data-gcp-health]').click();
+    await page.waitForFunction(
+      () => {
+        const scope = globalThis as unknown as {
+          document: {
+            querySelector(selector: string): { textContent: string | null } | null;
+          };
+        };
+        const text =
+          scope.document.querySelector('#gcp-connectors-body tr:nth-child(1) .gcp-health-text')
+            ?.textContent ?? '';
+        return text.startsWith('Unhealthy: ') && text.includes('500');
+      },
+      undefined,
+      { timeout: 12_000 },
+    );
+
+    const configured = await call(running.base, 'POST', '/admin/gcp/credentials', {
+      provider: 'environment',
+      expireAfterMs: 60000,
+    });
+    assert.equal(configured.status, 200, configured.text);
+    await page.click('#gcp-refresh');
+    await waitForText(
+      page,
+      '#gcp-credentials',
+      'Credentials: configured | provider environment | expireAfterMs 60000 | chain environment > service-account > metadata | no secrets in config',
+    );
 
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(await runAxe(page), []);
