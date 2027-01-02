@@ -8,6 +8,7 @@
  * two observation routes. Approvals are already public projections, so the
  * stored write payloads never reach the Workbench.
  */
+import { createHash } from 'node:crypto';
 import { NovaError } from './errors.ts';
 
 /** Approval policies a registered connector can declare. */
@@ -24,6 +25,7 @@ export const WORKBENCH_AWS_PUSH_APPROVAL_STATES = [
   'completed',
   'failed',
   'rejected',
+  'expired',
 ] as const;
 
 /** One push approval state observed by the Workbench. */
@@ -75,6 +77,14 @@ export interface WorkbenchAwsPushApprovalErrorObservation {
   readonly detail: string;
 }
 
+/** One recorded step of a push approval's lifecycle as observed by the Workbench. */
+export interface WorkbenchAwsPushApprovalHistoryObservation {
+  readonly event: string;
+  readonly at: number;
+  readonly actor: string | null;
+  readonly reason: string | null;
+}
+
 /** One push approval in its public projection (payload items stay private). */
 export interface WorkbenchAwsPushApprovalObservation {
   readonly approvalId: string;
@@ -83,6 +93,7 @@ export interface WorkbenchAwsPushApprovalObservation {
   readonly state: WorkbenchAwsPushApprovalState;
   readonly requestedBy: string;
   readonly requestedAt: number;
+  readonly expiresAt: number;
   readonly reason: string | null;
   readonly decisionReason: string | null;
   readonly itemCount: number;
@@ -90,6 +101,7 @@ export interface WorkbenchAwsPushApprovalObservation {
   readonly decidedAt: number | null;
   readonly result: WorkbenchAwsPushApprovalResultObservation | null;
   readonly error: WorkbenchAwsPushApprovalErrorObservation | null;
+  readonly history: readonly WorkbenchAwsPushApprovalHistoryObservation[];
 }
 
 /** Per-state approval counts, plus the total of the counted scope. */
@@ -99,6 +111,7 @@ export interface WorkbenchAwsPushApprovalCounts {
   readonly completed: number;
   readonly failed: number;
   readonly rejected: number;
+  readonly expired: number;
   readonly total: number;
 }
 
@@ -222,12 +235,22 @@ export function filterWorkbenchAwsPushApprovals(
   return matched.slice(0, query.limit);
 }
 
+/**
+ * Short content digest of one connector-plane snapshot. The stream compares it
+ * between polls so identical reads never emit a change frame.
+ */
+export function workbenchAwsConnectorPlaneDigest(
+  plane: WorkbenchAwsConnectorPlaneObservation | null,
+): string {
+  return createHash('sha256').update(JSON.stringify(plane)).digest('hex').slice(0, 16);
+}
+
 /** Count approvals per state inside the connector scope, ignoring state filters. */
 export function summarizeWorkbenchAwsPushApprovals(
   approvals: readonly WorkbenchAwsPushApprovalObservation[],
   connectorId?: string,
 ): WorkbenchAwsPushApprovalCounts {
-  const counts = { pending: 0, approved: 0, completed: 0, failed: 0, rejected: 0, total: 0 };
+  const counts = { pending: 0, approved: 0, completed: 0, failed: 0, rejected: 0, expired: 0, total: 0 };
   for (const approval of approvals) {
     if (connectorId !== undefined && approval.connectorId !== connectorId) continue;
     counts[approval.state] += 1;

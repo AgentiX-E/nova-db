@@ -1572,8 +1572,9 @@
       </section>
       <section aria-labelledby="aws-heading" id="aws-section">
         <h2 id="aws-heading">AWS connectors</h2>
-        <p class="lede">Observe registered AWS connectors, their capabilities and the human approvals that gate connector writes on this node.</p>
+        <p class="lede">Observe registered AWS connectors, their capabilities and the human approvals that gate connector writes on this node. Pending approvals expire after the node's configured TTL; the panel follows node-side changes through its live stream.</p>
         <div class="aws-controls">
+          <span id="aws-live-state" class="aws-live-state" data-state="connecting">Connecting</span>
           <button id="aws-refresh" type="button">Refresh AWS connectors</button>
           <label for="aws-approval-state">Approval state</label>
           <select id="aws-approval-state">
@@ -1583,6 +1584,7 @@
             <option value="completed">completed</option>
             <option value="failed">failed</option>
             <option value="rejected">rejected</option>
+            <option value="expired">expired</option>
           </select>
           <label for="aws-decision-reason">Decision note (optional)</label>
           <input id="aws-decision-reason" type="text" maxlength="512" autocomplete="off" placeholder="Reason for approve or reject" />
@@ -1620,8 +1622,10 @@
                 <th scope="col">Items</th>
                 <th scope="col">Requested by</th>
                 <th scope="col">Requested at</th>
+                <th scope="col">Expires at</th>
                 <th scope="col">Decided by</th>
                 <th scope="col">Outcome</th>
+                <th scope="col">History</th>
                 <th scope="col">Actions</th>
               </tr>
             </thead>

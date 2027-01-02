@@ -261,6 +261,7 @@ const storageActivityMetricsEl = document.querySelector('#storage-activity-metri
 const storageActivityEl = document.querySelector('#storage-activity');
 const layoutIdEl = document.querySelector('#layout-id');
 const viewIdEl = document.querySelector('#view-id');
+const awsLiveStateEl = document.querySelector('#aws-live-state');
 const awsRefreshEl = document.querySelector('#aws-refresh');
 const awsApprovalStateEl = document.querySelector('#aws-approval-state');
 const awsDecisionReasonEl = document.querySelector('#aws-decision-reason');
@@ -6964,11 +6965,31 @@ async function loadOverview() {
   }
 }
 
-const AWS_APPROVAL_STATES = ['pending', 'approved', 'completed', 'failed', 'rejected'];
-const AWS_EMPTY_COUNTS = { pending: 0, approved: 0, completed: 0, failed: 0, rejected: 0, total: 0 };
+const AWS_APPROVAL_STATES = ['pending', 'approved', 'completed', 'failed', 'rejected', 'expired'];
+const AWS_EMPTY_COUNTS = {
+  pending: 0,
+  approved: 0,
+  completed: 0,
+  failed: 0,
+  rejected: 0,
+  expired: 0,
+  total: 0,
+};
 
 function awsApprovalTimestamp(value) {
   return typeof value === 'number' ? new Date(value).toISOString() : '-';
+}
+
+function awsApprovalHistoryText(history) {
+  if (!Array.isArray(history) || history.length === 0) return '-';
+  return history
+    .map((entry) => {
+      const actor = entry.actor === null || entry.actor === undefined ? 'system' : entry.actor;
+      const note =
+        entry.reason === null || entry.reason === undefined ? '' : ` (${entry.reason})`;
+      return `${entry.event} ${awsApprovalTimestamp(entry.at)} ${actor}${note}`;
+    })
+    .join(' | ');
 }
 
 function awsApprovalOutcome(approval) {
@@ -7025,7 +7046,7 @@ function renderAwsApprovalRows(approvals) {
   if (approvals.length === 0) {
     const row = document.createElement('tr');
     const cell = document.createElement('td');
-    cell.colSpan = 10;
+    cell.colSpan = 12;
     cell.textContent = 'No AWS push approvals.';
     row.append(cell);
     awsApprovalsBodyEl.replaceChildren(row);
@@ -7043,14 +7064,19 @@ function renderAwsApprovalRows(approvals) {
         String(approval.itemCount),
         approval.requestedBy,
         awsApprovalTimestamp(approval.requestedAt),
+        awsApprovalTimestamp(approval.expiresAt),
         approval.decidedBy ?? '-',
         awsApprovalOutcome(approval),
       ];
-      for (const text of cells) {
+      for (let index = 0; index < cells.length; index += 1) {
         const cell = document.createElement('td');
-        cell.textContent = text;
+        cell.textContent = cells[index];
         row.append(cell);
       }
+      const historyCell = document.createElement('td');
+      historyCell.className = 'aws-history';
+      historyCell.textContent = awsApprovalHistoryText(approval.history);
+      row.append(historyCell);
       const actions = document.createElement('td');
       if (approval.state === 'pending') {
         const group = document.createElement('div');
@@ -7088,7 +7114,7 @@ async function decideAwsApproval(approvalId, decision) {
     if (!response.ok) {
       throw new Error(`${body.code}: ${body.detail ?? body.title}`);
     }
-    await loadAwsConnectors();
+    await requestAwsLoad('loud');
     if (awsStatusEl.dataset.state === 'ready') {
       awsDecisionReasonEl.value = '';
       awsStatusEl.dataset.state = 'ready';
@@ -7102,11 +7128,36 @@ async function decideAwsApproval(approvalId, decision) {
   }
 }
 
-async function loadAwsConnectors() {
-  awsErrorEl.hidden = true;
-  awsErrorEl.textContent = '';
-  awsStatusEl.dataset.state = 'loading';
-  awsStatusEl.textContent = 'Loading AWS connectors...';
+let awsLoadActive = false;
+let awsPendingLoad = null;
+let awsLoadChain = Promise.resolve();
+
+function requestAwsLoad(mode) {
+  if (mode === 'loud') awsPendingLoad = 'loud';
+  else if (awsPendingLoad !== 'loud') awsPendingLoad = 'silent';
+  if (awsLoadActive) return awsLoadChain;
+  awsLoadActive = true;
+  awsLoadChain = (async () => {
+    try {
+      while (awsPendingLoad !== null) {
+        const next = awsPendingLoad;
+        awsPendingLoad = null;
+        await loadAwsConnectors(next !== 'loud');
+      }
+    } finally {
+      awsLoadActive = false;
+    }
+  })();
+  return awsLoadChain;
+}
+
+async function loadAwsConnectors(silent = false) {
+  if (!silent) {
+    awsErrorEl.hidden = true;
+    awsErrorEl.textContent = '';
+    awsStatusEl.dataset.state = 'loading';
+    awsStatusEl.textContent = 'Loading AWS connectors...';
+  }
   try {
     const state = awsApprovalStateEl.value;
     const approvalsQuery = state === '' ? '' : `?state=${encodeURIComponent(state)}`;
@@ -7149,19 +7200,84 @@ async function loadAwsConnectors() {
     );
     renderAwsApprovalRows(approvals);
     if (available) {
-      awsSummaryEl.textContent = `Connectors ${connectors.length} | push approvals ${counts.total} (pending ${counts.pending}, approved ${counts.approved}, completed ${counts.completed}, failed ${counts.failed}, rejected ${counts.rejected})`;
-      awsStatusEl.dataset.state = 'ready';
-      awsStatusEl.textContent = `AWS connectors refreshed: ${connectors.length} connectors, ${approvals.length} push approvals shown.`;
+      awsSummaryEl.textContent = `Connectors ${connectors.length} | push approvals ${counts.total} (pending ${counts.pending}, approved ${counts.approved}, completed ${counts.completed}, failed ${counts.failed}, rejected ${counts.rejected}, expired ${counts.expired})`;
     } else {
       awsSummaryEl.textContent = 'AWS connector plane is not configured on this node.';
-      awsStatusEl.dataset.state = 'ready';
-      awsStatusEl.textContent = 'AWS connector plane is not configured on this node.';
+    }
+    if (!silent) {
+      if (available) {
+        awsStatusEl.dataset.state = 'ready';
+        awsStatusEl.textContent = `AWS connectors refreshed: ${connectors.length} connectors, ${approvals.length} push approvals shown.`;
+      } else {
+        awsStatusEl.dataset.state = 'ready';
+        awsStatusEl.textContent = 'AWS connector plane is not configured on this node.';
+      }
     }
   } catch (error) {
+    if (silent) return;
     awsStatusEl.dataset.state = 'error';
     awsStatusEl.textContent = 'AWS connectors observation failed.';
     awsErrorEl.hidden = false;
     awsErrorEl.textContent = error instanceof Error ? error.message : String(error);
+  }
+}
+
+let awsLiveAbort = null;
+
+function setAwsLiveState(state, text) {
+  awsLiveStateEl.dataset.state = state;
+  awsLiveStateEl.textContent = text;
+}
+
+function handleAwsStreamFrame(frame) {
+  let eventName = 'message';
+  for (const rawLine of frame.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line.startsWith('event:')) eventName = line.slice(6).trim();
+  }
+  if (eventName === 'change') void requestAwsLoad('silent');
+}
+
+async function startAwsLive() {
+  const controller = new AbortController();
+  awsLiveAbort = controller;
+  setAwsLiveState('connecting', 'Connecting');
+  try {
+    while (!controller.signal.aborted) {
+      const response = await fetch(
+        '/workbench/aws/connectors/stream?intervalMs=250&timeoutMs=120000&maxEvents=100',
+        { headers: { accept: 'text/event-stream' }, signal: controller.signal },
+      );
+      if (!response.ok || response.body === null) {
+        const body = await readResponseBody(response);
+        throw responseError(response, body, `AWS live stream failed with HTTP ${response.status}`);
+      }
+      setAwsLiveState('live', 'Live');
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        let boundary = buffer.indexOf('\n\n');
+        while (boundary >= 0) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          if (frame.length > 0) handleAwsStreamFrame(frame);
+          boundary = buffer.indexOf('\n\n');
+        }
+      }
+      if (controller.signal.aborted) break;
+      setAwsLiveState('reconnecting', 'Reconnecting');
+      await new Promise((resolve) => {
+        setTimeout(resolve, 250);
+      });
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) setAwsLiveState('unavailable', 'Live unavailable');
+  } finally {
+    if (awsLiveAbort === controller) awsLiveAbort = null;
   }
 }
 
@@ -7216,10 +7332,10 @@ layoutFormEl.addEventListener('submit', runLayout);
 viewFormEl.addEventListener('submit', runView);
 extensionsRefreshEl.addEventListener('click', loadExtensions);
 awsRefreshEl.addEventListener('click', () => {
-  void loadAwsConnectors();
+  void requestAwsLoad('loud');
 });
 awsApprovalStateEl.addEventListener('change', () => {
-  void loadAwsConnectors();
+  void requestAwsLoad('loud');
 });
 awsApprovalsBodyEl.addEventListener('click', (event) => {
   const target = event.target;
@@ -8595,6 +8711,7 @@ void loadDeliveries();
 void loadStorage();
 void loadStorageActivityMetrics();
 void loadExtensions();
-void loadAwsConnectors();
+void requestAwsLoad('loud');
+void startAwsLive();
 void loadRuns();
 void loadReplication();

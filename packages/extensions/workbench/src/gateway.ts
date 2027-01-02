@@ -9,6 +9,7 @@ import {
   parseWorkbenchAwsPushApprovalDecisionBody,
   parseWorkbenchAwsPushApprovalQuery,
   summarizeWorkbenchAwsPushApprovals,
+  workbenchAwsConnectorPlaneDigest,
   type WorkbenchAwsConnectorPlaneObservation,
   type WorkbenchAwsConnectorPlaneSource,
   type WorkbenchAwsPushApprovalControl,
@@ -2195,6 +2196,143 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
             counts: summarizeWorkbenchAwsPushApprovals(approvals, query.connectorId),
           },
           applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/aws/connectors/stream', (_params, ctx) => {
+        checkQueryKeys(ctx.url, new Set(['intervalMs', 'timeoutMs', 'maxEvents', 'heartbeatMs']));
+        const intervalMs = parseBoundedInt(
+          ctx.url,
+          'intervalMs',
+          DEFAULT_EXTENSION_STREAM_INTERVAL_MS,
+          MIN_EXTENSION_STREAM_INTERVAL_MS,
+          MAX_EXTENSION_STREAM_INTERVAL_MS,
+        );
+        const timeoutMs = parseBoundedInt(
+          ctx.url,
+          'timeoutMs',
+          DEFAULT_EXTENSION_STREAM_TIMEOUT_MS,
+          MIN_EXTENSION_STREAM_TIMEOUT_MS,
+          MAX_EXTENSION_STREAM_TIMEOUT_MS,
+        );
+        const maxEvents = parseBoundedInt(
+          ctx.url,
+          'maxEvents',
+          DEFAULT_EXTENSION_STREAM_MAX_EVENTS,
+          1,
+          MAX_EXTENSION_STREAM_MAX_EVENTS,
+        );
+        const heartbeatMs = parseBoundedInt(
+          ctx.url,
+          'heartbeatMs',
+          DEFAULT_EXTENSION_STREAM_HEARTBEAT_MS,
+          MIN_EXTENSION_STREAM_HEARTBEAT_MS,
+          MAX_EXTENSION_STREAM_HEARTBEAT_MS,
+        );
+        if (options.awsConnectorPlane === undefined) {
+          throw new NovaError(
+            'E_VIEW_BACKEND_UNAVAILABLE',
+            'AWS connector observation is not configured on this node',
+          );
+        }
+        const source = options.awsConnectorPlane;
+        return {
+          status: 200,
+          applied: lsn(),
+          results: null,
+          stream: (res: WorkbenchStreamResponse) => {
+            res.writeHead(200, {
+              'content-type': 'text/event-stream; charset=utf-8',
+              'cache-control': 'no-store',
+              'x-workbench-transport': 'sse',
+              'x-accel-buffering': 'no',
+            });
+            res.flushHeaders?.();
+            let closed = false;
+            let emitted = 0;
+            let lastWriteAt = Date.now();
+            let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+            let pollTimer: ReturnType<typeof setTimeout> | null = null;
+            const clearTimers = (): void => {
+              if (heartbeatTimer !== null) {
+                clearTimeout(heartbeatTimer);
+                heartbeatTimer = null;
+              }
+              if (pollTimer !== null) {
+                clearTimeout(pollTimer);
+                pollTimer = null;
+              }
+            };
+            const writeFrame = (event: string, id: string | null, data: unknown): void => {
+              lastWriteAt = Date.now();
+              const idLine = id === null ? '' : `id: ${id}\n`;
+              res.write(`${idLine}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+            };
+            const finish = (reason: string): void => {
+              if (closed) return;
+              closed = true;
+              clearTimers();
+              writeFrame('closed', null, { reason });
+              res.end();
+            };
+            res.on('close', () => {
+              closed = true;
+              clearTimers();
+            });
+            const scheduleHeartbeat = (): void => {
+              heartbeatTimer = setTimeout(() => {
+                if (Date.now() - lastWriteAt >= heartbeatMs) {
+                  res.write(': heartbeat\n\n');
+                  lastWriteAt = Date.now();
+                }
+                scheduleHeartbeat();
+              }, heartbeatMs);
+            };
+            let initialDigest: string;
+            try {
+              initialDigest = workbenchAwsConnectorPlaneDigest(source());
+            } catch {
+              finish('source_error');
+              return;
+            }
+            let digest = initialDigest;
+            writeFrame('ready', initialDigest, { digest: initialDigest });
+            emitted += 1;
+            if (emitted >= maxEvents) {
+              finish('max_events');
+              return;
+            }
+            scheduleHeartbeat();
+            const deadline = Date.now() + timeoutMs;
+            const schedule = (): void => {
+              const remaining = deadline - Date.now();
+              if (remaining <= 0) {
+                finish('timeout');
+                return;
+              }
+              pollTimer = setTimeout(() => {
+                pollTimer = null;
+                let next: string;
+                try {
+                  next = workbenchAwsConnectorPlaneDigest(source());
+                } catch {
+                  finish('source_error');
+                  return;
+                }
+                if (next !== digest) {
+                  digest = next;
+                  writeFrame('change', next, { digest: next });
+                  emitted += 1;
+                  if (emitted >= maxEvents) {
+                    finish('max_events');
+                    return;
+                  }
+                }
+                schedule();
+              }, Math.min(intervalMs, remaining));
+            };
+            schedule();
+          },
         };
       });
 

@@ -298,6 +298,8 @@ export interface AwsConfig {
   readonly region: string;
   readonly endpoint: string | null;
   readonly requestTimeoutMs: number;
+  /** Lifetime of a pending AWS connector push approval before it expires. */
+  readonly pushApprovalTtlMs: number;
 }
 
 /** Entailment regime selectable for the third projection query face. */

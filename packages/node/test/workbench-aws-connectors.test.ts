@@ -25,11 +25,13 @@ interface RunningServer {
 async function startServer(
   dataDir: string,
   options: NovaServerOptions = {},
+  extra: Record<string, unknown> = {},
 ): Promise<RunningServer> {
   const config = parseUserConfig({
     dataDir,
     listen: { host: '127.0.0.1', port: 0 },
     storage: { fsync: false },
+    ...extra,
   });
   const server = createNovaServer(config, options);
   const { host, port } = await server.listen();
@@ -130,6 +132,7 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       state: 'pending',
       requestedBy: 'bob@platform',
       requestedAt: 1040,
+      expiresAt: 86_401_040,
       reason: null,
       decisionReason: null,
       itemCount: 1,
@@ -137,6 +140,7 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       decidedAt: null,
       result: null,
       error: null,
+      history: [{ event: 'requested', at: 1040, actor: 'bob@platform', reason: null }],
     },
     {
       approvalId: 'awspush-3',
@@ -145,6 +149,7 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       state: 'rejected',
       requestedBy: 'bob@platform',
       requestedAt: 1030,
+      expiresAt: 86_401_030,
       reason: 'rollback',
       decisionReason: 'not needed',
       itemCount: 2,
@@ -152,6 +157,10 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       decidedAt: 1030,
       result: null,
       error: null,
+      history: [
+        { event: 'requested', at: 1030, actor: 'bob@platform', reason: 'rollback' },
+        { event: 'rejected', at: 1030, actor: 'bob@platform', reason: 'not needed' },
+      ],
     },
     {
       approvalId: 'awspush-2',
@@ -160,6 +169,7 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       state: 'failed',
       requestedBy: 'bob@platform',
       requestedAt: 1020,
+      expiresAt: 86_401_020,
       reason: null,
       decisionReason: null,
       itemCount: 2,
@@ -167,6 +177,16 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       decidedAt: 1020,
       result: null,
       error: { code: 'E_AWS_CONNECTOR_FAILED', detail: 'service unavailable' },
+      history: [
+        { event: 'requested', at: 1020, actor: 'bob@platform', reason: null },
+        { event: 'approved', at: 1020, actor: 'alice@platform', reason: null },
+        {
+          event: 'failed',
+          at: 1020,
+          actor: 'alice@platform',
+          reason: 'E_AWS_CONNECTOR_FAILED',
+        },
+      ],
     },
     {
       approvalId: 'awspush-1',
@@ -175,6 +195,7 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       state: 'completed',
       requestedBy: 'bob@platform',
       requestedAt: 1010,
+      expiresAt: 86_401_010,
       reason: 'rotate values',
       decisionReason: 'looks good',
       itemCount: 2,
@@ -182,6 +203,11 @@ test('observeAwsConnectorPlane projects live registry and ledger state', () => {
       decidedAt: 1010,
       result: { applied: 2, degraded: true },
       error: null,
+      history: [
+        { event: 'requested', at: 1010, actor: 'bob@platform', reason: 'rotate values' },
+        { event: 'approved', at: 1010, actor: 'alice@platform', reason: 'looks good' },
+        { event: 'completed', at: 1010, actor: 'alice@platform', reason: null },
+      ],
     },
   ]);
   for (const approval of projected.approvals) {
@@ -293,6 +319,7 @@ test('workbench observes real AWS connectors and push approvals across a restart
       completed: 0,
       failed: 0,
       rejected: 1,
+      expired: 0,
       total: 2,
     });
 
@@ -326,6 +353,7 @@ test('workbench observes real AWS connectors and push approvals across a restart
       completed: 0,
       failed: 0,
       rejected: 1,
+      expired: 0,
       total: 2,
     });
     const otherConnector = await call(
@@ -344,6 +372,7 @@ test('workbench observes real AWS connectors and push approvals across a restart
       completed: 0,
       failed: 0,
       rejected: 0,
+      expired: 0,
       total: 0,
     });
 
@@ -514,5 +543,154 @@ test('workbench aws decision routes enforce optional role gates and reject inval
   } finally {
     await running.close();
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('aws push approvals expire after the configured ttl and the stream reports changes', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'novadb-wb-aws-ttl-'));
+  let running = await startServer(dataDir, {}, { aws: { pushApprovalTtlMs: 1000 } });
+  try {
+    const registered = await call(running.base, 'POST', '/admin/connectors', {
+      id: 'ttl-bucket',
+      kind: 's3',
+      location: 's3://ttl-bucket',
+      approval: 'required',
+    });
+    assert.equal(registered.status, 200, registered.text);
+
+    const controller = new AbortController();
+    const streamResponse = await fetch(
+      `${running.base}/workbench/aws/connectors/stream?intervalMs=50&timeoutMs=10000&maxEvents=20`,
+      { headers: { accept: 'text/event-stream' }, signal: controller.signal },
+    );
+    assert.equal(streamResponse.status, 200);
+    assert.match(streamResponse.headers.get('content-type') ?? '', /^text\/event-stream/);
+    const reader = streamResponse.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const nextEvent = async (): Promise<{ event: string; data: string }> => {
+      for (;;) {
+        const boundary = buffer.indexOf('\n\n');
+        if (boundary >= 0) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          let event = 'message';
+          const dataLines: string[] = [];
+          for (const line of frame.split('\n')) {
+            if (line.startsWith('event: ')) event = line.slice(7);
+            else if (line.startsWith('data: ')) dataLines.push(line.slice(6));
+          }
+          if (dataLines.length === 0) continue;
+          return { event, data: dataLines.join('\n') };
+        }
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false, 'stream ended before the expected event');
+        buffer += decoder.decode(chunk.value, { stream: true });
+      }
+    };
+    const ready = await nextEvent();
+    assert.equal(ready.event, 'ready');
+    const readyDigest = (JSON.parse(ready.data) as { digest: string }).digest;
+    assert.match(readyDigest, /^[0-9a-f]{16}$/);
+
+    const pending = await call(
+      running.base,
+      'POST',
+      '/connectors/ttl-bucket/push',
+      { items: [{ key: 'kv/a', body: 'a' }] },
+      { 'x-novadb-principal': 'bob@platform' },
+    );
+    assert.equal(pending.status, 202, pending.text);
+    const approval = (
+      pending.body.results as {
+        approval: {
+          approvalId: string;
+          expiresAt: number;
+          requestedAt: number;
+          history: Array<{ event: string }>;
+        };
+      }
+    ).approval;
+    assert.equal(approval.expiresAt, approval.requestedAt + 1000);
+    assert.deepEqual(approval.history.map((entry) => entry.event), ['requested']);
+
+    const change = await nextEvent();
+    assert.equal(change.event, 'change');
+    const changeDigest = (JSON.parse(change.data) as { digest: string }).digest;
+    assert.notEqual(changeDigest, readyDigest);
+
+    const early = await call(running.base, 'GET', '/workbench/aws/push-approvals');
+    assert.equal(
+      (early.body.results as { approvals: Array<{ state: string }> }).approvals[0]?.state,
+      'pending',
+    );
+
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1100);
+    });
+    const expired = await call(running.base, 'GET', '/workbench/aws/push-approvals');
+    const expiredResults = expired.body.results as {
+      approvals: Array<Record<string, unknown>>;
+      counts: Record<string, number>;
+    };
+    const expiredApproval = expiredResults.approvals[0]!;
+    assert.equal(expiredApproval['state'], 'expired');
+    assert.equal(expiredApproval['decidedBy'], null);
+    assert.equal(expiredApproval['decidedAt'], approval.expiresAt);
+    assert.deepEqual(
+      (expiredApproval['history'] as Array<{ event: string; actor: string | null }>).map(
+        (entry) => [entry.event, entry.actor],
+      ),
+      [
+        ['requested', 'bob@platform'],
+        ['expired', null],
+      ],
+    );
+    assert.equal(expiredResults.counts['expired'], 1);
+    assert.equal(expiredResults.counts['pending'], 0);
+
+    const expiredChange = await nextEvent();
+    assert.equal(expiredChange.event, 'change');
+    assert.notEqual((JSON.parse(expiredChange.data) as { digest: string }).digest, changeDigest);
+    controller.abort();
+
+    for (const decision of ['approve', 'reject']) {
+      const denied = await call(
+        running.base,
+        'POST',
+        `/workbench/aws/push-approvals/${approval.approvalId}/${decision}`,
+        {},
+        { 'x-novadb-principal': 'alice@platform' },
+      );
+      assert.equal(denied.status, 410, denied.text);
+      assert.equal(denied.body.code, 'E_AWS_APPROVAL_EXPIRED');
+    }
+
+    await running.close();
+    running = await startServer(dataDir, {}, { aws: { pushApprovalTtlMs: 1000 } });
+    const restarted = await call(running.base, 'GET', '/workbench/aws/push-approvals');
+    assert.deepEqual(
+      (
+        restarted.body.results as { approvals: Array<{ approvalId: string; state: string }> }
+      ).approvals.map((entry) => [entry.approvalId, entry.state]),
+      [[approval.approvalId, 'expired']],
+    );
+  } finally {
+    await running.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+
+  const disabledDir = mkdtempSync(join(tmpdir(), 'novadb-wb-aws-disabled-'));
+  const disabled = await startServer(disabledDir, {}, { extensions: { aws: false } });
+  try {
+    const stream = await fetch(`${disabled.base}/workbench/aws/connectors/stream`);
+    const streamBody = (await stream.json()) as { code: string };
+    assert.equal(stream.status, 503, JSON.stringify(streamBody));
+    assert.equal(streamBody.code, 'E_VIEW_BACKEND_UNAVAILABLE');
+    const approvals = await call(disabled.base, 'GET', '/workbench/aws/push-approvals');
+    assert.equal((approvals.body.results as { available: boolean }).available, false);
+  } finally {
+    await disabled.close();
+    rmSync(disabledDir, { recursive: true, force: true });
   }
 });

@@ -18,6 +18,8 @@ export const AWS_CONNECTOR_APPROVAL_FILE = 'aws-connector-approvals.json';
 export interface AwsConnectorPushApprovalStoreOptions {
   readonly filePath?: string | null;
   readonly now?: () => number;
+  /** Lifetime of one pending approval before it expires; defaults to 24 hours. */
+  readonly ttlMs?: number;
 }
 
 /**
@@ -33,6 +35,7 @@ export class AwsConnectorPushApprovalStore implements AwsPushApprovalLedger {
     this.#filePath = options.filePath ?? null;
     this.#ledger = createAwsPushApprovals({
       ...(options.now === undefined ? {} : { now: options.now }),
+      ...(options.ttlMs === undefined ? {} : { ttlMs: options.ttlMs }),
       snapshot: this.#readSnapshot(),
       onChange: (snapshot) => {
         this.#save(snapshot);

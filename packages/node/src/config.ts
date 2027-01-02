@@ -1592,10 +1592,13 @@ function parseWorkbench(value: unknown): WorkbenchConfig {
 }
 
 /** Parse the optional extension capability switches; both default to enabled. */
-const AWS_KEYS = new Set(['region', 'endpoint', 'requestTimeoutMs']);
+const AWS_KEYS = new Set(['region', 'endpoint', 'requestTimeoutMs', 'pushApprovalTtlMs']);
 const AWS_REGION = /^[a-z]{2}(?:-[a-z0-9]+)+-\d$/;
 const DEFAULT_AWS_REGION_FALLBACK = 'us-east-1';
 const DEFAULT_AWS_REQUEST_TIMEOUT_MS = 5000;
+const DEFAULT_AWS_PUSH_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
+const MIN_AWS_PUSH_APPROVAL_TTL_MS = 1000;
+const MAX_AWS_PUSH_APPROVAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 function parseAws(value: unknown): AwsConfig {
   const raw = value === undefined ? {} : expectObject(value, 'aws', AWS_KEYS);
@@ -1630,10 +1633,20 @@ function parseAws(value: unknown): AwsConfig {
     raw.requestTimeoutMs === undefined
       ? DEFAULT_AWS_REQUEST_TIMEOUT_MS
       : expectInteger(raw.requestTimeoutMs, 'aws.requestTimeoutMs', 100, 60000);
+  const pushApprovalTtlMs =
+    raw.pushApprovalTtlMs === undefined
+      ? DEFAULT_AWS_PUSH_APPROVAL_TTL_MS
+      : expectInteger(
+          raw.pushApprovalTtlMs,
+          'aws.pushApprovalTtlMs',
+          MIN_AWS_PUSH_APPROVAL_TTL_MS,
+          MAX_AWS_PUSH_APPROVAL_TTL_MS,
+        );
   return Object.freeze({
     region,
     endpoint: endpointRaw === null ? null : (endpointRaw as string),
     requestTimeoutMs,
+    pushApprovalTtlMs,
   });
 }
 

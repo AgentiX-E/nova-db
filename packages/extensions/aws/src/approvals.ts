@@ -2,14 +2,35 @@ import { AWS_CONNECTOR_KINDS, type AwsConnectorKind } from './credentials.ts';
 import { AWS_CONNECTOR_ID_PATTERN } from './connectors.ts';
 import { NovaError } from './errors.ts';
 
-export const AWS_PUSH_APPROVAL_STATES = ['pending', 'approved', 'completed', 'failed', 'rejected'] as const;
+export const AWS_PUSH_APPROVAL_STATES = [
+  'pending',
+  'approved',
+  'completed',
+  'failed',
+  'rejected',
+  'expired',
+] as const;
 export type AwsPushApprovalState = (typeof AWS_PUSH_APPROVAL_STATES)[number];
+
+export const AWS_PUSH_APPROVAL_EVENTS = [
+  'requested',
+  'approved',
+  'rejected',
+  'completed',
+  'failed',
+  'expired',
+] as const;
+export type AwsPushApprovalEvent = (typeof AWS_PUSH_APPROVAL_EVENTS)[number];
 
 export const MAX_AWS_PUSH_APPROVALS = 128;
 export const MAX_AWS_PUSH_APPROVAL_ITEMS = 100;
 export const MAX_AWS_PUSH_APPROVAL_REASON = 512;
 export const MAX_AWS_PUSH_APPROVAL_ACTOR = 256;
+export const MAX_AWS_PUSH_APPROVAL_HISTORY = 8;
 export const DEFAULT_AWS_PUSH_APPROVAL_LIMIT = 50;
+export const DEFAULT_AWS_PUSH_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
+export const MIN_AWS_PUSH_APPROVAL_TTL_MS = 1000;
+export const MAX_AWS_PUSH_APPROVAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const AWS_PUSH_APPROVAL_ID_PATTERN = /^awspush-[1-9][0-9]{0,9}$/;
 
 const APPROVED_INTERRUPTED: AwsPushApprovalFailure = Object.freeze({
@@ -27,6 +48,14 @@ export interface AwsPushApprovalFailure {
   readonly detail: string;
 }
 
+/** One recorded step of an approval's lifecycle. */
+export interface AwsPushApprovalHistoryEntry {
+  readonly event: AwsPushApprovalEvent;
+  readonly at: number;
+  readonly actor: string | null;
+  readonly reason: string | null;
+}
+
 export interface AwsPushApprovalRecord {
   readonly approvalId: string;
   readonly connectorId: string;
@@ -34,6 +63,7 @@ export interface AwsPushApprovalRecord {
   readonly state: AwsPushApprovalState;
   readonly requestedBy: string;
   readonly requestedAt: number;
+  readonly expiresAt: number;
   readonly reason: string | null;
   readonly decisionReason: string | null;
   readonly items: readonly unknown[];
@@ -41,6 +71,7 @@ export interface AwsPushApprovalRecord {
   readonly decidedAt: number | null;
   readonly result: AwsPushApprovalResult | null;
   readonly error: AwsPushApprovalFailure | null;
+  readonly history: readonly AwsPushApprovalHistoryEntry[];
 }
 
 /** Public projection: the stored items stay private and only their count is exposed. */
@@ -51,6 +82,7 @@ export interface AwsPushApprovalView {
   readonly state: AwsPushApprovalState;
   readonly requestedBy: string;
   readonly requestedAt: number;
+  readonly expiresAt: number;
   readonly reason: string | null;
   readonly decisionReason: string | null;
   readonly itemCount: number;
@@ -58,6 +90,7 @@ export interface AwsPushApprovalView {
   readonly decidedAt: number | null;
   readonly result: AwsPushApprovalResult | null;
   readonly error: AwsPushApprovalFailure | null;
+  readonly history: readonly AwsPushApprovalHistoryEntry[];
 }
 
 export interface AwsPushApprovalCreateInput {
@@ -75,7 +108,7 @@ export interface AwsPushApprovalQuery {
 }
 
 export interface AwsPushApprovalSnapshot {
-  readonly schema: 1;
+  readonly schema: 2;
   readonly nextSeq: number;
   readonly approvals: readonly AwsPushApprovalRecord[];
 }
@@ -93,6 +126,8 @@ export interface AwsPushApprovalLedger {
 
 export interface CreateAwsPushApprovalsOptions {
   readonly now?: () => number;
+  /** Lifetime of one pending approval; defaults to 24 hours. */
+  readonly ttlMs?: number;
   readonly snapshot?: unknown;
   readonly onChange?: (snapshot: AwsPushApprovalSnapshot) => void;
 }
@@ -103,6 +138,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isState(value: unknown): value is AwsPushApprovalState {
   return typeof value === 'string' && (AWS_PUSH_APPROVAL_STATES as readonly string[]).includes(value);
+}
+
+function isEvent(value: unknown): value is AwsPushApprovalEvent {
+  return typeof value === 'string' && (AWS_PUSH_APPROVAL_EVENTS as readonly string[]).includes(value);
 }
 
 function isKind(value: unknown): value is AwsConnectorKind {
@@ -139,7 +178,82 @@ function parseStoredString(value: unknown, maxLength: number): string | null | u
   return value;
 }
 
-function parseStoredRecord(value: unknown): AwsPushApprovalRecord | null {
+function entry(
+  event: AwsPushApprovalEvent,
+  at: number,
+  actor: string | null,
+  reason: string | null,
+): AwsPushApprovalHistoryEntry {
+  return Object.freeze({ event, at, actor, reason });
+}
+
+function appendHistory(
+  history: readonly AwsPushApprovalHistoryEntry[],
+  next: AwsPushApprovalHistoryEntry,
+): readonly AwsPushApprovalHistoryEntry[] {
+  const combined = [...history, next];
+  const bounded =
+    combined.length > MAX_AWS_PUSH_APPROVAL_HISTORY
+      ? combined.slice(combined.length - MAX_AWS_PUSH_APPROVAL_HISTORY)
+      : combined;
+  return Object.freeze(bounded);
+}
+
+function parseHistoryEntry(value: unknown): AwsPushApprovalHistoryEntry | null {
+  if (!isRecord(value)) return null;
+  const event = value['event'];
+  if (!isEvent(event)) return null;
+  const at = value['at'];
+  if (!isTimestamp(at)) return null;
+  const actor = parseStoredString(value['actor'], MAX_AWS_PUSH_APPROVAL_ACTOR);
+  if (actor === undefined) return null;
+  const reason = parseStoredString(value['reason'], MAX_AWS_PUSH_APPROVAL_REASON);
+  if (reason === undefined) return null;
+  return Object.freeze({ event, at, actor, reason });
+}
+
+function parseStoredHistory(value: unknown): readonly AwsPushApprovalHistoryEntry[] | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_AWS_PUSH_APPROVAL_HISTORY) {
+    return null;
+  }
+  const entries: AwsPushApprovalHistoryEntry[] = [];
+  for (const raw of value) {
+    const parsed = parseHistoryEntry(raw);
+    if (parsed === null) return null;
+    entries.push(parsed);
+  }
+  return Object.freeze(entries);
+}
+
+interface LegacyFields {
+  readonly state: AwsPushApprovalState;
+  readonly requestedBy: string;
+  readonly requestedAt: number;
+  readonly reason: string | null;
+  readonly decisionReason: string | null;
+  readonly decidedBy: string | null;
+  readonly decidedAt: number | null;
+}
+
+/** Rebuild a decision history for schema 1 records written before history existed. */
+function legacyHistory(fields: LegacyFields): readonly AwsPushApprovalHistoryEntry[] {
+  const history = [entry('requested', fields.requestedAt, fields.requestedBy, fields.reason)];
+  if (fields.state === 'pending') return Object.freeze(history);
+  const decidedAt = fields.decidedAt!;
+  if (fields.state === 'rejected') {
+    history.push(entry('rejected', decidedAt, fields.decidedBy, fields.decisionReason));
+    return Object.freeze(history);
+  }
+  history.push(entry('approved', decidedAt, fields.decidedBy, fields.decisionReason));
+  if (fields.state === 'completed') {
+    history.push(entry('completed', decidedAt, fields.decidedBy, null));
+  } else if (fields.state === 'failed' || fields.state === 'approved') {
+    history.push(entry('failed', decidedAt, fields.decidedBy, null));
+  }
+  return Object.freeze(history);
+}
+
+function parseStoredRecord(value: unknown, schema: 1 | 2): AwsPushApprovalRecord | null {
   if (!isRecord(value)) return null;
   const approvalId = value['approvalId'];
   if (typeof approvalId !== 'string' || !AWS_PUSH_APPROVAL_ID_PATTERN.test(approvalId)) return null;
@@ -149,6 +263,7 @@ function parseStoredRecord(value: unknown): AwsPushApprovalRecord | null {
   if (!isKind(connectorKind)) return null;
   const state = value['state'];
   if (!isState(state)) return null;
+  if (schema === 1 && state === 'expired') return null;
   const requestedBy = parseStoredString(value['requestedBy'], MAX_AWS_PUSH_APPROVAL_ACTOR);
   if (requestedBy === null || requestedBy === undefined) return null;
   const requestedAt = value['requestedAt'];
@@ -168,6 +283,8 @@ function parseStoredRecord(value: unknown): AwsPushApprovalRecord | null {
   if ((value['result'] !== null && result === null) || (value['error'] !== null && error === null)) return null;
   if (state === 'pending') {
     if (decidedBy !== null || decidedAt !== null || result !== null || error !== null) return null;
+  } else if (state === 'expired') {
+    if (decidedBy !== null || decidedAt === null || result !== null || error !== null) return null;
   } else {
     if (decidedBy === null || decidedAt === null) return null;
     if (state === 'approved') {
@@ -180,8 +297,32 @@ function parseStoredRecord(value: unknown): AwsPushApprovalRecord | null {
       return null;
     }
   }
+  let expiresAt: number;
+  let history: readonly AwsPushApprovalHistoryEntry[];
+  if (schema === 2) {
+    const storedExpiresAt = value['expiresAt'];
+    if (!isTimestamp(storedExpiresAt)) return null;
+    const storedHistory = parseStoredHistory(value['history']);
+    if (storedHistory === null) return null;
+    expiresAt = storedExpiresAt;
+    history = storedHistory;
+  } else {
+    expiresAt = requestedAt + DEFAULT_AWS_PUSH_APPROVAL_TTL_MS;
+    history = legacyHistory({
+      state,
+      requestedBy,
+      requestedAt,
+      reason,
+      decisionReason,
+      decidedBy,
+      decidedAt,
+    });
+  }
   const normalizedState = state === 'approved' ? 'failed' : state;
   const normalizedError = state === 'approved' ? APPROVED_INTERRUPTED : error;
+  if (state === 'approved' && schema === 2) {
+    history = appendHistory(history, entry('failed', decidedAt!, decidedBy, null));
+  }
   return Object.freeze({
     approvalId,
     connectorId,
@@ -189,6 +330,7 @@ function parseStoredRecord(value: unknown): AwsPushApprovalRecord | null {
     state: normalizedState,
     requestedBy,
     requestedAt,
+    expiresAt,
     reason,
     decisionReason,
     items: Object.freeze([...items]),
@@ -196,6 +338,7 @@ function parseStoredRecord(value: unknown): AwsPushApprovalRecord | null {
     decidedAt,
     result,
     error: normalizedError === null ? null : Object.freeze(normalizedError),
+    history,
   });
 }
 
@@ -204,19 +347,21 @@ function sequenceOf(approvalId: string): number {
 }
 
 /**
- * Decode a persisted snapshot tolerantly: malformed records are skipped and an
+ * Decode a persisted snapshot tolerantly: schema 1 snapshots are upgraded with
+ * a default expiry and a rebuilt history, malformed records are skipped and an
  * approval interrupted between claim and completion settles as failed.
  */
 export function parseAwsPushApprovalSnapshot(snapshot: unknown): AwsPushApprovalSnapshot {
-  if (!isRecord(snapshot) || snapshot['schema'] !== 1) {
-    return Object.freeze({ schema: 1, nextSeq: 1, approvals: Object.freeze([]) });
+  if (!isRecord(snapshot) || (snapshot['schema'] !== 1 && snapshot['schema'] !== 2)) {
+    return Object.freeze({ schema: 2, nextSeq: 1, approvals: Object.freeze([]) });
   }
+  const schema = snapshot['schema'];
   const rawRecords = Array.isArray(snapshot['approvals']) ? snapshot['approvals'] : [];
   const approvals: AwsPushApprovalRecord[] = [];
   const seen = new Set<string>();
   let highest = 0;
   for (const raw of rawRecords) {
-    const record = parseStoredRecord(raw);
+    const record = parseStoredRecord(raw, schema);
     if (record === null || seen.has(record.approvalId)) continue;
     seen.add(record.approvalId);
     approvals.push(record);
@@ -225,7 +370,7 @@ export function parseAwsPushApprovalSnapshot(snapshot: unknown): AwsPushApproval
   const storedNext = snapshot['nextSeq'];
   const nextSeq =
     isTimestamp(storedNext) && storedNext > highest ? Math.max(storedNext, 1) : highest + 1;
-  return Object.freeze({ schema: 1, nextSeq, approvals: Object.freeze(approvals) });
+  return Object.freeze({ schema: 2, nextSeq, approvals: Object.freeze(approvals) });
 }
 
 /** Normalise an optional reason field, rejecting non-strings and overlong text. */
@@ -254,6 +399,7 @@ export function formatAwsPushApproval(record: AwsPushApprovalRecord): AwsPushApp
     state: record.state,
     requestedBy: record.requestedBy,
     requestedAt: record.requestedAt,
+    expiresAt: record.expiresAt,
     reason: record.reason,
     decisionReason: record.decisionReason,
     itemCount: record.items.length,
@@ -261,22 +407,36 @@ export function formatAwsPushApproval(record: AwsPushApprovalRecord): AwsPushApp
     decidedAt: record.decidedAt,
     result: record.result,
     error: record.error,
+    history: record.history,
   });
 }
 
 /**
  * Bounded push-approval ledger: requested pushes wait as pending until a
- * different principal approves them, then settle as completed or failed.
+ * different principal approves them, expire after the configured TTL, then
+ * settle as completed or failed. Every transition is recorded in a timeline.
  */
 export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = {}): AwsPushApprovalLedger {
   const now = options.now ?? (() => Date.now());
   const onChange = options.onChange;
+  const ttlMs = options.ttlMs ?? DEFAULT_AWS_PUSH_APPROVAL_TTL_MS;
+  if (
+    !Number.isSafeInteger(ttlMs) ||
+    ttlMs < MIN_AWS_PUSH_APPROVAL_TTL_MS ||
+    ttlMs > MAX_AWS_PUSH_APPROVAL_TTL_MS
+  ) {
+    throw new NovaError(
+      'E_AWS_BAD_APPROVAL',
+      `ttlMs must be an integer between ${MIN_AWS_PUSH_APPROVAL_TTL_MS} and ${MAX_AWS_PUSH_APPROVAL_TTL_MS}`,
+      { field: 'ttlMs' },
+    );
+  }
   const restored = parseAwsPushApprovalSnapshot(options.snapshot);
   let nextSeq = restored.nextSeq;
   let records: AwsPushApprovalRecord[] = [...restored.approvals];
 
   const snapshot = (): AwsPushApprovalSnapshot => {
-    return Object.freeze({ schema: 1, nextSeq, approvals: Object.freeze([...records]) });
+    return Object.freeze({ schema: 2, nextSeq, approvals: Object.freeze([...records]) });
   };
 
   const publish = (): void => {
@@ -296,6 +456,31 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
   const replace = (updated: AwsPushApprovalRecord): AwsPushApprovalRecord => {
     records = records.map((entry) => (entry.approvalId === updated.approvalId ? updated : entry));
     return updated;
+  };
+
+  const expiredRecord = (record: AwsPushApprovalRecord): AwsPushApprovalRecord => {
+    return Object.freeze({
+      ...record,
+      state: 'expired',
+      decidedAt: record.expiresAt,
+      history: appendHistory(record.history, entry('expired', record.expiresAt, null, null)),
+    } satisfies AwsPushApprovalRecord);
+  };
+
+  /** Settle every pending approval whose expiry lies at or before `current`. */
+  const expireDue = (current: number): boolean => {
+    let changed = false;
+    const next: AwsPushApprovalRecord[] = [];
+    for (const record of records) {
+      if (record.state === 'pending' && record.expiresAt <= current) {
+        next.push(expiredRecord(record));
+        changed = true;
+      } else {
+        next.push(record);
+      }
+    }
+    if (changed) records = next;
+    return changed;
   };
 
   const sorted = (): AwsPushApprovalRecord[] => {
@@ -318,7 +503,16 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
     decisionReason: string | null,
     decision: 'approve' | 'reject',
   ): AwsPushApprovalRecord => {
+    const current = now();
+    if (expireDue(current)) publish();
     const record = find(approvalId);
+    if (record.state === 'expired') {
+      throw new NovaError(
+        'E_AWS_APPROVAL_EXPIRED',
+        `AWS push approval ${approvalId} expired at ${record.expiresAt}`,
+        { approvalId, expiresAt: record.expiresAt },
+      );
+    }
     if (record.state !== 'pending') {
       throw new NovaError('E_AWS_APPROVAL_CONFLICT', `AWS push approval ${approvalId} is ${record.state}`, {
         approvalId,
@@ -338,14 +532,23 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
       state: decision === 'approve' ? 'approved' : 'rejected',
       decisionReason,
       decidedBy: checkedActor,
-      decidedAt: now(),
+      decidedAt: current,
+      history: appendHistory(
+        record.history,
+        entry(decision === 'approve' ? 'approved' : 'rejected', current, checkedActor, decisionReason),
+      ),
     } satisfies AwsPushApprovalRecord);
     replace(updated);
     publish();
     return updated;
   };
 
-  const settle = (approvalId: string, patch: Partial<AwsPushApprovalRecord>): AwsPushApprovalView => {
+  const settle = (
+    approvalId: string,
+    event: 'completed' | 'failed',
+    patch: Partial<AwsPushApprovalRecord>,
+    historyReason: string | null,
+  ): AwsPushApprovalView => {
     const record = find(approvalId);
     if (record.state !== 'approved') {
       throw new NovaError('E_AWS_APPROVAL_CONFLICT', `AWS push approval ${approvalId} is ${record.state}`, {
@@ -353,7 +556,12 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
         state: record.state,
       });
     }
-    const updated = Object.freeze({ ...record, ...patch } satisfies AwsPushApprovalRecord);
+    const at = now();
+    const updated = Object.freeze({
+      ...record,
+      ...patch,
+      history: appendHistory(record.history, entry(event, at, record.decidedBy, historyReason)),
+    } satisfies AwsPushApprovalRecord);
     replace(updated);
     publish();
     return formatAwsPushApproval(updated);
@@ -383,6 +591,8 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
           { field: 'items' },
         );
       }
+      const current = now();
+      if (expireDue(current)) publish();
       if (records.length >= MAX_AWS_PUSH_APPROVALS) {
         const evictable = records.findIndex((entry) => entry.state !== 'pending' && entry.state !== 'approved');
         if (evictable >= 0) records.splice(evictable, 1);
@@ -401,7 +611,8 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
         connectorKind: input.connectorKind,
         state: 'pending',
         requestedBy,
-        requestedAt: now(),
+        requestedAt: current,
+        expiresAt: current + ttlMs,
         reason: input.reason,
         decisionReason: null,
         items: Object.freeze([...input.items]),
@@ -409,12 +620,14 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
         decidedAt: null,
         result: null,
         error: null,
+        history: Object.freeze([entry('requested', current, requestedBy, input.reason)]),
       });
       records.push(record);
       publish();
       return record;
     },
     list(query = {}) {
+      if (expireDue(now())) publish();
       const limit = query.limit ?? DEFAULT_AWS_PUSH_APPROVAL_LIMIT;
       return Object.freeze(
         sorted()
@@ -425,6 +638,7 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
       );
     },
     get(approvalId) {
+      if (expireDue(now())) publish();
       const record = records.find((entry) => entry.approvalId === approvalId);
       return record === undefined ? null : formatAwsPushApproval(record);
     },
@@ -435,10 +649,15 @@ export function createAwsPushApprovals(options: CreateAwsPushApprovalsOptions = 
       return formatAwsPushApproval(transition(approvalId, actor, decisionReason, 'reject'));
     },
     complete(approvalId, result) {
-      return settle(approvalId, { state: 'completed', result: Object.freeze({ ...result }) });
+      return settle(approvalId, 'completed', { state: 'completed', result: Object.freeze({ ...result }) }, null);
     },
     fail(approvalId, error) {
-      return settle(approvalId, { state: 'failed', error: Object.freeze({ ...error }) });
+      return settle(
+        approvalId,
+        'failed',
+        { state: 'failed', error: Object.freeze({ ...error }) },
+        error.code,
+      );
     },
     snapshot,
   };

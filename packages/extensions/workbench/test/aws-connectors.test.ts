@@ -20,6 +20,7 @@ import {
   parseWorkbenchAwsPushApprovalDecisionBody,
   parseWorkbenchAwsPushApprovalQuery,
   summarizeWorkbenchAwsPushApprovals,
+  workbenchAwsConnectorPlaneDigest,
   type WorkbenchAwsConnectorObservation,
   type WorkbenchAwsConnectorPlaneObservation,
   type WorkbenchAwsPushApprovalControl,
@@ -71,6 +72,7 @@ function sampleApproval(
     state,
     requestedBy: 'bob@platform',
     requestedAt: 1000,
+    expiresAt: 86_401_000,
     reason: null,
     decisionReason: null,
     itemCount: 1,
@@ -78,6 +80,7 @@ function sampleApproval(
     decidedAt: null,
     result: null,
     error: null,
+    history: [{ event: 'requested', at: 1000, actor: 'bob@platform', reason: null }],
     ...overrides,
   };
 }
@@ -127,6 +130,15 @@ function samplePlane(): WorkbenchAwsConnectorPlaneObservation {
         decidedBy: 'alice@platform',
         decidedAt: 1100,
       }),
+      sampleApproval('awspush-0', 'expired', {
+        requestedBy: 'dave@platform',
+        requestedAt: 900,
+        expiresAt: 86_400_900,
+        history: [
+          { event: 'requested', at: 900, actor: 'dave@platform', reason: null },
+          { event: 'expired', at: 86_400_900, actor: null, reason: null },
+        ],
+      }),
     ],
   };
 }
@@ -144,7 +156,7 @@ test('aws connector observation query parsers enforce closed keys and bounds', (
   assert.deepEqual([...WORKBENCH_AWS_CONNECTOR_APPROVAL_POLICIES], ['none', 'required']);
   assert.deepEqual(
     [...WORKBENCH_AWS_PUSH_APPROVAL_STATES],
-    ['pending', 'approved', 'completed', 'failed', 'rejected'],
+    ['pending', 'approved', 'completed', 'failed', 'rejected', 'expired'],
   );
   for (const state of WORKBENCH_AWS_PUSH_APPROVAL_STATES) {
     assert.equal(isWorkbenchAwsPushApprovalState(state), true);
@@ -214,13 +226,19 @@ test('aws push approval filters and summaries narrow one snapshot deterministica
   const plane = samplePlane();
   assert.deepEqual(
     filterWorkbenchAwsPushApprovals(plane.approvals, { limit: 50 }).map((entry) => entry.approvalId),
-    ['awspush-5', 'awspush-4', 'awspush-3', 'awspush-2', 'awspush-1'],
+    ['awspush-5', 'awspush-4', 'awspush-3', 'awspush-2', 'awspush-1', 'awspush-0'],
   );
   assert.deepEqual(
     filterWorkbenchAwsPushApprovals(plane.approvals, { state: 'rejected', limit: 50 }).map(
       (entry) => entry.approvalId,
     ),
     ['awspush-2'],
+  );
+  assert.deepEqual(
+    filterWorkbenchAwsPushApprovals(plane.approvals, { state: 'expired', limit: 50 }).map(
+      (entry) => entry.approvalId,
+    ),
+    ['awspush-0'],
   );
   assert.deepEqual(
     filterWorkbenchAwsPushApprovals(plane.approvals, { connectorId: 'events-queue', limit: 50 }).map(
@@ -251,7 +269,8 @@ test('aws push approval filters and summaries narrow one snapshot deterministica
     completed: 1,
     failed: 1,
     rejected: 1,
-    total: 5,
+    expired: 1,
+    total: 6,
   });
   assert.deepEqual(summarizeWorkbenchAwsPushApprovals(plane.approvals, 'events-queue'), {
     pending: 0,
@@ -259,6 +278,7 @@ test('aws push approval filters and summaries narrow one snapshot deterministica
     completed: 1,
     failed: 0,
     rejected: 1,
+    expired: 0,
     total: 2,
   });
   assert.deepEqual(summarizeWorkbenchAwsPushApprovals([], 'orders-bucket'), {
@@ -267,8 +287,15 @@ test('aws push approval filters and summaries narrow one snapshot deterministica
     completed: 0,
     failed: 0,
     rejected: 0,
+    expired: 0,
     total: 0,
   });
+  const first = workbenchAwsConnectorPlaneDigest(plane);
+  assert.match(first, /^[0-9a-f]{16}$/);
+  assert.equal(workbenchAwsConnectorPlaneDigest(samplePlane()), first);
+  assert.equal(workbenchAwsConnectorPlaneDigest(null), workbenchAwsConnectorPlaneDigest(null));
+  assert.notEqual(first, workbenchAwsConnectorPlaneDigest(null));
+  assert.notEqual(first, workbenchAwsConnectorPlaneDigest({ ...plane, connectors: [] }));
 });
 
 interface CapturedRoute {
@@ -340,9 +367,13 @@ function context(
   } as never;
 }
 
-function resultsOf(reply: WorkbenchHttpReply | Promise<WorkbenchHttpReply>): Record<string, unknown> {
+function replyOf(reply: WorkbenchHttpReply | Promise<WorkbenchHttpReply>): WorkbenchHttpReply {
   assert.ok(!(reply instanceof Promise), 'route handler must answer synchronously');
-  const results = reply.results;
+  return reply;
+}
+
+function resultsOf(reply: WorkbenchHttpReply | Promise<WorkbenchHttpReply>): Record<string, unknown> {
+  const results = replyOf(reply).results;
   assert.ok(typeof results === 'object' && results !== null);
   return results as Record<string, unknown>;
 }
@@ -362,7 +393,15 @@ test('aws connector routes report unavailable without a host source', () => {
     assert.deepEqual(resultsOf(approvalReply), {
       available: false,
       approvals: [],
-      counts: { pending: 0, approved: 0, completed: 0, failed: 0, rejected: 0, total: 0 },
+      counts: {
+        pending: 0,
+        approved: 0,
+        completed: 0,
+        failed: 0,
+        rejected: 0,
+        expired: 0,
+        total: 0,
+      },
     });
     expectNovaError(
       () => approvals.handler({}, context('/workbench/aws/push-approvals?state=withdrawn')),
@@ -413,7 +452,7 @@ test('aws connector routes project connectors, filter approvals and scope counts
       (all.approvals as readonly WorkbenchAwsPushApprovalObservation[]).map(
         (entry) => entry.approvalId,
       ),
-      ['awspush-5', 'awspush-4', 'awspush-3', 'awspush-2', 'awspush-1'],
+      ['awspush-5', 'awspush-4', 'awspush-3', 'awspush-2', 'awspush-1', 'awspush-0'],
     );
     assert.deepEqual(all.counts, {
       pending: 1,
@@ -421,7 +460,8 @@ test('aws connector routes project connectors, filter approvals and scope counts
       completed: 1,
       failed: 1,
       rejected: 1,
-      total: 5,
+      expired: 1,
+      total: 6,
     });
 
     const scoped = resultsOf(
@@ -442,6 +482,7 @@ test('aws connector routes project connectors, filter approvals and scope counts
       completed: 1,
       failed: 0,
       rejected: 1,
+      expired: 0,
       total: 2,
     });
 
@@ -460,6 +501,7 @@ test('aws connector routes project connectors, filter approvals and scope counts
       completed: 0,
       failed: 0,
       rejected: 0,
+      expired: 0,
       total: 0,
     });
 
@@ -642,6 +684,239 @@ test('aws push approval decision routes require control and honour role gates', 
         return true;
       },
     );
+  } finally {
+    captured.cleanup();
+  }
+});
+
+interface StreamRecorder {
+  readonly headers: Record<string, string>[];
+  readonly chunks: string[];
+  ended: boolean;
+  writeHead(status: number, headers: Readonly<Record<string, string>>): void;
+  write(chunk: string): boolean;
+  end(): void;
+  on(event: 'close', listener: () => void): void;
+  emitClose(): void;
+  flushHeaders(): void;
+}
+
+function streamRecorder(): StreamRecorder {
+  let closeListener: (() => void) | null = null;
+  const headers: Record<string, string>[] = [];
+  const chunks: string[] = [];
+  const recorder: StreamRecorder = {
+    headers,
+    chunks,
+    ended: false,
+    writeHead(_status: number, incoming: Readonly<Record<string, string>>): void {
+      headers.push({ ...incoming });
+    },
+    write(chunk: string): boolean {
+      chunks.push(chunk);
+      return true;
+    },
+    end(): void {
+      recorder.ended = true;
+    },
+    on(event: 'close', listener: () => void): void {
+      assert.equal(event, 'close');
+      closeListener = listener;
+    },
+    emitClose(): void {
+      closeListener?.();
+    },
+    flushHeaders(): void {
+      headers.push({ flushed: 'true' });
+    },
+  };
+  return recorder;
+}
+
+function framesOf(recorder: StreamRecorder): { id: string | null; event: string; data: string }[] {
+  return recorder.chunks
+    .join('')
+    .split('\n\n')
+    .filter((frame) => frame.length > 0 && !frame.startsWith(':'))
+    .map((frame) => {
+      let id: string | null = null;
+      let event = 'message';
+      let data = '';
+      for (const line of frame.split('\n')) {
+        if (line.startsWith('id: ')) id = line.slice(4);
+        else if (line.startsWith('event: ')) event = line.slice(7);
+        else if (line.startsWith('data: ')) data += line.slice(6);
+      }
+      return { id, event, data };
+    });
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void> {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) throw new Error('condition was not reached in time');
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 10);
+    });
+  }
+}
+
+test('aws connector stream validates bounds and streams ready, change, timeout and close frames', async () => {
+  const missing = captureRoutes();
+  try {
+    const route = findRoute(missing.routes, 'GET', '/workbench/aws/connectors/stream');
+    expectNovaError(
+      () => route.handler({}, context('/workbench/aws/connectors/stream')),
+      'E_VIEW_BACKEND_UNAVAILABLE',
+    );
+  } finally {
+    missing.cleanup();
+  }
+
+  let observation: WorkbenchAwsConnectorPlaneObservation | null = samplePlane();
+  let failSource = false;
+  const captured = captureRoutes(() => {
+    if (failSource) throw new Error('source down');
+    return observation;
+  });
+  try {
+    const stream = findRoute(captured.routes, 'GET', '/workbench/aws/connectors/stream');
+    for (const query of [
+      '?extra=1',
+      '?intervalMs=49',
+      '?intervalMs=60001',
+      '?timeoutMs=0',
+      '?timeoutMs=120001',
+      '?maxEvents=0',
+      '?maxEvents=101',
+      '?heartbeatMs=49',
+      '?heartbeatMs=60001',
+    ]) {
+      expectNovaError(
+        () => stream.handler({}, context(`/workbench/aws/connectors/stream${query}`)),
+        query.includes('extra') ? 'E_VALIDATION_FAILED' : 'E_VIEW_BAD_INPUT',
+      );
+    }
+
+    const reply = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/aws/connectors/stream?intervalMs=50&timeoutMs=2000&maxEvents=2'),
+      ),
+    );
+    assert.equal(reply.status, 200);
+    assert.equal(reply.applied, 11);
+    assert.equal(reply.results, null);
+    assert.ok(reply.stream !== undefined);
+    const recorder = streamRecorder();
+    reply.stream!(recorder);
+    assert.deepEqual(recorder.headers, [
+      {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-workbench-transport': 'sse',
+        'x-accel-buffering': 'no',
+      },
+      { flushed: 'true' },
+    ]);
+    const readyFrames = framesOf(recorder);
+    assert.equal(readyFrames.length, 1);
+    assert.equal(readyFrames[0]?.event, 'ready');
+    const initialDigest = readyFrames[0]?.id ?? '';
+    assert.equal(initialDigest, workbenchAwsConnectorPlaneDigest(observation));
+    assert.equal(JSON.parse(readyFrames[0]!.data).digest, initialDigest);
+
+    observation = { ...samplePlane(), connectors: [] };
+    await waitFor(() => framesOf(recorder).length >= 3);
+    const changed = framesOf(recorder);
+    assert.equal(changed[1]?.event, 'change');
+    const changedDigest = changed[1]?.id ?? '';
+    assert.equal(changedDigest, workbenchAwsConnectorPlaneDigest(observation));
+    assert.notEqual(changedDigest, initialDigest);
+    assert.equal(JSON.parse(changed[1]!.data).digest, changedDigest);
+    assert.equal(changed[2]?.event, 'closed');
+    assert.deepEqual(JSON.parse(changed[2]!.data), { reason: 'max_events' });
+    assert.equal(recorder.ended, true);
+    recorder.emitClose();
+
+    observation = samplePlane();
+    const timed = replyOf(
+      stream.handler(
+        {},
+        context(
+          '/workbench/aws/connectors/stream?intervalMs=200&timeoutMs=160&maxEvents=5&heartbeatMs=50',
+        ),
+      ),
+    );
+    const idle = streamRecorder();
+    timed.stream!(idle);
+    await waitFor(() => idle.ended);
+    const idleFrames = framesOf(idle);
+    assert.equal(idleFrames[0]?.event, 'ready');
+    assert.equal(idleFrames.at(-1)?.event, 'closed');
+    assert.deepEqual(JSON.parse(idleFrames.at(-1)!.data), { reason: 'timeout' });
+    assert.ok(idle.chunks.join('').includes(': heartbeat'));
+    assert.equal(idleFrames.filter((frame) => frame.event === 'change').length, 0);
+    idle.emitClose();
+
+    const single = replyOf(
+      stream.handler({}, context('/workbench/aws/connectors/stream?maxEvents=1')),
+    );
+    const singleRecord = streamRecorder();
+    single.stream!(singleRecord);
+    assert.deepEqual(
+      framesOf(singleRecord).map((frame) => frame.event),
+      ['ready', 'closed'],
+    );
+    assert.deepEqual(JSON.parse(framesOf(singleRecord)[1]!.data), { reason: 'max_events' });
+    singleRecord.emitClose();
+
+    failSource = true;
+    const failing = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/aws/connectors/stream?intervalMs=50&timeoutMs=500&maxEvents=5'),
+      ),
+    );
+    const failed = streamRecorder();
+    failing.stream!(failed);
+    assert.deepEqual(
+      framesOf(failed).map((frame) => frame.event),
+      ['closed'],
+    );
+    assert.deepEqual(JSON.parse(framesOf(failed)[0]!.data), { reason: 'source_error' });
+    failed.emitClose();
+
+    failSource = false;
+    const dropping = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/aws/connectors/stream?intervalMs=50&timeoutMs=1000&maxEvents=5'),
+      ),
+    );
+    const dropped = streamRecorder();
+    dropping.stream!(dropped);
+    assert.equal(framesOf(dropped)[0]?.event, 'ready');
+    failSource = true;
+    await waitFor(() => framesOf(dropped).some((frame) => frame.event === 'closed'));
+    assert.deepEqual(JSON.parse(framesOf(dropped).at(-1)!.data), { reason: 'source_error' });
+    dropped.emitClose();
+
+    failSource = false;
+    const closing = replyOf(
+      stream.handler(
+        {},
+        context('/workbench/aws/connectors/stream?intervalMs=50&timeoutMs=2000&maxEvents=10'),
+      ),
+    );
+    const closedRecorder = streamRecorder();
+    closing.stream!(closedRecorder);
+    closedRecorder.emitClose();
+    const atClose = framesOf(closedRecorder).length;
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 120);
+    });
+    assert.equal(framesOf(closedRecorder).length, atClose);
   } finally {
     captured.cleanup();
   }

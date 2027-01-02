@@ -51,6 +51,7 @@ function projectApproval(view: AwsPushApprovalView): WorkbenchAwsPushApprovalObs
     state: view.state,
     requestedBy: view.requestedBy,
     requestedAt: view.requestedAt,
+    expiresAt: view.expiresAt,
     reason: view.reason,
     decisionReason: view.decisionReason,
     itemCount: view.itemCount,
@@ -58,6 +59,12 @@ function projectApproval(view: AwsPushApprovalView): WorkbenchAwsPushApprovalObs
     decidedAt: view.decidedAt,
     result: view.result === null ? null : { applied: view.result.applied, degraded: view.result.degraded },
     error: view.error === null ? null : { code: view.error.code, detail: view.error.detail },
+    history: view.history.map((entry) => ({
+      event: entry.event,
+      at: entry.at,
+      actor: entry.actor,
+      reason: entry.reason,
+    })),
   };
 }
 

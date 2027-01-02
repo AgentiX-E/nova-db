@@ -143,15 +143,26 @@ test('aws configuration parses defaults, environment region and strict validatio
   try {
     delete process.env['AWS_REGION'];
     const defaults = parseUserConfig({ dataDir: '/tmp/novadb-aws-config' });
-    assert.deepEqual(defaults.aws, { region: 'us-east-1', endpoint: null, requestTimeoutMs: 5000 });
+    assert.deepEqual(defaults.aws, {
+      region: 'us-east-1',
+      endpoint: null,
+      requestTimeoutMs: 5000,
+      pushApprovalTtlMs: 86_400_000,
+    });
     const explicit = parseUserConfig({
       dataDir: '/tmp/novadb-aws-config',
-      aws: { region: 'eu-west-1', endpoint: 'http://127.0.0.1:4566', requestTimeoutMs: 1500 },
+      aws: {
+        region: 'eu-west-1',
+        endpoint: 'http://127.0.0.1:4566',
+        requestTimeoutMs: 1500,
+        pushApprovalTtlMs: 60000,
+      },
     });
     assert.deepEqual(explicit.aws, {
       region: 'eu-west-1',
       endpoint: 'http://127.0.0.1:4566',
       requestTimeoutMs: 1500,
+      pushApprovalTtlMs: 60000,
     });
     process.env['AWS_REGION'] = 'ap-southeast-2';
     assert.equal(parseUserConfig({ dataDir: '/tmp/novadb-aws-config' }).aws.region, 'ap-southeast-2');
@@ -174,6 +185,10 @@ test('aws configuration parses defaults, environment region and strict validatio
       { aws: { requestTimeoutMs: 60001 } },
       { aws: { requestTimeoutMs: 1.5 } },
       { aws: { requestTimeoutMs: '1000' } },
+      { aws: { pushApprovalTtlMs: 999 } },
+      { aws: { pushApprovalTtlMs: 2_592_000_001 } },
+      { aws: { pushApprovalTtlMs: 1.5 } },
+      { aws: { pushApprovalTtlMs: '1000' } },
     ];
     for (const entry of invalid) {
       assert.throws(

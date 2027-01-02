@@ -232,6 +232,30 @@ test('aws connector push approval store persists transitions and tolerates bad f
       'awspush-5',
     );
 
+    let ttlNow = 1000;
+    const ttlPath = join(dir, 'ttl.json');
+    const ttlStore = new AwsConnectorPushApprovalStore({
+      filePath: ttlPath,
+      now: () => ttlNow,
+      ttlMs: 1000,
+    });
+    const expiring = ttlStore.request({
+      connectorId: 'bucket',
+      connectorKind: 's3',
+      requestedBy: 'alice@platform',
+      reason: 'lease',
+      items: [{ key: 'k', body: 'v' }],
+    });
+    assert.equal(expiring.expiresAt, 2000);
+    ttlNow = 2000;
+    const expired = ttlStore.get(expiring.approvalId);
+    assert.equal(expired?.state, 'expired');
+    assert.deepEqual(
+      JSON.parse(readFileSync(ttlPath, 'utf8')),
+      ttlStore.snapshot(),
+    );
+    assert.equal(JSON.parse(readFileSync(ttlPath, 'utf8')).approvals[0].state, 'expired');
+
     const memory = new AwsConnectorPushApprovalStore();
     assert.equal(
       memory.request({
@@ -368,7 +392,7 @@ test('aws connector push approvals gate real HTTP pushes and survive a restart',
       schema: number;
       approvals: Array<Record<string, unknown>>;
     };
-    assert.equal(stored.schema, 1);
+    assert.equal(stored.schema, 2);
     assert.equal(stored.approvals.length, 2);
     assert.equal(stored.approvals[1]?.['state'], 'pending');
 

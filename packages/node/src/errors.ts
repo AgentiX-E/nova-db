@@ -262,6 +262,7 @@ export type NovaErrorCode =
   | 'E_AWS_APPROVAL_CONFLICT'
   | 'E_AWS_APPROVAL_FORBIDDEN'
   | 'E_AWS_APPROVAL_LIMIT'
+  | 'E_AWS_APPROVAL_EXPIRED'
   | 'E_GCP_BAD_CREDENTIALS'
   | 'E_CAPABILITY_UNSUPPORTED'
   | 'E_MQS_BAD_REQUEST'
@@ -946,6 +947,7 @@ const CATALOG: Readonly<Record<NovaErrorCode, ErrorSpec>> = {
   E_AWS_APPROVAL_CONFLICT: { status: 409, title: 'AWS push approval is not pending', retryable: false },
   E_AWS_APPROVAL_FORBIDDEN: { status: 403, title: 'AWS push approval requires a different approver', retryable: false },
   E_AWS_APPROVAL_LIMIT: { status: 409, title: 'AWS push approval ledger is full', retryable: false },
+  E_AWS_APPROVAL_EXPIRED: { status: 410, title: 'AWS push approval has expired', retryable: false },
   E_GCP_BAD_CREDENTIALS: { status: 422, title: 'GCP credential descriptor is malformed', retryable: false },
   E_CAPABILITY_UNSUPPORTED: { status: 403, title: 'Connector capability is not supported', retryable: false },
   E_MQS_BAD_REQUEST: { status: 422, title: 'MQS request is malformed', retryable: false },
