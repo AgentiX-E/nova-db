@@ -18928,6 +18928,65 @@ document faces over committed ontology records, with an `ontology` startup block
   or anchor file in the node host; there is still no per-kind node policy matrix, tenant
   authorization on registry mutation, or Workbench surface for connector audit history.
 
+## D-N15n corrections (AWS connector mutation audit chain and immutable archive)
+
+- **Scope.** Close the D-N15m honest-remaining gap "AWS connector mutation audit has no
+  archive or anchor file in the node host" and bring the AWS connector registry to audit
+  parity with the GCP and DVS registries. Every accepted `register`, `update` and `remove`
+  appends a hash-chained entry, the gateway exposes paged read, JSONL export and
+  verification routes, and the node store appends new entries to an immutable archive
+  with a head anchor. No new dependency, token or evaluation logic is introduced; the AWS
+  package still does not import node or another extension.
+- **Audit module (`packages/extensions/aws/src/connector-audit.ts`).**
+  `createAwsConnectorAuditLog({now?, capacity?, snapshot?})` returns an append/page/
+  verify/snapshot handle with the same contract as the GCP and DVS modules:
+  `AwsConnectorAuditLog` (at most 512 entries, oldest entries trimmed into a `{seq, hash}`
+  anchor, `intact` flag), `awsConnectorAuditDigest` (SHA-256 over canonical JSON of the
+  stored registration including `approval`, `approvalQuorum`, `approvalApprovers` and
+  `approvalTtlMs`), `awsConnectorAuditEntryHash`, `verifyAwsConnectorAudit(entries,
+  anchor)` returning `{valid, checked, head, anchor, brokenAt, reason}` with `audit
+  sequence gap`, `previous digest mismatch` or `digest mismatch`, and
+  `formatAwsConnectorAuditJsonl`. A stored log that is missing or malformed is discarded
+  and forces `valid: false` with `audit log was missing or malformed in the stored
+  snapshot`.
+- **Registry and snapshot schema 2 (`packages/extensions/aws/src/connectors.ts`).**
+  `AWS_CONNECTOR_SNAPSHOT_SCHEMA` is 2 and `AwsConnectorSnapshot` is `{schema: 2,
+  connectors, audit}`. Legacy schema 1 snapshots still parse and restore their
+  connectors with an empty log marked `intact: false`; containers matching neither schema
+  restore nothing. `createAwsConnectorRegistry` accepts `now` and `auditCapacity`, appends
+  a `register`/`update`/`remove` entry after each accepted mutation and before firing
+  `onChange`, and exposes `audit(query?)` and `verifyAudit()`. `parseAwsConnectorSnapshot`
+  keeps returning the restored registrations.
+- **Gateway (`packages/extensions/aws/src/gateway.ts`).** `GET /admin/connectors/audit`
+  accepts the closed query set `action`, `connectorId` (at most 64 characters), `after`
+  (`0`-`9999999999`), `limit` (`1`-`200`, default `100`) and `format` (`json` or
+  `jsonl`), answering `{audit}` or raw `application/x-ndjson` with `content-disposition:
+  attachment; filename="aws-connector-audit.jsonl"` and `x-nova-applied`;
+  `GET /admin/connectors/audit/verify` takes no query parameters and answers
+  `{verification}`. Unknown or malformed values answer `422 E_AWS_BAD_CONNECTORS`.
+- **Node store (`packages/node/src/http/aws-connector-registry.ts`).**
+  `AwsConnectorRegistryStore` adds `archiveFilePath` and `anchorFilePath` options (both
+  default beside `aws-connectors.json`; `null` disables the archive) and, after a
+  successful snapshot rename, syncs the audit log through `ConnectorAuditArchive` into
+  `aws-connector-audit.jsonl` (mode `0600`) and `aws-connector-audit.anchor.json`
+  (`{schema: 1, seq, hash}`). A failed snapshot write leaves the archive untouched.
+- **Verification.** New suite `packages/extensions/aws/test/aws-connector-audit.test.ts`
+  covers digest canonicalisation and field sensitivity, every verification failure mode,
+  anchor continuation, JSONL formatting, filters, limits, trimming, malformed stored logs,
+  snapshot restoration and legacy schema 1 loading; `aws-connectors.test.ts` asserts the
+  audit routes, NDJSON headers, verification and eleven `422` rejections, and
+  `aws-extension.test.ts` lists the new routes; `packages/node/test/aws-connector-registry.test.ts`
+  exercises the immutable archive, anchor recovery, custom and disabled paths, a failed
+  snapshot write, and audit pages, JSONL export, verification and archive continuation
+  across two real servers over real HTTP.
+- **Honest remaining.** Audit logs are append-only client-side evidence: entries are not
+  signed, not shipped to an external WORM store and depend on the host not rewriting the
+  archive or anchor files; concurrent writers still use last-write-wins snapshots; AWS
+  connector mutation still requires no approval (no HITL gate); push approval audit still
+  has no archive file in the node host; Workbench does not surface connector mutation
+  audit history for AWS, GCP or DVS; per-kind node policy matrices, tenant authorization
+  on registry mutation and durable DVS usage/decisions remain open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

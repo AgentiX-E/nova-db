@@ -31,6 +31,16 @@ npm install @agentix-e/novadb-extension-aws
   (body `id` optional but must match the route id; absent ids answer
   `404 E_AWS_CONNECTOR_NOT_FOUND`), returning `{connector}`.
 - `DELETE /admin/connectors/:id` - remove a connector, returning `{id, removed: true}`.
+- `GET /admin/connectors/audit` - page and filter the hash-chained connector mutation audit
+  log with the closed query set `action` (`register`/`update`/`remove`), `connectorId`,
+  `after` (`0`-`9999999999`), `limit` (`1`-`200`, default `100`) and `format` (`json` or
+  `jsonl`); unknown keys or bad values answer `422 E_AWS_BAD_CONNECTORS`. JSON answers
+  `{audit: {entries, nextAfter, matched, head, anchor, intact}}`; `jsonl` answers the page
+  as `application/x-ndjson` with `content-disposition: attachment;
+  filename="aws-connector-audit.jsonl"` and `x-nova-applied`.
+- `GET /admin/connectors/audit/verify` - recompute the mutation chain from its prefix
+  anchor and answer `{verification: {valid, checked, head, anchor, brokenAt, reason}}`
+  (no query keys; any key answers `422 E_AWS_BAD_CONNECTORS`).
 - `POST /connectors/:id/pull` - read rows with `{query, cursor}` from kinds that declare
   `batch-read`.
 - `POST /connectors/:id/push` - write `{items, reason?}` (1-100 objects) to kinds that
@@ -103,19 +113,36 @@ snapshots load with an audit chain synthesized from their approval histories (sc
 and 5 keep their stored log, and a missing or malformed log marks verification
 `valid: false`); schema 4 snapshots load with `approvers: null`.
 
+Every accepted `register`, `update` and `remove` appends a hash-chained audit entry
+`{seq, at, action, connectorId, connectorKind, digest, prev, hash}`: `digest` is the
+SHA-256 of the canonical JSON of the stored registration (`id`, `kind`, `location`,
+`credentialsRef`, `priority`, `approval`, `approvalQuorum`, `approvalApprovers`,
+`approvalTtlMs`), `prev` chains to the previous entry hash (64 zeros at genesis) and
+`hash` is the SHA-256 of the canonical JSON of the entry without `hash`. The log keeps
+at most 512 entries and trims the oldest into a prefix anchor `{seq, hash}` that the next
+entry chains to; verification reports `audit sequence gap`, `previous digest mismatch` or
+`digest mismatch`, and a snapshot whose stored audit log is missing or malformed verifies
+`valid: false` with `audit log was missing or malformed in the stored snapshot`.
+
 Connector registrations persist through `AwsGatewayOptions.connectorPersistence`
 (`load(): unknown` and `save(snapshot: AwsConnectorSnapshot)`); the node host supplies a
-`AwsConnectorRegistryStore` that writes the snapshot `{schema: 1, connectors}` atomically
-to `aws-connectors.json` in the configured `dataDir` (mode `0600`). `createAwsConnectorRegistry`
-accepts `{snapshot?, onChange?}`, `snapshot()` returns the registry sorted as listed and
-`parseAwsConnectorSnapshot` restores registrations while skipping malformed entries,
-duplicate ids, entries beyond 64 connectors and snapshot containers that are not
-`{schema: 1, connectors: [...]}`. A missing, unreadable or corrupt file restores an empty
-registry; an id already restored answers `409 E_AWS_CONNECTOR_CONFLICT`. `update(id, body)`
-and `remove(id)` re-validate and mutate an existing registration (or answer
-`404 E_AWS_CONNECTOR_NOT_FOUND`) and fire `onChange` so the node persists updated and
-deleted connectors atomically. Without a `connectorPersistence` option the registry stays
-in memory.
+`AwsConnectorRegistryStore` that writes the snapshot `{schema: 2, connectors, audit}`
+atomically to `aws-connectors.json` in the configured `dataDir` (mode `0600`).
+`createAwsConnectorRegistry` accepts `{snapshot?, onChange?, now?, auditCapacity?}`,
+`snapshot()` returns the registry sorted as listed plus the audit snapshot, `audit(query?)`
+and `verifyAudit()` expose the chain, and `parseAwsConnectorSnapshot` restores
+registrations while skipping malformed entries, duplicate ids, entries beyond 64
+connectors and snapshot containers that match neither schema 2 nor legacy schema 1;
+legacy schema 1 snapshots still load with an empty audit log marked `intact: false`. A
+missing, unreadable or corrupt file restores an empty registry; an id already restored
+answers `409 E_AWS_CONNECTOR_CONFLICT`. `update(id, body)` and `remove(id)` re-validate
+and mutate an existing registration (or answer `404 E_AWS_CONNECTOR_NOT_FOUND`) and fire
+`onChange` so the node persists updated and deleted connectors atomically. After each
+successful snapshot rename the store also appends new audit entries to an immutable JSONL
+archive (`aws-connector-audit.jsonl`, mode `0600`) and atomically rewrites a head anchor
+(`aws-connector-audit.anchor.json`, `{schema: 1, seq, hash}`), skipping sequence numbers
+already archived by a previous process. Without a `connectorPersistence` option the
+registry stays in memory.
 
 `observeAwsPushApprovalSnapshot(snapshot, {now?})` projects one persisted approval
 snapshot for read-only observers such as another process's Workbench without mutating

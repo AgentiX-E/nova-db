@@ -1094,7 +1094,9 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   composition root and `AwsGatewayOptions.connectorPersistence`; the registry is
   restored before serving requests (malformed entries, duplicate ids and overflow
   beyond 64 connectors are skipped), so connectors and pending push approvals survive
-  restarts.
+  restarts. Since D-N15n the snapshot is schema 2 `{schema, connectors, audit}` with a
+  hash-chained connector mutation audit log (schema 1 snapshots still load with
+  `intact: false`), described below.
   Since D-N15l `PUT /admin/connectors/{id}` replaces an existing connector (full closed
   schema and policy overrides re-validated, body id optional but must match the route id)
   and `DELETE /admin/connectors/{id}` removes it, each mutation persisted through the same
@@ -1199,6 +1201,20 @@ immutable JSONL archive and atomically write a head anchor file with mode `0600`
 archived history survives restarts without duplicating sequence numbers. Audit logs are
 append-only client-side evidence, not signed or server-enforced WORM storage, and
 mutations still require no approval.
+
+Connector mutation audit parity for AWS (D-N15n) extends the same hash-chained history to
+the AWS connector registry so `POST`/`PUT`/`DELETE /admin/connectors` record
+`register`/`update`/`remove` entries (`seq`, `at`, `action`, `connectorId`,
+`connectorKind`, SHA-256 canonical `digest` of the stored registration including
+`approval`, `approvalQuorum`, `approvalApprovers` and `approvalTtlMs`, `prev`, `hash`) in
+a bounded 512-entry log with a `{seq, hash}` anchor. `GET /admin/connectors/audit` pages
+the chain with the closed query set `action`, `connectorId`, `after`, `limit` and
+`format` (`jsonl` exports `application/x-ndjson` as `aws-connector-audit.jsonl`), and
+`GET /admin/connectors/audit/verify` reports `{valid, checked, head, anchor, brokenAt,
+reason}`; malformed query values answer `422 E_AWS_BAD_CONNECTORS`. AWS snapshots move to
+schema 2 while schema 1 snapshots still load with `intact: false`, and
+`AwsConnectorRegistryStore` appends new entries to an immutable `aws-connector-audit.jsonl`
+archive with an atomically rewritten `aws-connector-audit.anchor.json` head anchor.
 
 Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
 `E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node
