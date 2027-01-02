@@ -19114,6 +19114,105 @@ document faces over committed ontology records, with an `ontology` startup block
   counters and pull decisions remain process-local in memory, and the Workbench does not
   surface pull approvals or connector audit history.
 
+## D-N15p corrections (Workbench DVS connector and pull approval panel)
+
+- **Scope.** D-N15o closed the DVS pull side of the HITL gap but left the Workbench
+  blind to the DVS connector plane, while D-N14z/D-N15a/D-N15b had already given the
+  AWS connector plane a read-only Workbench panel with inline decisions. D-N15p adds
+  the matching DVS surface without adding any extension-to-extension or
+  node-to-extension import, and keeps the Workbench read-only toward connector
+  registration: mutating DVS connectors still goes through the control API.
+- **Observation model and parsers** (`packages/extensions/workbench/src/dvs-connectors.ts`).
+  Exports `WORKBENCH_DVS_CONNECTOR_PULL_APPROVAL_POLICIES` (`none`, `required`),
+  `WORKBENCH_DVS_PULL_APPROVAL_STATES` (six states),
+  `MAX_WORKBENCH_DVS_CONNECTORS` (64), `DEFAULT_WORKBENCH_DVS_PULL_APPROVAL_LIMIT`
+  (50), `MAX_WORKBENCH_DVS_PULL_APPROVAL_LIMIT` (128), connector id (64) and table
+  (128) filter bounds, `MAX_WORKBENCH_DVS_PULL_APPROVAL_REASON_LENGTH` (512) and
+  `WORKBENCH_DVS_PULL_APPROVAL_DECISIONS` (`approve`, `reject`). The observation shape
+  carries `connectors` (`id`, `kind`, redacted `location`, redacted `credentialsRef`,
+  `priority`, `pullApproval`, `pullApprovalQuorum`, `pullApprovalApprovers`,
+  `pullApprovalTtlMs`, `capabilities`), `approvals` (the public `DvsPullApproval`
+  record with `table`, `approvers`, grants, `consumedAt` and `history`), and two audit
+  summaries (`connectorAudit` and `audit`) shaped `{entries, head, anchor, valid}`
+  with `{seq, hash}` links. `parseWorkbenchDvsConnectorListQuery` rejects every query
+  key with `400 E_VALIDATION_FAILED`; `parseWorkbenchDvsPullApprovalQuery` accepts
+  closed keys `state`, `connectorId`, `table` and `limit` (unknown keys `400
+  E_VALIDATION_FAILED`, bad values `422 E_VIEW_BAD_INPUT`);
+  `filterWorkbenchDvsPullApprovals` applies the filters then the limit;
+  `summarizeWorkbenchDvsPullApprovals` counts every state plus `total` inside the
+  connector and table scope while ignoring the `state` filter;
+  `parseWorkbenchDvsPullApprovalDecisionBody` accepts an absent body or `{reason?}`
+  (trimmed, 1..512 characters, empty becomes null, extra keys and bad types answer
+  `422 E_VIEW_BAD_INPUT`).
+- **Gateway routes** (`packages/extensions/workbench/src/gateway.ts`,
+  `WorkbenchGatewayOptions.dvsConnectorPlane`, `dvsPullApprovalControl`,
+  `dvsPullApprovalRoles`). `GET /workbench/dvs/connectors` answers `{available,
+  connectors, connectorAudit, audit}` and `GET /workbench/dvs/pull-approvals` answers
+  `{available, approvals, counts}`; without a host source both answer `available:
+  false` with empty collections and both audit summaries `{entries: 0, head: null,
+  anchor: null, valid: true}`. `POST /workbench/dvs/pull-approvals/:approvalId/approve`
+  and `/reject` reject query keys with `400 E_VALIDATION_FAILED`, enforce
+  `dvsPullApprovalRoles` via `x-novadb-roles` (`403 E_VIEW_FORBIDDEN`), answer `503
+  E_VIEW_BACKEND_UNAVAILABLE` without a host control, validate the closed decision
+  body and forward `(approvalId, reason, ctx.principal)` to the ledger, returning
+  `{approval}`; ledger errors keep their status (`403 E_DVS_PULL_APPROVAL_FORBIDDEN`,
+  `404 E_DVS_PULL_APPROVAL_NOT_FOUND`, `409 E_DVS_PULL_APPROVAL_CONFLICT`, `410
+  E_DVS_PULL_APPROVAL_EXPIRED`).
+- **Node projection and wiring** (`packages/node/src/http/workbench-dvs-connectors.ts`,
+  `packages/node/src/http/server.ts`). `observeDvsConnectorPlaneFiles({registryFile,
+  approvalFile, now?})` reads the durable `dvs-connectors.json` and
+  `dvs-pull-approvals.json` snapshots through `createConnectorRegistry` and
+  `createDvsPullApprovals`, so every process pointing at the data directory observes
+  the same state, missing or malformed files read as an empty plane, and due pending
+  approvals are reported as `expired` against the observing clock. Locations are
+  projected as `[redacted]` and non-null credential references as `[redacted]`,
+  matching the control listing. `projectDvsPullApproval` projects one live ledger
+  record for the inline decision replies. `server.ts` validates
+  `NovaServerOptions.dvsPullApprovalRoles` through the shared role-list parser,
+  creates the durable pull approval store and the virtualization gateway before the
+  Workbench gateway so the panel callbacks target the live
+  `virtualizationGateway.pullApprovals`, and forwards the two snapshots to the
+  Workbench.
+- **Reference page** (`packages/extensions/workbench/ui/index.html`, `style.css`,
+  `app.mjs`). The page adds a **DVS connectors** section (navigation link, refresh
+  button, state filter, decision note, two read-only tables, two audit lines and a
+  six-row state distribution), loads both routes on open, on refresh, on filter change
+  and every five seconds, and posts inline approve/reject decisions from `pending`
+  rows only. Shared approval formatting helpers were renamed neutrally; decision
+  buttons get an explicit hover background so the global hover rule never lowers
+  contrast below the axe threshold.
+- **Verification.** New suite
+  `packages/extensions/workbench/test/dvs-connectors.test.ts` (6 tests) covers
+  constants, query parsers and bounds, filters and scoped counts, decision body
+  validation, unavailable/null host sources, route projections and decision routes
+  with role gates, missing control, bad query/body and error codes.
+  `packages/node/test/workbench-dvs-connectors.test.ts` (3 tests) covers the durable
+  file projection (missing files, redaction, sorted connectors, audit chains, approval
+  states and grants, projection limit, expiry clock, malformed snapshots) and a real
+  two-node HTTP lifecycle (register, 202 pull, reject, workbench listing and filters,
+  role-gated approve/reject, redemption with the approval header, restart continuity,
+  unavailable plane with virtualization disabled, invalid role options).
+  `packages/node/test/workbench-dvs-connectors-browser.test.ts` drives the real
+  reference page in Chromium (table headers and cells, redaction, policy text,
+  distribution, filter switch, approve and reject buttons, redemption outcome, refresh
+  button, five-second auto refresh, zero page errors, zero axe violations); the
+  existing overview browser test updates its navigation count from 11 to 12.
+  `npm run verify` is green: 2839 Node tests (2838 pass, 1 `psql`-dependent
+  skip, 0 failures), coverage gate measured 282 source files with every dimension at
+  or above 95% and 233 files at 100% in all four dimensions (overall 99.87%
+  statements, 99.44% branches, 99.96% functions, 99.87% lines, lowest branch 96.15%),
+  `dvs-connectors.ts` and `workbench-dvs-connectors.ts` at 100/100/100/100, lint 662
+  modules clean, layout-gate 11 documented packages 0 known deviations, release-gate
+  11 packages checked, 0 violations, total tarball 1879972 bytes.
+- **Honest remaining.** The DVS panel has no push/live stream (`GET
+  /workbench/dvs/connectors/stream` does not exist yet; the page polls every five
+  seconds), no Workbench-side connector registration or mutation controls, no
+  withdraw/request actions, and no Workbench view of DVS usage counters or pull
+  decisions (still process-local). Approvals remain node-local without notification or
+  external approval system integration, audit chains remain client-verifiable rather
+  than signed WORM evidence, and connector mutation on DVS, GCP and the AWS connector
+  plane has no unified HITL gate yet.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

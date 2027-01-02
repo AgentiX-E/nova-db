@@ -3770,6 +3770,40 @@ head anchor, so pending and decided approvals survive restarts. Approvals are no
 or GCP connector extensions, and DVS usage counters and pull decisions remain
 process-local.
 
+Workbench DVS connector and pull approval observability (D-N15p) adds a view of the DVS
+connector plane next to the AWS panel. The composition root projects the durable
+`dvs-connectors.json` and `dvs-pull-approvals.json` snapshots through
+`WorkbenchGatewayOptions.dvsConnectorPlane`; the Workbench extension never imports the
+DVS extension package, connector `location` and non-null `credentialsRef` arrive
+redacted as `[redacted]` exactly like `GET /control/connectors`, and pull approvals
+expose their public record only. Without a configured DVS gateway both routes answer
+`available: false` with empty collections, and a pending approval whose lifetime elapsed
+reads as `expired` against the observing clock.
+
+| Route | Behavior |
+|---|---|
+| `GET /workbench/dvs/connectors` | No query parameters (any key answers `400 E_VALIDATION_FAILED`). Returns `{available, connectors, connectorAudit, audit}` where each connector carries `{id, kind, location, credentialsRef, priority, pullApproval, pullApprovalQuorum, pullApprovalApprovers, pullApprovalTtlMs, capabilities}` sorted by kind, priority descending then id, and both audit summaries carry `{entries, head, anchor, valid}` with `{seq, hash}` chain links (the connector mutation chain and the pull approval chain) |
+| `GET /workbench/dvs/pull-approvals` | Closed query keys `state` (`pending`, `approved`, `rejected`, `withdrawn`, `consumed`, `expired`), `connectorId` (non-empty, at most 64 characters), `table` (non-empty, at most 128 characters) and `limit` (`1`-`128`, default `50`); unknown keys answer `400 E_VALIDATION_FAILED` and bad values `422 E_VIEW_BAD_INPUT`. Returns `{available, approvals, counts}` where `approvals` is the newest matching projection (`approvalId`, `connectorId`, `connectorKind`, `table`, `requestedBy`, `requestedAt`, `expiresAt`, `quorum`, `approvers`, `reason`, `decisionReason`, `state`, `approvals`, `decidedBy`, `decidedAt`, `consumedAt`, `history`) and `counts` counts every state plus `total` across the connector and table scope, ignoring the `state` filter |
+
+Inline DVS pull approval decisions use the same host-control pattern as AWS push
+approvals: the composition root injects `WorkbenchGatewayOptions.dvsPullApprovalControl`,
+backed by the live pull approval ledger, and optionally `dvsPullApprovalRoles` to gate
+both routes.
+
+| Route | Behavior |
+|---|---|
+| `POST /workbench/dvs/pull-approvals/{approvalId}/approve` | No query keys (any key answers `400 E_VALIDATION_FAILED`). Optional closed body `{reason?}` (a trimmed string of at most 512 characters; extra keys or bad values answer `422 E_VIEW_BAD_INPUT`). Requires one of `dvsPullApprovalRoles` when configured (`403 E_VIEW_FORBIDDEN` otherwise) and a configured host control (`503 E_VIEW_BACKEND_UNAVAILABLE` otherwise). Approves through the pull approval ledger with the request principal as the deciding actor and returns `{approval}`; ledger errors keep their status (`403` self-approval or allowlist refusal, `404` unknown id, `409` state conflict, `410` expired) |
+| `POST /workbench/dvs/pull-approvals/{approvalId}/reject` | Same query, body and role rules; rejects through the ledger and returns `{approval}` |
+
+The reference page at `/workbench/ui/` adds a **DVS connectors** panel that loads both
+routes when opened, on **Refresh DVS connectors**, on filter changes and every five
+seconds while the page is open. It lists registered connectors with their pull approval
+policy and capabilities, renders pull approvals with a state filter, outcome and
+history column, draws a per-state distribution bar, shows both audit chains
+(`Pull approval audit: ...` and `Connector audit: ...`), and adds **Approve** and
+**Reject** buttons on `pending` rows with a shared **Decision note (optional)** input.
+The panel has no push stream and relies on the periodic refresh.
+
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
 observation snapshots. The Workbench extension still never imports the node package:

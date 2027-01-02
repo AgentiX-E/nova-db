@@ -1245,6 +1245,19 @@ head anchor. Approvals are node-local with no notification or external approval 
 `pullApproval` is not enforced on the AWS or GCP connector extensions, and DVS usage
 counters and decisions remain process-local.
 
+Workbench DVS connector observability (D-N15p) surfaces the same plane in the browser:
+`packages/extensions/workbench/src/dvs-connectors.ts` validates the closed query
+surface and the node composition root projects the durable connector and pull approval
+snapshots through `WorkbenchGatewayOptions.dvsConnectorPlane` with redacted locations
+and credential references. `GET /workbench/dvs/connectors` returns connectors, the
+connector mutation audit summary and the pull approval audit summary;
+`GET /workbench/dvs/pull-approvals` filters by `state`, `connectorId`, `table` and
+`limit` and scopes per-state counts to the connector and table; and
+`POST /workbench/dvs/pull-approvals/:approvalId/{approve,reject}` forwards the request
+principal to the live ledger behind optional `dvsPullApprovalRoles`. The reference
+page renders a DVS panel that refreshes on demand and every five seconds. There is no
+DVS push stream yet and connector mutations still happen only through the control API.
+
 Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
 `E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node
 `NovaError` catalogue and `config.extensions` parser include the matching codes and switches.
