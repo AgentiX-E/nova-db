@@ -32,10 +32,24 @@ audit log marked `intact: false`.
   downloads `gcp-connector-audit.jsonl` as `application/x-ndjson`.
 - `GET /admin/gcp/connectors/audit/verify` - verify the full chain and anchor
   (`{verification}` with `valid`, `checked`, `head`, `anchor`, `brokenAt`, `reason`).
+- `GET /admin/gcp/connectors/health-history` - page the bounded health probe history
+  newest first (`{history: {probes, matched}}`) with closed query parameters
+  `connectorId` and `limit` (`1`-`200`, default `20`); unknown keys or malformed values
+  answer `422 E_GCP_BAD_CONNECTORS`.
 - `POST /gcp/connectors/:id/pull` - read through the kind's REST driver
   (`{query, cursor?}`).
 - `POST /gcp/connectors/:id/push` - write through the kind's REST driver (`{items}`).
-- `GET /gcp/connectors/:id/health` - probe the upstream bucket, table or topic.
+- `GET /gcp/connectors/:id/health` - probe the upstream bucket, table or topic and
+  record the result in the health probe history.
+
+Every health probe records `{at, connectorId, connectorKind, ok, latencyMs, message}` in
+`GcpGatewayOptions.healthHistoryPersistence` (the node host writes schema 1
+`gcp-health-probes.json` in `dataDir`, mode `0600`). The history keeps at most 64 probes
+(`MAX_GCP_HEALTH_PROBES`), stamps `at` when the probe completes, measures `latencyMs`
+with `GcpGatewayOptions.now`, clamps failure messages to
+`MAX_GCP_HEALTH_MESSAGE_LENGTH` (512) characters and drops the oldest record first. The
+snapshot parser skips records that are not a complete probe and restores an empty history
+for anything that is not a schema 1 `{schema, probes}` document.
 
 Drivers use Node's global `fetch` against the official GCP hosts unless
 `GcpGatewayOptions.endpoint` overrides the base URL. An injected `GcpTokenSource`

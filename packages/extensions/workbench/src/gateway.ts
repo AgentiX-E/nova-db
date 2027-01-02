@@ -44,9 +44,11 @@ import {
 } from './dvs-connectors.ts';
 import {
   filterWorkbenchGcpConnectorAudit,
+  filterWorkbenchGcpHealthProbes,
   isWorkbenchGcpConnectorId,
   parseWorkbenchGcpConnectorAuditQuery,
   parseWorkbenchGcpConnectorListQuery,
+  parseWorkbenchGcpHealthProbeQuery,
   type WorkbenchGcpAuditObservation,
   type WorkbenchGcpConnectorHealthProbe,
   type WorkbenchGcpConnectorPlaneObservation,
@@ -2741,6 +2743,23 @@ export function createWorkbenchGateway(options: WorkbenchGatewayOptions): Workbe
           results: {
             available: plane !== null,
             credentials: plane === null ? null : plane.credentials,
+            bindings: plane === null ? [] : [...plane.bindings],
+          },
+          applied: lsn(),
+        };
+      });
+
+      host.add('GET', '/workbench/gcp/connector-health-history', (_params, ctx) => {
+        const query = parseWorkbenchGcpHealthProbeQuery(ctx.url);
+        const plane = readGcpConnectorPlane();
+        const page =
+          plane === null ? { probes: [], matched: 0 } : filterWorkbenchGcpHealthProbes(plane.probes, query);
+        return {
+          status: 200,
+          results: {
+            available: plane !== null,
+            probes: page.probes,
+            matched: page.matched,
           },
           applied: lsn(),
         };

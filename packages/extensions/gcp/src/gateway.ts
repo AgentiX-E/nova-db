@@ -16,6 +16,7 @@ import {
   type GcpConnectorAuditQuery,
 } from './connector-audit.ts';
 import {
+  GCP_CONNECTOR_ID_PATTERN,
   createGcpConnectorRegistry,
   parseGcpConnectorLocation,
   parseGcpConnectorResolve,
@@ -31,6 +32,14 @@ import {
   type GcpTokenSource,
 } from './drivers.ts';
 import { NovaError } from './errors.ts';
+import {
+  DEFAULT_GCP_HEALTH_PROBE_LIMIT,
+  MAX_GCP_HEALTH_PROBE_LIMIT,
+  createGcpHealthHistory,
+  type GcpHealthHistory,
+  type GcpHealthHistoryPersistence,
+  type GcpHealthProbeQuery,
+} from './health-history.ts';
 
 export interface GcpHttpContext {
   readonly tenant: string;
@@ -92,6 +101,10 @@ export interface GcpGatewayOptions {
   readonly connectorPersistence?: GcpConnectorPersistence;
   /** Durable credential descriptor supplied by the host; omitted keeps it in memory. */
   readonly credentialPersistence?: GcpCredentialsPersistence;
+  /** Durable health probe history supplied by the host; omitted keeps it in memory. */
+  readonly healthHistoryPersistence?: GcpHealthHistoryPersistence;
+  /** Clock used for probe timestamps and latency; defaults to the wall clock. */
+  readonly now?: () => number;
 }
 
 /** Health probe answer for one GCP connector. */
@@ -105,7 +118,9 @@ export interface GcpGateway {
   readonly capability: 'gcp';
   readonly connectors: readonly string[];
   readonly registry: GcpConnectorRegistry;
-  /** Probe one registered connector through its driver without mutating state. */
+  /** Bounded history of recorded connector health probes. */
+  readonly healthHistory: GcpHealthHistory;
+  /** Probe one registered connector through its driver and record the result. */
   probeHealth(id: string): Promise<GcpConnectorHealthObservation>;
   register(host: GcpGatewayHost): void;
 }
@@ -218,6 +233,43 @@ function parsePushBody(body: unknown): unknown {
   return record['items'];
 }
 
+const HEALTH_HISTORY_QUERY_KEYS = new Set(['connectorId', 'limit']);
+
+function parseHealthHistoryQuery(url: URL): GcpHealthProbeQuery {
+  for (const key of url.searchParams.keys()) {
+    if (!HEALTH_HISTORY_QUERY_KEYS.has(key)) {
+      throw badAuditQuery(`health history query parameter ${key} is not declared`, key);
+    }
+  }
+  const connectorIdRaw = url.searchParams.get('connectorId');
+  let connectorId: string | undefined;
+  if (connectorIdRaw !== null) {
+    if (!GCP_CONNECTOR_ID_PATTERN.test(connectorIdRaw)) {
+      throw badAuditQuery(
+        `connectorId must match a lowercase kebab identifier of at most 64 characters`,
+        'connectorId',
+      );
+    }
+    connectorId = connectorIdRaw;
+  }
+  const limitRaw = url.searchParams.get('limit');
+  let limit = DEFAULT_GCP_HEALTH_PROBE_LIMIT;
+  if (limitRaw !== null) {
+    if (!/^\d{1,3}$/.test(limitRaw)) {
+      throw badAuditQuery('limit must be an integer between 1 and 200', 'limit');
+    }
+    const parsed = Number(limitRaw);
+    if (parsed < 1 || parsed > MAX_GCP_HEALTH_PROBE_LIMIT) {
+      throw badAuditQuery('limit must be an integer between 1 and 200', 'limit');
+    }
+    limit = parsed;
+  }
+  return {
+    ...(connectorId === undefined ? {} : { connectorId }),
+    limit,
+  };
+}
+
 export function createGcpGateway(options: GcpGatewayOptions = {}): GcpGateway {
   const endpoint = options.endpoint ?? null;
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_GCP_REQUEST_TIMEOUT_MS;
@@ -228,6 +280,8 @@ export function createGcpGateway(options: GcpGatewayOptions = {}): GcpGateway {
   const drivers = createGcpDrivers(extension?.overrides);
   const persistence = options.connectorPersistence;
   const credentialPersistence = options.credentialPersistence;
+  const healthHistoryPersistence = options.healthHistoryPersistence;
+  const now = options.now ?? (() => Date.now());
   const registry = createGcpConnectorRegistry(
     persistence === undefined
       ? {}
@@ -240,6 +294,14 @@ export function createGcpGateway(options: GcpGatewayOptions = {}): GcpGateway {
     credentialPersistence === undefined
       ? parseStoredGcpCredentials(undefined)
       : parseStoredGcpCredentials(credentialPersistence.load());
+  const healthHistory = createGcpHealthHistory({
+    ...(healthHistoryPersistence === undefined
+      ? {}
+      : {
+          snapshot: healthHistoryPersistence.load(),
+          onChange: (snapshot) => healthHistoryPersistence.save(snapshot),
+        }),
+  });
 
   const contextFor = (entry: GcpConnectorListEntry): GcpDriverContext => {
     return {
@@ -253,11 +315,31 @@ export function createGcpGateway(options: GcpGatewayOptions = {}): GcpGateway {
   const probeHealth = async (id: string): Promise<GcpConnectorHealthObservation> => {
     const entry = registry.get(id);
     const driver = drivers.get(entry.kind)!;
+    const startedAt = now();
     try {
       const health = await driver.health(contextFor(entry));
+      const finishedAt = now();
+      healthHistory.record({
+        at: finishedAt,
+        connectorId: entry.id,
+        connectorKind: entry.kind,
+        ok: health.ok,
+        latencyMs: Math.max(0, finishedAt - startedAt),
+        message: health.message,
+      });
       return { ok: health.ok, capabilities: entry.capabilities, message: health.message };
     } catch (error) {
-      return { ok: false, capabilities: entry.capabilities, message: errorMessage(error) };
+      const finishedAt = now();
+      const message = errorMessage(error);
+      healthHistory.record({
+        at: finishedAt,
+        connectorId: entry.id,
+        connectorKind: entry.kind,
+        ok: false,
+        latencyMs: Math.max(0, finishedAt - startedAt),
+        message,
+      });
+      return { ok: false, capabilities: entry.capabilities, message };
     }
   };
 
@@ -265,6 +347,7 @@ export function createGcpGateway(options: GcpGatewayOptions = {}): GcpGateway {
     capability: 'gcp',
     connectors: ['pubsub', 'bigquery', 'gcs'],
     registry,
+    healthHistory,
     probeHealth,
     register(host: GcpGatewayHost): void {
       host.add('GET', '/admin/gcp/credentials', () => ({
@@ -382,6 +465,14 @@ export function createGcpGateway(options: GcpGatewayOptions = {}): GcpGateway {
       host.add('GET', '/gcp/connectors/:id/health', async (ctx) => {
         const health = await probeHealth(String(ctx.params['id']));
         return { status: 200, results: health, applied: host.lsn() };
+      });
+      host.add('GET', '/admin/gcp/connectors/health-history', (ctx) => {
+        const query = parseHealthHistoryQuery(ctx.url);
+        return {
+          status: 200,
+          results: { history: healthHistory.list(query) },
+          applied: host.lsn(),
+        };
       });
     },
   };

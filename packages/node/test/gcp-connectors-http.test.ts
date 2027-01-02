@@ -24,8 +24,10 @@ import {
   GCP_CONNECTOR_AUDIT_ARCHIVE_FILE,
   GCP_CONNECTOR_REGISTRY_FILE,
   GCP_CREDENTIALS_FILE,
+  GCP_HEALTH_PROBES_FILE,
   GcpConnectorRegistryStore,
   GcpCredentialsStore,
+  GcpHealthHistoryStore,
 } from '../src/http/gcp-connector-registry.ts';
 import { createNovaServer, type NovaServer, type NovaServerOptions } from '../src/http/server.ts';
 
@@ -364,6 +366,49 @@ test('gcp connectors register, resolve and serve data plane over real HTTP', asy
     assert.equal(unhealthyResults['ok'], false);
     assert.equal(String(unhealthyResults['message']).includes('500'), true);
 
+    const history = await call(server.base, 'GET', '/admin/gcp/connectors/health-history');
+    assert.equal(history.status, 200, history.text);
+    const historyPage = (history.json?.['results'] as {
+      history: { probes: Array<Record<string, unknown>>; matched: number };
+    }).history;
+    assert.equal(historyPage.matched, 2);
+    assert.deepEqual(
+      historyPage.probes.map((probe) => [probe['connectorId'], probe['connectorKind'], probe['ok']]),
+      [
+        ['fail-lake', 'gcs', false],
+        ['lake', 'gcs', true],
+      ],
+    );
+    assert.equal(typeof historyPage.probes[0]!['at'], 'number');
+    assert.equal(typeof historyPage.probes[0]!['latencyMs'], 'number');
+    assert.equal(String(historyPage.probes[0]!['message']).includes('500'), true);
+    assert.equal(historyPage.probes[1]!['message'], null);
+    const filteredHistory = await call(
+      server.base,
+      'GET',
+      '/admin/gcp/connectors/health-history?connectorId=lake&limit=1',
+    );
+    const filteredPage = (filteredHistory.json?.['results'] as {
+      history: { probes: Array<Record<string, unknown>>; matched: number };
+    }).history;
+    assert.equal(filteredPage.matched, 1);
+    assert.deepEqual(
+      filteredPage.probes.map((probe) => probe['connectorId']),
+      ['lake'],
+    );
+    for (const suffix of [
+      '?unknown=1',
+      '?connectorId=',
+      '?connectorId=Bad',
+      '?limit=0',
+      '?limit=201',
+      '?limit=abc',
+    ]) {
+      const bad = await call(server.base, 'GET', `/admin/gcp/connectors/health-history${suffix}`);
+      assert.equal(bad.status, 422, suffix);
+      assert.equal(bad.json?.['code'], 'E_GCP_BAD_CONNECTORS', suffix);
+    }
+
     const missing = await call(server.base, 'POST', '/gcp/connectors/nope/pull', {});
     assert.equal(missing.status, 404);
     assert.equal(missing.json?.['code'], 'E_GCP_CONNECTOR_NOT_FOUND');
@@ -430,13 +475,39 @@ test('gcp connectors persist across restarts and tolerate corrupt files', async 
     const health = await call(second.base, 'GET', '/gcp/connectors/lake/health');
     assert.equal((health.json?.['results'] as Record<string, unknown>)['ok'], true);
     assert.equal(fake.requests.at(-1)!.authorization, '');
+    const storedHistory = JSON.parse(
+      readFileSync(join(dir, GCP_HEALTH_PROBES_FILE), 'utf8'),
+    ) as { schema: number; probes: Array<{ connectorId: string; ok: boolean }> };
+    assert.equal(storedHistory.schema, 1);
+    assert.deepEqual(storedHistory.probes.map((probe) => probe.connectorId), ['lake']);
+    assert.equal(storedHistory.probes[0]!.ok, true);
     await second.close();
 
     writeFileSync(join(dir, GCP_CONNECTOR_REGISTRY_FILE), '{broken', 'utf8');
     const third = await startServerAt(dir, {}, { gcp: { endpoint: fake.base } });
     const empty = await call(third.base, 'GET', '/admin/gcp/connectors');
     assert.deepEqual((empty.json?.['results'] as { connectors: unknown[] }).connectors, []);
+    const persistedHistory = await call(third.base, 'GET', '/admin/gcp/connectors/health-history');
+    const persistedPage = (persistedHistory.json?.['results'] as {
+      history: { probes: Array<{ connectorId: string }>; matched: number };
+    }).history;
+    assert.equal(persistedPage.matched, 1);
+    assert.deepEqual(
+      persistedPage.probes.map((probe) => probe.connectorId),
+      ['lake'],
+    );
     await third.close();
+    writeFileSync(join(dir, GCP_HEALTH_PROBES_FILE), '{"schema":2,"probes":[]}', 'utf8');
+    const fourth = await startServerAt(dir, {}, { gcp: { endpoint: fake.base } });
+    try {
+      const ignored = await call(fourth.base, 'GET', '/admin/gcp/connectors/health-history');
+      assert.equal(
+        ((ignored.json?.['results'] as { history: { matched: number } }).history).matched,
+        0,
+      );
+    } finally {
+      await fourth.close();
+    }
   } finally {
     await fake.close();
     rmSync(dir, { recursive: true, force: true });
@@ -683,6 +754,50 @@ test('gcp credentials store persists descriptors atomically and tolerates bad fi
     writeFileSync(blocker, 'file', 'utf8');
     const blocked = new GcpCredentialsStore({ filePath: join(blocker, GCP_CREDENTIALS_FILE) });
     blocked.save(config);
+    assert.equal(blocked.load(), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('gcp health history store persists probe snapshots atomically and tolerates bad files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'novadb-gcp-health-store-'));
+  try {
+    const memory = new GcpHealthHistoryStore();
+    assert.equal(memory.load(), null);
+    memory.save({ schema: 1, probes: [] });
+
+    const filePath = join(dir, 'state', GCP_HEALTH_PROBES_FILE);
+    const store = new GcpHealthHistoryStore({ filePath });
+    assert.equal(store.load(), null);
+    const snapshot = {
+      schema: 1 as const,
+      probes: [
+        {
+          at: 1000,
+          connectorId: 'lake',
+          connectorKind: 'gcs' as const,
+          ok: true,
+          latencyMs: 5,
+          message: null,
+        },
+      ],
+    };
+    store.save(snapshot);
+    assert.equal(existsSync(filePath), true);
+    assert.equal(statSync(filePath).mode & 0o777, 0o600);
+    assert.equal(readFileSync(filePath, 'utf8').endsWith('\n'), true);
+    assert.deepEqual(JSON.parse(readFileSync(filePath, 'utf8')), snapshot);
+    assert.deepEqual(store.load(), snapshot);
+
+    const corruptPath = join(dir, 'corrupt.json');
+    writeFileSync(corruptPath, '{not json', 'utf8');
+    assert.equal(new GcpHealthHistoryStore({ filePath: corruptPath }).load(), null);
+
+    const blocker = join(dir, 'blocker');
+    writeFileSync(blocker, 'file', 'utf8');
+    const blocked = new GcpHealthHistoryStore({ filePath: join(blocker, GCP_HEALTH_PROBES_FILE) });
+    blocked.save(snapshot);
     assert.equal(blocked.load(), null);
   } finally {
     rmSync(dir, { recursive: true, force: true });

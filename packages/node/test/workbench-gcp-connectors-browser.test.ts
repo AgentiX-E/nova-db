@@ -185,6 +185,8 @@ test('workbench gcp panel renders connectors, audit history, filters and refresh
     await page.waitForSelector('#gcp-status[data-state="ready"]');
     await page.waitForSelector('#gcp-connectors-body tr');
     await page.waitForSelector('#gcp-audit-history-body tr');
+    await page.waitForSelector('#gcp-bindings-body tr');
+    await page.waitForSelector('#gcp-probe-history-body tr');
 
     assert.equal(await page.locator('.workbench-nav a[href="#gcp-section"]').count(), 1);
     assert.equal(await page.locator('#gcp-refresh-state').textContent(), 'Ready');
@@ -199,6 +201,28 @@ test('workbench gcp panel renders connectors, audit history, filters and refresh
     assert.deepEqual(
       await page.locator('#gcp-audit-history thead th').allTextContents(),
       ['Sequence', 'Recorded at', 'Action', 'Connector', 'Kind', 'Digest'],
+    );
+    assert.deepEqual(
+      await page.locator('#gcp-bindings thead th').allTextContents(),
+      ['Binding', 'Kind', 'Connectors', 'Provider', 'Source'],
+    );
+    assert.deepEqual(
+      await page.locator('#gcp-probe-history thead th').allTextContents(),
+      ['Probed at', 'Connector', 'Kind', 'Result', 'Latency (ms)', 'Message'],
+    );
+    const initialBindings: string[][] = [];
+    for (let index = 0; index < 2; index += 1) {
+      initialBindings.push(
+        await page.locator('#gcp-bindings-body tr').nth(index).locator('td').allTextContents(),
+      );
+    }
+    assert.deepEqual(initialBindings, [
+      ['named-1', 'named', 'events', 'default', 'default-chain'],
+      ['named-2', 'named', 'lake', 'default', 'default-chain'],
+    ]);
+    assert.equal(
+      await page.locator('#gcp-probe-history-body').textContent(),
+      'No GCP health probes recorded.',
     );
     assert.equal(await page.locator('#gcp-connectors-body tr').count(), 2);
     const lakeCells = await page.locator('#gcp-connectors-body tr').nth(0).locator('td').allTextContents();
@@ -343,6 +367,16 @@ test('workbench gcp panel renders connectors, audit history, filters and refresh
       await page.locator('#gcp-connectors-body tr').nth(1).locator('td').first().textContent(),
       'lake',
     );
+    const brokenBindings: string[][] = [];
+    for (let index = 0; index < 2; index += 1) {
+      brokenBindings.push(
+        await page.locator('#gcp-bindings-body tr').nth(index).locator('td').allTextContents(),
+      );
+    }
+    assert.deepEqual(brokenBindings, [
+      ['default', 'default', 'broken, alerts', 'default', 'default-chain'],
+      ['named-1', 'named', 'lake', 'default', 'default-chain'],
+    ]);
     await page.locator('#gcp-connectors-body tr').nth(1).locator('button[data-gcp-health]').click();
     await waitForText(page, '#gcp-connectors-body tr:nth-child(2) .gcp-health-text', 'Healthy');
     await page.locator('#gcp-connectors-body tr').nth(0).locator('button[data-gcp-health]').click();
@@ -362,6 +396,22 @@ test('workbench gcp panel renders connectors, audit history, filters and refresh
       { timeout: 12_000 },
     );
 
+    await waitForCount(page, '#gcp-probe-history-body tr', 2);
+    const probeRows: string[][] = [];
+    for (let index = 0; index < 2; index += 1) {
+      probeRows.push(
+        await page.locator('#gcp-probe-history-body tr').nth(index).locator('td').allTextContents(),
+      );
+    }
+    assert.equal(probeRows[0]![1], 'broken');
+    assert.equal(probeRows[0]![2], 'gcs');
+    assert.equal(probeRows[0]![3], 'Unhealthy');
+    assert.match(probeRows[0]![0]!, /^\d{4}-\d{2}-\d{2}T/);
+    assert.match(probeRows[0]![5]!, /500/);
+    assert.equal(probeRows[1]![1], 'lake');
+    assert.equal(probeRows[1]![3], 'Healthy');
+    assert.equal(probeRows[1]![5], '-');
+
     const configured = await call(running.base, 'POST', '/admin/gcp/credentials', {
       provider: 'environment',
       expireAfterMs: 60000,
@@ -373,6 +423,18 @@ test('workbench gcp panel renders connectors, audit history, filters and refresh
       '#gcp-credentials',
       'Credentials: configured | provider environment | expireAfterMs 60000 | chain environment > service-account > metadata | no secrets in config',
     );
+    const configuredBindings = await page
+      .locator('#gcp-bindings-body tr')
+      .nth(0)
+      .locator('td')
+      .allTextContents();
+    assert.deepEqual(configuredBindings, [
+      'default',
+      'default',
+      'broken, alerts',
+      'environment',
+      'configured',
+    ]);
 
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(await runAxe(page), []);

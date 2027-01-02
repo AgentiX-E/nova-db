@@ -640,8 +640,10 @@ import {
 import {
   GCP_CONNECTOR_REGISTRY_FILE,
   GCP_CREDENTIALS_FILE,
+  GCP_HEALTH_PROBES_FILE,
   GcpConnectorRegistryStore,
   GcpCredentialsStore,
+  GcpHealthHistoryStore,
 } from './gcp-connector-registry.ts';
 import {
   DVS_CONNECTOR_REGISTRY_FILE,
@@ -4661,6 +4663,7 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
                   observeGcpConnectorPlaneFiles({
                     registryFile: join(config.dataDir, GCP_CONNECTOR_REGISTRY_FILE),
                     credentialsFile: join(config.dataDir, GCP_CREDENTIALS_FILE),
+                    healthHistoryFile: join(config.dataDir, GCP_HEALTH_PROBES_FILE),
                   }),
                 gcpConnectorHealthProbe: (id: string) => gcpGateway!.probeHealth(id),
               }
@@ -4760,6 +4763,11 @@ export function createNovaServer(config: UserConfig, options: NovaServerOptions 
           options.gcp?.credentialPersistence ??
           new GcpCredentialsStore({
             filePath: join(config.dataDir, GCP_CREDENTIALS_FILE),
+          }),
+        healthHistoryPersistence:
+          options.gcp?.healthHistoryPersistence ??
+          new GcpHealthHistoryStore({
+            filePath: join(config.dataDir, GCP_HEALTH_PROBES_FILE),
           }),
       })
     : null;

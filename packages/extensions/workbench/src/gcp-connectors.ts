@@ -28,6 +28,12 @@ export const MAX_WORKBENCH_GCP_AUDIT_LIMIT = 128;
 /** Longest GCP connector id the Workbench accepts as a filter bound. */
 export const MAX_WORKBENCH_GCP_CONNECTOR_ID_LENGTH = 64;
 
+/** Default number of health probe records a Workbench read returns. */
+export const DEFAULT_WORKBENCH_GCP_HEALTH_PROBE_LIMIT = 20;
+
+/** Largest number of health probe records a Workbench read returns. */
+export const MAX_WORKBENCH_GCP_HEALTH_PROBE_LIMIT = 128;
+
 const GCP_CONNECTOR_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 
 /** One registered GCP connector as observed by the Workbench. */
@@ -81,6 +87,39 @@ export interface WorkbenchGcpConnectorHealthObservation {
   readonly capabilities: readonly string[];
 }
 
+/** One credential reference bound to a set of GCP connectors. */
+export interface WorkbenchGcpCredentialBindingObservation {
+  /** Opaque binding label: `default` or `named-<n>` in lexicographic reference order. */
+  readonly binding: string;
+  readonly kind: 'default' | 'named';
+  readonly connectors: readonly string[];
+  readonly provider: string;
+  readonly source: 'default-chain' | 'configured';
+}
+
+/** One recorded GCP connector health probe as observed by the Workbench. */
+export interface WorkbenchGcpHealthProbeObservation {
+  readonly at: number;
+  readonly connectorId: string;
+  readonly connectorKind: string;
+  readonly ok: boolean;
+  readonly latencyMs: number;
+  readonly message: string | null;
+}
+
+/** Validated query for the connector health probe history route. */
+export interface WorkbenchGcpHealthProbeQuery {
+  readonly connectorId?: string;
+  readonly limit: number;
+}
+
+/** One page of connector health probe history answered to the Workbench. */
+export interface WorkbenchGcpHealthProbePage {
+  readonly probes: readonly WorkbenchGcpHealthProbeObservation[];
+  /** Retained probes matching the connector filter before the limit. */
+  readonly matched: number;
+}
+
 /** Host control probing one GCP connector through its live driver. */
 export type WorkbenchGcpConnectorHealthProbe = (
   id: string,
@@ -95,6 +134,10 @@ export interface WorkbenchGcpConnectorPlaneObservation {
   readonly entries: readonly WorkbenchGcpConnectorAuditEntryObservation[];
   /** Credential chain descriptor; never carries secrets. */
   readonly credentials: WorkbenchGcpCredentialDescriptorObservation;
+  /** Credential reference bindings derived from the registered connectors. */
+  readonly bindings: readonly WorkbenchGcpCredentialBindingObservation[];
+  /** Retained health probe records in ascending time order. */
+  readonly probes: readonly WorkbenchGcpHealthProbeObservation[];
 }
 
 /** Host reader projecting live GCP connector state into Workbench observations. */
@@ -225,4 +268,62 @@ export function filterWorkbenchGcpConnectorAudit(
   const page = matched.slice(0, query.limit);
   const nextAfter = matched.length > page.length ? page[page.length - 1]!.seq : null;
   return { entries: page, matched: matched.length, nextAfter };
+}
+
+/**
+ * Validate the connector health probe history query: closed keys `connectorId`
+ * and `limit`. Unknown keys answer `400 E_VALIDATION_FAILED`; malformed values
+ * answer `422 E_VIEW_BAD_INPUT`.
+ */
+export function parseWorkbenchGcpHealthProbeQuery(url: URL): WorkbenchGcpHealthProbeQuery {
+  for (const name of url.searchParams.keys()) {
+    if (name !== 'connectorId' && name !== 'limit') {
+      throw new NovaError('E_VALIDATION_FAILED', `query parameter ${name} is not supported here`);
+    }
+  }
+  const connectorId = url.searchParams.get('connectorId');
+  if (connectorId !== null && !GCP_CONNECTOR_ID_PATTERN.test(connectorId)) {
+    throw new NovaError(
+      'E_VIEW_BAD_INPUT',
+      `connectorId must match the GCP connector id grammar and hold at most ${MAX_WORKBENCH_GCP_CONNECTOR_ID_LENGTH} characters`,
+    );
+  }
+  const rawLimit = url.searchParams.get('limit');
+  let limit = DEFAULT_WORKBENCH_GCP_HEALTH_PROBE_LIMIT;
+  if (rawLimit !== null) {
+    if (!/^[0-9]+$/.test(rawLimit)) {
+      throw new NovaError(
+        'E_VIEW_BAD_INPUT',
+        `limit must be an integer between 1 and ${MAX_WORKBENCH_GCP_HEALTH_PROBE_LIMIT}`,
+      );
+    }
+    const value = Number(rawLimit);
+    if (value < 1 || value > MAX_WORKBENCH_GCP_HEALTH_PROBE_LIMIT) {
+      throw new NovaError(
+        'E_VIEW_BAD_INPUT',
+        `limit must be an integer between 1 and ${MAX_WORKBENCH_GCP_HEALTH_PROBE_LIMIT}`,
+      );
+    }
+    limit = value;
+  }
+  return {
+    ...(connectorId === null ? {} : { connectorId }),
+    limit,
+  };
+}
+
+/**
+ * Apply the validated connector filter and limit to the retained probe
+ * history. Probes stay newest first in the answer and `matched` counts every
+ * matching retained probe before the limit.
+ */
+export function filterWorkbenchGcpHealthProbes(
+  probes: readonly WorkbenchGcpHealthProbeObservation[],
+  query: WorkbenchGcpHealthProbeQuery,
+): WorkbenchGcpHealthProbePage {
+  const matched = probes.filter(
+    (probe) => query.connectorId === undefined || probe.connectorId === query.connectorId,
+  );
+  const page = matched.slice(-query.limit).reverse();
+  return { probes: page, matched: matched.length };
 }

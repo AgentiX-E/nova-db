@@ -6,22 +6,28 @@ import { join } from 'node:path';
 import type { WorkbenchConfig } from '@agentix-e/novadb-specs';
 import {
   DEFAULT_WORKBENCH_GCP_AUDIT_LIMIT,
+  DEFAULT_WORKBENCH_GCP_HEALTH_PROBE_LIMIT,
   MAX_WORKBENCH_GCP_AUDIT_LIMIT,
   MAX_WORKBENCH_GCP_CONNECTOR_ID_LENGTH,
   MAX_WORKBENCH_GCP_CONNECTORS,
+  MAX_WORKBENCH_GCP_HEALTH_PROBE_LIMIT,
   NovaError,
   WORKBENCH_GCP_CONNECTOR_ACTIONS,
   createWorkbenchGateway,
   filterWorkbenchGcpConnectorAudit,
+  filterWorkbenchGcpHealthProbes,
   isWorkbenchGcpConnectorAction,
   parseWorkbenchGcpConnectorAuditQuery,
   parseWorkbenchGcpConnectorListQuery,
+  parseWorkbenchGcpHealthProbeQuery,
   type WorkbenchGatewayHost,
   type WorkbenchGatewayOptions,
   type WorkbenchGcpAuditObservation,
   type WorkbenchGcpConnectorAuditEntryObservation,
   type WorkbenchGcpConnectorObservation,
   type WorkbenchGcpConnectorPlaneObservation,
+  type WorkbenchGcpCredentialBindingObservation,
+  type WorkbenchGcpHealthProbeObservation,
   type WorkbenchHttpReply,
 } from '../src/index.ts';
 
@@ -83,9 +89,44 @@ function sampleCredentials(): WorkbenchGcpConnectorPlaneObservation['credentials
   };
 }
 
+function sampleBindings(): WorkbenchGcpCredentialBindingObservation[] {
+  return [
+    {
+      binding: 'default',
+      kind: 'default',
+      connectors: ['events', 'bq-main'],
+      provider: 'default',
+      source: 'default-chain',
+    },
+    {
+      binding: 'named-1',
+      kind: 'named',
+      connectors: ['lake'],
+      provider: 'default',
+      source: 'default-chain',
+    },
+  ];
+}
+
+function sampleProbes(): WorkbenchGcpHealthProbeObservation[] {
+  return [
+    { at: 1000, connectorId: 'lake', connectorKind: 'gcs', ok: true, latencyMs: 12, message: null },
+    {
+      at: 2000,
+      connectorId: 'events',
+      connectorKind: 'pubsub',
+      ok: false,
+      latencyMs: 30,
+      message: 'upstream said no',
+    },
+  ];
+}
+
 function samplePlane(): WorkbenchGcpConnectorPlaneObservation {
   return {
     credentials: sampleCredentials(),
+    bindings: sampleBindings(),
+    probes: sampleProbes(),
     connectors: [
       sampleConnector(),
       sampleConnector({
@@ -346,6 +387,7 @@ test('gcp connector routes report unavailable without a host source', async () =
     assert.deepEqual(resultsOf(credentials.handler({}, context('/workbench/gcp/credentials'))), {
       available: false,
       credentials: null,
+      bindings: [],
     });
     expectNovaError(
       () => credentials.handler({}, context('/workbench/gcp/credentials?limit=1')),
@@ -395,6 +437,7 @@ test('gcp connector routes report unavailable without a host source', async () =
     assert.deepEqual(resultsOf(credentials.handler({}, context('/workbench/gcp/credentials'))), {
       available: false,
       credentials: null,
+      bindings: [],
     });
     assert.deepEqual(connectorsResults.connectorAudit, {
       entries: 0,
@@ -487,6 +530,8 @@ test('gcp connector routes project connectors and page the audit history', () =>
   };
   const broken = captureRoutes(() => ({
     credentials: sampleCredentials(),
+    bindings: [],
+    probes: [],
     connectors: [],
     audit: auditWithAnchor,
     entries: [],
@@ -521,6 +566,7 @@ test('gcp credential and health routes project descriptor and probe one connecto
     assert.deepEqual(resultsOf(credentialsReply), {
       available: true,
       credentials: sampleCredentials(),
+      bindings: sampleBindings(),
     });
 
     const healthyReply = await healthRoute.handler(
@@ -559,5 +605,114 @@ test('gcp credential and health routes project descriptor and probe one connecto
     );
   } finally {
     captured.cleanup();
+  }
+});
+
+test('gcp health probe history query parser and filter bound the projection', () => {
+  assert.equal(DEFAULT_WORKBENCH_GCP_HEALTH_PROBE_LIMIT, 20);
+  assert.equal(MAX_WORKBENCH_GCP_HEALTH_PROBE_LIMIT, 128);
+  assert.deepEqual(
+    parseWorkbenchGcpHealthProbeQuery(new URL('http://localhost/workbench/gcp/connector-health-history')),
+    { limit: 20 },
+  );
+  assert.deepEqual(
+    parseWorkbenchGcpHealthProbeQuery(
+      new URL('http://localhost/workbench/gcp/connector-health-history?connectorId=lake&limit=3'),
+    ),
+    { connectorId: 'lake', limit: 3 },
+  );
+  for (const [url, code] of [
+    ['http://localhost/x?action=register', 'E_VALIDATION_FAILED'],
+    ['http://localhost/x?limit=0', 'E_VIEW_BAD_INPUT'],
+    ['http://localhost/x?limit=129', 'E_VIEW_BAD_INPUT'],
+    ['http://localhost/x?limit=abc', 'E_VIEW_BAD_INPUT'],
+    ['http://localhost/x?limit=1.5', 'E_VIEW_BAD_INPUT'],
+    ['http://localhost/x?connectorId=Lake', 'E_VIEW_BAD_INPUT'],
+    ['http://localhost/x?connectorId=', 'E_VIEW_BAD_INPUT'],
+    [`http://localhost/x?connectorId=${'x'.repeat(65)}`, 'E_VIEW_BAD_INPUT'],
+  ] as const) {
+    expectNovaError(() => parseWorkbenchGcpHealthProbeQuery(new URL(url)), code);
+  }
+
+  const probes = sampleProbes();
+  assert.deepEqual(filterWorkbenchGcpHealthProbes(probes, { limit: 20 }), {
+    probes: [probes[1], probes[0]],
+    matched: 2,
+  });
+  assert.deepEqual(filterWorkbenchGcpHealthProbes(probes, { connectorId: 'lake', limit: 20 }), {
+    probes: [probes[0]],
+    matched: 1,
+  });
+  assert.deepEqual(filterWorkbenchGcpHealthProbes(probes, { limit: 1 }), {
+    probes: [probes[1]],
+    matched: 2,
+  });
+  assert.deepEqual(filterWorkbenchGcpHealthProbes(probes, { connectorId: 'nope', limit: 5 }), {
+    probes: [],
+    matched: 0,
+  });
+});
+
+test('gcp credential bindings and health probe history routes answer projections', () => {
+  const captured = captureRoutes(samplePlane);
+  try {
+    const credentialsRoute = findRoute(captured.routes, 'GET', '/workbench/gcp/credentials');
+    const bindings = resultsOf(
+      credentialsRoute.handler({}, context('/workbench/gcp/credentials')),
+    )['bindings'];
+    assert.deepEqual(bindings, sampleBindings());
+
+    const historyRoute = findRoute(
+      captured.routes,
+      'GET',
+      '/workbench/gcp/connector-health-history',
+    );
+    const allReply = historyRoute.handler(
+      {},
+      context('/workbench/gcp/connector-health-history'),
+    );
+    assert.deepEqual(resultsOf(allReply), {
+      available: true,
+      probes: [sampleProbes()[1], sampleProbes()[0]],
+      matched: 2,
+    });
+
+    const filteredReply = historyRoute.handler(
+      {},
+      context('/workbench/gcp/connector-health-history?connectorId=lake&limit=1'),
+    );
+    assert.deepEqual(resultsOf(filteredReply), {
+      available: true,
+      probes: [sampleProbes()[0]],
+      matched: 1,
+    });
+
+    expectNovaError(
+      () => historyRoute.handler({}, context('/workbench/gcp/connector-health-history?limit=0')),
+      'E_VIEW_BAD_INPUT',
+    );
+  } finally {
+    captured.cleanup();
+  }
+
+  const nullSource = captureRoutes(() => null);
+  try {
+    const historyRoute = findRoute(
+      nullSource.routes,
+      'GET',
+      '/workbench/gcp/connector-health-history',
+    );
+    assert.deepEqual(
+      resultsOf(historyRoute.handler({}, context('/workbench/gcp/connector-health-history'))),
+      { available: false, probes: [], matched: 0 },
+    );
+    const credentialsRoute = findRoute(nullSource.routes, 'GET', '/workbench/gcp/credentials');
+    assert.deepEqual(resultsOf(credentialsRoute.handler({}, context('/workbench/gcp/credentials'))), {
+      available: false,
+      credentials: null,
+      bindings: [],
+    });
+  } finally {
+    nullSource.cleanup();
   }
 });

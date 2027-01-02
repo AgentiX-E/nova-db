@@ -1802,6 +1802,21 @@
         <p id="gcp-summary" class="gcp-summary"></p>
         <p id="gcp-audit" class="gcp-summary" aria-live="polite"></p>
         <p id="gcp-credentials" class="gcp-summary" aria-live="polite"></p>
+        <h3 id="gcp-bindings-heading">Credential bindings</h3>
+        <div class="table-wrap" role="region" aria-label="GCP credential bindings table" tabindex="0">
+          <table id="gcp-bindings" aria-labelledby="gcp-bindings-heading">
+            <thead>
+              <tr>
+                <th scope="col">Binding</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Connectors</th>
+                <th scope="col">Provider</th>
+                <th scope="col">Source</th>
+              </tr>
+            </thead>
+            <tbody id="gcp-bindings-body"></tbody>
+          </table>
+        </div>
         <h3 id="gcp-connectors-heading">Registered connectors</h3>
         <div class="table-wrap" role="region" aria-label="GCP connectors table" tabindex="0">
           <table id="gcp-connectors" aria-labelledby="gcp-connectors-heading">
@@ -1833,6 +1848,22 @@
               </tr>
             </thead>
             <tbody id="gcp-audit-history-body"></tbody>
+          </table>
+        </div>
+        <h3 id="gcp-probe-history-heading">Health probe history</h3>
+        <div class="table-wrap" role="region" aria-label="GCP health probe history table" tabindex="0">
+          <table id="gcp-probe-history" aria-labelledby="gcp-probe-history-heading">
+            <thead>
+              <tr>
+                <th scope="col">Probed at</th>
+                <th scope="col">Connector</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Result</th>
+                <th scope="col">Latency (ms)</th>
+                <th scope="col">Message</th>
+              </tr>
+            </thead>
+            <tbody id="gcp-probe-history-body"></tbody>
           </table>
         </div>
       </section>

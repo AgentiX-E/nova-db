@@ -7,11 +7,14 @@ import type {
   GcpConnectorSnapshot,
   GcpCredentialsConfig,
   GcpCredentialsPersistence,
+  GcpHealthHistoryPersistence,
+  GcpHealthProbeSnapshot,
 } from '@agentix-e/novadb-extension-gcp';
 import { ConnectorAuditArchive } from './connector-audit-archive.ts';
 
 export const GCP_CONNECTOR_REGISTRY_FILE = 'gcp-connectors.json';
 export const GCP_CREDENTIALS_FILE = 'gcp-credentials.json';
+export const GCP_HEALTH_PROBES_FILE = 'gcp-health-probes.json';
 export const GCP_CONNECTOR_AUDIT_ARCHIVE_FILE = 'gcp-connector-audit.jsonl';
 export const GCP_CONNECTOR_AUDIT_ANCHOR_FILE = 'gcp-connector-audit.anchor.json';
 
@@ -116,6 +119,55 @@ export class GcpCredentialsStore implements GcpCredentialsPersistence {
   save(config: GcpCredentialsConfig): void {
     if (this.#filePath === null) return;
     const payload = `${JSON.stringify(config)}\n`;
+    const temporary = `${this.#filePath}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      mkdirSync(dirname(this.#filePath), { recursive: true });
+      writeFileSync(temporary, payload, { encoding: 'utf8', mode: 0o600 });
+      renameSync(temporary, this.#filePath);
+    } catch {
+      try {
+        unlinkSync(temporary);
+      } catch {
+        // A write that failed before creating the temporary file leaves nothing to remove.
+      }
+    }
+  }
+}
+
+export interface GcpHealthHistoryStoreOptions {
+  readonly filePath?: string | null;
+}
+
+/**
+ * File-backed health probe history persistence. Records and bounds live in
+ * the GCP extension; this store only reads and writes the snapshot
+ * atomically and tolerates a missing or malformed file as empty.
+ */
+export class GcpHealthHistoryStore implements GcpHealthHistoryPersistence {
+  readonly #filePath: string | null;
+
+  constructor(options: GcpHealthHistoryStoreOptions = {}) {
+    this.#filePath = options.filePath ?? null;
+  }
+
+  load(): unknown {
+    if (this.#filePath === null) return null;
+    let text: string;
+    try {
+      text = readFileSync(this.#filePath, 'utf8');
+    } catch {
+      return null;
+    }
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      return null;
+    }
+  }
+
+  save(snapshot: GcpHealthProbeSnapshot): void {
+    if (this.#filePath === null) return;
+    const payload = `${JSON.stringify(snapshot)}\n`;
     const temporary = `${this.#filePath}.${process.pid}.${randomUUID()}.tmp`;
     try {
       mkdirSync(dirname(this.#filePath), { recursive: true });

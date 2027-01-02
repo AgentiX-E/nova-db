@@ -15,8 +15,10 @@ import {
 import {
   GCP_CONNECTOR_REGISTRY_FILE,
   GCP_CREDENTIALS_FILE,
+  GCP_HEALTH_PROBES_FILE,
   GcpConnectorRegistryStore,
   GcpCredentialsStore,
+  GcpHealthHistoryStore,
 } from '../src/http/gcp-connector-registry.ts';
 import { observeGcpConnectorPlaneFiles } from '../src/http/workbench-gcp-connectors.ts';
 
@@ -89,6 +91,8 @@ test('workbench gcp projection reads durable files, redacts locations and report
     const empty = observeGcpConnectorPlaneFiles({ registryFile });
     assert.deepEqual(empty, {
       credentials: DEFAULT_CREDENTIALS,
+      bindings: [],
+      probes: [],
       connectors: [],
       audit: { entries: 0, head: null, anchor: null, valid: true },
       entries: [],
@@ -130,6 +134,23 @@ test('workbench gcp projection reads durable files, redacts locations and report
 
     const observed = observeGcpConnectorPlaneFiles({ registryFile });
     assert.deepEqual(observed.credentials, DEFAULT_CREDENTIALS);
+    assert.deepEqual(observed.bindings, [
+      {
+        binding: 'named-1',
+        kind: 'named',
+        connectors: ['events'],
+        provider: 'default',
+        source: 'default-chain',
+      },
+      {
+        binding: 'named-2',
+        kind: 'named',
+        connectors: ['lake'],
+        provider: 'default',
+        source: 'default-chain',
+      },
+    ]);
+    assert.deepEqual(observed.probes, []);
     assert.deepEqual(observed.connectors, [
       {
         id: 'lake',
@@ -174,6 +195,8 @@ test('workbench gcp projection reads durable files, redacts locations and report
     writeFileSync(registryFile, 'not json\n', 'utf8');
     assert.deepEqual(observeGcpConnectorPlaneFiles({ registryFile }), {
       credentials: DEFAULT_CREDENTIALS,
+      bindings: [],
+      probes: [],
       connectors: [],
       audit: { entries: 0, head: null, anchor: null, valid: true },
       entries: [],
@@ -181,6 +204,8 @@ test('workbench gcp projection reads durable files, redacts locations and report
     writeFileSync(registryFile, '{"schema":99}\n', 'utf8');
     assert.deepEqual(observeGcpConnectorPlaneFiles({ registryFile }), {
       credentials: DEFAULT_CREDENTIALS,
+      bindings: [],
+      probes: [],
       connectors: [],
       audit: { entries: 0, head: null, anchor: null, valid: true },
       entries: [],
@@ -255,6 +280,47 @@ test('workbench gcp projection reads persisted credential descriptors and refuse
       observeGcpConnectorPlaneFiles({ registryFile, credentialsFile }).credentials.provider,
       'metadata',
     );
+
+    const healthHistoryFile = join(dir, GCP_HEALTH_PROBES_FILE);
+    const historyStore = new GcpHealthHistoryStore({ filePath: healthHistoryFile });
+    historyStore.save({
+      schema: 1,
+      probes: [
+        {
+          at: 500,
+          connectorId: 'lake',
+          connectorKind: 'gcs',
+          ok: true,
+          latencyMs: 7,
+          message: null,
+        },
+      ],
+    });
+    const withProbes = observeGcpConnectorPlaneFiles({
+      registryFile,
+      credentialsFile,
+      healthHistoryFile,
+    });
+    assert.deepEqual(withProbes.probes, [
+      {
+        at: 500,
+        connectorId: 'lake',
+        connectorKind: 'gcs',
+        ok: true,
+        latencyMs: 7,
+        message: null,
+      },
+    ]);
+    writeFileSync(healthHistoryFile, 'not json\n', 'utf8');
+    assert.deepEqual(
+      observeGcpConnectorPlaneFiles({ registryFile, credentialsFile, healthHistoryFile }).probes,
+      [],
+    );
+    writeFileSync(healthHistoryFile, `${JSON.stringify({ schema: 1, probes: [{ bad: true }] })}\n`, 'utf8');
+    assert.deepEqual(
+      observeGcpConnectorPlaneFiles({ registryFile, credentialsFile, healthHistoryFile }).probes,
+      [],
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -305,6 +371,52 @@ test('workbench gcp health route probes live connector drivers over real HTTP', 
     assert.equal(String(unhealthyResults['message']).includes('500'), true);
     assert.equal(requests[0], '/storage/v1/b/acme-lake');
     assert.equal(requests[1], '/storage/v1/b/fail-lake');
+
+    const history = resultsOf(
+      await call(running.base, 'GET', '/workbench/gcp/connector-health-history'),
+    );
+    assert.equal(history['available'], true);
+    assert.equal(history['matched'], 2);
+    const probes = history['probes'] as Array<Record<string, unknown>>;
+    assert.deepEqual(
+      probes.map((probe) => [probe['connectorId'], probe['connectorKind'], probe['ok']]),
+      [
+        ['fail', 'gcs', false],
+        ['lake', 'gcs', true],
+      ],
+    );
+    assert.equal(typeof probes[0]!['at'], 'number');
+    assert.equal(typeof probes[0]!['latencyMs'], 'number');
+    assert.equal(String(probes[0]!['message']).includes('500'), true);
+    assert.equal(probes[1]!['message'], null);
+    const filteredHistory = resultsOf(
+      await call(running.base, 'GET', '/workbench/gcp/connector-health-history?connectorId=lake'),
+    );
+    assert.equal(filteredHistory['matched'], 1);
+    assert.deepEqual(
+      (filteredHistory['probes'] as Array<Record<string, unknown>>).map((probe) => probe['connectorId']),
+      ['lake'],
+    );
+    const storedProbes = JSON.parse(readFileSync(join(dir, GCP_HEALTH_PROBES_FILE), 'utf8')) as {
+      schema: number;
+      probes: unknown[];
+    };
+    assert.equal(storedProbes.schema, 1);
+    assert.equal(storedProbes.probes.length, 2);
+    const badHistoryQuery = await call(
+      running.base,
+      'GET',
+      '/workbench/gcp/connector-health-history?extra=1',
+    );
+    assert.equal(badHistoryQuery.status, 400, badHistoryQuery.text);
+    assert.equal(badHistoryQuery.body['code'], 'E_VALIDATION_FAILED');
+    const badHistoryLimit = await call(
+      running.base,
+      'GET',
+      '/workbench/gcp/connector-health-history?limit=0',
+    );
+    assert.equal(badHistoryLimit.status, 422, badHistoryLimit.text);
+    assert.equal(badHistoryLimit.body['code'], 'E_VIEW_BAD_INPUT');
 
     const missing = await call(running.base, 'GET', '/workbench/gcp/connectors/nope/health');
     assert.equal(missing.status, 404, missing.text);
@@ -387,11 +499,39 @@ test('workbench gcp routes observe real HTTP connectors and audit history across
       const removed = await call(running.base, 'DELETE', '/admin/gcp/connectors/bq-main');
       assert.equal(removed.status, 200, removed.text);
 
+      const expectedBindings = [
+        {
+          binding: 'named-1',
+          kind: 'named',
+          connectors: ['events'],
+          provider: 'default',
+          source: 'default-chain',
+        },
+        {
+          binding: 'named-2',
+          kind: 'named',
+          connectors: ['lake'],
+          provider: 'default',
+          source: 'default-chain',
+        },
+      ];
       const defaultCredentials = await call(running.base, 'GET', '/workbench/gcp/credentials');
       assert.equal(defaultCredentials.status, 200, defaultCredentials.text);
       assert.deepEqual(resultsOf(defaultCredentials), {
         available: true,
         credentials: DEFAULT_CREDENTIALS,
+        bindings: expectedBindings,
+      });
+      const emptyHistory = await call(
+        running.base,
+        'GET',
+        '/workbench/gcp/connector-health-history',
+      );
+      assert.equal(emptyHistory.status, 200, emptyHistory.text);
+      assert.deepEqual(resultsOf(emptyHistory), {
+        available: true,
+        probes: [],
+        matched: 0,
       });
       const configured = await call(running.base, 'POST', '/admin/gcp/credentials', {
         provider: 'environment',
@@ -412,6 +552,22 @@ test('workbench gcp routes observe real HTTP connectors and audit history across
           expireAfterMs: 60000,
           secretsInConfig: false,
         },
+        bindings: [
+          {
+            binding: 'named-1',
+            kind: 'named',
+            connectors: ['events'],
+            provider: 'environment',
+            source: 'configured',
+          },
+          {
+            binding: 'named-2',
+            kind: 'named',
+            connectors: ['lake'],
+            provider: 'environment',
+            source: 'configured',
+          },
+        ],
       });
       const badCredentialsQuery = await call(
         running.base,
@@ -586,7 +742,14 @@ test('workbench gcp routes report unavailable without the gcp extension', async 
       });
       const credentials = await call(running.base, 'GET', '/workbench/gcp/credentials');
       assert.equal(credentials.status, 200, credentials.text);
-      assert.deepEqual(resultsOf(credentials), { available: false, credentials: null });
+      assert.deepEqual(resultsOf(credentials), {
+        available: false,
+        credentials: null,
+        bindings: [],
+      });
+      const history = await call(running.base, 'GET', '/workbench/gcp/connector-health-history');
+      assert.equal(history.status, 200, history.text);
+      assert.deepEqual(resultsOf(history), { available: false, probes: [], matched: 0 });
       const health = await call(running.base, 'GET', '/workbench/gcp/connectors/lake/health');
       assert.equal(health.status, 503, health.text);
       assert.equal(health.body['code'], 'E_VIEW_BACKEND_UNAVAILABLE');

@@ -17,17 +17,22 @@ import {
   type WorkbenchGcpConnectorAuditEntryObservation,
   type WorkbenchGcpConnectorObservation,
   type WorkbenchGcpConnectorPlaneObservation,
+  type WorkbenchGcpCredentialBindingObservation,
   type WorkbenchGcpCredentialDescriptorObservation,
+  type WorkbenchGcpHealthProbeObservation,
 } from '@agentix-e/novadb-extension-workbench';
 import {
+  DEFAULT_GCP_CREDENTIALS_REF,
   createGcpConnectorRegistry,
   gcpCredentialDescriptor,
+  parseGcpHealthProbeSnapshot,
   parseStoredGcpCredentials,
   type GcpConnectorAuditAnchor,
   type GcpConnectorAuditEntry,
   type GcpConnectorAuditVerification,
   type GcpConnectorListEntry,
   type GcpCredentialDescriptor,
+  type GcpHealthProbeRecord,
 } from '@agentix-e/novadb-extension-gcp';
 
 /** Files that define the shared GCP connector plane. */
@@ -35,6 +40,8 @@ export interface GcpConnectorPlaneFileInputs {
   readonly registryFile: string;
   /** Credential descriptor file; omitted or null observes the default chain. */
   readonly credentialsFile?: string | null;
+  /** Health probe history file; omitted or null observes no probes. */
+  readonly healthHistoryFile?: string | null;
 }
 
 function projectConnector(entry: GcpConnectorListEntry): WorkbenchGcpConnectorObservation {
@@ -72,6 +79,59 @@ function projectCredentials(
     source: descriptor.source,
     expireAfterMs: descriptor.expireAfterMs,
     secretsInConfig: false,
+  };
+}
+
+function projectBindings(
+  connectors: readonly GcpConnectorListEntry[],
+  descriptor: GcpCredentialDescriptor,
+): WorkbenchGcpCredentialBindingObservation[] {
+  const groups = new Map<string, string[]>();
+  for (const connector of connectors) {
+    const ids = groups.get(connector.credentialsRef);
+    if (ids === undefined) {
+      groups.set(connector.credentialsRef, [connector.id]);
+    } else {
+      ids.push(connector.id);
+    }
+  }
+  const namedRefs = [...groups.keys()]
+    .filter((reference) => reference !== DEFAULT_GCP_CREDENTIALS_REF)
+    .sort();
+  const labels = new Map<string, { readonly binding: string; readonly kind: 'default' | 'named' }>([
+    [DEFAULT_GCP_CREDENTIALS_REF, { binding: 'default', kind: 'default' }],
+  ]);
+  for (const [index, reference] of namedRefs.entries()) {
+    labels.set(reference, { binding: `named-${index + 1}`, kind: 'named' });
+  }
+  const ordered = [
+    DEFAULT_GCP_CREDENTIALS_REF,
+    ...namedRefs,
+  ];
+  const bindings: WorkbenchGcpCredentialBindingObservation[] = [];
+  for (const reference of ordered) {
+    const ids = groups.get(reference);
+    if (ids === undefined) continue;
+    const label = labels.get(reference)!;
+    bindings.push({
+      binding: label.binding,
+      kind: label.kind,
+      connectors: ids,
+      provider: descriptor.provider,
+      source: descriptor.source,
+    });
+  }
+  return bindings;
+}
+
+function projectProbe(probe: GcpHealthProbeRecord): WorkbenchGcpHealthProbeObservation {
+  return {
+    at: probe.at,
+    connectorId: probe.connectorId,
+    connectorKind: probe.connectorKind,
+    ok: probe.ok,
+    latencyMs: probe.latencyMs,
+    message: probe.message,
   };
 }
 
@@ -122,16 +182,20 @@ export function observeGcpConnectorPlaneFiles(
   const registry = createGcpConnectorRegistry({
     snapshot: readJsonSnapshot(inputs.registryFile),
   });
+  const entries = registry.list();
+  const descriptor = gcpCredentialDescriptor(
+    parseStoredGcpCredentials(readCredentialsSnapshot(inputs.credentialsFile)),
+  );
+  const probes =
+    typeof inputs.healthHistoryFile === 'string'
+      ? parseGcpHealthProbeSnapshot(readJsonSnapshot(inputs.healthHistoryFile))
+      : [];
   return {
-    credentials: projectCredentials(
-      gcpCredentialDescriptor(
-        parseStoredGcpCredentials(readCredentialsSnapshot(inputs.credentialsFile)),
-      ),
-    ),
-    connectors: registry
-      .list()
-      .slice(0, MAX_WORKBENCH_GCP_CONNECTORS)
-      .map(projectConnector),
+    credentials: projectCredentials(descriptor),
+    bindings: projectBindings(entries, descriptor),
+    probes: probes.map(projectProbe),
+    connectors:
+      entries.slice(0, MAX_WORKBENCH_GCP_CONNECTORS).map(projectConnector),
     audit: projectAudit(registry.verifyAudit()),
     entries: registry.snapshot().audit.entries.map(projectAuditEntry),
   };

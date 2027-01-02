@@ -113,6 +113,7 @@ test('gcp error catalogue and gateway credential endpoints', async () => {
     'POST /gcp/connectors/:id/pull',
     'POST /gcp/connectors/:id/push',
     'GET /gcp/connectors/:id/health',
+    'GET /admin/gcp/connectors/health-history',
   ]);
   const ctx = (body: unknown): GcpHttpContext => ({
     tenant: 'acme',

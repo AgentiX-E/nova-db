@@ -300,8 +300,10 @@ const gcpErrorEl = document.querySelector('#gcp-error');
 const gcpSummaryEl = document.querySelector('#gcp-summary');
 const gcpAuditEl = document.querySelector('#gcp-audit');
 const gcpCredentialsEl = document.querySelector('#gcp-credentials');
+const gcpBindingsBodyEl = document.querySelector('#gcp-bindings-body');
 const gcpConnectorsBodyEl = document.querySelector('#gcp-connectors-body');
 const gcpAuditHistoryBodyEl = document.querySelector('#gcp-audit-history-body');
+const gcpProbeHistoryBodyEl = document.querySelector('#gcp-probe-history-body');
 const extensionsRefreshEl = document.querySelector('#extensions-refresh');
 const extensionsLiveEl = document.querySelector('#extensions-live');
 const extensionsStatusEl = document.querySelector('#extensions-status');
@@ -7846,6 +7848,69 @@ function renderGcpConnectorRows(connectors) {
   );
 }
 
+function renderGcpBindingRows(bindings) {
+  if (bindings.length === 0) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 5;
+    cell.textContent = 'No GCP credential bindings.';
+    row.append(cell);
+    gcpBindingsBodyEl.replaceChildren(row);
+    return;
+  }
+  gcpBindingsBodyEl.replaceChildren(
+    ...bindings.map((binding) => {
+      const row = document.createElement('tr');
+      const cells = [
+        binding.binding,
+        binding.kind,
+        Array.isArray(binding.connectors) && binding.connectors.length > 0
+          ? binding.connectors.join(', ')
+          : '-',
+        binding.provider,
+        binding.source,
+      ];
+      for (const text of cells) {
+        const cell = document.createElement('td');
+        cell.textContent = text;
+        row.append(cell);
+      }
+      return row;
+    }),
+  );
+}
+
+function renderGcpProbeHistoryRows(probes) {
+  if (probes.length === 0) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 6;
+    cell.textContent = 'No GCP health probes recorded.';
+    row.append(cell);
+    gcpProbeHistoryBodyEl.replaceChildren(row);
+    return;
+  }
+  gcpProbeHistoryBodyEl.replaceChildren(
+    ...probes.map((probe) => {
+      const row = document.createElement('tr');
+      const cells = [
+        approvalTimestamp(probe.at),
+        probe.connectorId,
+        probe.connectorKind,
+        probe.ok === true ? 'Healthy' : 'Unhealthy',
+        String(probe.latencyMs),
+        typeof probe.message === 'string' && probe.message.length > 0 ? probe.message : '-',
+      ];
+      for (const text of cells) {
+        const cell = document.createElement('td');
+        cell.textContent = text;
+        row.append(cell);
+      }
+      return row;
+    }),
+  );
+}
+
 async function probeGcpConnector(button) {
   const id = button.dataset.gcpHealth;
   const status = button.parentElement.querySelector('.gcp-health-text');
@@ -7866,6 +7931,7 @@ async function probeGcpConnector(button) {
         : `Unhealthy: ${typeof results.message === 'string' && results.message.length > 0 ? results.message : 'probe failed'}`;
     gcpHealthResults.set(id, text);
     status.textContent = text;
+    void requestGcpLoad('silent');
   } catch (error) {
     const text = `Probe failed: ${error instanceof Error ? error.message : String(error)}`;
     gcpHealthResults.set(id, text);
@@ -7886,13 +7952,17 @@ async function loadGcpConnectors(silent = false) {
   try {
     const action = gcpAuditActionEl.value;
     const auditQuery = action === '' ? '' : `?action=${encodeURIComponent(action)}`;
-    const [connectorResponse, auditResponse, credentialsResponse] = await Promise.all([
-      fetch('/workbench/gcp/connectors', { headers: { accept: 'application/json' } }),
-      fetch(`/workbench/gcp/connector-audit${auditQuery}`, {
-        headers: { accept: 'application/json' },
-      }),
-      fetch('/workbench/gcp/credentials', { headers: { accept: 'application/json' } }),
-    ]);
+    const [connectorResponse, auditResponse, credentialsResponse, probesResponse] =
+      await Promise.all([
+        fetch('/workbench/gcp/connectors', { headers: { accept: 'application/json' } }),
+        fetch(`/workbench/gcp/connector-audit${auditQuery}`, {
+          headers: { accept: 'application/json' },
+        }),
+        fetch('/workbench/gcp/credentials', { headers: { accept: 'application/json' } }),
+        fetch('/workbench/gcp/connector-health-history', {
+          headers: { accept: 'application/json' },
+        }),
+      ]);
     const connectorBody = await connectorResponse.json();
     if (!connectorResponse.ok) {
       throw new Error(`${connectorBody.code}: ${connectorBody.detail ?? connectorBody.title}`);
@@ -7905,9 +7975,14 @@ async function loadGcpConnectors(silent = false) {
     if (!credentialsResponse.ok) {
       throw new Error(`${credentialsBody.code}: ${credentialsBody.detail ?? credentialsBody.title}`);
     }
+    const probesBody = await probesResponse.json();
+    if (!probesResponse.ok) {
+      throw new Error(`${probesBody.code}: ${probesBody.detail ?? probesBody.title}`);
+    }
     const connectorResults = connectorBody.results ?? {};
     const auditResults = auditBody.results ?? {};
     const credentialsResults = credentialsBody.results ?? {};
+    const probesResults = probesBody.results ?? {};
     const available = connectorResults.available === true;
     const connectors = Array.isArray(connectorResults.connectors) ? connectorResults.connectors : [];
     const entries = Array.isArray(auditResults.entries) ? auditResults.entries : [];
@@ -7923,6 +7998,10 @@ async function loadGcpConnectors(silent = false) {
       gcpAuditHistoryBodyEl,
       entries,
       'No GCP connector audit entries.',
+    );
+    renderGcpBindingRows(Array.isArray(credentialsResults.bindings) ? credentialsResults.bindings : []);
+    renderGcpProbeHistoryRows(
+      Array.isArray(probesResults.probes) ? probesResults.probes : [],
     );
     if (available) {
       gcpSummaryEl.textContent = `Connectors ${connectors.length} | connector audit entries ${auditTotal}`;
