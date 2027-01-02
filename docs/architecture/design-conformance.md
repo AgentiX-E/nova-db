@@ -18472,6 +18472,59 @@ document faces over committed ontology records, with an `ontology` startup block
   time-based expiry) and concurrent same-process writers are serialized only by atomic
   replacement. No npm publication, linking, API key or evaluation logic was introduced.
 
+## D-N15h corrections (per-kind push batch pre-validation)
+
+- **Scope.** Close the D-N14x-D-N15g honest-remaining gap "per-kind write pre-validation":
+  a connector push batch is validated completely against its kind's item schema and
+  connector target before an approval is recorded or any item is sent, so a malformed
+  batch neither consumes an approval nor leaves earlier items partially written.
+- **Driver contract (`packages/extensions/aws/src/drivers.ts`).** `AwsConnectorDriver`
+  gains the optional, side-effect-free hook
+  `validatePush?(items: unknown, context: AwsDriverContext): void`. Each of the nine
+  default drivers implements it by calling the same per-kind parser its `push` uses
+  (`parseS3PushItems`, `parseSqsPushItems`, `parseSnsPushItems`, `parseDynamoDbPushItems`,
+  `parseKinesisPushItems`, `parseCloudWatchMetricPushItems`, `parseCloudWatchLogPushItems`,
+  `parseAuroraPushItems`, `parseOpenSearchPushItems`), so validation and execution cannot
+  drift apart. Every parser validates all items of the batch before returning, so
+  `push` itself issues its first SDK call only after the whole batch parsed; the
+  `cloudwatch-logs` target check (`requireCloudWatchLogStream`) runs in both
+  `validatePush` and `push` and rejects a connector location without a log stream.
+- **Gateway (`packages/extensions/aws/src/gateway.ts`).** After `parsePushBody` and the
+  generic `validatePushItems` 1-100-object shape check, `POST /connectors/:id/push`
+  calls `driver.validatePush(items, contextFor(entry))` through `validatePushBatch`
+  before either recording a push approval or invoking `driver.push`. A `NovaError`
+  thrown by the validator (the default `422 E_AWS_BAD_QUERY`) propagates unchanged; any
+  other thrown value from an overridden driver maps to `502 E_AWS_CONNECTOR_FAILED`
+  through `connectorFailure`. An overridden driver without `validatePush` keeps only the
+  generic shape check, so second-party kinds remain free to define their own item schema.
+- **Approval semantics.** An approval-required connector answers `422 E_AWS_BAD_QUERY`
+  for a malformed batch and records neither an approval nor an audit entry; the next
+  valid request still takes the next sequence number. An approval already persisted
+  with malformed items (from an older release or written directly through the ledger)
+  is rejected by the driver when approved and settles as `failed` with
+  `E_AWS_BAD_QUERY`.
+- **Verification.** `packages/extensions/aws/test/aws-connectors.test.ts` adds three
+  tests: the gateway rejects a batch whose second item is malformed against a real
+  SigV4 protocol server with zero requests recorded and then writes the valid batch
+  with exactly one `PUT`; all nine default drivers reject empty, non-array, non-object
+  entry, over-capacity and missing-field batches through both `validatePush` and `push`
+  while accepting their minimal valid item, and `cloudwatch-logs` rejects a stream-less
+  location; overridden drivers receive the `validatePush` call (custom `NovaError`
+  propagates, a raw thrown value maps to `502 E_AWS_CONNECTOR_FAILED`, and an override
+  without the hook accepts arbitrary item shapes).
+  `packages/extensions/aws/test/aws-approvals.test.ts` adds one test showing malformed
+  S3 and stream-less `cloudwatch-logs` batches against approval-required connectors
+  answer `422 E_AWS_BAD_QUERY` while the ledger and audit stay empty, the next valid
+  request receives `awspush-1`, and a ledger record with malformed items fails on
+  approval with `422 E_AWS_BAD_QUERY` settling as `failed`. Existing host and extension
+  fixtures that requested S3 approvals with key-only items now send complete
+  `{key, body}` items.
+- **Honest remaining.** Item schemas remain closed on required/typed fields but still
+  ignore unknown extra fields; overridden drivers that omit `validatePush` get only the
+  generic object-shape check; pull query validation still runs inside the driver at call
+  time; approval records keep the raw submitted items rather than the normalized form.
+  No npm publication, linking, API key or evaluation logic was introduced.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and

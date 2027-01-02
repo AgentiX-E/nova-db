@@ -1503,7 +1503,7 @@ through `extensions.{monitor,aws,gcp,mqs,virtualization}`; a disabled package an
 | `GET`/`POST /admin/aws/credentials` | AWS | Describe or update the credentials provider (`default`, `env`, `ini`, `instance-metadata`, `token-file`) and expiry (`1000`–`86400000` ms); embedded `accessKeyId`/`secretAccessKey`/`sessionToken` fail with `422 E_AWS_BAD_CREDENTIALS` |
 | `GET`/`POST /admin/connectors` | AWS | List AWS connectors (`{connectors:[{id, kind, location, credentialsRef, priority, approval, capabilities}]}` sorted by kind, priority descending then id) or register one (`{connector:...}`). Registration is a closed six-field schema: `id` matches `^[a-z][a-z0-9-]{0,63}$`, `kind` is one of the nine AWS connector kinds, `location` matches the kind grammar, `credentialsRef` defaults to `aws://default` and matches `aws://<name>`, `priority` defaults to `100` in `0`-`1000`, and `approval` defaults to `none` in the closed set `none`/`required`; unknown fields or malformed values answer `422 E_AWS_BAD_CONNECTORS`, duplicate ids `409 E_AWS_CONNECTOR_CONFLICT`, and the 65th connector `409 E_AWS_CONNECTORS_LIMIT` |
 | `POST /connectors/{id}/pull` | AWS | Read from a registered connector with body `{query?: object, cursor?: string}`. Requires the `batch-read` capability (`403 E_CAPABILITY_UNSUPPORTED` otherwise, and for the write-only `sns` kind); unknown ids answer `404 E_AWS_CONNECTOR_NOT_FOUND`. Returns `{rows, nextCursor, degraded}` where the driver of each kind validates `query` (`422 E_AWS_BAD_QUERY`) and issues an official AWS SDK v3 call signed with Signature Version 4; exhausted or unsupported cursors are reported as `nextCursor: null`, and SDK or transport failures map to `502 E_AWS_CONNECTOR_FAILED` (retryable) |
-| `POST /connectors/{id}/push` | AWS | Write to a registered connector with body `{items:[...], reason?: string}` (1-100 objects; empty, oversized or non-object entries answer `422 E_AWS_BAD_QUERY`; a non-string or over-512-character `reason` answers `422 E_AWS_BAD_APPROVAL`). Requires the `batch-write` capability. With `approval: "none"` it executes the driver and returns `{applied, degraded}` where `applied` counts the accepted items; with `approval: "required"` it records a pending approval for the requesting principal and answers `202 {approval}` without calling the driver, and the driver runs only when a different principal approves the request |
+| `POST /connectors/{id}/push` | AWS | Write to a registered connector with body `{items:[...], reason?: string}` (1-100 objects; empty, oversized or non-object entries answer `422 E_AWS_BAD_QUERY`; a non-string or over-512-character `reason` answers `422 E_AWS_BAD_APPROVAL`). Requires the `batch-write` capability. Before an approval is recorded or any item is sent, the kind driver validates the complete batch against its item schema and connector target (`422 E_AWS_BAD_QUERY` on the first malformed item), so an invalid batch never creates an approval and never partially writes earlier items. With `approval: "none"` it executes the driver and returns `{applied, degraded}` where `applied` counts the accepted items; with `approval: "required"` it records a pending approval for the requesting principal and answers `202 {approval}` without calling the driver, and the driver runs only when a different principal approves the request |
 | `GET /aws/push-approvals` | AWS | List push approvals as `{approvals:[...]}` projected without items (`itemCount` replaces the stored items), sorted by `requestedAt` descending then approval id sequence descending. Closed query parameters: `state` in `pending`/`approved`/`completed`/`failed`/`rejected`, `connectorId` matching a connector identifier, and `limit` (`1`-`128`, default `50`); undeclared or malformed parameters answer `422 E_AWS_BAD_APPROVAL` |
 | `POST /aws/push-approvals/{approvalId}/approve` | AWS | Approve a pending push with optional body `{reason?: string}` (`reason` only, at most 512 characters; any other field answers `422 E_AWS_BAD_APPROVAL`). The approving principal must differ from `requestedBy` (`403 E_AWS_APPROVAL_FORBIDDEN`), unknown ids answer `404 E_AWS_APPROVAL_NOT_FOUND` and non-pending approvals `409 E_AWS_APPROVAL_CONFLICT`. The gateway then looks up the connector, re-checks `batch-write` and executes the stored items through the kind driver: success settles the approval as `completed` with `{applied, degraded}` and answers `200 {approval}`; a missing connector, unsupported capability or driver failure settles it as `failed` with `{error:{code, detail}}` and rethrows the mapped error (`404`/`403`/`422`/`502`) |
 | `POST /aws/push-approvals/{approvalId}/reject` | AWS | Reject a pending push with optional body `{reason?: string}` and answer `200 {approval}` in the `rejected` state; the requesting principal may withdraw its own request, and unknown or non-pending ids answer `404 E_AWS_APPROVAL_NOT_FOUND` / `409 E_AWS_APPROVAL_CONFLICT` |
@@ -3594,6 +3594,27 @@ resume that exhausts `maxEvents` during replay ends with `event: closed` and
 `{reason: "max_events"}`. The Workbench browser panel remembers the `id` of the last
 frame it received and sends it as `last-event-id` on every reconnect, and reloads its
 connector and approval lists on `change`, `replay` and `resync` frames.
+
+Per-kind push pre-validation (D-N15h) validates a complete push batch before the
+gateway records an approval or calls the connector driver. Every default driver
+implements the optional `validatePush(items, context)` hook of `AwsConnectorDriver`
+alongside its `push` method; both share one parser per kind, so the full schema of
+each kind (s3 `{key, body, contentType?}`; sqs `{body, delaySeconds?}`; sns
+`{message, subject?}`; dynamodb `{item}`; kinesis `{partitionKey, data}`;
+cloudwatch-metrics `{metricName, value, unit?, timestamp?}`; cloudwatch-logs
+`{message, timestamp?}` plus a log stream in the connector location; aurora
+`{sql, parameters?}`; opensearch `{document, id?}`) is checked up front. The gateway
+runs `validatePush` after the generic 1-100-object shape check and maps any
+non-`NovaError` thrown by an overridden driver's validator to
+`502 E_AWS_CONNECTOR_FAILED`. Because the parsers validate the whole batch before
+the first SDK call, a malformed later item can no longer leave earlier items
+already written. An approval-required connector answers `422 E_AWS_BAD_QUERY` and
+records no approval (and no audit entry) for a malformed batch; an approval already
+persisted with malformed items (for example from an older release or written
+directly through the ledger) still fails when approved, settling as `failed` with
+`E_AWS_BAD_QUERY`. Overriding a driver without supplying `validatePush` keeps only
+the generic shape check, so second-party kinds stay free to define their own item
+schema.
 
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed

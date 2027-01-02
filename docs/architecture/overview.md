@@ -1102,6 +1102,12 @@ p50 14.249 ms, p95 17.495 ms, p99 36.007 ms) and a count query p50 165.524 ms re
   replays missed frames (`event: replay`) or answers `event: resync` when the marker is
   unknown or the journal is absent; the browser panel sends the last frame id on
   reconnect.
+  Since D-N15h every default connector driver also exposes a side-effect-free
+  `validatePush(items, context)` hook sharing its per-kind item parser with `push`;
+  `POST /connectors/{id}/push` runs it after the generic 1-100-object check and
+  before recording a push approval or calling the driver, so a malformed batch
+  answers `422 E_AWS_BAD_QUERY` without consuming an approval, appending an audit
+  entry or writing earlier items of the batch.
 - **GCP (`packages/extensions/gcp`, `@agentix-e/novadb-extension-gcp`).** Mirrors the AWS
   control-plane shape for `GET`/`POST /admin/gcp/credentials` with its own provider set
   (`default`, `environment`, `service-account`, `metadata`), refuses embedded private keys or

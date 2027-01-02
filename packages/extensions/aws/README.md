@@ -30,9 +30,12 @@ npm install @agentix-e/novadb-extension-aws
 - `POST /connectors/:id/pull` - read rows with `{query, cursor}` from kinds that declare
   `batch-read`.
 - `POST /connectors/:id/push` - write `{items, reason?}` (1-100 objects) to kinds that
-  declare `batch-write`. With `approval: "none"` it returns `{applied, degraded}`; with
-  `approval: "required"` it records a pending approval for the requesting principal and
-  answers `202 {approval}` without calling the driver.
+  declare `batch-write`. The kind driver validates the complete batch against its item
+  schema and connector target before an approval is recorded or any item is sent, so a
+  malformed batch answers `422 E_AWS_BAD_QUERY` without creating an approval and without
+  partially writing earlier items. With `approval: "none"` it returns
+  `{applied, degraded}`; with `approval: "required"` it records a pending approval for
+  the requesting principal and answers `202 {approval}` without calling the driver.
 - `GET /aws/push-approvals` - list push approvals projected without their items, filtered
   by `state` (`pending`, `approved`, `completed`, `failed`, `rejected` or `expired`),
   `connectorId` and `limit` (1-128, default 50). Reads settle due pending approvals as
@@ -139,7 +142,11 @@ composition root wires both observation and decisions.
 Every call is signed with AWS Signature Version 4 by the official clients. The extension
 accepts the region, endpoint and request timeout from the `aws` configuration section and
 lets a second-party package wrap the credential chain or replace drivers through
-`defineAwsExtension({credentials, overrides})`.
+`defineAwsExtension({credentials, overrides})`. Every default driver implements the
+optional `validatePush(items, context)` hook of `AwsConnectorDriver`, which performs the
+same full-batch item and target validation as `push` without side effects; the gateway
+calls it before recording a push approval or calling the driver. An overriding driver may
+implement its own `validatePush` to keep a custom item schema enforced before approval.
 
 ## Requirements
 
