@@ -1289,6 +1289,16 @@ Workbench: `GET /workbench/gcp/credentials` returns the sanitized descriptor and
 `GET /workbench/gcp/connectors/:id/health` probes one connector through its live driver.
 The reference page shows the credential descriptor and a per-row health probe column.
 
+DVS data-plane usage and decision persistence (D-N15t) move the data plane's counters and
+pull decisions out of process memory. `createConnectorDataPlane` restores a schema-1
+`{schema, usage, decisions}` snapshot through `parseDvsDataPlaneSnapshot`, saves after every
+accepted state change and exposes `snapshot()`; the gateway forwards
+`VirtualizationGatewayOptions.dataPlanePersistence` and the node composition root defaults
+it to `DvsDataPlaneStore` (`dvs-data-plane.json`). The Workbench DVS connector plane gains
+`usage` and `decisions` observations read from that file, and two read-only routes
+(`GET /workbench/dvs/usage` and `GET /workbench/dvs/decisions`) expose them; the reference
+page renders both tables beside the connector and approval panels.
+
 Each package owns its closed error catalogue (`E_MONITOR_*`, `E_AWS_*`, `E_GCP_*`, `E_MQS_*`,
 `E_RESOURCE_*`, `E_INVALID_POLICY`, `E_VIRTUALIZATION_*`, `E_CONNECTOR_*`), and the node
 `NovaError` catalogue and `config.extensions` parser include the matching codes and switches.

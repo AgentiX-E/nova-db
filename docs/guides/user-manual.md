@@ -3872,6 +3872,29 @@ and a seventh **Health** column with a **Probe** button per connector. Probing c
 health route on demand and reports `Healthy` or `Unhealthy: <message>` in the row; the last
 result per connector stays visible across periodic refreshes while the page is open.
 
+DVS data-plane usage and decision persistence and Workbench observability (D-N15t) close the
+remaining DVS gap where usage counters and pull decisions lived only in process memory and
+were invisible in the Workbench. `createConnectorDataPlane` now accepts `snapshot` and
+`onChange`, restores a schema-1 `{schema, usage, decisions}` snapshot through
+`parseDvsDataPlaneSnapshot`, saves after every accepted state change (pull counters,
+decision records and refusals) and exposes `snapshot()`. Usage stays sorted by connector id
+and bounded at `MAX_DVS_USAGE_CONNECTORS` (256); decisions stay newest-first and bounded at
+`MAX_DVS_DECISIONS` (500). Malformed containers read as empty state and malformed entries
+are skipped individually. The DVS gateway forwards a `dataPlanePersistence` port, and the
+node composition root persists it in `dvs-data-plane.json` (atomic `0600` writes) through
+`DvsDataPlaneStore` unless the caller injects its own port.
+
+| Route | Behavior |
+|---|---|
+| `GET /workbench/dvs/usage` | No query parameters (any key answers `400 E_VALIDATION_FAILED`). Returns `{available, usage}` where each entry is `{connectorId, pull, refusals, lastDecisionId}` sorted by connector id and bounded at 64; without the DVS extension answers `{available: false, usage: []}` |
+| `GET /workbench/dvs/decisions` | Closed query keys `connectorId` (non-empty, up to 64 characters) and `limit` (`1..128`, default 50); unknown keys answer `400 E_VALIDATION_FAILED` and malformed values `422 E_VIEW_BAD_INPUT`. Returns `{available, decisions, matched}` where decisions are newest-first `{decisionId, operation, connectorId, kind, table, priority}` and `matched` counts every matching decision before the limit; without the DVS extension answers `{available: false, decisions: [], matched: 0}` |
+
+The reference page's **DVS connectors** panel now shows a `Data plane: <pulls> pulls,
+<refusals> refusals across <connectors> connectors | <shown> of <matched> decisions shown`
+summary, a four-column **Data-plane usage** table (`Connector`, `Pulls`, `Refusals`, `Last
+decision`) and a five-column **Recent pull decisions** table (`Decision`, `Connector`,
+`Kind`, `Table`, `Priority`), both refreshed with the panel's five-second poll.
+
 Workbench extension controls and live observation stream (D-N6bl) close the two
 D-N6bk gaps: operators can decide approvals from the Workbench panel and receive pushed
 observation snapshots. The Workbench extension still never imports the node package:

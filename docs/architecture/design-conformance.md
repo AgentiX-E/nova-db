@@ -19435,6 +19435,80 @@ document faces over committed ontology records, with an `ontology` startup block
   persistence; what D-N15r recorded about audit export, query authorization, signed
   WORM evidence and the AWS location visibility asymmetry remains open.
 
+## D-N15t corrections (DVS data-plane usage and decision persistence and Workbench observability)
+
+- **Scope.** D-N15o/D-N15p persisted the DVS connector registry, pull approval ledger and
+  both audit chains, but left the data plane's usage counters and deterministic pull
+  decisions process-local. A node restart therefore lost every pull/refusal counter and
+  every recorded decision, and the Workbench DVS panel could not show data-plane activity.
+  D-N15t persists that state, restores it on restart and exposes it read-only in the
+  Workbench without any extension-to-extension or node-to-extension import.
+- **DVS extension** (`packages/extensions/dvs/src/data-plane.ts`, `gateway.ts`).
+  `DvsDataPlaneSnapshot` (`{schema: 1, usage, decisions}`), `DvsDataPlanePersistence`
+  (`load()` / `save(snapshot)`) and `parseDvsDataPlaneSnapshot(snapshot)` validate the
+  closed shape: usage entries carry a non-empty `connectorId`, non-negative safe integer
+  `pull`/`refusals` and a null or `dec-<16 hex>` `lastDecisionId`; decisions carry a
+  `dec-<16 hex>` id, `operation: 'pull'`, non-empty `connectorId`/`kind`, a valid DVS table
+  name and a priority in `0..1000`. Malformed containers read as empty state, malformed
+  entries are skipped, usage is deduplicated by connector id, sorted and bounded at
+  `MAX_DVS_USAGE_CONNECTORS` (256), and decisions are deduplicated by id, kept newest-first
+  and bounded at `MAX_DVS_DECISIONS` (500). `createConnectorDataPlane` gains `snapshot`,
+  `onChange` and `snapshot()` and notifies after every pull counter/decision update and
+  every capability refusal; `VirtualizationGatewayOptions.dataPlanePersistence` forwards
+  the port into the gateway's own data plane.
+- **Node persistence and wiring** (`packages/node/src/http/dvs-data-plane.ts`,
+  `server.ts`). `DvsDataPlaneStore` writes `dvs-data-plane.json` atomically with `0600`
+  permissions, tolerates a missing, unreadable or malformed file as `null` and is injected
+  as the default `dataPlanePersistence` unless the caller supplies one. The composition
+  root also passes `dataPlaneFile` to `observeDvsConnectorPlaneFiles`.
+- **Workbench observation and routes** (`packages/extensions/workbench/src/dvs-connectors.ts`,
+  `gateway.ts`). The DVS plane observation gains `usage`
+  (`WorkbenchDvsConnectorUsageObservation`, bounded at `MAX_WORKBENCH_DVS_USAGE` = 64) and
+  `decisions` (`WorkbenchDvsDecisionObservation`, newest-first). `parseWorkbenchDvsDecisionQuery`
+  accepts closed keys `connectorId` (non-empty, up to 64 characters) and `limit`
+  (`1..128`, default 50), answering `400 E_VALIDATION_FAILED` for unknown keys and
+  `422 E_VIEW_BAD_INPUT` for malformed values; `filterWorkbenchDvsDecisions` applies the
+  connector filter and limit while reporting the pre-limit `matched` count.
+  `GET /workbench/dvs/usage` rejects every query key with `400 E_VALIDATION_FAILED` and
+  returns `{available, usage}`; `GET /workbench/dvs/decisions` returns
+  `{available, decisions, matched}`; both answer `available: false` with empty collections
+  when no plane source is configured.
+- **Node projection** (`packages/node/src/http/workbench-dvs-connectors.ts`). The file
+  projection accepts `dataPlaneFile` (omitted or null observes empty usage/decisions) and
+  uses the extension's own `parseDvsDataPlaneSnapshot` so validation lives in one place.
+- **Reference page** (`packages/extensions/workbench/ui/index.html`, `app.mjs`). The DVS
+  panel adds a `Data plane: ...` summary line, a four-column **Data-plane usage** table
+  and a five-column **Recent pull decisions** table with empty-state rows, loaded in the
+  same `Promise.all` as the connector, approval and audit-history fetches.
+- **Verification.** New and extended cases: `dvs-data-plane.test.ts` (snapshot round-trip,
+  restore across plane instances, malformed-entry matrix, usage/decision caps),
+  `dvs-gateway.test.ts` (gateway restart with `dataPlanePersistence` over the control
+  routes, refusals persisted), `packages/extensions/workbench/test/dvs-connectors.test.ts`
+  (decision query parser bounds, filter paging, new routes available/unavailable),
+  `packages/node/test/workbench-dvs-connectors.test.ts` (data-plane file projection,
+  malformed file tolerance, real HTTP usage/decisions routes and post-restart retention),
+  `packages/node/test/dvs-connectors-http.test.ts` (store unit cases and real two-node
+  restart retaining usage and decisions), and the real Chromium browser suite (empty and
+  populated usage/decisions tables after a redeemed pull, axe 0 violations). `npm run
+  verify` is green: 2863 Node tests (2862 pass, 1 `psql`-dependent skip, 0 failures),
+  coverage gate measured 285 source files with every dimension at or above 95% and 236
+  files at 100% in all four dimensions (overall 99.87% statements, 99.45% branches, 99.96%
+  functions, 99.87% lines; lowest branches 96.15%), `dvs/src/data-plane.ts`,
+  `dvs/src/gateway.ts`, `dvs-data-plane.ts`, `dvs-connectors.ts`,
+  `workbench-dvs-connectors.ts` and `workbench/src/gateway.ts` at 100/100/100/100,
+  lint 668 modules clean, layout-gate 11 documented packages 0 known deviations,
+  release-gate 11 packages checked, 0 violations, total tarball 1892545 bytes.
+- **Honest remaining.** Usage/decision persistence is a single-writer snapshot without an
+  immutable archive, hash chain or retention window, and concurrent node processes writing
+  the same data directory still last-writer-wins on the data-plane file. Decisions are not
+  deduplicated across trimming beyond the id map and carry no timestamp. The Workbench
+  shows the latest snapshot without pagination cursors or per-table filters, and there is
+  no push stream; DVS still has no per-kind policy matrix, tenant policy, signed WORM
+  evidence, cross-process archive verification CLI or connector-change HITL approval.
+  What earlier rounds recorded about audit export/independent verification routes, query
+  authorization, AWS location visibility asymmetry and AWS push-approval audit archival
+  remains open.
+
 ## Rules for future iterations
 
 - No external document may describe a prototype as the target design. If implementation and
